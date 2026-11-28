@@ -633,7 +633,8 @@ async function submitTrackedDepositTransaction(params: {
                 ? 'submitted'
                 : attempt.phase,
             broadcastStage:
-              error.submissionState === 'submitted'
+              error.submissionState === 'submitted' ||
+              attempt.broadcastStage === 'submitted'
                 ? 'submitted'
                 : 'attempting',
             depositTxHash: error.txHash ?? attempt.depositTxHash,
@@ -643,14 +644,24 @@ async function submitTrackedDepositTransaction(params: {
         }
       } else {
         const attachedHash = extractAttachedTxHash(error);
-        attempt = {
-          ...attempt,
-          phase: attachedHash ? 'submitted' : attempt.phase,
-          broadcastStage: attachedHash ? 'submitted' : 'attempting',
-          depositTxHash: attachedHash ?? attempt.depositTxHash,
-          updatedAtMs: Date.now(),
-        };
-        await stateStore.set(attempt);
+        if (attempt.broadcastStage === 'before_attempt' && !attachedHash) {
+          await stateStore.delete(
+            persistence.destinationChain,
+            persistence.recipient,
+          );
+        } else {
+          attempt = {
+            ...attempt,
+            phase: attachedHash ? 'submitted' : attempt.phase,
+            broadcastStage:
+              attachedHash || attempt.broadcastStage === 'submitted'
+                ? 'submitted'
+                : 'attempting',
+            depositTxHash: attachedHash ?? attempt.depositTxHash,
+            updatedAtMs: Date.now(),
+          };
+          await stateStore.set(attempt);
+        }
       }
     }
     throw error;

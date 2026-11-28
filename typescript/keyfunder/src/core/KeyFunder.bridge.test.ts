@@ -1435,6 +1435,9 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
       const storeInspector = new FileBridgeStateStore(stateFile);
 
       const setup1 = createMockSetup({ originNonce: 8 });
+      let snapshotBeforeAttemptPhase = '';
+      let snapshotBeforeAttemptStage = '';
+      let snapshotBeforeAttemptNonce = -1;
       let snapshotAfterAttemptPhase = '';
       let snapshotAfterAttemptStage = '';
       let snapshotAfterAttemptHash = '';
@@ -1442,6 +1445,11 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
 
       setup1.sendTransaction.callsFake(
         async (_chain, _tx, options?: SendTransactionOptions) => {
+          const preAttempt = await storeInspector.get('mode', RELAYER_ADDR);
+          snapshotBeforeAttemptPhase = preAttempt?.phase ?? '';
+          snapshotBeforeAttemptStage = preAttempt?.broadcastStage ?? '';
+          snapshotBeforeAttemptNonce = preAttempt?.originNonce ?? -1;
+
           await options?.onSubmissionAttempt?.(broadcastHash);
           // Read directly from disk BEFORE onSubmitted is called!
           const midAttempt = await storeInspector.get('mode', RELAYER_ADDR);
@@ -1485,7 +1493,10 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
         'Timeout waiting for block confirmations',
       );
 
-      // Verify state was persisted BEFORE broadcast acknowledgment (inside onSubmissionAttempt)
+      // Verify prepared state was on disk before onSubmissionAttempt and hash persisted before onSubmitted
+      expect(snapshotBeforeAttemptPhase).to.equal('prepared');
+      expect(snapshotBeforeAttemptStage).to.equal('before_attempt');
+      expect(snapshotBeforeAttemptNonce).to.equal(8);
       expect(snapshotAfterAttemptPhase).to.equal('prepared');
       expect(snapshotAfterAttemptStage).to.equal('attempting');
       expect(snapshotAfterAttemptHash).to.equal(broadcastHash);
@@ -1537,6 +1548,121 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
       await keyFunder3.fundChain('mode');
 
       sinon.assert.calledOnce(setup3.sendTransaction);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retains pre-broadcast deposit identity across pre-acknowledgment crash without onSubmitted and cleans up pre-attempt errors', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'keyfunder-bridge-preack-'),
+    );
+    const stateFile = path.join(tmpDir, 'bridge-state.json');
+
+    try {
+      const broadcastHash = `0x${'78'.repeat(32)}`;
+      const { log: opDepositLog, l2TxHash } = buildOpStackDepositLog({
+        value: ethers.utils.parseEther('0.5'),
+      });
+      const storeInspector = new FileBridgeStateStore(stateFile);
+
+      const config: KeyFunderConfig = KeyFunderConfigSchema.parse({
+        version: '1',
+        roles: { relayer: { address: RELAYER_ADDR } },
+        chains: {
+          mode: {
+            balances: { relayer: '2' },
+            bridge: {
+              stack: 'opStack',
+              originChain: 'ethereum',
+              mode: 'optimismPortal',
+              bridgeContract: PORTAL_ADDR,
+              maxBridgeAmount: '0.5',
+            },
+          },
+        },
+      });
+
+      // Step 1: Error thrown strictly before onSubmissionAttempt cleans up unsent prepared record.
+      const setupPreFail = createMockSetup({ originNonce: 8 });
+      setupPreFail.sendTransaction.callsFake(async () => {
+        throw new Error('RPC fee lookup failed before signing');
+      });
+      const keyFunderPreFail = new KeyFunder(
+        setupPreFail.multiProvider,
+        config,
+        {
+          logger: pino({ level: 'silent' }),
+          bridgeStateFile: stateFile,
+        },
+      );
+      await expect(keyFunderPreFail.fundChain('mode')).to.be.rejectedWith(
+        'RPC fee lookup failed before signing',
+      );
+      expect(await storeInspector.get('mode', RELAYER_ADDR)).to.equal(
+        undefined,
+      );
+
+      // Step 2: Crash right after onSubmissionAttempt (onSubmitted never called, error has no txHash).
+      const setupCrash = createMockSetup({ originNonce: 8 });
+      let onDiskBeforeError: Awaited<ReturnType<typeof storeInspector.get>>;
+      setupCrash.sendTransaction.callsFake(
+        async (_chain, _tx, options?: SendTransactionOptions) => {
+          await options?.onSubmissionAttempt?.(broadcastHash);
+          onDiskBeforeError = await storeInspector.get('mode', RELAYER_ADDR);
+          throw new Error('Socket reset before broadcast acknowledgment');
+        },
+      );
+      const keyFunderCrash = new KeyFunder(setupCrash.multiProvider, config, {
+        logger: pino({ level: 'silent' }),
+        bridgeStateFile: stateFile,
+      });
+      await expect(keyFunderCrash.fundChain('mode')).to.be.rejectedWith(
+        'Socket reset before broadcast acknowledgment',
+      );
+
+      expect(onDiskBeforeError?.phase).to.equal('prepared');
+      expect(onDiskBeforeError?.broadcastStage).to.equal('attempting');
+      expect(onDiskBeforeError?.depositTxHash).to.equal(broadcastHash);
+
+      const persistedAfterCrash = await storeInspector.get(
+        'mode',
+        RELAYER_ADDR,
+      );
+      expect(persistedAfterCrash?.phase).to.equal('prepared');
+      expect(persistedAfterCrash?.broadcastStage).to.equal('attempting');
+      expect(persistedAfterCrash?.depositTxHash).to.equal(broadcastHash);
+      expect(persistedAfterCrash?.originNonce).to.equal(8);
+
+      // Step 3: Restart reconciles the broadcast deposit from its pre-persisted hash without double-funding.
+      const setupRestart = createMockSetup({
+        destRoleBalance: ethers.utils.parseEther('0'),
+      });
+      setupRestart.originProvider.getTransactionReceipt
+        .withArgs(broadcastHash)
+        .resolves(
+          buildContractReceipt({
+            transactionHash: broadcastHash,
+            logs: [opDepositLog],
+          }),
+        );
+      const keyFunderRestart = new KeyFunder(
+        setupRestart.multiProvider,
+        config,
+        {
+          logger: pino({ level: 'silent' }),
+          bridgeStateFile: stateFile,
+        },
+      );
+      await keyFunderRestart.fundChain('mode');
+
+      sinon.assert.notCalled(setupRestart.sendTransaction);
+      const reconciled = await storeInspector.get('mode', RELAYER_ADDR);
+      expect(reconciled?.phase).to.equal('confirmed');
+      expect(reconciled?.deliveryRef).to.deep.equal({
+        kind: BridgeDeliveryKind.OpStackDeposit,
+        l2TxHash,
+      });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
