@@ -640,8 +640,24 @@ function tryAtomicPublishStagingFile(
 function readLockOwnershipRecord(
   lockPath: string,
 ): LockOwnershipRecord | undefined {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(lockPath, 'utf8');
+    raw = fs.readFileSync(lockPath, 'utf8');
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    ) {
+      return undefined;
+    }
+    throw new Error(
+      `Failed to read bridge state lock file at ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  try {
     const parsed: unknown = JSON.parse(raw);
     if (
       isPlainRecord(parsed) &&
@@ -889,7 +905,10 @@ export class FileBridgeStateStore implements BridgeStateStore {
     }
   }
 
-  private acquireReapGuardSync(dir: string, timeoutMs = 2_000): () => void {
+  private async acquireReapGuard(
+    dir: string,
+    timeoutMs = 2_000,
+  ): Promise<() => void> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const guard = this.tryAcquireReapGuard(dir);
@@ -901,6 +920,7 @@ export class FileBridgeStateStore implements BridgeStateStore {
           `Timed out acquiring commit fence guard for bridge state file ${this.filePath}`,
         );
       }
+      await sleep(10);
     }
   }
 
@@ -1164,7 +1184,7 @@ export class FileBridgeStateStore implements BridgeStateStore {
       // Acquire the same reapGuard mutex required by lock acquisition/reaping so
       // generation & ownership validation and `fs.renameSync` execute atomically
       // with respect to any competing writer claiming a newer generation.
-      const releaseGuard = this.acquireReapGuardSync(dir);
+      const releaseGuard = await this.acquireReapGuard(dir);
       try {
         const now = Date.now();
         const currentOwner = readLockOwnershipRecord(this.lockFilePath);
@@ -1296,6 +1316,37 @@ async function fetchTransactionResponse(
   return response;
 }
 
+async function isReceiptCanonicallyFinalized(
+  originProvider: providers.Provider,
+  receipt: providers.TransactionReceipt,
+  finalizedBlockNumber?: number,
+): Promise<boolean> {
+  if (
+    finalizedBlockNumber === undefined ||
+    typeof receipt.blockNumber !== 'number' ||
+    receipt.blockNumber > finalizedBlockNumber ||
+    typeof receipt.blockHash !== 'string' ||
+    receipt.blockHash.length === 0
+  ) {
+    return false;
+  }
+  try {
+    const canonicalReceiptBlock = await fetchBlock(
+      originProvider,
+      receipt.blockNumber,
+    );
+    return (
+      canonicalReceiptBlock != null &&
+      canonicalReceiptBlock.number === receipt.blockNumber &&
+      typeof canonicalReceiptBlock.hash === 'string' &&
+      canonicalReceiptBlock.hash.toLowerCase() ===
+        receipt.blockHash.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function resolveFinalizedOriginState(
   multiProvider: MultiProvider,
   originChain: string,
@@ -1370,11 +1421,28 @@ function getBridgeTargetContract(bridge?: BridgeConfig): string | undefined {
     : bridge.inboxAddress;
 }
 
+function scaleReplacementUnitsCeil(
+  value: BigNumber,
+  fromDecimals: number,
+  toDecimals: number,
+): BigNumber {
+  if (fromDecimals === toDecimals || value.isZero()) {
+    return value;
+  }
+  if (toDecimals > fromDecimals) {
+    return value.mul(BigNumber.from(10).pow(toDecimals - fromDecimals));
+  }
+  const factor = BigNumber.from(10).pow(fromDecimals - toDecimals);
+  return value.add(factor.sub(1)).div(factor);
+}
+
 async function findRepricedReplacementReceipt(params: {
   originProvider: providers.Provider;
   attempt: PersistedBridgeAttempt;
   effectiveBridge?: BridgeConfig;
   destinationChainId?: number;
+  destinationDecimals?: number;
+  originNativeDecimals?: number;
   finalizedBlockNumber?: number;
 }): Promise<
   | {
@@ -1388,8 +1456,15 @@ async function findRepricedReplacementReceipt(params: {
     attempt,
     effectiveBridge,
     destinationChainId,
+    destinationDecimals = 18,
+    originNativeDecimals = 18,
     finalizedBlockNumber,
   } = params;
+  const expectedHookMsgValue = scaleReplacementUnitsCeil(
+    BigNumber.from(attempt.bridgedAmount),
+    destinationDecimals,
+    originNativeDecimals,
+  );
   if (
     attempt.originNonce === undefined ||
     typeof originProvider.getLogs !== 'function' ||
@@ -1460,10 +1535,13 @@ async function findRepricedReplacementReceipt(params: {
       matchesOriginalIntent = verifyReceiptMatchesDepositIntent({
         receipt,
         txValue,
+        txData: typeof tx.data === 'string' ? tx.data : undefined,
         funderAddress: attempt.funderAddress,
         recipient: attempt.recipient,
         expectedBridgedAmount: BigNumber.from(attempt.bridgedAmount),
         expectedOriginNativeValue: expectedOriginValue,
+        expectedHookMsgValueOrigin: expectedHookMsgValue,
+        destinationDecimals,
         bridge: effectiveBridge,
       });
     }
@@ -1509,6 +1587,7 @@ export async function reconcilePendingBridgeAttempt(params: {
   stateStore: BridgeStateStore;
   destinationChain: string;
   recipient: string;
+  destinationDecimals?: number;
   bridge?: BridgeConfig;
   logger: Logger;
 }): Promise<PersistedBridgeAttempt | undefined> {
@@ -1517,6 +1596,7 @@ export async function reconcilePendingBridgeAttempt(params: {
     stateStore,
     destinationChain,
     recipient,
+    destinationDecimals: configDestDecimals,
     bridge,
     logger,
   } = params;
@@ -1643,10 +1723,11 @@ export async function reconcilePendingBridgeAttempt(params: {
           'Failed to resolve finalized origin block height; keeping originFinalized false and continuing delivery check',
         );
       }
-      const isOriginFinalized =
-        finalizedBlockNumber !== undefined &&
-        typeof receipt.blockNumber === 'number' &&
-        receipt.blockNumber <= finalizedBlockNumber;
+      const isOriginFinalized = await isReceiptCanonicallyFinalized(
+        originProvider,
+        receipt,
+        finalizedBlockNumber,
+      );
 
       if (
         attempt.phase !== 'confirmed' ||
@@ -1752,7 +1833,11 @@ export async function reconcilePendingBridgeAttempt(params: {
             phase: 'confirmed',
             broadcastStage: 'submitted',
             confirmedOriginBlock: postFinalityReceipt.blockNumber,
-            originFinalized: true,
+            originFinalized: await isReceiptCanonicallyFinalized(
+              originProvider,
+              postFinalityReceipt,
+              finalizedBlockNumber,
+            ),
             ...(deliveryRef ? { deliveryRef } : {}),
             updatedAtMs: Date.now(),
           };
@@ -1763,11 +1848,16 @@ export async function reconcilePendingBridgeAttempt(params: {
 
       // Check whether the nonce was consumed by a repriced/speed-up bridge deposit
       // rather than a cancellation before clearing the attempt.
+      const originMeta = multiProvider.getChainMetadata(attempt.originChain);
+      const destNativeDecimals =
+        configDestDecimals ?? destMeta.nativeToken?.decimals ?? 18;
       const replacement = await findRepricedReplacementReceipt({
         originProvider,
         attempt,
         effectiveBridge,
         destinationChainId: destChainId,
+        destinationDecimals: destNativeDecimals,
+        originNativeDecimals: originMeta.nativeToken?.decimals ?? 18,
         finalizedBlockNumber,
       });
       if (replacement) {
@@ -1781,7 +1871,11 @@ export async function reconcilePendingBridgeAttempt(params: {
           broadcastStage: 'submitted',
           depositTxHash: replacement.receipt.transactionHash,
           confirmedOriginBlock: replacement.receipt.blockNumber,
-          originFinalized: true,
+          originFinalized: await isReceiptCanonicallyFinalized(
+            originProvider,
+            replacement.receipt,
+            finalizedBlockNumber,
+          ),
           ...(replacement.deliveryRef
             ? { deliveryRef: replacement.deliveryRef }
             : {}),
@@ -1937,12 +2031,29 @@ export async function getUnresolvedOriginNativeSpend(params: {
           snapshotBlockNumber !== undefined &&
           receipt.blockNumber < snapshotBlockNumber
         ) {
+          if (snapshotBlockHash) {
+            const snapshotBlock = await fetchBlock(
+              originProvider,
+              snapshotBlockNumber,
+            );
+            if (
+              snapshotBlock != null &&
+              snapshotBlock.number === snapshotBlockNumber &&
+              snapshotBlock.hash &&
+              snapshotBlock.hash.toLowerCase() !==
+                snapshotBlockHash.toLowerCase()
+            ) {
+              onCanonicalFork = false;
+            }
+          }
           const canonicalBlock = await fetchBlock(
             originProvider,
             receipt.blockNumber,
           );
           if (
-            canonicalBlock?.hash &&
+            canonicalBlock != null &&
+            canonicalBlock.number === receipt.blockNumber &&
+            canonicalBlock.hash &&
             receipt.blockHash &&
             canonicalBlock.hash.toLowerCase() !==
               receipt.blockHash.toLowerCase()

@@ -27,6 +27,7 @@ import {
   BridgeDeliveryKind,
   computeOpStackDepositTxHash,
   DELIVERY_EVENT_INTERFACES,
+  verifyReceiptMatchesDepositIntent,
   NO_TICKET_WITH_ID_SELECTOR,
 } from './BridgeDelivery.js';
 import {
@@ -1474,9 +1475,9 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
           mode: {
             balances: { relayer: '2' },
             bridge: {
-              stack: 'opStack',
+              stack: BridgeStack.OpStack,
               originChain: 'ethereum',
-              mode: 'optimismPortal',
+              mode: OpStackBridgeMode.OptimismPortal,
               bridgeContract: PORTAL_ADDR,
               maxBridgeAmount: '0.5',
             },
@@ -2057,7 +2058,7 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
     sinon.assert.notCalled(setupExplicitNoCode.sendTransaction);
 
     // (b) Stops before dispatch when explicitDestMailbox has code (e.g. pointed at forwarder)
-    //     but cannot answer `delivered(bytes32)` with a boolean
+    //     but cannot answer `delivered(bytes32)` with a boolean (even with a valid origin quote)
     const setupExplicitBadProbe = createMockSetup();
     setupExplicitBadProbe.destProvider.getCode.callsFake(async (addr) => {
       const resolved = (await addr).toLowerCase();
@@ -2066,14 +2067,64 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
         ? MOCK_CONTRACT_CODE
         : '0x';
     });
-    setupExplicitBadProbe.destProvider.call.callsFake(async () => '0x');
+    setupExplicitBadProbe.originProvider.call.resolves(
+      BRIDGE_INTERFACES.hyperlaneMailbox.encodeFunctionResult('quoteDispatch', [
+        ethers.utils.parseEther('0.51'),
+      ]),
+    );
+    let probedExplicitMailbox = false;
+    setupExplicitBadProbe.destProvider.call.callsFake(async (tx) => {
+      const target = (await tx.to)?.toLowerCase();
+      if (target === explicitDestMailbox.toLowerCase()) {
+        probedExplicitMailbox = true;
+      }
+      return '0x';
+    });
     const kfExplicitBadProbe = new KeyFunder(
       setupExplicitBadProbe.multiProvider,
       explicitConfig,
       { logger: pino({ level: 'silent' }) },
     );
-    await expect(kfExplicitBadProbe.fundChain('base')).to.be.rejected;
+    await expect(kfExplicitBadProbe.fundChain('base')).to.be.rejectedWith(
+      'call revert exception',
+    );
+    expect(probedExplicitMailbox).to.equal(true);
     sinon.assert.notCalled(setupExplicitBadProbe.sendTransaction);
+
+    // (b2) Rejects when forwarder exposes mailbox() returning a different Mailbox than explicitDestMailbox
+    const mismatchedForwarderMailbox = ethers.utils.getAddress(
+      '0xdededededededededededededededededededede',
+    );
+    const setupExplicitMismatch = createMockSetup();
+    setupExplicitMismatch.destProvider.getCode.callsFake(async (addr) => {
+      const resolved = (await addr).toLowerCase();
+      return resolved === FORWARDER_ADDR.toLowerCase() ||
+        resolved === explicitDestMailbox.toLowerCase()
+        ? MOCK_CONTRACT_CODE
+        : '0x';
+    });
+    setupExplicitMismatch.destProvider.call.callsFake(async (tx) => {
+      const target = (await tx.to)?.toLowerCase();
+      if (target === FORWARDER_ADDR.toLowerCase()) {
+        return DELIVERY_EVENT_INTERFACES.hyperlaneMailboxClient.encodeFunctionResult(
+          'mailbox',
+          [mismatchedForwarderMailbox],
+        );
+      }
+      return DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.encodeFunctionResult(
+        'delivered',
+        [false],
+      );
+    });
+    const kfExplicitMismatch = new KeyFunder(
+      setupExplicitMismatch.multiProvider,
+      explicitConfig,
+      { logger: pino({ level: 'silent' }) },
+    );
+    await expect(kfExplicitMismatch.fundChain('base')).to.be.rejectedWith(
+      `Configured hookDelivery.destinationMailboxAddress (${explicitDestMailbox}) does not match forwarder ${FORWARDER_ADDR} mailbox() (${mismatchedForwarderMailbox})`,
+    );
+    sinon.assert.notCalled(setupExplicitMismatch.sendTransaction);
 
     // (c) Succeeds when explicitDestMailbox has code AND answers `delivered(bytes32)` with boolean,
     //     even when FORWARDER_ADDR lacks `mailbox()`
@@ -2855,9 +2906,9 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
           mode: {
             balances: { relayer: '0.5' },
             bridge: {
-              stack: 'opStack',
+              stack: BridgeStack.OpStack,
               originChain: 'ethereum',
-              mode: 'optimismPortal',
+              mode: OpStackBridgeMode.OptimismPortal,
               bridgeContract: PORTAL_ADDR,
               originReserveBuffer: '0.5',
             },
@@ -3012,9 +3063,9 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
           mode: {
             balances: { relayer: '0.7' },
             bridge: {
-              stack: 'opStack',
+              stack: BridgeStack.OpStack,
               originChain: 'ethereum',
-              mode: 'optimismPortal',
+              mode: OpStackBridgeMode.OptimismPortal,
               bridgeContract: PORTAL_ADDR,
               originReserveBuffer: '0.5',
             },
@@ -3034,6 +3085,304 @@ describe('KeyFunder OP Stack and Arbitrum Orbit bridges', () => {
         'Insufficient origin balance on ethereum',
       );
       sinon.assert.notCalled(setupReorgReserve.sendTransaction);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies replacement receipts across L1StandardBridge, OP Stack L2 value, Hyperlane hook msgValue/route, ERC20Inbox decimals, and clears not_submitted after failed attempt callback', async () => {
+    const bridgeAmt = ethers.utils.parseEther('0.5');
+
+    // 1. OP Stack OptimismPortal: rejects when mint matches 0.5 ETH but L2 transfer value is 0
+    const { log: zeroValPortalLog } = buildOpStackDepositLog({
+      from: FUNDER_ADDR,
+      to: RELAYER_ADDR,
+      mint: bridgeAmt,
+      value: BigNumber.from(0),
+    });
+    expect(
+      verifyReceiptMatchesDepositIntent({
+        receipt: buildContractReceipt({ logs: [zeroValPortalLog] }),
+        txValue: bridgeAmt,
+        funderAddress: FUNDER_ADDR,
+        recipient: RELAYER_ADDR,
+        expectedBridgedAmount: bridgeAmt,
+        expectedOriginNativeValue: bridgeAmt,
+        bridge: {
+          stack: BridgeStack.OpStack,
+          originChain: 'ethereum',
+          mode: OpStackBridgeMode.OptimismPortal,
+          bridgeContract: PORTAL_ADDR,
+          l2GasLimit: 200_000,
+          minBridgeThreshold: '0.01',
+          maxBridgeAmount: '5',
+          originReserveBuffer: '0.05',
+        },
+      }),
+    ).to.equal(false);
+
+    // 2. OP Stack L1StandardBridge: matches ETHBridgeInitiated on configured bridgeContract
+    const stdBridgeTopics =
+      DELIVERY_EVENT_INTERFACES.opStackStandardBridge.encodeEventLog(
+        DELIVERY_EVENT_INTERFACES.opStackStandardBridge.getEvent(
+          'ETHBridgeInitiated',
+        ),
+        [FUNDER_ADDR, RELAYER_ADDR, bridgeAmt, '0x'],
+      );
+    const stdBridgeLog: ethers.providers.Log = {
+      blockNumber: 100,
+      blockHash: `0x${'ab'.repeat(32)}`,
+      transactionIndex: 0,
+      removed: false,
+      address: L1_BRIDGE_ADDR,
+      data: stdBridgeTopics.data,
+      topics: stdBridgeTopics.topics,
+      transactionHash: `0x${'cd'.repeat(32)}`,
+      logIndex: 0,
+    };
+    expect(
+      verifyReceiptMatchesDepositIntent({
+        receipt: buildContractReceipt({ logs: [stdBridgeLog] }),
+        txValue: bridgeAmt,
+        funderAddress: FUNDER_ADDR,
+        recipient: RELAYER_ADDR,
+        expectedBridgedAmount: bridgeAmt,
+        expectedOriginNativeValue: bridgeAmt,
+        bridge: {
+          stack: BridgeStack.OpStack,
+          originChain: 'ethereum',
+          mode: OpStackBridgeMode.L1StandardBridge,
+          bridgeContract: L1_BRIDGE_ADDR,
+          l2GasLimit: 200_000,
+          minBridgeThreshold: '0.01',
+          maxBridgeAmount: '5',
+          originReserveBuffer: '0.05',
+        },
+      }),
+    ).to.equal(true);
+
+    // 3. Hyperlane hook: requires matching origin Mailbox, destination domain, forwarder, and StandardHookMetadata msgValue
+    const hypHeader = ethers.utils.solidityPack(
+      ['uint8', 'uint32', 'uint32', 'bytes32', 'uint32', 'bytes32'],
+      [
+        3,
+        1,
+        1,
+        ethers.utils.hexZeroPad(FUNDER_ADDR, 32),
+        8453,
+        ethers.utils.hexZeroPad(FORWARDER_ADDR, 32),
+      ],
+    );
+    const hypBody = ethers.utils.hexZeroPad(RELAYER_ADDR, 32);
+    const hypMsg = ethers.utils.hexConcat([hypHeader, hypBody]);
+    const dispatchEnc =
+      DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.encodeEventLog(
+        DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.getEvent('Dispatch'),
+        [
+          FUNDER_ADDR,
+          8453,
+          ethers.utils.hexZeroPad(FORWARDER_ADDR, 32),
+          hypMsg,
+        ],
+      );
+    const dispatchLog: ethers.providers.Log = {
+      blockNumber: 100,
+      blockHash: `0x${'ab'.repeat(32)}`,
+      transactionIndex: 0,
+      removed: false,
+      address: MAILBOX_ADDR,
+      data: dispatchEnc.data,
+      topics: dispatchEnc.topics,
+      transactionHash: `0x${'ef'.repeat(32)}`,
+      logIndex: 0,
+    };
+    const quotedTotal = ethers.utils.parseEther('0.51');
+    const validHookTxData =
+      BRIDGE_INTERFACES.hyperlaneMailbox.encodeFunctionData('dispatch', [
+        8453,
+        ethers.utils.hexZeroPad(FORWARDER_ADDR, 32),
+        hypBody,
+        formatStandardHookMetadata({
+          msgValue: bridgeAmt,
+          gasLimit: 200_000,
+          refundAddress: FUNDER_ADDR,
+        }),
+        HOOK_ADDR,
+      ]);
+    const loweredMsgValueTxData =
+      BRIDGE_INTERFACES.hyperlaneMailbox.encodeFunctionData('dispatch', [
+        8453,
+        ethers.utils.hexZeroPad(FORWARDER_ADDR, 32),
+        hypBody,
+        formatStandardHookMetadata({
+          msgValue: ethers.utils.parseEther('0.1'),
+          gasLimit: 200_000,
+          refundAddress: FUNDER_ADDR,
+        }),
+        HOOK_ADDR,
+      ]);
+    const hookBridgeCfg = {
+      stack: BridgeStack.OpStack,
+      originChain: 'ethereum',
+      mode: OpStackBridgeMode.HyperlaneHook,
+      l2GasLimit: 200_000,
+      minBridgeThreshold: '0.01',
+      maxBridgeAmount: '5',
+      originReserveBuffer: '0.05',
+      hookDelivery: {
+        mailboxAddress: MAILBOX_ADDR,
+        hookAddress: HOOK_ADDR,
+        destinationDomain: 8453,
+        recipientAddress: FORWARDER_ADDR,
+        gasLimit: 200_000,
+      },
+    } as const;
+
+    expect(
+      verifyReceiptMatchesDepositIntent({
+        receipt: buildContractReceipt({ logs: [dispatchLog] }),
+        txValue: quotedTotal,
+        txData: validHookTxData,
+        funderAddress: FUNDER_ADDR,
+        recipient: RELAYER_ADDR,
+        expectedBridgedAmount: bridgeAmt,
+        expectedOriginNativeValue: quotedTotal,
+        bridge: hookBridgeCfg,
+      }),
+    ).to.equal(true);
+    expect(
+      verifyReceiptMatchesDepositIntent({
+        receipt: buildContractReceipt({ logs: [dispatchLog] }),
+        txValue: quotedTotal,
+        txData: loweredMsgValueTxData,
+        funderAddress: FUNDER_ADDR,
+        recipient: RELAYER_ADDR,
+        expectedBridgedAmount: bridgeAmt,
+        expectedOriginNativeValue: quotedTotal,
+        bridge: hookBridgeCfg,
+      }),
+    ).to.equal(false);
+
+    // 4. ERC20Inbox 6-decimal destination amount normalizes to 18-decimal protocol units
+    const msgNum = BigNumber.from(42);
+    const oneToken18 = ethers.utils.parseUnits('1', 18);
+    const ethDepPayload = ethers.utils.hexConcat([
+      RELAYER_ADDR,
+      ethers.utils.hexZeroPad(oneToken18.toHexString(), 32),
+    ]);
+    const inboxEnc =
+      DELIVERY_EVENT_INTERFACES.arbitrumInboxEvents.encodeEventLog(
+        DELIVERY_EVENT_INTERFACES.arbitrumInboxEvents.getEvent(
+          'InboxMessageDelivered',
+        ),
+        [msgNum, ethDepPayload],
+      );
+    const bridgeEnc = DELIVERY_EVENT_INTERFACES.arbitrumBridge.encodeEventLog(
+      DELIVERY_EVENT_INTERFACES.arbitrumBridge.getEvent('MessageDelivered'),
+      [
+        msgNum,
+        ethers.constants.HashZero,
+        INBOX_ADDR,
+        12,
+        FUNDER_ADDR,
+        ethers.constants.HashZero,
+        BigNumber.from(1_000_000_000),
+        1_700_000_000,
+      ],
+    );
+    expect(
+      verifyReceiptMatchesDepositIntent({
+        receipt: buildContractReceipt({
+          logs: [
+            {
+              blockNumber: 100,
+              blockHash: `0x${'ab'.repeat(32)}`,
+              transactionIndex: 0,
+              removed: false,
+              address: INBOX_ADDR,
+              data: inboxEnc.data,
+              topics: inboxEnc.topics,
+              transactionHash: `0x${'12'.repeat(32)}`,
+              logIndex: 0,
+            },
+            {
+              blockNumber: 100,
+              blockHash: `0x${'ab'.repeat(32)}`,
+              transactionIndex: 0,
+              removed: false,
+              address: INBOX_ADDR,
+              data: bridgeEnc.data,
+              topics: bridgeEnc.topics,
+              transactionHash: `0x${'12'.repeat(32)}`,
+              logIndex: 1,
+            },
+          ],
+        }),
+        txValue: BigNumber.from(0),
+        funderAddress: FUNDER_ADDR,
+        recipient: RELAYER_ADDR,
+        expectedBridgedAmount: ethers.utils.parseUnits('1', 6),
+        expectedOriginNativeValue: BigNumber.from(0),
+        destinationDecimals: 6,
+        bridge: {
+          stack: BridgeStack.ArbitrumOrbit,
+          originChain: 'arbitrum',
+          mode: ArbitrumOrbitBridgeMode.Erc20Inbox,
+          inboxAddress: INBOX_ADDR,
+          originGasToken: { address: GAS_TOKEN_ADDR, decimals: 6 },
+          minBridgeThreshold: '0.01',
+          maxBridgeAmount: '5',
+          originReserveBuffer: '0.05',
+          maxSubmissionCostWei: '1000000000000000',
+          l2GasLimit: 100_000,
+          maxFeePerGasWei: '100000000',
+        },
+      }),
+    ).to.equal(true);
+
+    // 5. SDK reporting `not_submitted` without txHash after entering `onSubmissionAttempt` clears the attempt
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyfunder-not-sub-'));
+    try {
+      const stateFile = path.join(tmpDir, 'bridge-state.json');
+      const storeInspector = new FileBridgeStateStore(stateFile);
+      const setupNotSub = createMockSetup({ originNonce: 11 });
+      setupNotSub.originSigner.signTransaction.rejects(
+        new Error('Remote signer does not support signTransaction'),
+      );
+      setupNotSub.sendTransaction.callsFake(
+        async (_c, _t, opts?: SendTransactionOptions) => {
+          await opts?.onSubmissionAttempt?.();
+          throw new TransactionSubmissionError(
+            new Error('Signer rejected before broadcast'),
+            'not_submitted',
+          );
+        },
+      );
+      const cfg: KeyFunderConfig = KeyFunderConfigSchema.parse({
+        version: '1',
+        roles: { relayer: { address: RELAYER_ADDR } },
+        chains: {
+          mode: {
+            balances: { relayer: '1' },
+            bridge: {
+              stack: BridgeStack.OpStack,
+              originChain: 'ethereum',
+              mode: OpStackBridgeMode.OptimismPortal,
+              bridgeContract: PORTAL_ADDR,
+            },
+          },
+        },
+      });
+      const kfNotSub = new KeyFunder(setupNotSub.multiProvider, cfg, {
+        logger: pino({ level: 'silent' }),
+        bridgeStateFile: stateFile,
+      });
+      await expect(kfNotSub.fundChain('mode')).to.be.rejectedWith(
+        'Signer rejected before broadcast',
+      );
+      expect(await storeInspector.get('mode', RELAYER_ADDR)).to.equal(
+        undefined,
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

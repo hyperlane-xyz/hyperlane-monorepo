@@ -1,19 +1,23 @@
-{{- $stateMountPath := trimSuffix "/" (.Values.storage.mountPath | default "/state") -}}
-{{- $customBridgeStateFile := .Values.hyperlane.bridgeStateFile | default "" -}}
+{{- $rawMountPath := .Values.storage.mountPath | default "/state" -}}
+{{- $stateMountPath := clean $rawMountPath -}}
+{{- $mountPrefix := ternary "/" (printf "%s/" $stateMountPath) (eq $stateMountPath "/") -}}
+{{- $rawCustomBridgeStateFile := .Values.hyperlane.bridgeStateFile | default "" -}}
+{{- $customBridgeStateFile := ternary "" (clean $rawCustomBridgeStateFile) (eq $rawCustomBridgeStateFile "") -}}
 {{- $parsedKeyfunderConfig := (.Values.hyperlane.keyfunderConfig | default "" | fromYaml) | default dict -}}
-{{- $embeddedBridgeStateFile := "" -}}
+{{- $rawEmbeddedBridgeStateFile := "" -}}
 {{- if hasKey $parsedKeyfunderConfig "bridgeStateFile" -}}
-{{- $embeddedBridgeStateFile = printf "%v" (index $parsedKeyfunderConfig "bridgeStateFile") -}}
+{{- $rawEmbeddedBridgeStateFile = printf "%v" (index $parsedKeyfunderConfig "bridgeStateFile") -}}
 {{- end -}}
+{{- $embeddedBridgeStateFile := ternary "" (clean $rawEmbeddedBridgeStateFile) (eq $rawEmbeddedBridgeStateFile "") -}}
 {{- if and $customBridgeStateFile $embeddedBridgeStateFile (ne $customBridgeStateFile $embeddedBridgeStateFile) -}}
-{{- fail (printf "hyperlane.bridgeStateFile (%s) and hyperlane.keyfunderConfig.bridgeStateFile (%s) must match when both are specified" $customBridgeStateFile $embeddedBridgeStateFile) -}}
+{{- fail (printf "hyperlane.bridgeStateFile (%s) and hyperlane.keyfunderConfig.bridgeStateFile (%s) must match when both are specified" $rawCustomBridgeStateFile $rawEmbeddedBridgeStateFile) -}}
 {{- end -}}
 {{- if .Values.storage.enabled -}}
-{{- if and $customBridgeStateFile (not (hasPrefix (printf "%s/" $stateMountPath) $customBridgeStateFile)) -}}
-{{- fail (printf "hyperlane.bridgeStateFile (%s) must reside under storage.mountPath (%s) when storage.enabled is true" $customBridgeStateFile $stateMountPath) -}}
+{{- if and $customBridgeStateFile (or (not (hasPrefix "/" $rawCustomBridgeStateFile)) (eq $customBridgeStateFile $stateMountPath) (not (hasPrefix $mountPrefix $customBridgeStateFile))) -}}
+{{- fail (printf "hyperlane.bridgeStateFile (%s) must reside under storage.mountPath (%s) when storage.enabled is true" $rawCustomBridgeStateFile $stateMountPath) -}}
 {{- end -}}
-{{- if and $embeddedBridgeStateFile (not (hasPrefix (printf "%s/" $stateMountPath) $embeddedBridgeStateFile)) -}}
-{{- fail (printf "hyperlane.keyfunderConfig.bridgeStateFile (%s) must reside under storage.mountPath (%s) when storage.enabled is true" $embeddedBridgeStateFile $stateMountPath) -}}
+{{- if and $embeddedBridgeStateFile (or (not (hasPrefix "/" $rawEmbeddedBridgeStateFile)) (eq $embeddedBridgeStateFile $stateMountPath) (not (hasPrefix $mountPrefix $embeddedBridgeStateFile))) -}}
+{{- fail (printf "hyperlane.keyfunderConfig.bridgeStateFile (%s) must reside under storage.mountPath (%s) when storage.enabled is true" $rawEmbeddedBridgeStateFile $stateMountPath) -}}
 {{- end -}}
 {{- end -}}
 {{- $configuredBridgeStateFile := $customBridgeStateFile | default $embeddedBridgeStateFile -}}

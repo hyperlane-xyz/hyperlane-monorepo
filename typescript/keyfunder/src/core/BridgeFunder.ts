@@ -337,12 +337,12 @@ async function assertOriginNativeReserve(params: {
   stateStore?: BridgeStateStore;
   originChain: string;
   funderAddress: string;
-  destinationChain: string;
-  recipient: string;
+  destinationChain?: string;
+  recipient?: string;
   requiredValue: BigNumber;
   gasCost: BigNumber;
   reserveBufferStr: string;
-}): Promise<void> {
+}): Promise<number | undefined> {
   const {
     multiProvider,
     stateStore,
@@ -354,56 +354,86 @@ async function assertOriginNativeReserve(params: {
     gasCost,
     reserveBufferStr,
   } = params;
-  const nativeDecimals =
-    multiProvider.getChainMetadata(originChain).nativeToken?.decimals ?? 18;
   const originProvider = multiProvider.getProvider(originChain);
   const signer = multiProvider.getSigner(originChain);
-
-  let snapshotBlockNumber: number | undefined;
-  let snapshotBlockHash: string | undefined;
-  const latestBlock = await fetchBlock(originProvider, 'latest');
-  if (latestBlock != null && typeof latestBlock.number === 'number') {
-    snapshotBlockNumber = latestBlock.number;
-    snapshotBlockHash = latestBlock.hash;
-  } else if (typeof originProvider.getBlockNumber === 'function') {
-    const rawBlockNumber = await originProvider.getBlockNumber();
-    if (typeof rawBlockNumber === 'number') {
-      snapshotBlockNumber = rawBlockNumber;
-    }
-  }
-
-  const [originBalance, unresolvedSpend] = await Promise.all([
-    snapshotBlockNumber !== undefined
-      ? signer.getBalance(snapshotBlockNumber)
-      : signer.getBalance(),
-    getUnresolvedOriginNativeSpend({
-      multiProvider,
-      stateStore,
-      originChain,
-      funderAddress,
-      snapshotBlockNumber,
-      snapshotBlockHash,
-      excludeDestinationChain: destinationChain,
-      excludeRecipient: recipient,
-    }),
-  ]);
+  const originMetadata = multiProvider.getChainMetadata(originChain);
+  const nativeDecimals = originMetadata.nativeToken?.decimals ?? 18;
   const reserveBuffer = ethers.utils.parseUnits(
     normalizeDecimalAmountString(reserveBufferStr),
     nativeDecimals,
   );
-  const totalRequired = requiredValue
-    .add(gasCost)
-    .add(unresolvedSpend)
-    .add(reserveBuffer);
-  if (originBalance.lt(totalRequired)) {
-    throw new Error(
-      `Insufficient origin balance on ${originChain}: has ${ethers.utils.formatUnits(originBalance, nativeDecimals)}, needs ${ethers.utils.formatUnits(totalRequired, nativeDecimals)} (including unresolved deposits, gas fees, and reserve buffer)`,
-    );
+
+  for (let attemptIdx = 0; attemptIdx < 3; attemptIdx += 1) {
+    let snapshotBlockNumber: number | undefined;
+    let snapshotBlockHash: string | undefined;
+    const latestBlock = await fetchBlock(originProvider, 'latest');
+    if (latestBlock != null && typeof latestBlock.number === 'number') {
+      snapshotBlockNumber = latestBlock.number;
+      snapshotBlockHash = latestBlock.hash;
+    } else if (typeof originProvider.getBlockNumber === 'function') {
+      const rawBlockNumber = await originProvider.getBlockNumber();
+      if (typeof rawBlockNumber === 'number') {
+        snapshotBlockNumber = rawBlockNumber;
+      }
+    }
+
+    const [originBalance, unresolvedSpend] = await Promise.all([
+      snapshotBlockNumber !== undefined
+        ? signer.getBalance(snapshotBlockNumber)
+        : signer.getBalance(),
+      getUnresolvedOriginNativeSpend({
+        multiProvider,
+        stateStore,
+        originChain,
+        funderAddress,
+        snapshotBlockNumber,
+        snapshotBlockHash,
+        excludeDestinationChain: destinationChain,
+        excludeRecipient: recipient,
+      }),
+    ]);
+
+    // Confirm the snapshot block hash did not reorg between reading the balance
+    // and checking older receipts so both reads belong to the same canonical fork.
+    if (snapshotBlockNumber !== undefined && snapshotBlockHash) {
+      const postSnapshotBlock = await fetchBlock(
+        originProvider,
+        snapshotBlockNumber,
+      );
+      if (
+        postSnapshotBlock != null &&
+        postSnapshotBlock.number === snapshotBlockNumber &&
+        postSnapshotBlock.hash &&
+        postSnapshotBlock.hash.toLowerCase() !== snapshotBlockHash.toLowerCase()
+      ) {
+        if (attemptIdx < 2) {
+          continue;
+        }
+        throw new Error(
+          `Origin chain ${originChain} reorged at snapshot block ${snapshotBlockNumber} during reserve preflight; aborting deposit to preserve reserve`,
+        );
+      }
+    }
+
+    const totalRequired = requiredValue
+      .add(gasCost)
+      .add(unresolvedSpend)
+      .add(reserveBuffer);
+    if (originBalance.lt(totalRequired)) {
+      throw new Error(
+        `Insufficient origin balance on ${originChain}: has ${ethers.utils.formatUnits(originBalance, nativeDecimals)}, needs ${ethers.utils.formatUnits(totalRequired, nativeDecimals)} (including unresolved deposits, gas fees, and reserve buffer)`,
+      );
+    }
+
+    return snapshotBlockNumber;
   }
+
+  return undefined;
 }
 
 interface DepositPersistenceContext {
   stateStore?: BridgeStateStore;
+  logger?: Logger;
   destinationChain: string;
   recipient: string;
   funderAddress: string;
@@ -449,6 +479,7 @@ async function submitTrackedDepositTransaction(params: {
   originChain: string;
   transaction: PopulatedTransaction;
   assignedNonce?: number;
+  preflightOriginBlock?: number;
   originNativeValue: BigNumber;
   originGasBudget: BigNumber;
   approvalTxHashes: string[];
@@ -459,6 +490,7 @@ async function submitTrackedDepositTransaction(params: {
     originChain,
     transaction,
     assignedNonce,
+    preflightOriginBlock,
     originNativeValue,
     originGasBudget,
     approvalTxHashes,
@@ -466,7 +498,7 @@ async function submitTrackedDepositTransaction(params: {
   } = params;
   const { stateStore } = persistence;
 
-  let createdAtOriginBlock: number | undefined;
+  let createdAtOriginBlock: number | undefined = preflightOriginBlock;
   if (stateStore) {
     const originProvider = multiProvider.getProvider(originChain);
     if (typeof originProvider.getBlockNumber === 'function') {
@@ -475,9 +507,16 @@ async function submitTrackedDepositTransaction(params: {
         if (typeof rawOriginBlock === 'number') {
           createdAtOriginBlock = rawOriginBlock;
         }
-      } catch {
-        // Best-effort block hint for bounded replacement log scanning;
-        // do not abort submission if an auxiliary block lookup fails after approvals.
+      } catch (error) {
+        persistence.logger?.warn(
+          {
+            error,
+            originChain,
+            destinationChain: persistence.destinationChain,
+            fallbackOriginBlock: preflightOriginBlock,
+          },
+          'Failed to fetch latest origin block before deposit submission; falling back to reserve preflight block',
+        );
       }
     }
   }
@@ -616,11 +655,7 @@ async function submitTrackedDepositTransaction(params: {
   } catch (error) {
     if (stateStore) {
       if (error instanceof TransactionSubmissionError) {
-        if (
-          error.submissionState === 'not_submitted' &&
-          attempt.broadcastStage === 'before_attempt' &&
-          !error.txHash
-        ) {
+        if (error.submissionState === 'not_submitted' && !error.txHash) {
           await stateStore.delete(
             persistence.destinationChain,
             persistence.recipient,
@@ -808,7 +843,7 @@ async function dispatchViaHyperlaneHook(params: {
       },
     );
 
-    await assertOriginNativeReserve({
+    const preflightOriginBlock = await assertOriginNativeReserve({
       multiProvider,
       stateStore: hookPersistence.stateStore,
       originChain,
@@ -825,6 +860,7 @@ async function dispatchViaHyperlaneHook(params: {
       originChain,
       transaction: preparedTx,
       assignedNonce,
+      preflightOriginBlock,
       originNativeValue: quotedFee,
       originGasBudget: gasCost,
       approvalTxHashes: [],
@@ -911,7 +947,7 @@ async function executeOpStackBridge(params: {
         },
       );
 
-      await assertOriginNativeReserve({
+      const preflightOriginBlock = await assertOriginNativeReserve({
         multiProvider,
         stateStore: persistence.stateStore,
         originChain: bridge.originChain,
@@ -922,8 +958,8 @@ async function executeOpStackBridge(params: {
         gasCost,
         reserveBufferStr: bridge.originReserveBuffer,
       });
-
       return submitTrackedDepositTransaction({
+        preflightOriginBlock,
         multiProvider,
         originChain: bridge.originChain,
         transaction: preparedTx,
@@ -1149,7 +1185,7 @@ async function executeArbitrumOrbitBridge(params: {
         },
       );
 
-      await assertOriginNativeReserve({
+      const preflightOriginBlock = await assertOriginNativeReserve({
         multiProvider,
         stateStore: persistence.stateStore,
         originChain: bridge.originChain,
@@ -1166,6 +1202,7 @@ async function executeArbitrumOrbitBridge(params: {
         originChain: bridge.originChain,
         transaction: depositPreparedTx,
         assignedNonce,
+        preflightOriginBlock,
         originNativeValue: BigNumber.from(0),
         originGasBudget: depositGasCost,
         approvalTxHashes,
@@ -1198,7 +1235,7 @@ async function executeArbitrumOrbitBridge(params: {
         },
       );
 
-      await assertOriginNativeReserve({
+      const preflightOriginBlock = await assertOriginNativeReserve({
         multiProvider,
         stateStore: persistence.stateStore,
         originChain: bridge.originChain,
@@ -1209,8 +1246,8 @@ async function executeArbitrumOrbitBridge(params: {
         gasCost,
         reserveBufferStr: bridge.originReserveBuffer,
       });
-
       const txHash = await submitTrackedDepositTransaction({
+        preflightOriginBlock,
         multiProvider,
         originChain: bridge.originChain,
         transaction: preparedTx,
@@ -1260,7 +1297,7 @@ async function executeArbitrumOrbitBridge(params: {
       },
     );
 
-    await assertOriginNativeReserve({
+    const preflightOriginBlock = await assertOriginNativeReserve({
       multiProvider,
       stateStore: persistence.stateStore,
       originChain: bridge.originChain,
@@ -1271,8 +1308,8 @@ async function executeArbitrumOrbitBridge(params: {
       gasCost,
       reserveBufferStr: bridge.originReserveBuffer,
     });
-
     const txHash = await submitTrackedDepositTransaction({
+      preflightOriginBlock,
       multiProvider,
       originChain: bridge.originChain,
       transaction: preparedTx,

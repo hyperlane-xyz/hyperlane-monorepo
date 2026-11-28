@@ -422,6 +422,7 @@ export class KeyFunder {
             stateStore: this.bridgeStateStore,
             destinationChain: chain,
             recipient: key.address,
+            destinationDecimals: decimals,
             bridge: bridgeConfig,
             logger,
           });

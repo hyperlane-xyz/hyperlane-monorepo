@@ -187,43 +187,186 @@ chains: {}
   describe('resolveBridgeStateFilePath', () => {
     it('rejects empty KEYFUNDER_BRIDGE_STATE_FILE and accepts valid explicit paths', () => {
       sinon.restore();
-      const loader = KeyFunderConfigLoader.fromObject({
-        version: '1',
-        roles: {},
-        chains: {},
-      });
-
-      expect(() =>
-        resolveBridgeStateFilePath({
-          config: loader.config,
-          configFile: path.join(os.tmpdir(), 'keyfunder.yaml'),
-          envBridgeStateFile: '   ',
-        }),
-      ).to.throw(
-        'KEYFUNDER_BRIDGE_STATE_FILE environment variable must not be empty when set',
+      const tmpRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'keyfunder-state-path-'),
       );
+      try {
+        const stateDir = path.join(tmpRoot, 'state');
+        const otherDir = path.join(tmpRoot, 'ephemeral');
+        fs.mkdirSync(stateDir, { recursive: true });
+        fs.mkdirSync(otherDir, { recursive: true });
 
-      expect(
-        resolveBridgeStateFilePath({
-          config: loader.config,
-          configFile: path.join(os.tmpdir(), 'keyfunder.yaml'),
-          envBridgeStateFile: '/state/bridge-state.json',
-        }),
-      ).to.equal('/state/bridge-state.json');
+        const loader = KeyFunderConfigLoader.fromObject({
+          version: '1',
+          roles: {},
+          chains: {},
+        });
 
-      const conflictingLoader = KeyFunderConfigLoader.fromObject({
-        version: '1',
-        roles: {},
-        bridgeStateFile: '/tmp/ephemeral-state.json',
-        chains: {},
-      });
-      expect(() =>
-        resolveBridgeStateFilePath({
-          config: conflictingLoader.config,
-          configFile: path.join(os.tmpdir(), 'keyfunder.yaml'),
-          envBridgeStateFile: '/state/bridge-state.json',
-        }),
-      ).to.throw('Conflicting bridge state file configuration');
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: loader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: '   ',
+          }),
+        ).to.throw(
+          'KEYFUNDER_BRIDGE_STATE_FILE environment variable must not be empty when set',
+        );
+
+        expect(
+          resolveBridgeStateFilePath({
+            config: loader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: '/state/bridge-state.json',
+          }),
+        ).to.equal('/state/bridge-state.json');
+
+        const conflictingLoader = KeyFunderConfigLoader.fromObject({
+          version: '1',
+          roles: {},
+          bridgeStateFile: path.join(otherDir, 'ephemeral-state.json'),
+          chains: {},
+        });
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: conflictingLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: path.join(stateDir, 'bridge-state.json'),
+          }),
+        ).to.throw('Conflicting bridge state file configuration');
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects symlink escapes, symlinked parent escapes for non-existent files, relative traversals, and unresolvable parents', () => {
+      sinon.restore();
+      const tmpRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'keyfunder-symlink-guard-'),
+      );
+      try {
+        const stateDir = path.join(tmpRoot, 'state');
+        const outsideDir = path.join(tmpRoot, 'outside');
+        fs.mkdirSync(stateDir, { recursive: true });
+        fs.mkdirSync(outsideDir, { recursive: true });
+        const realStateDir = fs.realpathSync(stateDir);
+
+        // Create `/state/link -> /outside` symlink inside the state volume
+        const escapeSubdirLink = path.join(stateDir, 'link');
+        fs.symlinkSync(outsideDir, escapeSubdirLink);
+
+        // Create an equivalent symlink `/state-alias -> /state` pointing to the same real directory
+        const stateAliasLink = path.join(tmpRoot, 'state-alias');
+        fs.symlinkSync(stateDir, stateAliasLink);
+
+        // 1. `/state/link/../bridge.json` resolves via OS symlink traversal to `/tmp/bridge.json` (tmpRoot/bridge.json),
+        //    NOT `/state/bridge.json`: must fail both conflict comparison AND expectedStateDir containment!
+        const yamlStateLoader = KeyFunderConfigLoader.fromObject({
+          version: '1',
+          roles: {},
+          bridgeStateFile: path.join(stateDir, 'bridge.json'),
+          chains: {},
+        });
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: yamlStateLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: `${escapeSubdirLink}/../bridge.json`,
+          }),
+        ).to.throw('Conflicting bridge state file configuration');
+
+        const plainLoader = KeyFunderConfigLoader.fromObject({
+          version: '1',
+          roles: {},
+          chains: {},
+        });
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: plainLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: `${escapeSubdirLink}/../bridge.json`,
+            expectedStateDir: stateDir,
+          }),
+        ).to.throw('escaping expected directory');
+
+        // 2. Non-existent nested file inside symlinked parent directory (`/state/link/uncreated/bridge.json`)
+        //    must resolve through the symlink to `outsideDir/uncreated/bridge.json` and be rejected!
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: plainLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: path.join(
+              escapeSubdirLink,
+              'uncreated-subdir',
+              'bridge.json',
+            ),
+            expectedStateDir: stateDir,
+          }),
+        ).to.throw('escaping expected directory');
+
+        // 3. Direct symbolic link at the state-file target itself (`lstatSync().isSymbolicLink()`) is rejected!
+        const outsideFile = path.join(outsideDir, 'target.json');
+        fs.writeFileSync(outsideFile, '{}');
+        const symlinkedStateFile = path.join(stateDir, 'symlink-state.json');
+        fs.symlinkSync(outsideFile, symlinkedStateFile);
+
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: plainLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: symlinkedStateFile,
+          }),
+        ).to.throw('must not be a symbolic link');
+
+        // 4. Relative `..` traversal escaping `expectedStateDir` and `..` across non-existent directories are rejected!
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: plainLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: `${stateDir}/../outside/bridge.json`,
+            expectedStateDir: stateDir,
+          }),
+        ).to.throw('escaping expected directory');
+
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: plainLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: `${stateDir}/does-not-exist/../bridge.json`,
+          }),
+        ).to.throw('Cannot traverse ".." across non-existent directory');
+
+        // 5. Unresolvable parent directory when reconciling env vs YAML is rejected instead of lexically matching!
+        const missingDirLoader = KeyFunderConfigLoader.fromObject({
+          version: '1',
+          roles: {},
+          bridgeStateFile: path.join(tmpRoot, 'missing-mount', 'bridge.json'),
+          chains: {},
+        });
+        expect(() =>
+          resolveBridgeStateFilePath({
+            config: missingDirLoader.config,
+            configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+            envBridgeStateFile: path.join(
+              tmpRoot,
+              'missing-mount',
+              'bridge.json',
+            ),
+          }),
+        ).to.throw('Cannot resolve parent directory');
+
+        // 6. Equivalent symlinked mount + `.` segment resolves to the exact canonical file path!
+        const resolvedCanonical = resolveBridgeStateFilePath({
+          config: yamlStateLoader.config,
+          configFile: path.join(tmpRoot, 'keyfunder.yaml'),
+          envBridgeStateFile: `${stateAliasLink}/./bridge.json`,
+          expectedStateDir: stateDir,
+        });
+        expect(resolvedCanonical).to.equal(
+          path.join(realStateDir, 'bridge.json'),
+        );
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
     });
   });
 

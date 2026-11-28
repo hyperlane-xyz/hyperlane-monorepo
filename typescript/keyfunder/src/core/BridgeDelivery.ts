@@ -21,6 +21,13 @@ export const DELIVERY_EVENT_INTERFACES = {
   opStackPortal: new ethers.utils.Interface([
     'event TransactionDeposited(address indexed from, address indexed to, uint256 indexed version, bytes opaqueData)',
   ]),
+  opStackStandardBridge: new ethers.utils.Interface([
+    'event ETHBridgeInitiated(address indexed from, address indexed to, uint256 amount, bytes extraData)',
+    'event ETHDepositInitiated(address indexed from, address indexed to, uint256 amount, bytes extraData)',
+  ]),
+  hyperlaneMailboxDispatch: new ethers.utils.Interface([
+    'function dispatch(uint32 destinationDomain, bytes32 recipientAddress, bytes messageBody, bytes customHookMetadata, address customHook) payable returns (bytes32)',
+  ]),
   arbitrumBridge: new ethers.utils.Interface([
     'event MessageDelivered(uint256 indexed messageIndex, bytes32 indexed beforeInboxAcc, address inbox, uint8 kind, address sender, bytes32 messageDataHash, uint256 baseFeeL1, uint64 timestamp)',
   ]),
@@ -278,15 +285,70 @@ export function extractBridgeDeliveryRefFromReceipt(params: {
       bridge.mode === ArbitrumOrbitBridgeMode.HyperlaneHook);
 
   if (isHookMode) {
+    const resolvedMailbox =
+      destinationMailboxAddress ??
+      bridge.hookDelivery?.destinationMailboxAddress;
+    const hookCfg = bridge.hookDelivery;
+    const dispatchTopic =
+      DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.getEventTopic(
+        'Dispatch',
+      );
+    if (hookCfg) {
+      const expectedRecipientBytes32 = ethers.utils
+        .hexZeroPad(hookCfg.recipientAddress, 32)
+        .toLowerCase();
+      for (const log of receipt.logs) {
+        if (log.topics[0] !== dispatchTopic) {
+          continue;
+        }
+        if (
+          log.address &&
+          !eqAddress(log.address, ethers.constants.AddressZero) &&
+          !eqAddress(log.address, hookCfg.mailboxAddress)
+        ) {
+          continue;
+        }
+        try {
+          const parsed =
+            DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.parseLog(log);
+          const dest: unknown = parsed.args.destination;
+          const recBytes32: unknown = parsed.args.recipient;
+          const message: unknown = parsed.args.message;
+          if (
+            typeof dest === 'number' &&
+            dest === hookCfg.destinationDomain &&
+            typeof recBytes32 === 'string' &&
+            recBytes32.toLowerCase() === expectedRecipientBytes32 &&
+            typeof message === 'string'
+          ) {
+            return {
+              kind: BridgeDeliveryKind.HyperlaneMessage,
+              messageId: ethers.utils.keccak256(message),
+              ...(resolvedMailbox
+                ? { destinationMailboxAddress: resolvedMailbox }
+                : {}),
+            };
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+
     const dispatchIdTopic =
       DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.getEventTopic(
         'DispatchId',
       );
     for (const log of receipt.logs) {
       if (log.topics[0] === dispatchIdTopic && log.topics[1]) {
-        const resolvedMailbox =
-          destinationMailboxAddress ??
-          bridge.hookDelivery?.destinationMailboxAddress;
+        if (
+          hookCfg &&
+          log.address &&
+          !eqAddress(log.address, ethers.constants.AddressZero) &&
+          !eqAddress(log.address, hookCfg.mailboxAddress)
+        ) {
+          continue;
+        }
         return {
           kind: BridgeDeliveryKind.HyperlaneMessage,
           messageId: log.topics[1],
@@ -455,30 +517,51 @@ export async function resolveDestinationMailboxAddress(params: {
   destinationProvider: providers.Provider;
   destinationChain: string;
   hookDelivery: HyperlaneHookBridgeDelivery;
+  expectedChainMailbox?: string;
 }): Promise<string> {
-  const { destinationProvider, destinationChain, hookDelivery } = params;
+  const {
+    destinationProvider,
+    destinationChain,
+    hookDelivery,
+    expectedChainMailbox,
+  } = params;
   let mailboxAddress = hookDelivery.destinationMailboxAddress;
 
-  if (!mailboxAddress) {
+  let forwarderReportedMailbox: string | undefined;
+  try {
     const rawMailbox = await destinationProvider.call({
       to: hookDelivery.recipientAddress,
       data: DELIVERY_EVENT_INTERFACES.hyperlaneMailboxClient.encodeFunctionData(
         'mailbox',
       ),
     });
-    const decodedMailbox =
-      DELIVERY_EVENT_INTERFACES.hyperlaneMailboxClient.decodeFunctionResult(
-        'mailbox',
-        rawMailbox,
-      );
-    const candidate: unknown = decodedMailbox[0];
-    assert(
-      typeof candidate === 'string' &&
+    if (typeof rawMailbox === 'string' && rawMailbox.length >= 66) {
+      const decodedMailbox =
+        DELIVERY_EVENT_INTERFACES.hyperlaneMailboxClient.decodeFunctionResult(
+          'mailbox',
+          rawMailbox,
+        );
+      const candidate: unknown = decodedMailbox[0];
+      if (
+        typeof candidate === 'string' &&
         ethers.utils.isAddress(candidate) &&
-        !eqAddress(candidate, ethers.constants.AddressZero),
+        !eqAddress(candidate, ethers.constants.AddressZero)
+      ) {
+        forwarderReportedMailbox = candidate;
+      }
+    }
+  } catch (error) {
+    if (!mailboxAddress) {
+      throw error;
+    }
+  }
+
+  if (!mailboxAddress) {
+    assert(
+      forwarderReportedMailbox !== undefined,
       `Destination recipient contract ${hookDelivery.recipientAddress} on ${destinationChain} did not return a valid Mailbox address; configure hookDelivery.destinationMailboxAddress explicitly`,
     );
-    mailboxAddress = candidate;
+    mailboxAddress = forwarderReportedMailbox;
   }
 
   const code = await destinationProvider.getCode(mailboxAddress);
@@ -510,6 +593,23 @@ export async function resolveDestinationMailboxAddress(params: {
     `Resolved destination Hyperlane Mailbox ${mailboxAddress} on ${destinationChain} did not return a boolean for delivered(bytes32)`,
   );
 
+  if (
+    hookDelivery.destinationMailboxAddress &&
+    forwarderReportedMailbox !== undefined
+  ) {
+    assert(
+      eqAddress(forwarderReportedMailbox, mailboxAddress),
+      `Configured hookDelivery.destinationMailboxAddress (${mailboxAddress}) does not match forwarder ${hookDelivery.recipientAddress} mailbox() (${forwarderReportedMailbox}) on ${destinationChain}`,
+    );
+  }
+
+  if (expectedChainMailbox !== undefined) {
+    assert(
+      eqAddress(expectedChainMailbox, mailboxAddress),
+      `Resolved destination Hyperlane Mailbox (${mailboxAddress}) does not match configured chain Mailbox (${expectedChainMailbox}) on ${destinationChain}`,
+    );
+  }
+
   return mailboxAddress;
 }
 
@@ -518,22 +618,68 @@ export async function resolveDestinationMailboxAddress(params: {
  * recipient and bridged/transferred amount using protocol-emitted receipt logs.
  * Returns `false` if no verifiable protocol evidence is present.
  */
+function normalizeAmountToProtocol18(
+  amount: BigNumber,
+  decimals: number,
+): BigNumber {
+  if (decimals === 18 || amount.isZero()) {
+    return amount;
+  }
+  if (decimals < 18) {
+    return amount.mul(BigNumber.from(10).pow(18 - decimals));
+  }
+  return amount.div(BigNumber.from(10).pow(decimals - 18));
+}
+
+function decodeHyperlaneHookMsgValue(txData: string): BigNumber | undefined {
+  try {
+    const decoded =
+      DELIVERY_EVENT_INTERFACES.hyperlaneMailboxDispatch.decodeFunctionData(
+        'dispatch',
+        txData,
+      );
+    const metadata: unknown = decoded[3];
+    // StandardHookMetadata layout: uint16 variant (2B, 0x0001) + uint256 msgValue (32B) + ...
+    if (
+      typeof metadata !== 'string' ||
+      ethers.utils.hexDataLength(metadata) < 34
+    ) {
+      return undefined;
+    }
+    const variant = BigNumber.from(
+      ethers.utils.hexDataSlice(metadata, 0, 2),
+    ).toNumber();
+    if (variant !== 1) {
+      return undefined;
+    }
+    return BigNumber.from(ethers.utils.hexDataSlice(metadata, 2, 34));
+  } catch {
+    return undefined;
+  }
+}
+
 export function verifyReceiptMatchesDepositIntent(params: {
   receipt: providers.TransactionReceipt;
   txValue: BigNumber;
+  txData?: string;
   funderAddress: string;
   recipient: string;
   expectedBridgedAmount: BigNumber;
   expectedOriginNativeValue: BigNumber;
+  expectedHookMsgValueOrigin?: BigNumber;
+  destinationDecimals?: number;
   bridge?: BridgeConfig;
 }): boolean {
   const {
     receipt,
     txValue,
+    txData,
     funderAddress,
     recipient,
     expectedBridgedAmount,
     expectedOriginNativeValue,
+    expectedHookMsgValueOrigin,
+    destinationDecimals = 18,
     bridge,
   } = params;
 
@@ -548,9 +694,25 @@ export function verifyReceiptMatchesDepositIntent(params: {
       bridge.mode === ArbitrumOrbitBridgeMode.HyperlaneHook);
 
   if (isHookMode) {
-    if (!txValue.eq(expectedOriginNativeValue)) {
+    const hookCfg = bridge.hookDelivery;
+    if (!hookCfg || !txValue.eq(expectedOriginNativeValue)) {
       return false;
     }
+
+    const requiredMsgValue =
+      expectedHookMsgValueOrigin ?? expectedBridgedAmount;
+    if (typeof txData === 'string' && txData.length > 2) {
+      const decodedMsgValue = decodeHyperlaneHookMsgValue(txData);
+      if (!decodedMsgValue || !decodedMsgValue.eq(requiredMsgValue)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    const expectedRecipientBytes32 = ethers.utils
+      .hexZeroPad(hookCfg.recipientAddress, 32)
+      .toLowerCase();
     const dispatchTopic =
       DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.getEventTopic(
         'Dispatch',
@@ -559,14 +721,23 @@ export function verifyReceiptMatchesDepositIntent(params: {
       if (log.topics[0] !== dispatchTopic) {
         continue;
       }
+      if (!log.address || !eqAddress(log.address, hookCfg.mailboxAddress)) {
+        continue;
+      }
       const parsed =
         DELIVERY_EVENT_INTERFACES.hyperlaneMailboxEvents.parseLog(log);
       const sender: unknown = parsed.args.sender;
+      const dest: unknown = parsed.args.destination;
+      const recBytes32: unknown = parsed.args.recipient;
       const message: unknown = parsed.args.message;
       // Hyperlane v3 message layout: 77-byte header + 32-byte padded key address body (109 bytes)
       if (
         typeof sender === 'string' &&
         eqAddress(sender, funderAddress) &&
+        typeof dest === 'number' &&
+        dest === hookCfg.destinationDomain &&
+        typeof recBytes32 === 'string' &&
+        recBytes32.toLowerCase() === expectedRecipientBytes32 &&
         typeof message === 'string' &&
         ethers.utils.hexDataLength(message) >= 109
       ) {
@@ -585,11 +756,60 @@ export function verifyReceiptMatchesDepositIntent(params: {
     if (!txValue.eq(expectedOriginNativeValue)) {
       return false;
     }
+    if (bridge.mode === OpStackBridgeMode.L1StandardBridge) {
+      if (!bridge.bridgeContract) {
+        return false;
+      }
+      const ethBridgeTopic =
+        DELIVERY_EVENT_INTERFACES.opStackStandardBridge.getEventTopic(
+          'ETHBridgeInitiated',
+        );
+      const ethDepositTopic =
+        DELIVERY_EVENT_INTERFACES.opStackStandardBridge.getEventTopic(
+          'ETHDepositInitiated',
+        );
+      for (const log of receipt.logs) {
+        if (
+          log.topics[0] !== ethBridgeTopic &&
+          log.topics[0] !== ethDepositTopic
+        ) {
+          continue;
+        }
+        if (!log.address || !eqAddress(log.address, bridge.bridgeContract)) {
+          continue;
+        }
+        const parsed =
+          DELIVERY_EVENT_INTERFACES.opStackStandardBridge.parseLog(log);
+        const from: unknown = parsed.args.from;
+        const to: unknown = parsed.args.to;
+        const amount: unknown = parsed.args.amount;
+        if (
+          typeof from === 'string' &&
+          eqAddress(from, funderAddress) &&
+          typeof to === 'string' &&
+          eqAddress(to, recipient) &&
+          BigNumber.isBigNumber(amount) &&
+          amount.eq(expectedBridgedAmount)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     const depositTopic = DELIVERY_EVENT_INTERFACES.opStackPortal.getEventTopic(
       'TransactionDeposited',
     );
     for (const log of receipt.logs) {
       if (log.topics[0] !== depositTopic) {
+        continue;
+      }
+      if (
+        bridge.bridgeContract &&
+        log.address &&
+        !eqAddress(log.address, ethers.constants.AddressZero) &&
+        !eqAddress(log.address, bridge.bridgeContract)
+      ) {
         continue;
       }
       const parsed = DELIVERY_EVENT_INTERFACES.opStackPortal.parseLog(log);
@@ -607,13 +827,24 @@ export function verifyReceiptMatchesDepositIntent(params: {
         const mint = BigNumber.from(
           ethers.utils.hexDataSlice(opaqueData, 0, 32),
         );
-        if (mint.eq(expectedBridgedAmount)) {
+        const l2Value = BigNumber.from(
+          ethers.utils.hexDataSlice(opaqueData, 32, 64),
+        );
+        if (
+          mint.eq(expectedBridgedAmount) &&
+          l2Value.eq(expectedBridgedAmount)
+        ) {
           return true;
         }
       }
     }
     return false;
   }
+
+  const expectedArbProtocolAmount =
+    bridge.mode === ArbitrumOrbitBridgeMode.Erc20Inbox
+      ? normalizeAmountToProtocol18(expectedBridgedAmount, destinationDecimals)
+      : expectedBridgedAmount;
 
   const msgDeliveredTopic =
     DELIVERY_EVENT_INTERFACES.arbitrumBridge.getEventTopic('MessageDelivered');
@@ -652,7 +883,10 @@ export function verifyReceiptMatchesDepositIntent(params: {
     if (kind === ARB_MESSAGE_KIND_ETH_DEPOSIT && inboxData.length >= 44) {
       const toAddress = ethers.utils.getAddress(`0x${inboxData.slice(2, 42)}`);
       const value = BigNumber.from(`0x${inboxData.slice(42)}`);
-      if (eqAddress(toAddress, recipient) && value.eq(expectedBridgedAmount)) {
+      if (
+        eqAddress(toAddress, recipient) &&
+        value.eq(expectedArbProtocolAmount)
+      ) {
         return true;
       }
     }
@@ -661,7 +895,7 @@ export function verifyReceiptMatchesDepositIntent(params: {
       const retryableParams = parseArbitrumRetryableEventData(inboxData);
       if (
         eqAddress(retryableParams.destAddress, recipient) &&
-        retryableParams.l2CallValue.eq(expectedBridgedAmount)
+        retryableParams.l2CallValue.eq(expectedArbProtocolAmount)
       ) {
         return true;
       }
