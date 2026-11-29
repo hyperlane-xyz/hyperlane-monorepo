@@ -351,13 +351,19 @@ fn inbox_process(
             break;
         }
 
-        let account_info = next_account_info(accounts_iter)?;
+        let mut account_info = next_account_info(accounts_iter)?.clone();
+        // The transaction marks Inbox writable for Mailbox.process, but this
+        // verification CPI must pass it read-only while Mailbox holds a shared
+        // data borrow. Demote the AccountInfo as well as the instruction meta.
+        if account_info.key == inbox_info.key {
+            account_info.is_writable = false;
+        }
         let meta = AccountMeta {
             pubkey: *account_info.key,
             is_signer: account_info.is_signer,
             is_writable: account_info.is_writable,
         };
-        ism_verify_infos.push(account_info.clone());
+        ism_verify_infos.push(account_info);
         ism_verify_account_metas.push(meta);
     }
 
