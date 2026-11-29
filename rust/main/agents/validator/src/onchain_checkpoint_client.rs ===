@@ -1,0 +1,12 @@
+    pub async fn submit_checkpoint(
+        &self,
+        checkpoint: Checkpoint,
+        chain_name: &str,
+        contract_address: &str,
+    ) -> Result<(), ContractError> {
+        // Implementation to interact with the onchain contract
+        // This would typically use a web3 provider to send the transaction
+        // For simplicity, this is a placeholder
+        // Actual implementation would use the chain signer abstraction to submit the transaction
+        Ok(())
+    }
