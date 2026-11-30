@@ -75,6 +75,7 @@ import {
   type WarpRouteDeployConfigMailboxRequired,
   WarpRouteDeployConfigSchema,
   TOKEN_CROSS_COLLATERAL_STANDARDS,
+  XERC20_STANDARDS,
   WORMHOLE_LEAF_MATCHER,
   altVmChainLookup,
   assertDelayedFlowRoutePreconditions,
@@ -110,6 +111,8 @@ import {
   type Annotated,
   addressToBytes32,
   assert,
+  eqAddressEvm,
+  eqOptionalAddress,
   formatError,
   isEVMLike,
   isNullish,
@@ -1072,14 +1075,58 @@ export async function extendWarpRoute(
   logBlue(`Extending Warp Route to ${filteredExtendedChains.join(', ')}`);
 
   // The standards of the chains that exist are resolved before any router of the
-  // extension is deployed, so a failed lookup aborts it first, and are reused for
-  // the registry config. Those of the new chains are resolved below. The chains
-  // that are skipped keep the standard of their registry token, and are not
-  // looked up.
-  let standards = await deriveOnChainStandards(
-    context.multiProvider,
-    filteredExistingConfigs,
+  // extension is deployed, and are reused for the registry config. A chain whose
+  // token cannot be read keeps the standard of its registry token when that is
+  // the configured token, and aborts the extension when it is not, before any
+  // of them is reported as reused. Those of the new chains are resolved below.
+  // The chains that are skipped keep the standard of their registry token, and
+  // are not looked up.
+  let standards: ChainMap<TokenStandard> = {};
+  const { fulfilled: readable, rejected: unreadable } = await mapAllSettled(
+    Object.keys(filteredExistingConfigs),
+    (chain) =>
+      deriveOnChainStandards(context.multiProvider, {
+        [chain]: filteredExistingConfigs[chain],
+      }),
+    (chain) => chain,
   );
+  for (const [, chainStandards] of readable) {
+    standards = { ...standards, ...chainStandards };
+  }
+  const reused: {
+    chain: ChainName;
+    token: Address;
+    standard: TokenStandard;
+    error: Error;
+  }[] = [];
+  for (const [chain, error] of unreadable) {
+    const config = filteredExistingConfigs[chain];
+    const registryToken = filteredWarpCoreConfigByChain[chain];
+    if (
+      config.type !== TokenType.XERC20 ||
+      registryToken.tokenType !== config.type ||
+      !eqOptionalAddress(
+        registryToken.collateralAddressOrDenom,
+        config.token,
+        eqAddressEvm,
+      ) ||
+      !XERC20_STANDARDS.includes(registryToken.standard)
+    ) {
+      throw error;
+    }
+    reused.push({
+      chain,
+      token: config.token,
+      standard: registryToken.standard,
+      error,
+    });
+  }
+  for (const { chain, token, standard, error } of reused) {
+    warnYellow(
+      `Reusing the standard ${standard} of the registry token for the xERC20 token ${token} on ${chain}, as its standard could not be derived: ${formatError(error)}`,
+    );
+    standards = { ...standards, [chain]: standard };
+  }
 
   // Derive metadata once for all new chains
   const extendedConfigs = await deriveMetadataFromExisting(

@@ -621,8 +621,10 @@ describe('the standards of the routers of a route', () => {
     let addWarpRoute: sinon.SinonStub;
     let addWarpRouteConfig: sinon.SinonStub;
     let deploy: sinon.SinonStub;
+    let warn: sinon.SinonStub;
 
     beforeEach(() => {
+      warn = sinon.stub(rootLogger, 'warn');
       addWarpRoute = sinon.stub().resolves();
       addWarpRouteConfig = sinon.stub().resolves();
       getSigner = sinon
@@ -689,11 +691,13 @@ describe('the standards of the routers of a route', () => {
 
     const existingToken = (
       chainName: string,
-      token: string,
+      token: string | undefined,
+      standard: TokenStandard = TokenStandard.EvmHypXERC20,
+      tokenType: TokenType = TokenType.XERC20,
     ): WarpCoreConfig['tokens'][number] => ({
       chainName,
-      standard: TokenStandard.EvmHypXERC20,
-      tokenType: TokenType.XERC20,
+      standard,
+      tokenType,
       decimals: 6,
       symbol: 'USDC',
       name: 'USD Coin',
@@ -747,16 +751,163 @@ describe('the standards of the routers of a route', () => {
 
     // The standard of a chain that exists is what the registry config is made
     // from, so it is resolved before any router of the extension is deployed.
-    it('aborts an extension before any router is deployed when the token of an existing chain cannot be read', async () => {
+    it('aborts an extension before any router is deployed when the token of an existing chain cannot be read, and the registry token is not the configured one', async () => {
       const error = await rejection(
-        extend([existingToken(TestChainName.test1, failingToken)], {
+        extend([existingToken(TestChainName.test1, standardToken)], {
           [TestChainName.test1]: xerc20(failingToken),
-          [TestChainName.test2]: xerc20(standardToken),
+          [TestChainName.test2]: xerc20(veloToken),
         }),
       );
 
       expect(error).to.equal(lookupError);
       expectNothingDeployed();
+      expect(warn.called).to.equal(false);
+    });
+
+    interface MismatchCase {
+      name: string;
+      token: WarpCoreConfig['tokens'][number];
+    }
+
+    // Only the standard of a registry token that is the configured xERC20 token
+    // is the standard of the token that cannot be read.
+    const mismatchCases: MismatchCase[] = [
+      {
+        name: 'is of another token type',
+        token: existingToken(
+          TestChainName.test1,
+          failingToken,
+          TokenStandard.EvmHypXERC20,
+          TokenType.collateral,
+        ),
+      },
+      {
+        name: 'has no collateral address',
+        token: existingToken(TestChainName.test1, undefined),
+      },
+      {
+        name: 'has a standard that is not an xERC20 one',
+        token: existingToken(
+          TestChainName.test1,
+          failingToken,
+          TokenStandard.EvmHypCollateral,
+        ),
+      },
+    ];
+
+    for (const c of mismatchCases) {
+      it(`aborts an extension before any router is deployed when the token of an existing chain cannot be read, and its registry token ${c.name}`, async () => {
+        const error = await rejection(
+          extend([c.token], {
+            [TestChainName.test1]: xerc20(failingToken),
+            [TestChainName.test2]: xerc20(veloToken),
+          }),
+        );
+
+        expect(error).to.equal(lookupError);
+        expectNothingDeployed();
+        expect(warn.called).to.equal(false);
+      });
+    }
+
+    // Every chain that cannot be read is decided before any is reported as
+    // reused: one whose registry token is not the configured one aborts the
+    // extension without a line for the others.
+    it('aborts without a warning when a later existing chain cannot reuse its registry standard', async () => {
+      const error = await rejection(
+        extend(
+          [
+            existingToken(
+              TestChainName.test1,
+              failingToken,
+              TokenStandard.EvmHypAevoXERC20,
+            ),
+            existingToken(TestChainName.test2, standardToken),
+          ],
+          {
+            [TestChainName.test1]: xerc20(failingToken),
+            [TestChainName.test2]: xerc20(failingToken),
+            [TestChainName.test3]: xerc20(veloToken),
+          },
+        ),
+      );
+
+      expect(error).to.equal(lookupError);
+      expectNothingDeployed();
+      expect(warn.called).to.equal(false);
+    });
+
+    // The standard of the registry token is the one of the configured token
+    // when it is that token, so the extension goes on with it and says so.
+    it('reuses the registry standard of an existing chain whose token cannot be read, and extends the route', async () => {
+      deployEachChain();
+
+      await extend(
+        [
+          existingToken(
+            TestChainName.test1,
+            failingToken,
+            TokenStandard.EvmHypAevoXERC20,
+          ),
+        ],
+        {
+          [TestChainName.test1]: xerc20(failingToken),
+          [TestChainName.test2]: xerc20(veloToken),
+        },
+      );
+
+      expect(deploy.calledOnce).to.equal(true);
+      expect(Object.keys(deploy.firstCall.args[0])).to.deep.equal([
+        TestChainName.test2,
+      ]);
+      expect(
+        addWarpRoute.firstCall.args[0].tokens.map(
+          (token: WarpCoreConfig['tokens'][number]) => [
+            token.chainName,
+            token.standard,
+          ],
+        ),
+      ).to.deep.equal([
+        [TestChainName.test1, TokenStandard.EvmHypAevoXERC20],
+        [TestChainName.test2, TokenStandard.EvmHypVSXERC20],
+      ]);
+      const warnings = warn.getCalls().map((call) => String(call.args[0]));
+      expect(warnings).to.have.length(1);
+      expect(warnings[0]).to.include(TestChainName.test1);
+      expect(warnings[0]).to.include(TokenStandard.EvmHypAevoXERC20);
+      expect(warnings[0]).to.include(lookupError.message);
+    });
+
+    // What the token answers wins over what the registry holds.
+    it('writes the standard that is derived for an existing chain over the one of its registry token', async () => {
+      deployEachChain();
+
+      await extend(
+        [
+          existingToken(
+            TestChainName.test1,
+            standardToken,
+            TokenStandard.EvmHypAevoXERC20,
+          ),
+        ],
+        {
+          [TestChainName.test1]: xerc20(standardToken),
+          [TestChainName.test2]: xerc20(veloToken),
+        },
+      );
+
+      expect(
+        addWarpRoute.firstCall.args[0].tokens.map(
+          (token: WarpCoreConfig['tokens'][number]) => [
+            token.chainName,
+            token.standard,
+          ],
+        ),
+      ).to.deep.equal([
+        [TestChainName.test1, TokenStandard.EvmHypXERC20],
+        [TestChainName.test2, TokenStandard.EvmHypVSXERC20],
+      ]);
+      expect(warn.called).to.equal(false);
     });
 
     // The standard of a new chain is resolved with its deployment, and a lookup
