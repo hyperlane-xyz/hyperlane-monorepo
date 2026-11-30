@@ -3,6 +3,11 @@ import { describe, it } from 'mocha';
 import sinon from 'sinon';
 
 import {
+  SOLANA_ERROR__JSON_RPC__INVALID_PARAMS,
+  isSolanaError,
+} from '@solana/errors';
+
+import {
   AltVMImpersonatedSubmitter,
   AltVMJsonRpcSubmitter,
   type ChainMetadataForAltVM,
@@ -94,6 +99,10 @@ describe('SvmProtocolProvider', () => {
         rpcUrls: [{ http: 'not-a-url' }],
       },
       {
+        name: 'the first RPC URL embeds credentials',
+        rpcUrls: [{ http: 'https://user:secret-a@a.example' }],
+      },
+      {
         name: 'the first RPC URL is not http(s)',
         rpcUrls: [{ http: 'ftp://x' }, { http: 'https://a.example' }],
       },
@@ -147,6 +156,7 @@ describe('SvmProtocolProvider', () => {
           { http: urlA },
           { http: '' },
           { http: 'ftp://x.example/key-c' },
+          { http: 'https://user:secret-d@d.example' },
           { http: urlB },
         ],
       };
@@ -155,14 +165,24 @@ describe('SvmProtocolProvider', () => {
         // Warp token type detection is a single getMultipleAccounts request,
         // so the read settles only after every fetch it made.
         const manager = freshProvider.createWarpArtifactManager(metadata);
-        await manager.readWarpToken(FAKE_MAILBOX).catch(() => undefined);
+        let caught: unknown;
+        try {
+          await manager.readWarpToken(FAKE_MAILBOX);
+        } catch (error) {
+          caught = error;
+        }
+        expect(
+          isSolanaError(caught, SOLANA_ERROR__JSON_RPC__INVALID_PARAMS),
+        ).to.equal(true);
 
         expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
         expect(warn.args.map(([fields]) => fields)).to.deep.equal([
           { chain: 'solanamainnet', urlIndex: 1 },
           { chain: 'solanamainnet', urlIndex: 2 },
+          { chain: 'solanamainnet', urlIndex: 3 },
         ]);
         expect(JSON.stringify(warn.args)).to.not.include('key-c');
+        expect(JSON.stringify(warn.args)).to.not.include('secret-d');
       } finally {
         sinon.restore();
       }

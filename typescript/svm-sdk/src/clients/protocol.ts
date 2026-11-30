@@ -203,8 +203,9 @@ export class SvmProtocolProvider implements ProtocolProvider {
   }
 
   /**
-   * The first URL must be a valid http(s) URL. Invalid backup URLs are skipped
-   * with a warning, so configs that only ever used the first URL keep working.
+   * The first URL must be a valid http(s) URL without embedded credentials
+   * (`user:pass@`, which fetch rejects). Invalid backup URLs are skipped with a
+   * warning, so configs that only ever used the first URL keep working.
    * Messages name the chain and URL index, never the URL (it may embed keys).
    */
   private getRpcUrls(
@@ -234,12 +235,14 @@ export class SvmProtocolProvider implements ProtocolProvider {
 }
 
 function isHttpUrl(value: string): boolean {
-  let protocol: string;
+  let url: URL;
   try {
-    ({ protocol } = new URL(value));
+    url = new URL(value);
   } catch (error: unknown) {
     if (error instanceof TypeError) return false;
     throw error;
   }
-  return protocol === 'http:' || protocol === 'https:';
+  // fetch refuses URLs with userinfo; credentials in the path/query are fine.
+  if (url.username !== '' || url.password !== '') return false;
+  return url.protocol === 'http:' || url.protocol === 'https:';
 }
