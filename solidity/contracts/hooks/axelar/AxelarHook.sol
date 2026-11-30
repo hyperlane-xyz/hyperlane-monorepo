@@ -64,7 +64,7 @@ contract AxelarHook is AbstractPostDispatchHook {
     /**
      * @inheritdoc AbstractPostDispatchHook
      */
-    function mapDestinationDomain(bytes32 destinationDomain) external pure returns (string memory) {
+    function mapDestinationDomain(bytes32 destinationDomain) external pure override returns (string memory) {
         // Helper stub for mapping
         return "";
     }
