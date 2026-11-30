@@ -222,6 +222,20 @@ cast call 0xAd435... "owner()(address)" --rpc-url http://localhost:<YOUR-ARB-POR
 
 **Note**: Owners may be contract addresses (multisigs, timelocks) - this is OK, anvil can impersonate them.
 
+#### 5b-inner. Decode INNER Batch Call Targets (REQUIRED for batch/timelock txs)
+
+**CRITICAL**: The direct `.to` is not enough. When a tx targets a batch executor — a Timelock (`scheduleBatch`/`executeBatch`), a Safe multiSend, or any `(address[],uint256[],bytes[])` batch — the real state changes come from the INNER calls, which may target contracts owned by a **different** authority than the batch executor itself. A batch executes atomically: if ANY inner call reverts (e.g. `Ownable: caller is not the owner`), the whole `executeBatch` reverts.
+
+For every batch tx, decode the inner call targets and query each one's owner:
+
+```bash
+# Decode a Timelock scheduleBatch/executeBatch payload (targets[], values[], payloads[]) with heimdall or cast abi-decode,
+# then for EACH inner target:
+cast call <inner-target> "owner()(address)" --rpc-url http://localhost:<ACTUAL-PORT-FOR-CHAIN>
+```
+
+Add every inner target + owner to the owner mapping from 5b. **Assert each inner-call target is owned by the batch executor** (the timelock/Safe that will run `executeBatch`). If an inner target is owned by a different authority (e.g. a `RoutingFee` fee contract owned by the separate `warpFees` Safe/ICA rather than the timelock), FLAG it: that inner call will revert and take the whole batch down. Those calls must be re-routed to their actual owner, not bundled into this batch.
+
 #### 5c. Detect Multiple Owners Per Chain
 
 Group transactions by chain and owner to detect if splitting is needed:
@@ -359,6 +373,27 @@ hyperlane submit \
 - Note any error messages
 
 **If using split files**: Submit all files sequentially, tracking success/failure for each.
+
+### Step 6c: Timelock Lifecycle (REQUIRED for schedule→delay→execute proposals)
+
+**A successful `scheduleBatch` proves NOTHING about the delayed `executeBatch`.** `scheduleBatch` almost always succeeds (it only records the operation); the inner calls don't run until `executeBatch` after the delay. Reporting a timelock proposal "verified" on a passing `scheduleBatch` is the exact gap that let a batch with a wrong-owner inner call (see 5b-inner) get scheduled on-chain and then revert on execution.
+
+If the submitted txs are timelock `scheduleBatch` calls, you MUST drive the full lifecycle on the fork before any "verified" verdict:
+
+```bash
+# 1. After scheduleBatch landed on the fork, warp past the timelock minDelay:
+DELAY=$(cast call <timelock> "getMinDelay()(uint256)" --rpc-url http://localhost:<PORT>)
+cast rpc evm_increaseTime $((DELAY + 60)) --rpc-url http://localhost:<PORT>
+cast rpc evm_mine --rpc-url http://localhost:<PORT>   # or anvil_setNextBlockTimestamp
+
+# 2. Call executeBatch with the EXACT same (targets, values, payloads, predecessor, salt) used to schedule,
+#    impersonating an address with EXECUTOR_ROLE (fund it via anvil_setBalance):
+cast send <timelock> "executeBatch(address[],uint256[],bytes[],bytes32,bytes32)" <...> \
+  --from <executor> --rpc-url http://localhost:<PORT> --unlocked
+```
+
+- **Assert `executeBatch` succeeds.** If it reverts (atomically), the proposal is NOT verified — identify which inner call failed (cross-check 5b-inner) and report it. Do not let it be scheduled on-chain.
+- Only AFTER a successful `executeBatch` does the fork reflect target state. Run `hyperlane warp check` (Step 8) POST-execution — a check run after only `scheduleBatch` validates nothing.
 
 ### Step 7: Decode Transactions with Heimdall
 
