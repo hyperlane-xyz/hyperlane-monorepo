@@ -5,7 +5,11 @@ import {
 } from '@solana/web3.js';
 import { ethers } from 'ethers';
 import type { InterchainAccountRouter } from '@hyperlane-xyz/core';
-import { addressToBytes32, assert } from '@hyperlane-xyz/utils';
+import {
+  addressToBytes32,
+  assert,
+  isZeroishAddress,
+} from '@hyperlane-xyz/utils';
 
 import { SEALEVEL_SPL_NOOP_ADDRESS } from '../../consts/sealevel.js';
 
@@ -13,7 +17,6 @@ const ZERO_BYTES32 = ethers.constants.HashZero;
 const evmRouterInterface = new ethers.utils.Interface([
   'function callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32 to,uint256 value,bytes data)[]) payable',
   'function callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32 to,uint256 value,bytes data)[],bytes32) payable',
-  'function callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32 to,uint256 value,bytes data)[],bytes) payable',
   'function callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32 to,uint256 value,bytes data)[],bytes,bytes32) payable',
 ]);
 
@@ -52,13 +55,14 @@ export function deriveSealevelInterchainAccount({
   ism = ZERO_BYTES32,
   salt = ZERO_BYTES32,
 }: SealevelIcaIdentity): PublicKey {
+  assert(isZeroishAddress(ism), 'SVM ICA recipient requires the zero ISM');
   return PublicKey.findProgramAddressSync(
     [
       Buffer.from('ica'),
       u32(originDomain, 'BE'),
       bytes32(owner),
       bytes32(originRouter),
-      bytes32(ism),
+      Buffer.alloc(32),
       bytes32(salt),
     ],
     programId,
@@ -135,7 +139,7 @@ export function buildSealevelIcaCall(
 /**
  * Encodes EVM router calldata for one or more SVM instructions.
  * The transaction's `to` is the EVM ICA router; the caller must quote and supply gas `value`.
- * A nonzero salt requires the five-argument router overload.
+ * Hook metadata requires the six-argument router overload.
  */
 export function encodeEvmToSealevelIcaCallRemote({
   destinationDomain,
@@ -163,15 +167,10 @@ export function encodeEvmToSealevelIcaCallRemote({
     calls,
   ];
   if (hookMetadata !== undefined) {
-    return salt === ZERO_BYTES32
-      ? evmRouterInterface.encodeFunctionData(
-          'callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32,uint256,bytes)[],bytes)',
-          [...args, hookMetadata],
-        )
-      : evmRouterInterface.encodeFunctionData(
-          'callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32,uint256,bytes)[],bytes,bytes32)',
-          [...args, hookMetadata, addressToBytes32(salt)],
-        );
+    return evmRouterInterface.encodeFunctionData(
+      'callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32,uint256,bytes)[],bytes,bytes32)',
+      [...args, hookMetadata, addressToBytes32(salt)],
+    );
   }
   return salt === ZERO_BYTES32
     ? evmRouterInterface.encodeFunctionData(
@@ -279,7 +278,7 @@ export function buildSealevelToEvmIcaInstruction({
       Buffer.from([1]), // Instruction::CallRemoteWithOverrides
       u32(destinationDomain, 'LE'),
       bytes32(destinationRouter),
-      bytes32(ism),
+      bytes32(isZeroishAddress(ism) ? ZERO_BYTES32 : ism),
       u32(encodedCalls.length, 'LE'),
       ...encodedCalls,
       bytes32(salt),

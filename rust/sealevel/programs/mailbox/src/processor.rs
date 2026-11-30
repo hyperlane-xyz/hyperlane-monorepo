@@ -194,6 +194,12 @@ fn inbox_process_from_account(
     let (buffer, process_accounts) = accounts
         .split_first()
         .ok_or(ProgramError::NotEnoughAccountKeys)?;
+    // Verification holds the snapshot, decoded message, and CPI encoding at
+    // once. Bound their combined input below the default 32 KiB SBF heap.
+    const MAX_BUFFERED_VERIFY_BYTES: usize = 2560;
+    if buffer.data_len().saturating_add(process.metadata.len()) > MAX_BUFFERED_VERIFY_BYTES {
+        return Err(ProgramError::InvalidInstructionData);
+    }
     // Verify encodes an 8-byte discriminator and two Borsh Vec lengths before
     // the metadata and message. Reject input that cannot fit its CPI data.
     let max_message_len = (solana_program::syscalls::MAX_CPI_INSTRUCTION_DATA_LEN as usize)

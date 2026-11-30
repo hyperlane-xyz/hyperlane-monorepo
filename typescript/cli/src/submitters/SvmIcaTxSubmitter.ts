@@ -30,6 +30,13 @@ const QUOTE_BUFFER_MULTIPLIER = 2;
 // The Sealevel relayer simulates deliveries with at most 1.4m compute units.
 // Use that ceiling when the strategy does not specify a tighter gas limit.
 const DEFAULT_SVM_ICA_GAS_LIMIT = 1_400_000;
+// Leave room in the 1,232-byte delivery transaction for ISM metadata and accounts.
+const MAX_INLINE_ICA_BODY_BYTES = 512;
+const CALL_REMOTE_WITH_METADATA =
+  'callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32,uint256,bytes)[],bytes,bytes32)';
+const icaRouterInterface = new ethers.utils.Interface([
+  `function ${CALL_REMOTE_WITH_METADATA}`,
+]);
 
 export function deriveSvmIcaForStrategy(
   config: ExtendedIcaSubmitterMetadata,
@@ -106,13 +113,27 @@ export function encodeSvmIcaTransactions({
     );
     return tx.instructions.map(toLegacyInstruction);
   });
-  return encodeEvmToSealevelIcaCallRemote({
+  const data = encodeEvmToSealevelIcaCallRemote({
     destinationDomain,
     destinationRouter,
     ica,
     instructions,
     hookMetadata,
   });
+  const calls = icaRouterInterface.decodeFunctionData(
+    CALL_REMOTE_WITH_METADATA,
+    data,
+  )[3];
+  const encodedCalls = ethers.utils.defaultAbiCoder.encode(
+    ['tuple(bytes32 to,uint256 value,bytes data)[]'],
+    [calls],
+  );
+  const bodyBytes = 97 + ethers.utils.arrayify(encodedCalls).length;
+  assert(
+    bodyBytes <= MAX_INLINE_ICA_BODY_BYTES,
+    `SVM ICA message body is ${bodyBytes} bytes; inline delivery limit is ${MAX_INLINE_ICA_BODY_BYTES}`,
+  );
+  return data;
 }
 
 export class SvmIcaTxSubmitter {
@@ -160,6 +181,8 @@ export class SvmIcaTxSubmitter {
     const origin = this.config.chain;
     const destination = this.config.destinationChain;
     const originDomain = this.multiProvider.getDomainId(origin);
+    const originChainId = Number(this.multiProvider.getChainId(origin));
+    assert(Number.isSafeInteger(originChainId), 'Invalid EVM origin chain ID');
     const destinationDomain = this.multiProvider.getDomainId(destination);
     const ica = deriveSvmIcaForStrategy(this.config, originDomain);
     const originRouterAddress = this.config.originInterchainAccountRouter;
@@ -203,8 +226,8 @@ export class SvmIcaTxSubmitter {
         ],
         this.multiProvider.getProvider(origin),
       );
-      const decoded = router.interface.decodeFunctionData(
-        'callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32,uint256,bytes)[],bytes)',
+      const decoded = icaRouterInterface.decodeFunctionData(
+        CALL_REMOTE_WITH_METADATA,
         data,
       );
       const calls = ethers.utils.defaultAbiCoder.encode(
@@ -231,7 +254,7 @@ export class SvmIcaTxSubmitter {
       );
     }
     const evmTx = {
-      chainId: originDomain,
+      chainId: originChainId,
       from: this.config.owner,
       to: originRouterAddress,
       data,

@@ -71,7 +71,8 @@ Small messages can use normal `InboxProcess` with inline message bytes; no buffe
 is needed. Larger messages can use `InboxProcessFromAccount`. In that case, buffer
 creation, upload, and cleanup remain the caller's responsibility. Both entrypoints
 use the same ISM verification and `Handle` path; CPI, heap, and compute limits still
-apply.
+apply. The buffered mailbox entrypoint rejects message-plus-metadata inputs above
+2,560 bytes to stay within the default SBF heap.
 
 ### Incoming ISM
 
@@ -162,6 +163,9 @@ units, the Sealevel relayer's per-transaction ceiling. A smaller explicit
 The CLI quotes and sets the EVM origin transaction value, as with an EVM ICA
 strategy. The SVM warp router and any other affected programs must be owned by the
 derived ICA PDA. The strategy uses one message for the ordered SVM instructions.
+It rejects bodies above 512 bytes before submitting the EVM transaction because
+the current relayer delivers SVM messages inline. Actual delivery also depends
+on ISM metadata and account count.
 It rejects additional signers, slot-advance requirements, and custom transaction
 memory budgets. Program upgrades requiring direct Solana signing are not handled
 by this strategy. SVM fee changes are included in the same instruction batch, so

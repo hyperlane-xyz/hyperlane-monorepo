@@ -44,6 +44,21 @@ describe('Sealevel ICA call builders', () => {
     ).not.to.equal(ica.toBase58());
   });
 
+  it('rejects a nonzero destination ISM that the SVM router cannot handle', () => {
+    expect(() =>
+      deriveSealevelInterchainAccount({
+        ...identity,
+        ism: ethers.utils.hexZeroPad('0x01', 32),
+      }),
+    ).to.throw('requires the zero ISM');
+    expect(
+      deriveSealevelInterchainAccount({
+        ...identity,
+        ism: ethers.constants.AddressZero,
+      }).equals(ica),
+    ).to.equal(true);
+  });
+
   it('encodes a native instruction as Borsh and Solidity CALLS calldata', () => {
     const recipient = new PublicKey(
       'SysvarRent111111111111111111111111111111111',
@@ -125,6 +140,30 @@ describe('Sealevel ICA call builders', () => {
     expect(decoded[4]).to.equal(salt);
   });
 
+  it('uses the six-argument EVM overload for hook metadata with zero salt', () => {
+    const instruction = new TransactionInstruction({
+      programId: SystemProgram.programId,
+      keys: [],
+      data: Buffer.alloc(0),
+    });
+    const calldata = encodeEvmToSealevelIcaCallRemote({
+      destinationDomain: 1,
+      destinationRouter: programId,
+      ica,
+      instructions: [instruction],
+      hookMetadata: '0x1234',
+    });
+    const router = new ethers.utils.Interface([
+      'function callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32 to,uint256 value,bytes data)[],bytes,bytes32)',
+    ]);
+    const decoded = router.decodeFunctionData(
+      'callRemoteWithOverrides',
+      calldata,
+    );
+    expect(decoded[4]).to.equal('0x1234');
+    expect(decoded[5]).to.equal(ethers.constants.HashZero);
+  });
+
   it('builds the SVM dispatch instruction with Rust Borsh layout and mailbox accounts', () => {
     const ownerKey = new PublicKey(
       'SysvarRent111111111111111111111111111111111',
@@ -165,5 +204,18 @@ describe('Sealevel ICA call builders', () => {
     expect(instruction.keys[7].isWritable).to.equal(true);
     expect(instruction.keys[8].pubkey.equals(uniqueMessage)).to.equal(true);
     expect(instruction.keys[8].isSigner).to.equal(true);
+    expect(
+      buildSealevelToEvmIcaInstruction({
+        programId,
+        mailbox,
+        owner: ownerKey,
+        payer: ownerKey,
+        uniqueMessage,
+        destinationDomain: 11155111,
+        destinationRouter: originRouter,
+        ism: ethers.constants.AddressZero,
+        calls: [{ to: owner, data: '0x' }],
+      }).data.subarray(37, 69),
+    ).to.deep.equal(Buffer.alloc(32));
   });
 });

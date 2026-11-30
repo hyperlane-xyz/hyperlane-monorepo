@@ -35,6 +35,19 @@ const config: ExtendedIcaSubmitterMetadata = {
 };
 
 describe('SVM ICA strategy', () => {
+  it('rejects a base58 router ID that is not a Solana public key', () => {
+    expect(() =>
+      ExtendedChainSubmissionStrategySchema.parse({
+        solanatestnet: {
+          submitter: {
+            ...config,
+            destinationInterchainAccountRouter: '2'.repeat(32),
+          },
+        },
+      }),
+    ).to.throw();
+  });
+
   it('accepts a Solana router address and plans with the ICA PDA', async () => {
     const parsed = ExtendedChainSubmissionStrategySchema.parse({
       solanatestnet: { submitter: config },
@@ -74,7 +87,7 @@ describe('SVM ICA strategy', () => {
     );
   });
 
-  it('encodes ordered Kit instructions as one EVM ICA message', () => {
+  it('encodes a Kit instruction as one EVM ICA message', () => {
     const ica = deriveSvmIcaForStrategy(config, 11155111);
     const txs: AnnotatedSealevelTransaction[] = [
       {
@@ -92,15 +105,6 @@ describe('SVM ICA strategy', () => {
           },
         ],
       },
-      {
-        instructions: [
-          {
-            programAddress: address(programId),
-            accounts: [],
-            data: new Uint8Array([3]),
-          },
-        ],
-      },
     ];
     const calldata = encodeSvmIcaTransactions({
       txs,
@@ -110,7 +114,7 @@ describe('SVM ICA strategy', () => {
       hookMetadata: '0x1234',
     });
     const router = new ethers.utils.Interface([
-      'function callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32 to,uint256 value,bytes data)[],bytes)',
+      'function callRemoteWithOverrides(uint32,bytes32,bytes32,(bytes32 to,uint256 value,bytes data)[],bytes,bytes32)',
     ]);
     const decoded = router.decodeFunctionData(
       'callRemoteWithOverrides',
@@ -121,12 +125,37 @@ describe('SVM ICA strategy', () => {
       ethers.utils.hexlify(new PublicKey(programId).toBuffer()),
     );
     expect(decoded[2]).to.equal(ethers.constants.HashZero);
-    expect(decoded[3]).to.have.length(2);
+    expect(decoded[3]).to.have.length(1);
     expect(decoded[4]).to.equal('0x1234');
+    expect(decoded[5]).to.equal(ethers.constants.HashZero);
     const borsh = Buffer.from(ethers.utils.arrayify(decoded[3][0].data));
     expect(borsh.readUInt32LE(0)).to.equal(2);
     expect(borsh.subarray(4, 36)).to.deep.equal(ica.toBuffer());
     expect([...borsh.subarray(36, 38)]).to.deep.equal([1, 0]);
+  });
+
+  it('rejects a batch larger than the current inline delivery envelope', () => {
+    const ica = deriveSvmIcaForStrategy(config, 11155111);
+    const txs: AnnotatedSealevelTransaction[] = [
+      {
+        instructions: [
+          {
+            programAddress: address(programId),
+            accounts: [],
+            data: new Uint8Array(512),
+          },
+        ],
+      },
+    ];
+    expect(() =>
+      encodeSvmIcaTransactions({
+        txs,
+        ica,
+        destinationDomain: 1399811150,
+        destinationRouter: new PublicKey(programId),
+        hookMetadata: '0x',
+      }),
+    ).to.throw('inline delivery limit');
   });
 
   it('rejects instructions needing a foreign signer', () => {
