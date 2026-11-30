@@ -64,9 +64,22 @@ export class LazyAsync<T> {
 /**
  * Return a promise that resolves in ms milliseconds.
  * @param ms Time to wait
+ * @param signal Optional abort signal. If it is already aborted, or aborts
+ * while waiting, the timer is cleared and the promise rejects with
+ * `signal.reason` unchanged.
  */
-export function sleep(ms: number): Promise<void> {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+  signal?.throwIfAborted();
 }
 
 /**

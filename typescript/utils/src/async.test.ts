@@ -22,6 +22,76 @@ describe('Async Utilities', () => {
       expect(duration).to.be.at.least(95);
       expect(duration).to.be.lessThan(200);
     });
+
+    describe('with an abort signal', () => {
+      let clock: sinon.SinonFakeTimers;
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      });
+
+      afterEach(() => {
+        clock.restore();
+      });
+
+      async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+        try {
+          await promise;
+        } catch (error) {
+          return error;
+        }
+        return expect.fail('Expected sleep to reject');
+      }
+
+      it('resolves after the delay and detaches its abort listener', async () => {
+        const controller = new AbortController();
+        const removeListener = sinon.spy(
+          controller.signal,
+          'removeEventListener',
+        );
+        let resolved = false;
+        const pending = sleep(1_000, controller.signal).then(() => {
+          resolved = true;
+        });
+
+        await clock.tickAsync(999);
+        expect(resolved).to.equal(false);
+        await clock.tickAsync(1);
+        await pending;
+
+        expect(resolved).to.equal(true);
+        expect(removeListener.calledOnceWith('abort')).to.equal(true);
+        expect(clock.countTimers()).to.equal(0);
+      });
+
+      const reasons: { name: string; reason: unknown }[] = [
+        { name: 'an Error reason', reason: new Error('aborted') },
+        { name: 'a non-Error reason', reason: 'aborted' },
+      ];
+
+      for (const { name, reason } of reasons) {
+        it(`rejects with ${name} unchanged when already aborted`, async () => {
+          const controller = new AbortController();
+          controller.abort(reason);
+
+          expect(await rejectionOf(sleep(1_000, controller.signal))).to.equal(
+            reason,
+          );
+          expect(clock.countTimers()).to.equal(0);
+        });
+
+        it(`rejects with ${name} unchanged and clears its timer when aborted mid-wait`, async () => {
+          const controller = new AbortController();
+          const pending = sleep(10_000, controller.signal);
+          expect(clock.countTimers()).to.equal(1);
+
+          controller.abort(reason);
+
+          expect(await rejectionOf(pending)).to.equal(reason);
+          expect(clock.countTimers()).to.equal(0);
+        });
+      }
+    });
   });
 
   describe('timeout', () => {
