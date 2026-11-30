@@ -30,11 +30,12 @@ export function createRpc(url: string): Rpc<SolanaRpcApi> {
  * throttling (429), gateway (502/503/504), network failures and per-attempt
  * timeouts (20s) up to 4 attempts within a 60s per-request deadline. A failed
  * URL is put on cooldown in `cooldowns` for the wait its response asks for
- * (Retry-After, else RateLimit-Reset / X-RateLimit-Reset, else 15s; capped at
- * 1 minute so a URL is probed again at least once a minute), so
- * every client sharing `cooldowns` skips it; the next URL not on cooldown is
- * tried immediately, and a request sleeps (plus up to 250ms of jitter) only
- * while every URL is on cooldown. Never use it to submit transactions:
+ * (Retry-After, else RateLimit-Reset / X-RateLimit-Reset, else 15s; stored for
+ * at most 1 minute, after which the URL is eligible again), so every client
+ * sharing `cooldowns` skips it; the next URL not on cooldown is tried
+ * immediately, and a request sleeps (plus up to 250ms of jitter) only while
+ * every URL is on cooldown, failing instead when no URL can be tried with at
+ * least 5s of its deadline left. Never use it to submit transactions:
  * retries apply to every method. Low-level writers created by
  * SvmProtocolProvider's artifact managers read through the signer's RPC to
  * avoid lagging fallback state. High-level writer orchestration still reads

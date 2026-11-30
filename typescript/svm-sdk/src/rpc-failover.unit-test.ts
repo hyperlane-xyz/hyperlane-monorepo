@@ -919,15 +919,39 @@ describe('createResilientRpcTransport', () => {
   });
 
   it('counts wake jitter against the deadline', async () => {
-    const error = httpError(429, { 'retry-after': '59.9' });
-    const h = createHarness([[{ error }, { result: 'unused' }]], {
+    const withoutJitter = createHarness(
+      [
+        [
+          { error: httpError(429, { 'retry-after': '54.9' }) },
+          { result: 'ok' },
+        ],
+      ],
+      { random: () => 0 },
+    );
+    expect(
+      await withoutJitter.transport<string>({ payload: PAYLOAD }),
+    ).to.equal('ok');
+    expect(withoutJitter.sleeps).to.deep.equal([54_900]);
+
+    // Jitter of 125ms leaves under 5s of the deadline after the sleep.
+    const error = httpError(429, { 'retry-after': '54.9' });
+    const withJitter = createHarness([[{ error }, { result: 'unused' }]], {
       random: () => 0.5,
     });
+    await expectRejection(withJitter.transport({ payload: PAYLOAD }), error);
+    expect(withJitter.sleeps).to.deep.equal([]);
+    expect(withJitter.warn.lastCall.args[0]).to.include({ sleepMs: 55_025 });
+  });
 
-    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+  it('allows a wait that leaves exactly the minimum attempt budget', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '55' }) }, { result: 'ok' }],
+    ]);
 
-    expect(h.sleeps).to.deep.equal([]);
-    expect(h.warn.lastCall.args[0]).to.include({ sleepMs: 60_025 });
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('ok');
+
+    expect(h.sleeps).to.deep.equal([55_000]);
+    expect(h.attemptTimeouts).to.deep.equal([20_000, 5_000]);
   });
 
   it('lets a concurrent request see a cooldown set by an in-flight one', async () => {

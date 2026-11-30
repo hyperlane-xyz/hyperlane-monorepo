@@ -25,10 +25,12 @@ const WAKE_JITTER_MAX_MS = 250;
 /**
  * Upper bound on how long a failure keeps an endpoint on cooldown in the
  * shared store, so a huge (but representable) wait header can't block a URL
- * for the store's lifetime: later requests probe it at most once a minute.
- * The request that received the header is unaffected — a stored cooldown of
- * this length ends at or after its deadline (failedAt >= start), so it still
- * fails fast instead of sleeping and re-probing.
+ * for the store's lifetime: the URL becomes eligible again at most a minute
+ * after the failure (it may still go unused while another URL answers).
+ * The request that received the header never waits it out on that URL: a
+ * cooldown of this length plus MIN_ATTEMPT_BUDGET_MS ends past its deadline
+ * (failedAt >= start), so it moves to another endpoint that can be tried, or
+ * fails if there is none.
  */
 const MAX_STORED_COOLDOWN_MS = 60_000;
 /**
@@ -445,7 +447,7 @@ export function createResilientRpcTransport(
         );
         const sleepMs = sleepBeforeMs(urlIndex, nowMs);
         if (sleepMs === 0) return urlIndex;
-        if (nowMs + sleepMs + MIN_ATTEMPT_BUDGET_MS >= deadlineMs) {
+        if (nowMs + sleepMs + MIN_ATTEMPT_BUDGET_MS > deadlineMs) {
           onDeadline(urlIndex, sleepMs);
         }
         deps.logger.warn(
@@ -585,7 +587,7 @@ export function createResilientRpcTransport(
       );
       const sleepMs = sleepBeforeMs(nextUrlIndex, failedAtMs);
 
-      if (failedAtMs + sleepMs + MIN_ATTEMPT_BUDGET_MS >= deadlineMs) {
+      if (failedAtMs + sleepMs + MIN_ATTEMPT_BUDGET_MS > deadlineMs) {
         deps.logger.warn(
           {
             method,
