@@ -569,11 +569,6 @@ describe('EvmXERC20Reader', () => {
         name: 'an empty return',
         answer: () => Promise.resolve('0x'),
       },
-      {
-        name: 'an empty response from the provider',
-        answer: () =>
-          Promise.reject(new Error('Invalid response from provider')),
-      },
     ];
 
     for (const c of missingGetterCases) {
@@ -592,8 +587,14 @@ describe('EvmXERC20Reader', () => {
 
     // A failure to reach the token says nothing of whether it has an owner, and
     // an owner read as absent is an ownership change that is silently dropped.
+    // An empty response of the provider is one of them: it is no answer of the
+    // token.
     const failureCases: FailureCase[] = [
       { name: 'a transport failure', error: transportFailure },
+      {
+        name: 'an empty response from the provider',
+        error: () => new Error('Invalid response from provider'),
+      },
       { name: 'a network error', error: networkError },
       { name: 'a revert with a reason', error: errorStringRevertError },
     ];
