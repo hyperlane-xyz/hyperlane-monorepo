@@ -46,6 +46,13 @@ const MIN_ATTEMPT_BUDGET_MS = 5_000;
  */
 const EPOCH_SECONDS_THRESHOLD = 1_000_000_000;
 
+/**
+ * Statuses meaning this endpoint rejected our credentials (e.g. an expired API
+ * key on a backup URL). The endpoint is skipped for the rest of the request so
+ * a healthy later URL is still tried; other requests may still use it.
+ */
+const ENDPOINT_AUTH_FAILURE_STATUSES: ReadonlySet<number> = new Set([401, 403]);
+
 const RETRYABLE_HTTP_STATUSES: ReadonlySet<number> = new Set([
   429, 502, 503, 504,
 ]);
@@ -64,11 +71,19 @@ const ATTEMPT_TIMEOUT_ERROR_NAME = 'AttemptTimeout';
 
 const RETRY_AFTER_HEADER = 'retry-after';
 const DELTA_SECONDS_PATTERN = /^\d+(\.\d+)?$/;
-// Every HTTP-date form (IMF-fixdate, RFC 850, asctime) starts with a day name.
-const HTTP_DATE_PATTERN = /^[A-Za-z]{3,9},?\s/;
-// asctime HTTP-date, e.g. `Sun Nov  6 08:49:37 1994`: no zone, UTC by RFC 9110.
+// The three RFC 9110 HTTP-date forms, all UTC. The leading day name is not
+// checked against the date.
+// IMF-fixdate, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
+const IMF_FIXDATE_PATTERN =
+  /^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+// RFC 850, e.g. `Sunday, 06-Nov-94 08:49:37 GMT` (two-digit year).
+const RFC_850_PATTERN =
+  /^[A-Za-z]{6,9}, (\d{2})-([A-Za-z]{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+// asctime, e.g. `Sun Nov  6 08:49:37 1994`.
 const ASCTIME_PATTERN =
   /^[A-Za-z]{3} ([A-Za-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+/** RFC 9110 §5.6.7: an RFC 850 year more than this far ahead is a past year. */
+const RFC_850_MAX_YEARS_AHEAD = 50;
 const MONTH_ABBREVIATIONS = [
   'Jan',
   'Feb',
@@ -166,42 +181,37 @@ function asUsableWaitMs(ms: number): number | undefined {
   return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
 }
 
+interface HttpDateFields {
+  year: number;
+  month: string;
+  day: number;
+  hours: number;
+  minutes: number;
+  seconds: number;
+}
+
 /**
- * Parses an asctime HTTP-date as UTC. `Date.parse` would read this zone-less
- * form in the host's local time zone.
+ * UTC ms for the given calendar fields, or undefined if any field is out of
+ * range. Date.UTC rolls such fields over (Feb 30 → Mar 2, hour 99 → days
+ * later); that is a malformed date, not a different valid one.
  */
-function parseAsctimeMs(value: string): number | undefined {
-  const match = ASCTIME_PATTERN.exec(value);
-  if (match === null) return undefined;
-  const [, month, day, hours, minutes, seconds, year] = match;
-  assert(
-    month && day && hours && minutes && seconds && year,
-    'asctime pattern must capture every date field',
+function utcMsFromFields(fields: HttpDateFields): number | undefined {
+  const monthIndex = MONTH_ABBREVIATIONS.findIndex(
+    (name) => name === fields.month,
   );
-  const monthIndex = MONTH_ABBREVIATIONS.findIndex((name) => name === month);
   if (monthIndex < 0) return undefined;
-  const fields = {
-    year: Number(year),
-    month: monthIndex,
-    day: Number(day.trim()),
-    hours: Number(hours),
-    minutes: Number(minutes),
-    seconds: Number(seconds),
-  };
   const ms = Date.UTC(
     fields.year,
-    fields.month,
+    monthIndex,
     fields.day,
     fields.hours,
     fields.minutes,
     fields.seconds,
   );
-  // Date.UTC rolls out-of-range fields over (Feb 30 → Mar 2, hour 99 → days
-  // later); such a date is malformed, not a different valid one.
   const date = new Date(ms);
   const roundTrips =
     date.getUTCFullYear() === fields.year &&
-    date.getUTCMonth() === fields.month &&
+    date.getUTCMonth() === monthIndex &&
     date.getUTCDate() === fields.day &&
     date.getUTCHours() === fields.hours &&
     date.getUTCMinutes() === fields.minutes &&
@@ -210,9 +220,78 @@ function parseAsctimeMs(value: string): number | undefined {
 }
 
 /**
+ * RFC 9110 §5.6.7: a two-digit RFC 850 year is taken in the current century
+ * unless that puts it more than RFC_850_MAX_YEARS_AHEAD years in the future,
+ * in which case it is the most recent past year with the same last two digits.
+ */
+function expandRfc850Year(twoDigitYear: number, wallNowMs: number): number {
+  const currentYear = new Date(wallNowMs).getUTCFullYear();
+  const year = currentYear - (currentYear % 100) + twoDigitYear;
+  return year > currentYear + RFC_850_MAX_YEARS_AHEAD ? year - 100 : year;
+}
+
+/**
+ * Parses an HTTP-date (IMF-fixdate, RFC 850 or asctime) as UTC without
+ * Date.parse, which reads zone-less asctime in the host's local time and rolls
+ * invalid calendar dates over. Returns undefined for anything else.
+ */
+function parseHttpDateMs(value: string, wallNowMs: number): number | undefined {
+  const imf = IMF_FIXDATE_PATTERN.exec(value);
+  if (imf !== null) {
+    const [, day, month, year, hours, minutes, seconds] = imf;
+    assert(
+      day && month && year && hours && minutes && seconds,
+      'IMF-fixdate pattern must capture every date field',
+    );
+    return utcMsFromFields({
+      year: Number(year),
+      month,
+      day: Number(day),
+      hours: Number(hours),
+      minutes: Number(minutes),
+      seconds: Number(seconds),
+    });
+  }
+  const rfc850 = RFC_850_PATTERN.exec(value);
+  if (rfc850 !== null) {
+    const [, day, month, year, hours, minutes, seconds] = rfc850;
+    assert(
+      day && month && year && hours && minutes && seconds,
+      'RFC 850 date pattern must capture every date field',
+    );
+    return utcMsFromFields({
+      year: expandRfc850Year(Number(year), wallNowMs),
+      month,
+      day: Number(day),
+      hours: Number(hours),
+      minutes: Number(minutes),
+      seconds: Number(seconds),
+    });
+  }
+  const asctime = ASCTIME_PATTERN.exec(value);
+  if (asctime !== null) {
+    const [, month, day, hours, minutes, seconds, year] = asctime;
+    assert(
+      month && day && hours && minutes && seconds && year,
+      'asctime pattern must capture every date field',
+    );
+    return utcMsFromFields({
+      year: Number(year),
+      month,
+      day: Number(day.trim()),
+      hours: Number(hours),
+      minutes: Number(minutes),
+      seconds: Number(seconds),
+    });
+  }
+  return undefined;
+}
+
+/**
  * Parses a Retry-After value into ms. Delta-seconds (fractions allowed) are
- * rounded up; 0 is honored. An HTTP-date (IMF-fixdate, RFC 850, or asctime,
- * which is read as UTC) is used only when it lies in the
+ * rounded up; 0 is honored. An HTTP-date (IMF-fixdate, RFC 850 or asctime,
+ * all read as UTC, with invalid calendar fields rejected) is used only when it
+ * lies in the
  * future of `wallNowMs` — a past or present date (e.g. clock skew) is
  * unusable, as is any other value or a wait too large to represent, so the
  * caller falls through to the next wait source.
@@ -226,12 +305,8 @@ function parseRetryAfterMs(
   if (DELTA_SECONDS_PATTERN.test(trimmed)) {
     return asUsableWaitMs(Math.ceil(Number(trimmed) * 1000));
   }
-  if (!HTTP_DATE_PATTERN.test(trimmed)) return undefined;
-  const dateMs = ASCTIME_PATTERN.test(trimmed)
-    ? parseAsctimeMs(trimmed)
-    : Date.parse(trimmed);
-  if (dateMs === undefined) return undefined;
-  if (Number.isNaN(dateMs) || dateMs <= wallNowMs) return undefined;
+  const dateMs = parseHttpDateMs(trimmed, wallNowMs);
+  if (dateMs === undefined || dateMs <= wallNowMs) return undefined;
   return asUsableWaitMs(dateMs - wallNowMs);
 }
 
@@ -357,6 +432,16 @@ export function selectNextUrlIndex(
   return earliestIndex;
 }
 
+function endpointAuthFailureStatus(error: unknown): number | undefined {
+  if (!isSolanaError(error, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR)) {
+    return undefined;
+  }
+  const { statusCode } = error.context;
+  return ENDPOINT_AUTH_FAILURE_STATUSES.has(statusCode)
+    ? statusCode
+    : undefined;
+}
+
 function attemptTimeoutFailure(timeoutMs: number): RetryableFailure {
   return {
     waitMs: DEFAULT_WAIT_MS,
@@ -386,7 +471,9 @@ function attemptTimeoutFailure(timeoutMs: number): RetryableFailure {
  * representable (non-finite or beyond safe integers) are ignored in favour of
  * the next wait source. Deadlines and cooldowns run on the monotonic
  * `deps.now`; wall time is used only to interpret absolute wait headers.
- * Other errors propagate unchanged, a caller abort rejects with the caller's
+ * An HTTP 401/403 skips that endpoint for the rest of the request without a
+ * cooldown, moving on to the next one; if none is left, it is rethrown
+ * unchanged. Other errors propagate unchanged, a caller abort rejects with the caller's
  * reason, and an attempt timeout surfaces as RpcAttemptTimeoutError.
  *
  * Retries every method, so it must only back read-only clients: a retried
@@ -402,8 +489,14 @@ export function createResilientRpcTransport(
     assert(endpoint, `Missing RPC endpoint at index ${index}`);
     return endpoint;
   };
-  const blockedUntilSnapshot = (): number[] =>
-    endpoints.map(({ key }) => cooldowns.getBlockedUntil(key));
+  // Endpoints excluded for the current request read as blocked forever, so
+  // selection never returns one while any other endpoint remains.
+  const blockedUntilSnapshot = (excluded: ReadonlySet<number>): number[] =>
+    endpoints.map(({ key }, index) =>
+      excluded.has(index)
+        ? Number.POSITIVE_INFINITY
+        : cooldowns.getBlockedUntil(key),
+    );
   // Sleeping only happens when every endpoint is on cooldown; jitter spreads
   // out concurrent waiters on the same expiry.
   const isOnCooldown = (index: number, nowMs: number): boolean =>
@@ -423,6 +516,8 @@ export function createResilientRpcTransport(
     const method = isJsonRpcPayload(payload) ? payload.method : undefined;
     const startMs = deps.now();
     const deadlineMs = startMs + DEADLINE_MS;
+    // Endpoints that rejected our credentials during this request.
+    const excluded = new Set<number>();
 
     /**
      * Picks the next endpoint in rotation after `afterIndex`. While every
@@ -441,7 +536,7 @@ export function createResilientRpcTransport(
         signal?.throwIfAborted();
         const nowMs = deps.now();
         const urlIndex = selectNextUrlIndex(
-          blockedUntilSnapshot(),
+          blockedUntilSnapshot(excluded),
           afterIndex,
           nowMs,
         );
@@ -558,6 +653,39 @@ export function createResilientRpcTransport(
       signal?.throwIfAborted();
       if (result) return result.response;
 
+      const authFailureStatus = timedOut
+        ? undefined
+        : endpointAuthFailureStatus(caught);
+      if (authFailureStatus !== undefined) {
+        excluded.add(urlIndex);
+        lastError = caught;
+        deps.logger.warn(
+          { method, urlIndex, statusCode: authFailureStatus, attempt },
+          'RPC endpoint rejected the request credentials; skipping it for the rest of this request',
+        );
+        if (excluded.size === endpoints.length || attempt >= MAX_ATTEMPTS) {
+          throw caught;
+        }
+        const failedIndex = urlIndex;
+        urlIndex = await selectFreeEndpoint(
+          failedIndex,
+          (nextIndex, sleepMs) => {
+            deps.logger.warn(
+              {
+                method,
+                urlIndex: failedIndex,
+                nextUrlIndex: nextIndex,
+                attempt,
+                sleepMs,
+              },
+              'RPC request failed; deadline exceeded',
+            );
+            throw caught;
+          },
+        );
+        continue;
+      }
+
       const failedAtMs = deps.now();
       const failure = timedOut
         ? attemptTimeoutFailure(attemptTimeoutMs)
@@ -595,7 +723,7 @@ export function createResilientRpcTransport(
       }
 
       const nextUrlIndex = selectNextUrlIndex(
-        blockedUntilSnapshot(),
+        blockedUntilSnapshot(excluded),
         urlIndex,
         failedAtMs,
       );

@@ -468,6 +468,45 @@ describe('createResilientRpcTransport', () => {
       expectedWaitSource: 'default',
     },
     {
+      name: 'RFC 850 Retry-After',
+      error: httpError(429, {
+        'retry-after': 'Friday, 06-Nov-26 08:49:37 GMT',
+      }),
+      wallNowMs: Date.UTC(2026, 10, 6, 8, 49, 27),
+      expectedSleepMs: 10_000,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'default when an RFC 850 year over 50 years ahead is read as past',
+      // `99` would be 2099; RFC 9110 makes it 1999, which is in the past.
+      error: httpError(429, {
+        'retry-after': 'Saturday, 06-Nov-99 08:49:37 GMT',
+      }),
+      wallNowMs: Date.UTC(2026, 10, 6, 8, 49, 27),
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'reset header when an IMF-fixdate Retry-After has day Feb 30',
+      error: httpError(429, {
+        'retry-after': 'Mon, 30 Feb 2026 08:49:37 GMT',
+        'ratelimit-reset': '6',
+      }),
+      wallNowMs: Date.UTC(2026, 1, 1),
+      expectedSleepMs: 6_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'reset header when an RFC 850 Retry-After has day Feb 30',
+      error: httpError(429, {
+        'retry-after': 'Monday, 30-Feb-26 08:49:37 GMT',
+        'ratelimit-reset': '6',
+      }),
+      wallNowMs: Date.UTC(2026, 1, 1),
+      expectedSleepMs: 6_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
       name: 'asctime Retry-After read as UTC',
       error: httpError(429, { 'retry-after': 'Sun Nov  6 08:49:37 1994' }),
       wallNowMs: Date.UTC(1994, 10, 6, 8, 49, 27),
@@ -907,6 +946,76 @@ describe('createResilientRpcTransport', () => {
     expect(h.sleeps).to.deep.equal([10_000]);
   });
 
+  it('skips a url that rejects credentials and tries the next one without sleeping', async () => {
+    const h = createHarness([
+      [{ error: httpError(429) }],
+      [{ error: httpError(401) }],
+      [{ result: 'c' }],
+    ]);
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('c');
+
+    expect(h.calls).to.deep.equal([0, 1, 2]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.cooldowns.getBlockedUntil(endpointKey(1))).to.equal(0);
+    expect(h.warn.secondCall.args[0]).to.deep.equal({
+      method: 'getAccountInfo',
+      urlIndex: 1,
+      statusCode: 401,
+      attempt: 2,
+    });
+  });
+
+  it('rethrows an auth failure on the only url without sleeping or a cooldown', async () => {
+    const error = httpError(401);
+    const h = createHarness([[{ error }, { result: 'unused' }]]);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(0);
+  });
+
+  it('rethrows the last auth failure once every url rejected credentials', async () => {
+    const lastAuthError = httpError(403);
+    const h = createHarness([
+      [{ error: httpError(401) }],
+      [{ error: lastAuthError }],
+    ]);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), lastAuthError);
+
+    expect(h.calls).to.deep.equal([0, 1]);
+    expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('never reselects a url that rejected credentials within the request', async () => {
+    const h = createHarness([
+      [{ error: httpError(401) }],
+      [{ error: httpError(429, { 'retry-after': '10' }) }, { result: 'b' }],
+    ]);
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('b');
+
+    // url0 is free (no cooldown) but excluded, so only url1's cooldown is
+    // waited out.
+    expect(h.calls).to.deep.equal([0, 1, 1]);
+    expect(h.sleeps).to.deep.equal([10_000]);
+  });
+
+  it('lets a later request try a url that rejected credentials earlier', async () => {
+    const h = createHarness([
+      [{ error: httpError(401) }, { result: 'a' }],
+      [{ result: 'b' }],
+    ]);
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('b');
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('a');
+
+    expect(h.calls).to.deep.equal([0, 1, 0]);
+  });
+
   it('never shortens an existing cooldown with a shorter later wait', async () => {
     let h: Harness | undefined;
     h = createHarness([
@@ -1119,7 +1228,7 @@ describe('createResilientRpcTransport', () => {
 
   const nonRetryableCases: NonRetryableCase[] = [
     { name: 'HTTP 400', error: httpError(400) },
-    { name: 'HTTP 401', error: httpError(401) },
+    { name: 'HTTP 404', error: httpError(404) },
     { name: 'HTTP 500', error: httpError(500) },
     {
       name: 'JSON-RPC error',
@@ -1226,42 +1335,30 @@ describe('createResilientRpcTransport', () => {
     expect(h.sleeps).to.deep.equal([]);
   });
 
-  it('parses an asctime Retry-After without Date.parse and an IMF-fixdate with it', async () => {
+  it('parses every HTTP-date Retry-After form without Date.parse', async () => {
     const wallStartMs = Date.UTC(1994, 10, 6, 8, 49, 27);
-    const imfFixdate = 'Sun, 06 Nov 1994 08:49:37 GMT';
-    // In a UTC host Date.parse reads asctime correctly too, so only the
-    // absence of the call proves asctime is parsed as UTC independent of TZ.
+    // Date.parse reads asctime in local time and rolls invalid dates over; a
+    // UTC host hides the first, so assert it is never consulted.
     const parse = sinon.spy(Date, 'parse');
     try {
-      const asctime = createHarness(
-        [
+      for (const retryAfter of [
+        'Sun, 06 Nov 1994 08:49:37 GMT',
+        'Sunday, 06-Nov-94 08:49:37 GMT',
+        'Sun Nov  6 08:49:37 1994',
+      ]) {
+        const h = createHarness(
           [
-            {
-              error: httpError(429, {
-                'retry-after': 'Sun Nov  6 08:49:37 1994',
-              }),
-            },
-            { result: 'ok' },
+            [
+              { error: httpError(429, { 'retry-after': retryAfter }) },
+              { result: 'ok' },
+            ],
           ],
-        ],
-        { wallStartMs },
-      );
-      await asctime.transport<string>({ payload: PAYLOAD });
-      expect(asctime.sleeps).to.deep.equal([10_000]);
+          { wallStartMs },
+        );
+        await h.transport<string>({ payload: PAYLOAD });
+        expect(h.sleeps, retryAfter).to.deep.equal([10_000]);
+      }
       expect(parse.called).to.equal(false);
-
-      const imf = createHarness(
-        [
-          [
-            { error: httpError(429, { 'retry-after': imfFixdate }) },
-            { result: 'ok' },
-          ],
-        ],
-        { wallStartMs },
-      );
-      await imf.transport<string>({ payload: PAYLOAD });
-      expect(imf.sleeps).to.deep.equal([10_000]);
-      expect(parse.calledWith(imfFixdate)).to.equal(true);
     } finally {
       parse.restore();
     }
