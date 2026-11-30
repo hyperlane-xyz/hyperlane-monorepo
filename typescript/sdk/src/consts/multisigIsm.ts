@@ -39,6 +39,10 @@ const DEFAULT_POPS_VALIDATOR: ValidatorConfig = {
   address: '0xa6c998f0db2b56d7a63faf30a9b677c8b9b6faab',
   alias: 'P-OPS Team',
 };
+const DEFAULT_ENIGMA_VALIDATOR: ValidatorConfig = {
+  address: '0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee',
+  alias: 'Enigma',
+};
 
 // TODO: consider migrating these to the registry too
 export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
@@ -46,10 +50,7 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
     threshold: 3,
     validators: [
       DEFAULT_AW_VALIDATOR,
-      {
-        address: '0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee',
-        alias: 'Enigma',
-      },
+      DEFAULT_ENIGMA_VALIDATOR,
       {
         address: '0x71645a74b8a9dc8ee98ada9cef64c55423a663e0',
         alias: 'Luganodes',
@@ -58,8 +59,15 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
     ],
   },
   collect: {
-    threshold: 1,
-    validators: [DEFAULT_AW_VALIDATOR],
+    threshold: 2,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      {
+        address: '0x774ac679b8ccd9781213432ba19e8226301732f6',
+        alias: 'Luganodes',
+      },
+      DEFAULT_ENIGMA_VALIDATOR,
+    ],
   },
   elysium: {
     threshold: 2,
@@ -139,8 +147,16 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
   },
 
   arc: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
+    threshold: 3,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      DEFAULT_MITOSIS_VALIDATOR,
+      {
+        address: '0xad5f240f0187d16281f407ed8f019569a5ae6c48',
+        alias: 'Luganodes',
+      },
+      DEFAULT_ENIGMA_VALIDATOR,
+    ],
   },
 
   avalanche: {
@@ -662,8 +678,16 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
   },
 
   robinhood: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
+    threshold: 3,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      DEFAULT_MITOSIS_VALIDATOR,
+      {
+        address: '0xc9ec22da8648563a42882dfe3dcfc004e2d1e842',
+        alias: 'Luganodes',
+      },
+      DEFAULT_ENIGMA_VALIDATOR,
+    ],
   },
 
   seismictestnet: {

@@ -90,4 +90,7 @@ export const awIcas: ChainMap<Address> = {
   // Nov 10, 2026 - Aevo (v2 router, core 9.0.5)
   // ----------------------------------------------------------
   aevo: '0xAB7b1f688A61e89bDf7a3C31F1F7061f268e69E3',
+
+  // Nov 30, 2026 - Collect (v2 router)
+  collect: '0xd45De5D926E4fdcFf5b9b6bb53D776dFC5DF7Cf3',
 } as const;
