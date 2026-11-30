@@ -1467,13 +1467,38 @@ async fn rejects_value_and_foreign_signers() {
     let valid = message(body(vec![call.clone()]));
     let mut valued_call = call;
     valued_call.value = 1.into();
+    let foreign_signer_key = Pubkey::new_unique();
+    test.context.set_account(
+        &foreign_signer_key,
+        &Account {
+            lamports: 1_000_000,
+            ..Account::default()
+        }
+        .into(),
+    );
     let foreign_signer =
-        native_call(transfer_ownership_instruction(WARP, Pubkey::new_unique(), None).unwrap());
-    for body in [body(vec![valued_call]), body(vec![foreign_signer])] {
+        native_call(transfer_ownership_instruction(WARP, foreign_signer_key, None).unwrap());
+    for (body, expected_error, extra_account) in [
+        (
+            body(vec![valued_call]),
+            InstructionError::InvalidInstructionData,
+            None,
+        ),
+        (
+            body(vec![foreign_signer]),
+            InstructionError::MissingRequiredSignature,
+            Some(foreign_signer_key),
+        ),
+    ] {
         let message = message(body);
         assert!(handle_account_metas(&ROUTER, &handle(&message)).is_err());
         // Bypass metadata discovery to prove Handle itself enforces these checks.
         let mut delivery = test.delivery_instruction(&valid).await;
+        if let Some(account) = extra_account {
+            delivery
+                .accounts
+                .push(AccountMeta::new_readonly(account, false));
+        }
         delivery.accounts[4].pubkey = Pubkey::find_program_address(
             mailbox_processed_message_pda_seeds!(message.id()),
             &mailbox_id(),
@@ -1485,7 +1510,17 @@ async fn rejects_value_and_foreign_signers() {
         })
         .into_instruction_data()
         .unwrap();
-        assert!(test.submit(delivery).await.is_err());
+        let error = test.submit(delivery).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                BanksClientError::TransactionError(TransactionError::InstructionError(
+                    0,
+                    actual_error
+                )) if actual_error == &expected_error
+            ),
+            "unexpected delivery failure: {error:?}"
+        );
         assert!(!test.delivered(&message).await);
     }
     assert_eq!(test.token_state().await.owner, Some(ica()));
