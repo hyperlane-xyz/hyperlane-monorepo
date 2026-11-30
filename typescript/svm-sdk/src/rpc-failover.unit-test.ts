@@ -1,0 +1,1124 @@
+import { expect } from 'chai';
+import { afterEach, describe, it } from 'mocha';
+import sinon from 'sinon';
+
+import {
+  SOLANA_ERROR__JSON_RPC__INVALID_PARAMS,
+  SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+  SolanaError,
+} from '@solana/errors';
+import { type RpcResponse, type RpcTransport, address } from '@solana/kit';
+
+import {
+  type NonEmptyArray,
+  assert,
+  rootLogger,
+  sleep,
+} from '@hyperlane-xyz/utils';
+
+import {
+  type ResilientRpcEndpoint,
+  RpcAttemptTimeoutError,
+  RpcEndpointCooldowns,
+  createResilientRpcTransport,
+  selectNextUrlIndex,
+} from './rpc-failover.js';
+import { createResilientRpc } from './rpc.js';
+
+const PAYLOAD = {
+  jsonrpc: '2.0',
+  id: '1',
+  method: 'getAccountInfo',
+  params: [],
+};
+
+const SECRET_HOST = 'secret-rpc.example';
+
+interface ErrorStep {
+  error: unknown;
+  beforeThrow?: () => void;
+  elapseMs?: number;
+}
+
+interface ResultStep {
+  result: string;
+  /** Held until resolved, to interleave concurrent requests. */
+  gate?: Promise<void>;
+  beforeResolve?: () => void;
+}
+
+/** Never responds; the attempt's timeout fires (advancing the clock). */
+interface HangStep {
+  hang: true;
+}
+
+type Step = ErrorStep | ResultStep | HangStep;
+
+function httpError(
+  statusCode: number,
+  headers: Record<string, string> = {},
+): SolanaError<typeof SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR> {
+  return new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, {
+    headers: new Headers(headers),
+    message: '',
+    statusCode,
+  });
+}
+
+function networkError(message: string): TypeError {
+  return new TypeError(message, {
+    cause: {
+      code: 'ECONNRESET',
+      message: `read ECONNRESET https://${SECRET_HOST}/api-key`,
+    },
+  });
+}
+
+function connectionError(): TypeError {
+  return networkError('fetch failed');
+}
+
+const endpointKey = (urlIndex: number) => `url-${urlIndex}`;
+
+interface AttemptTimer {
+  timeoutMs: number;
+  controller: AbortController;
+}
+
+interface Harness {
+  transport: RpcTransport;
+  /** Another client over the same endpoints, clock and cooldown store. */
+  newTransport: () => RpcTransport;
+  cooldowns: RpcEndpointCooldowns;
+  clock: { ms: number };
+  calls: number[];
+  sleeps: number[];
+  attemptTimeouts: number[];
+  disposals: { count: number };
+  warn: sinon.SinonStub;
+}
+
+interface HarnessOptions {
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  startMs?: number;
+  random?: () => number;
+}
+
+function createHarness(
+  stepsPerUrl: NonEmptyArray<Step[]>,
+  { sleep, startMs = 0, random = () => 0 }: HarnessOptions = {},
+): Harness {
+  const calls: number[] = [];
+  const sleeps: number[] = [];
+  const timers: AttemptTimer[] = [];
+  const disposals = { count: 0 };
+  const clock = { ms: startMs };
+  const cooldowns = new RpcEndpointCooldowns();
+  const logger = rootLogger.child({ module: 'resilient-rpc-test' });
+  const warn = sinon.stub(logger, 'warn');
+
+  const createFake =
+    (urlIndex: number, steps: Step[]): RpcTransport =>
+    async <TResponse>({
+      signal,
+    }: Parameters<RpcTransport>[0]): Promise<RpcResponse<TResponse>> => {
+      calls.push(urlIndex);
+      const step = steps.shift();
+      assert(step, `No scripted response left for url ${urlIndex}`);
+      if ('result' in step) {
+        await step.gate;
+        step.beforeResolve?.();
+        // CAST: test double for a transport that is generic over every RPC
+        // response; the tests only ever request a string result.
+        return step.result as TResponse;
+      }
+      if ('hang' in step) {
+        const timer = timers.at(-1);
+        assert(timer, 'Hanging attempt has no timeout signal');
+        clock.ms += timer.timeoutMs;
+        timer.controller.abort();
+        assert(signal, 'Hanging attempt has no signal');
+        signal.throwIfAborted();
+        throw new Error('Attempt signal did not abort');
+      }
+      step.beforeThrow?.();
+      clock.ms += step.elapseMs ?? 0;
+      throw step.error;
+    };
+
+  const [firstSteps, ...otherSteps] = stepsPerUrl;
+  const endpoints: NonEmptyArray<ResilientRpcEndpoint> = [
+    { key: endpointKey(0), transport: createFake(0, firstSteps) },
+    ...otherSteps.map((steps, i) => ({
+      key: endpointKey(i + 1),
+      transport: createFake(i + 1, steps),
+    })),
+  ];
+
+  const newTransport = () =>
+    createResilientRpcTransport(endpoints, cooldowns, {
+      logger,
+      sleep:
+        sleep ??
+        (async (ms) => {
+          sleeps.push(ms);
+          clock.ms += ms;
+        }),
+      now: () => clock.ms,
+      random,
+      createTimeoutSignal: (timeoutMs, parent) => {
+        const controller = new AbortController();
+        timers.push({ timeoutMs, controller });
+        const onParentAbort = () => controller.abort(parent?.reason);
+        if (parent?.aborted) controller.abort(parent.reason);
+        else parent?.addEventListener('abort', onParentAbort, { once: true });
+        return {
+          signal: controller.signal,
+          dispose: () => {
+            disposals.count++;
+            parent?.removeEventListener('abort', onParentAbort);
+          },
+        };
+      },
+    });
+
+  return {
+    transport: newTransport(),
+    newTransport,
+    cooldowns,
+    clock,
+    calls,
+    sleeps,
+    get attemptTimeouts() {
+      return timers.map(({ timeoutMs }) => timeoutMs);
+    },
+    disposals,
+    warn,
+  };
+}
+
+async function expectRejection(
+  promise: Promise<unknown>,
+  expected: unknown,
+): Promise<void> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).to.equal(expected);
+    return;
+  }
+  expect.fail('Expected promise to reject');
+}
+
+describe('createResilientRpcTransport', () => {
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  it('tries the next url immediately after a 429 blocks the failed one', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '5' }) }],
+      [{ result: 'ok' }],
+    ]);
+
+    const result = await h.transport<string>({ payload: PAYLOAD });
+
+    expect(result).to.equal('ok');
+    expect(h.calls).to.deep.equal([0, 1]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.warn.callCount).to.equal(1);
+    expect(h.warn.firstCall.args[0]).to.deep.equal({
+      method: 'getAccountInfo',
+      urlIndex: 0,
+      nextUrlIndex: 1,
+      attempt: 1,
+      waitMs: 5000,
+      waitSource: 'retry-after',
+      sleepMs: 0,
+      failure: { statusCode: 429, retryAfter: '5', rateLimit: {} },
+    });
+  });
+
+  interface WaitCase {
+    name: string;
+    error: unknown;
+    nowMs: number;
+    expectedSleepMs: number;
+    expectedWaitSource: string;
+  }
+
+  const DATE_NOW_MS = Date.parse('2026-11-30T00:00:00.250Z');
+  const EPOCH_NOW_MS = 1_795_996_800_000;
+
+  const waitCases: WaitCase[] = [
+    {
+      name: 'Retry-After delta-seconds',
+      error: httpError(429, { 'retry-after': '10' }),
+      nowMs: 0,
+      expectedSleepMs: 10_000,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'Retry-After HTTP-date',
+      error: httpError(429, { 'retry-after': 'Mon, 30 Nov 2026 00:00:10 GMT' }),
+      nowMs: DATE_NOW_MS,
+      expectedSleepMs: 9_750,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'Retry-After over RateLimit-Reset',
+      error: httpError(429, { 'retry-after': '2', 'ratelimit-reset': '9' }),
+      nowMs: 0,
+      expectedSleepMs: 2_000,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'RateLimit-Reset delta-seconds',
+      error: httpError(429, { 'ratelimit-reset': '7' }),
+      nowMs: 0,
+      expectedSleepMs: 7_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'X-RateLimit-Reset delta-seconds',
+      error: httpError(429, { 'x-ratelimit-reset': '3' }),
+      nowMs: 0,
+      expectedSleepMs: 3_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'X-RateLimit-Reset epoch seconds',
+      error: httpError(429, { 'x-ratelimit-reset': '1795996812' }),
+      nowMs: EPOCH_NOW_MS,
+      expectedSleepMs: 12_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'RateLimit-Reset when Retry-After is unparseable',
+      error: httpError(429, { 'retry-after': 'soon', 'ratelimit-reset': '4' }),
+      nowMs: 0,
+      expectedSleepMs: 4_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'default for a 429 without wait headers',
+      error: httpError(429),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for an unparseable reset header',
+      error: httpError(429, { 'x-ratelimit-reset': 'soon' }),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for HTTP 502',
+      error: httpError(502),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for HTTP 503',
+      error: httpError(503),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for HTTP 504',
+      error: httpError(504),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for a Node fetch network failure',
+      error: connectionError(),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for a Chrome fetch network failure',
+      error: networkError('Failed to fetch'),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for a Firefox fetch network failure',
+      error: networkError('NetworkError when attempting to fetch resource.'),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for a Safari fetch network failure',
+      error: networkError('Load failed'),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for an undici mid-body connection reset',
+      error: new TypeError('terminated', {
+        cause: { code: 'UND_ERR_SOCKET', message: 'other side closed' },
+      }),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'fractional Retry-After rounded up',
+      error: httpError(429, { 'retry-after': '1.5' }),
+      nowMs: 0,
+      expectedSleepMs: 1_500,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'sub-second Retry-After',
+      error: httpError(429, { 'retry-after': '0.5' }),
+      nowMs: 0,
+      expectedSleepMs: 500,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'fractional Retry-After over a reset header',
+      error: httpError(429, { 'retry-after': '1.5', 'x-ratelimit-reset': '5' }),
+      nowMs: 0,
+      expectedSleepMs: 1_500,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'reset header when Retry-After is negative',
+      error: httpError(429, { 'retry-after': '-5', 'x-ratelimit-reset': '5' }),
+      nowMs: 0,
+      expectedSleepMs: 5_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'default for a garbage Retry-After',
+      error: httpError(429, { 'retry-after': 'soon' }),
+      nowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'reset header when the Retry-After HTTP-date is past',
+      error: httpError(429, {
+        'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT',
+        'ratelimit-reset': '6',
+      }),
+      nowMs: DATE_NOW_MS,
+      expectedSleepMs: 6_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'default when the Retry-After HTTP-date is past',
+      error: httpError(429, { 'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT' }),
+      nowMs: DATE_NOW_MS,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default when the epoch reset is past',
+      error: httpError(429, { 'x-ratelimit-reset': '1795996700' }),
+      nowMs: EPOCH_NOW_MS,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+  ];
+
+  for (const c of waitCases) {
+    it(`waits per ${c.name} when the only url is blocked`, async () => {
+      const h = createHarness([[{ error: c.error }, { result: 'ok' }]], {
+        startMs: c.nowMs,
+      });
+
+      const result = await h.transport<string>({ payload: PAYLOAD });
+
+      expect(result).to.equal('ok');
+      expect(h.calls).to.deep.equal([0, 0]);
+      expect(h.sleeps).to.deep.equal([c.expectedSleepMs]);
+      expect(h.warn.firstCall.args[0]).to.include({
+        waitMs: c.expectedSleepMs,
+        waitSource: c.expectedWaitSource,
+        sleepMs: c.expectedSleepMs,
+      });
+    });
+  }
+
+  it('retries the only url immediately on Retry-After: 0', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '0' }) }, { result: 'ok' }],
+    ]);
+
+    const result = await h.transport<string>({ payload: PAYLOAD });
+
+    expect(result).to.equal('ok');
+    expect(h.calls).to.deep.equal([0, 0]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.warn.firstCall.args[0]).to.include({
+      waitMs: 0,
+      waitSource: 'retry-after',
+      sleepMs: 0,
+    });
+  });
+
+  interface SelectionCase {
+    name: string;
+    stepsPerUrl: NonEmptyArray<Step[]>;
+    expectedCalls: number[];
+    expectedSleeps: number[];
+  }
+
+  const ra = (seconds: string) => httpError(429, { 'retry-after': seconds });
+
+  const selectionCases: SelectionCase[] = [
+    {
+      name: 'sleeps for the url that unblocks earliest, not the next in rotation',
+      stepsPerUrl: [
+        [{ error: ra('30') }],
+        [{ error: ra('5') }, { result: 'ok' }],
+        [{ error: ra('20') }],
+      ],
+      expectedCalls: [0, 1, 2, 1],
+      expectedSleeps: [5_000],
+    },
+    {
+      name: 'skips a still-blocked url across the wrap to reach an unblocked one',
+      stepsPerUrl: [
+        [{ error: ra('30') }],
+        [{ error: ra('0') }, { result: 'ok' }],
+        [{ error: ra('10') }],
+      ],
+      expectedCalls: [0, 1, 2, 1],
+      expectedSleeps: [],
+    },
+    {
+      name: 'breaks an unblock-time tie in rotation order after the failed url',
+      stepsPerUrl: [
+        [{ error: ra('10') }, { error: ra('10') }],
+        [{ error: ra('20') }, { result: 'ok' }],
+      ],
+      expectedCalls: [0, 1, 0, 1],
+      expectedSleeps: [10_000, 10_000],
+    },
+    {
+      name: 're-selects the failed url without sleeping when its wait is zero',
+      stepsPerUrl: [
+        [{ error: ra('30') }],
+        [{ error: ra('0') }, { result: 'ok' }],
+      ],
+      expectedCalls: [0, 1, 1],
+      expectedSleeps: [],
+    },
+  ];
+
+  for (const c of selectionCases) {
+    it(c.name, async () => {
+      const h = createHarness(c.stepsPerUrl);
+
+      const result = await h.transport<string>({ payload: PAYLOAD });
+
+      expect(result).to.equal('ok');
+      expect(h.calls).to.deep.equal(c.expectedCalls);
+      expect(h.sleeps).to.deep.equal(c.expectedSleeps);
+    });
+  }
+
+  it('honors a Retry-After longer than any former cap', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '45' }) }, { result: 'ok' }],
+    ]);
+
+    const result = await h.transport<string>({ payload: PAYLOAD });
+
+    expect(result).to.equal('ok');
+    expect(h.calls).to.deep.equal([0, 0]);
+    expect(h.sleeps).to.deep.equal([45_000]);
+    // The second attempt only gets what is left of the 60s deadline.
+    expect(h.attemptTimeouts).to.deep.equal([20_000, 15_000]);
+    expect(h.disposals.count).to.equal(2);
+  });
+
+  it('fails without sleeping when the required wait reaches the deadline', async () => {
+    const error = httpError(429, { 'retry-after': '120' });
+    const h = createHarness([[{ error }]]);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.warn.lastCall.args[1]).to.equal(
+      'RPC request failed; deadline exceeded',
+    );
+    expect(h.warn.lastCall.args[0]).to.include({ sleepMs: 120_000 });
+  });
+
+  it('retries a hung attempt on the next url once its timeout fires', async () => {
+    const h = createHarness([[{ hang: true }], [{ result: 'ok' }]]);
+
+    const result = await h.transport<string>({ payload: PAYLOAD });
+
+    expect(result).to.equal('ok');
+    expect(h.calls).to.deep.equal([0, 1]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.attemptTimeouts).to.deep.equal([20_000, 20_000]);
+    expect(h.disposals.count).to.equal(2);
+    expect(h.warn.firstCall.args[0]).to.deep.equal({
+      method: 'getAccountInfo',
+      urlIndex: 0,
+      nextUrlIndex: 1,
+      attempt: 1,
+      waitMs: 15_000,
+      waitSource: 'default',
+      sleepMs: 0,
+      failure: { errorName: 'AttemptTimeout', timeoutMs: 20_000 },
+    });
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(35_000);
+  });
+
+  it('surfaces repeated attempt timeouts as RpcAttemptTimeoutError at the deadline', async () => {
+    const h = createHarness([[{ hang: true }, { hang: true }]]);
+
+    let caught: unknown;
+    try {
+      await h.transport({ payload: PAYLOAD });
+    } catch (error) {
+      caught = error;
+    }
+
+    assert(caught instanceof RpcAttemptTimeoutError, 'Expected a timeout');
+    expect(caught.timeoutMs).to.equal(20_000);
+    expect(h.calls).to.deep.equal([0, 0]);
+    expect(h.sleeps).to.deep.equal([15_000]);
+    expect(h.attemptTimeouts).to.deep.equal([20_000, 20_000]);
+  });
+
+  it('skips a url on cooldown from an earlier request and reuses it once free', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '30' }) }, { result: 'a' }],
+      [{ result: 'b' }, { result: 'b' }],
+    ]);
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('b');
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('b');
+    expect(h.calls).to.deep.equal([0, 1, 1]);
+
+    h.clock.ms = 30_000;
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('a');
+    expect(h.calls).to.deep.equal([0, 1, 1, 0]);
+    expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('shares cooldowns between clients built on the same store', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '30' }) }],
+      [{ result: 'b' }, { result: 'b' }],
+    ]);
+    const otherClient = h.newTransport();
+
+    await h.transport<string>({ payload: PAYLOAD });
+    expect(await otherClient<string>({ payload: PAYLOAD })).to.equal('b');
+
+    expect(h.calls).to.deep.equal([0, 1, 1]);
+  });
+
+  it('waits for the earliest url when every url is on cooldown at request start', async () => {
+    const h = createHarness([[{ result: 'unused' }], [{ result: 'b' }]]);
+    h.cooldowns.block(endpointKey(0), 10_000);
+    h.cooldowns.block(endpointKey(1), 5_000);
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('b');
+
+    expect(h.calls).to.deep.equal([1]);
+    expect(h.sleeps).to.deep.equal([5_000]);
+  });
+
+  it('fails without calling any url when every cooldown outlasts the deadline', async () => {
+    const h = createHarness([[{ result: 'unused' }], [{ result: 'unused' }]]);
+    h.cooldowns.block(endpointKey(0), 90_000);
+    h.cooldowns.block(endpointKey(1), 70_000);
+
+    let caught: unknown;
+    try {
+      await h.transport({ payload: PAYLOAD });
+    } catch (error) {
+      caught = error;
+    }
+
+    assert(caught instanceof Error, 'Expected an error');
+    expect(caught.message).to.equal(
+      'Every RPC endpoint is on cooldown for at least 70000ms, past the 60000ms request deadline',
+    );
+    expect(h.calls).to.deep.equal([]);
+    expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('never shortens an existing cooldown with a shorter later wait', async () => {
+    let h: Harness | undefined;
+    h = createHarness([
+      [
+        {
+          error: httpError(429, { 'retry-after': '5' }),
+          // A concurrent request's failure lands first with a longer wait.
+          beforeThrow: () => h?.cooldowns.block(endpointKey(0), 30_000),
+        },
+      ],
+      [{ result: 'b' }, { result: 'b' }],
+    ]);
+
+    await h.transport<string>({ payload: PAYLOAD });
+    h.clock.ms = 10_000;
+    await h.transport<string>({ payload: PAYLOAD });
+
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(30_000);
+    expect(h.calls).to.deep.equal([0, 1, 1]);
+  });
+
+  it('keeps a cooldown when a request in flight before it succeeds', async () => {
+    let h: Harness | undefined;
+    h = createHarness([
+      [
+        {
+          result: 'a',
+          // Another request's failure blocks url0 while this one is in flight.
+          beforeResolve: () => h?.cooldowns.block(endpointKey(0), 30_000),
+        },
+      ],
+      [{ result: 'b' }],
+    ]);
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('a');
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(30_000);
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('b');
+    expect(h.calls).to.deep.equal([0, 1]);
+  });
+
+  it('adds wake jitter when every url is on cooldown', async () => {
+    const h = createHarness(
+      [[{ error: httpError(429, { 'retry-after': '10' }) }, { result: 'ok' }]],
+      { random: () => 0.5 },
+    );
+
+    await h.transport<string>({ payload: PAYLOAD });
+
+    expect(h.sleeps).to.deep.equal([10_125]);
+    expect(h.warn.firstCall.args[0]).to.include({
+      waitMs: 10_000,
+      sleepMs: 10_125,
+    });
+  });
+
+  it('adds wake jitter to the wait at request start', async () => {
+    const h = createHarness([[{ result: 'ok' }]], { random: () => 0.5 });
+    h.cooldowns.block(endpointKey(0), 5_000);
+
+    await h.transport<string>({ payload: PAYLOAD });
+
+    expect(h.sleeps).to.deep.equal([5_125]);
+  });
+
+  it('counts wake jitter against the deadline', async () => {
+    const error = httpError(429, { 'retry-after': '59.9' });
+    const h = createHarness([[{ error }, { result: 'unused' }]], {
+      random: () => 0.5,
+    });
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.warn.lastCall.args[0]).to.include({ sleepMs: 60_025 });
+  });
+
+  it('lets a concurrent request see a cooldown set by an in-flight one', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '30' }) }],
+      [{ result: 'a', gate }, { result: 'b' }],
+    ]);
+
+    const first = h.transport<string>({ payload: PAYLOAD });
+    while (h.calls.length < 2) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const second = await h.transport<string>({ payload: PAYLOAD });
+    release();
+
+    expect(second).to.equal('b');
+    expect(await first).to.equal('a');
+    expect(h.calls).to.deep.equal([0, 1, 1]);
+  });
+
+  it('re-checks shared cooldowns after waking instead of calling a url refreshed meanwhile', async () => {
+    const pendingSleeps: { ms: number; wake: () => void }[] = [];
+    const h = createHarness(
+      [
+        [
+          { error: httpError(429, { 'retry-after': '10' }) },
+          { result: 'ok' },
+          { result: 'ok' },
+        ],
+      ],
+      {
+        sleep: (ms) =>
+          new Promise<void>((resolve) => {
+            pendingSleeps.push({ ms, wake: resolve });
+          }),
+      },
+    );
+    const settle = async (sleepCount: number) => {
+      while (pendingSleeps.length < sleepCount) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    };
+    const wake = (index: number) => {
+      const pending = pendingSleeps[index];
+      assert(pending, `No pending sleep at ${index}`);
+      pending.wake();
+    };
+    h.cooldowns.block(endpointKey(0), 5_000);
+
+    const first = h.transport<string>({ payload: PAYLOAD });
+    const second = h.transport<string>({ payload: PAYLOAD });
+    await settle(2);
+
+    // The first waker hits url0 and refreshes its cooldown to 15s.
+    h.clock.ms = 5_000;
+    wake(0);
+    await settle(3);
+    // The second waker re-reads the cooldown and sleeps again.
+    wake(1);
+    await settle(4);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(pendingSleeps.map(({ ms }) => ms)).to.deep.equal([
+      5_000, 5_000, 10_000, 10_000,
+    ]);
+
+    h.clock.ms = 15_000;
+    wake(2);
+    wake(3);
+    expect(await first).to.equal('ok');
+    expect(await second).to.equal('ok');
+    expect(h.calls).to.deep.equal([0, 0, 0]);
+  });
+
+  it('sleeps until the earliest url unblocks when every url is blocked', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '10' }) }, { result: 'ok' }],
+      [{ error: httpError(429, { 'retry-after': '20' }), elapseMs: 1_000 }],
+    ]);
+
+    const result = await h.transport<string>({ payload: PAYLOAD });
+
+    expect(result).to.equal('ok');
+    expect(h.calls).to.deep.equal([0, 1, 0]);
+    expect(h.sleeps).to.deep.equal([9_000]);
+  });
+
+  it('rethrows the last error once attempts are exhausted', async () => {
+    const errors = [
+      httpError(503),
+      httpError(503),
+      httpError(503),
+      httpError(503),
+    ];
+    const [e0, e1, e2, e3] = errors;
+    const h = createHarness([
+      [{ error: e0 }, { error: e2 }],
+      [{ error: e1 }, { error: e3 }],
+    ]);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), e3);
+
+    expect(h.calls).to.deep.equal([0, 1, 0, 1]);
+    expect(h.sleeps).to.deep.equal([15_000]);
+    expect(h.warn.callCount).to.equal(4);
+  });
+
+  interface NonRetryableCase {
+    name: string;
+    error: unknown;
+  }
+
+  const nonRetryableCases: NonRetryableCase[] = [
+    { name: 'HTTP 400', error: httpError(400) },
+    { name: 'HTTP 401', error: httpError(401) },
+    { name: 'HTTP 500', error: httpError(500) },
+    {
+      name: 'JSON-RPC error',
+      error: new SolanaError(SOLANA_ERROR__JSON_RPC__INVALID_PARAMS, {
+        __serverMessage: 'invalid params',
+      }),
+    },
+    { name: 'SyntaxError', error: new SyntaxError('Unexpected token') },
+    {
+      name: 'invalid-URL TypeError',
+      error: new TypeError('Failed to parse URL from not-a-url'),
+    },
+    {
+      name: 'generic TypeError',
+      error: new TypeError("Cannot read properties of undefined (reading 'x')"),
+    },
+    { name: 'generic Error', error: new Error('boom') },
+  ];
+
+  for (const c of nonRetryableCases) {
+    it(`does not retry ${c.name}`, async () => {
+      const h = createHarness([[{ error: c.error }], [{ result: 'unused' }]]);
+
+      await expectRejection(h.transport({ payload: PAYLOAD }), c.error);
+
+      expect(h.calls).to.deep.equal([0]);
+      expect(h.sleeps).to.deep.equal([]);
+      expect(h.warn.callCount).to.equal(0);
+    });
+  }
+
+  it('rejects with the abort reason without calling any url when already aborted', async () => {
+    const h = createHarness([[{ result: 'unused' }]]);
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    controller.abort(reason);
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([]);
+  });
+
+  it('rejects with the abort reason before checking cooldowns when already aborted', async () => {
+    const h = createHarness([[{ result: 'unused' }], [{ result: 'unused' }]]);
+    h.cooldowns.block(endpointKey(0), 120_000);
+    h.cooldowns.block(endpointKey(1), 120_000);
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    controller.abort(reason);
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([]);
+    expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('rejects with the abort reason when aborted while every url is blocked', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    const h = createHarness(
+      [[{ error: httpError(429) }, { result: 'unused' }]],
+      {
+        sleep: (ms, signal) => {
+          const pending = sleep(ms, signal);
+          controller.abort(reason);
+          return pending;
+        },
+      },
+    );
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([0]);
+  });
+
+  it('rethrows an error raised after abort unchanged, even if otherwise retryable', async () => {
+    const controller = new AbortController();
+    const reason = connectionError();
+    const h = createHarness([
+      [{ error: reason, beforeThrow: () => controller.abort(reason) }],
+      [{ result: 'unused' }],
+    ]);
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('logs failure details and wait source without endpoint urls', async () => {
+    const h = createHarness([
+      [
+        { error: connectionError() },
+        {
+          error: httpError(429, {
+            'retry-after': '1',
+            'ratelimit-reset': '9',
+            'x-ratelimit-remaining': '0',
+          }),
+        },
+        { result: 'ok' },
+      ],
+    ]);
+
+    await h.transport<string>({ payload: PAYLOAD });
+
+    expect(JSON.stringify(h.warn.args)).to.not.include(SECRET_HOST);
+    expect(h.warn.args.map((args) => args[0])).to.deep.equal([
+      {
+        method: 'getAccountInfo',
+        urlIndex: 0,
+        nextUrlIndex: 0,
+        attempt: 1,
+        waitMs: 15_000,
+        waitSource: 'default',
+        sleepMs: 15_000,
+        failure: { errorName: 'TypeError', errorCode: 'ECONNRESET' },
+      },
+      {
+        method: 'getAccountInfo',
+        urlIndex: 0,
+        nextUrlIndex: 0,
+        attempt: 2,
+        waitMs: 1_000,
+        waitSource: 'retry-after',
+        sleepMs: 1_000,
+        failure: {
+          statusCode: 429,
+          retryAfter: '1',
+          rateLimit: {
+            'ratelimit-reset': '9',
+            'x-ratelimit-remaining': '0',
+          },
+        },
+      },
+    ]);
+  });
+});
+
+describe('selectNextUrlIndex', () => {
+  interface Case {
+    name: string;
+    blockedUntil: number[];
+    failedIndex: number;
+    nowMs: number;
+    expected: number;
+  }
+
+  const cases: Case[] = [
+    {
+      name: 'picks the next unblocked url after the failed one',
+      blockedUntil: [0, 500, 0],
+      failedIndex: 1,
+      nowMs: 100,
+      expected: 2,
+    },
+    {
+      name: 'wraps past a blocked url to an unblocked one',
+      blockedUntil: [500, 0, 500],
+      failedIndex: 2,
+      nowMs: 100,
+      expected: 1,
+    },
+    {
+      name: 'treats a url blocked until exactly now as unblocked',
+      blockedUntil: [500, 100],
+      failedIndex: 1,
+      nowMs: 100,
+      expected: 1,
+    },
+    {
+      name: 'picks the earliest unblock time when every url is blocked',
+      blockedUntil: [900, 300, 600],
+      failedIndex: 2,
+      nowMs: 100,
+      expected: 1,
+    },
+    {
+      name: 'breaks a tie in rotation order from a non-zero failed index',
+      blockedUntil: [400, 900, 400],
+      failedIndex: 1,
+      nowMs: 100,
+      expected: 2,
+    },
+  ];
+
+  for (const c of cases) {
+    it(c.name, () => {
+      expect(
+        selectNextUrlIndex(c.blockedUntil, c.failedIndex, c.nowMs),
+      ).to.equal(c.expected);
+    });
+  }
+});
+
+describe('createResilientRpc', () => {
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  it('rejects with the caller abort reason when aborted mid-attempt on the real transport', async () => {
+    const fetchStub = sinon
+      .stub(globalThis, 'fetch')
+      .callsFake(async (_input, init) => {
+        const signal = init?.signal;
+        assert(signal, 'Expected fetch to receive an abort signal');
+        await new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        // Real fetch rejects with the signal's reason once it aborts.
+        signal.throwIfAborted();
+        throw new Error('fetch signal did not abort');
+      });
+    const rpc = createResilientRpc(
+      [`https://${SECRET_HOST}/a`, `https://${SECRET_HOST}/b`],
+      new RpcEndpointCooldowns(),
+    );
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+
+    const pending = rpc
+      .getBalance(address('4QwSwNriKPrz8DLW4ju5uxC2TN5cksJx6tPUPj7DGLAW'))
+      .send({ abortSignal: controller.signal });
+    while (fetchStub.callCount === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    controller.abort(reason);
+
+    await expectRejection(pending, reason);
+    expect(fetchStub.callCount).to.equal(1);
+  });
+
+  it('fails over to the next url on an HTTP 429 from the real transport', async () => {
+    const urlA = `https://${SECRET_HOST}/a`;
+    const urlB = `https://${SECRET_HOST}/b`;
+    const fetchStub = sinon.stub(globalThis, 'fetch');
+    fetchStub.onFirstCall().resolves(new Response('', { status: 429 }));
+    fetchStub.onSecondCall().resolves(
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: '0',
+          result: { context: { slot: 1 }, value: 5 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    const rpc = createResilientRpc([urlA, urlB], new RpcEndpointCooldowns());
+    const { value } = await rpc
+      .getBalance(address('4QwSwNriKPrz8DLW4ju5uxC2TN5cksJx6tPUPj7DGLAW'))
+      .send();
+
+    expect(value).to.equal(5n);
+    expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
+  });
+});

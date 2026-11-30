@@ -20,7 +20,11 @@ import type {
   TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
 import { type IRawWarpArtifactManager } from '@hyperlane-xyz/provider-sdk/warp';
-import { type NonEmptyArray, assert } from '@hyperlane-xyz/utils';
+import {
+  type NonEmptyArray,
+  assert,
+  isNonEmptyArray,
+} from '@hyperlane-xyz/utils';
 import { address as parseAddress } from '@solana/kit';
 
 import { type IRawMailboxArtifactManager } from '@hyperlane-xyz/provider-sdk/mailbox';
@@ -35,13 +39,32 @@ import { SvmFeeArtifactManager } from '../fee/fee-artifact-manager.js';
 import { resolveFeeSalt } from '../fee/types.js';
 import { SvmHookArtifactManager } from '../hook/hook-artifact-manager.js';
 import { SvmIsmArtifactManager } from '../ism/ism-artifact-manager.js';
-import { createRpc } from '../rpc.js';
+import { RpcEndpointCooldowns } from '../rpc-failover.js';
+import { createResilientRpc } from '../rpc.js';
 import { SvmWarpArtifactManager } from '../warp/warp-artifact-manager.js';
 import { SvmImpersonatingSigner } from './impersonating-signer.js';
 import { SvmProvider, WARP_DEPLOY_BASE_LAMPORTS } from './provider.js';
 import { SvmSigner } from './signer.js';
 
+/**
+ * Artifact managers read through a multi-URL resilient RPC client. Low-level
+ * writers created by these managers read through the signer's RPC.
+ *
+ * Known limitation: orchestration layers that read through a manager before
+ * delegating to its writers (e.g. deploy-sdk's WarpTokenWriter, HookWriter and
+ * CoreWriter, whose inherited `read()` and nested ISM/hook/fee readers build
+ * managers from chain metadata alone) still read through the resilient client.
+ * If the first RPC URL fails mid-apply and the fallback endpoint lags behind
+ * the one the signer submits to, those reads can be stale and lead to wrong
+ * orchestration decisions — e.g. a failed immutable-type check, or creating a
+ * nested ISM/hook/fee instead of updating it. These orchestration decisions can
+ * still change which transactions the low-level writers build. To be fixed
+ * separately by letting writer flows build managers that read through the signer.
+ */
 export class SvmProtocolProvider implements ProtocolProvider {
+  /** Shared by the read clients of this provider instance only. */
+  private readonly rpcCooldowns = new RpcEndpointCooldowns();
+
   createProvider(chainMetadata: ChainMetadataForAltVM): Promise<IProvider> {
     return SvmProvider.connect(chainMetadata);
   }
@@ -90,7 +113,10 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context?: { knownDomainIds?: NonEmptyArray<number> },
   ): IRawIsmArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+    );
     return new SvmIsmArtifactManager(rpc, context?.knownDomainIds);
   }
 
@@ -98,7 +124,10 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context?: { mailbox?: string },
   ): IRawHookArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+    );
     const mailbox = context?.mailbox
       ? parseAddress(context.mailbox)
       : undefined;
@@ -109,7 +138,10 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     _context?: { mailbox?: string },
   ): IRawWarpArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+    );
     return new SvmWarpArtifactManager(rpc, {
       chainName: chainMetadata.name,
     });
@@ -118,14 +150,20 @@ export class SvmProtocolProvider implements ProtocolProvider {
   createMailboxArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
   ): IRawMailboxArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+    );
     return new SvmMailboxArtifactManager(rpc, chainMetadata.domainId);
   }
 
   createValidatorAnnounceArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
   ): IRawValidatorAnnounceArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+    );
     return new SvmValidatorAnnounceArtifactManager(rpc, chainMetadata.domainId);
   }
 
@@ -133,7 +171,10 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context: FeeReadContext,
   ): IRawFeeArtifactManager | null {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+    );
     return new SvmFeeArtifactManager(
       rpc,
       context,
@@ -157,9 +198,26 @@ export class SvmProtocolProvider implements ProtocolProvider {
     };
   }
 
-  private getRpcUrl(chainMetadata: ChainMetadataForAltVM): string {
-    const rpcUrl = chainMetadata.rpcUrls?.[0]?.http;
-    assert(rpcUrl, 'At least one RPC URL is required');
-    return rpcUrl;
+  private getRpcUrls(
+    chainMetadata: ChainMetadataForAltVM,
+  ): NonEmptyArray<string> {
+    const urls = (chainMetadata.rpcUrls ?? []).map((rpc) => rpc.http);
+    assert(isNonEmptyArray(urls), 'At least one RPC URL is required');
+    assert(
+      urls.every(isHttpUrl),
+      `RPC URLs must be valid http(s) URLs for chain ${chainMetadata.name}`,
+    );
+    return urls;
   }
+}
+
+function isHttpUrl(value: string): boolean {
+  let protocol: string;
+  try {
+    ({ protocol } = new URL(value));
+  } catch (error: unknown) {
+    if (error instanceof TypeError) return false;
+    throw error;
+  }
+  return protocol === 'http:' || protocol === 'https:';
 }

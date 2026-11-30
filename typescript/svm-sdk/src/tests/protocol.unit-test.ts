@@ -80,6 +80,40 @@ describe('SvmProtocolProvider', () => {
         'At least one RPC URL is required',
       );
     });
+
+    interface InvalidUrlCase {
+      name: string;
+      rpcUrls: { http: string }[];
+    }
+
+    const invalidUrlCases: InvalidUrlCase[] = [
+      { name: 'the only RPC URL is empty', rpcUrls: [{ http: '' }] },
+      {
+        name: 'a later RPC URL is empty',
+        rpcUrls: [{ http: 'https://a.example' }, { http: '' }],
+      },
+      { name: 'an RPC URL does not parse', rpcUrls: [{ http: 'not-a-url' }] },
+      {
+        name: 'a later RPC URL is not http(s)',
+        rpcUrls: [{ http: 'https://a.example' }, { http: 'ftp://x' }],
+      },
+    ];
+
+    for (const c of invalidUrlCases) {
+      it(`throws when ${c.name}`, () => {
+        const metadata: ChainMetadataForAltVM = {
+          name: FAKE_METADATA.name,
+          protocol: FAKE_METADATA.protocol,
+          domainId: FAKE_METADATA.domainId,
+          chainId: FAKE_METADATA.chainId,
+          rpcUrls: c.rpcUrls,
+        };
+        // Exact match: the message names the chain, never the URL.
+        expect(() => provider.createIsmArtifactManager(metadata)).to.throw(
+          /^RPC URLs must be valid http\(s\) URLs for chain solanamainnet$/,
+        );
+      });
+    }
   });
 
   describe('createSubmitter', () => {
