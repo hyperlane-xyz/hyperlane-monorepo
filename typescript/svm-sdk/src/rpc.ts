@@ -10,7 +10,11 @@ import {
   fetchEncodedAccounts,
 } from '@solana/kit';
 
-import { type NonEmptyArray, rootLogger, sleep } from '@hyperlane-xyz/utils';
+import {
+  type NonEmptyArray,
+  rootLogger,
+  sleepWithSignal,
+} from '@hyperlane-xyz/utils';
 
 import { createTimeoutSignal } from './abort-signal.js';
 import {
@@ -57,7 +61,7 @@ export function createResilientRpc(
   return createSolanaRpcFromTransport(
     createResilientRpcTransport(endpoints, cooldowns, {
       logger: resilientRpcLogger,
-      sleep,
+      sleep: sleepWithSignal,
       now: () => performance.now(),
       wallNow: () => Date.now(),
       random: () => Math.random(),

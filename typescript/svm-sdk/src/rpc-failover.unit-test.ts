@@ -13,7 +13,7 @@ import {
   type NonEmptyArray,
   assert,
   rootLogger,
-  sleep,
+  sleepWithSignal,
 } from '@hyperlane-xyz/utils';
 
 import {
@@ -271,7 +271,7 @@ describe('createResilientRpcTransport', () => {
       cooldownMs: 5000,
       waitSource: 'retry-after',
       sleepMs: 0,
-      failure: { statusCode: 429, retryAfter: '5', rateLimit: {} },
+      failure: { statusCode: 429, rateLimit: {} },
     });
   });
 
@@ -1298,7 +1298,7 @@ describe('createResilientRpcTransport', () => {
       [[{ error: httpError(429) }, { result: 'unused' }]],
       {
         sleep: (ms, signal) => {
-          const pending = sleep(ms, signal);
+          const pending = sleepWithSignal(ms, signal);
           controller.abort(reason);
           return pending;
         },
@@ -1500,7 +1500,6 @@ describe('createResilientRpcTransport', () => {
         sleepMs: 1_000,
         failure: {
           statusCode: 429,
-          retryAfter: '1',
           rateLimit: {
             'ratelimit-reset': '9',
             'x-ratelimit-remaining': '0',
@@ -1508,6 +1507,35 @@ describe('createResilientRpcTransport', () => {
         },
       },
     ]);
+  });
+
+  it('omits raw Retry-After and non-token rate-limit header values from logs', async () => {
+    const h = createHarness([
+      [
+        {
+          error: httpError(429, {
+            'retry-after': '1',
+            'x-ratelimit-remaining': '-8626',
+            'x-ratelimit-limit': 'unlimited',
+            'x-ratelimit-policy': `https://${SECRET_HOST}/policy`,
+            'ratelimit-note': 'x'.repeat(33),
+            'x-ratelimit-key': 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6',
+          }),
+        },
+        { result: 'ok' },
+      ],
+    ]);
+
+    await h.transport<string>({ payload: PAYLOAD });
+
+    expect(h.warn.firstCall.args[0].failure).to.deep.equal({
+      statusCode: 429,
+      rateLimit: {
+        'x-ratelimit-limit': 'unlimited',
+        'x-ratelimit-remaining': '-8626',
+      },
+    });
+    expect(JSON.stringify(h.warn.args)).to.not.include(SECRET_HOST);
   });
 });
 

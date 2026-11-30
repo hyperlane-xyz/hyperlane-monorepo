@@ -100,6 +100,12 @@ const MONTH_ABBREVIATIONS = [
 ] as const;
 const RESET_HEADERS = ['ratelimit-reset', 'x-ratelimit-reset'] as const;
 const RATE_LIMIT_HEADER_PREFIXES = ['x-ratelimit-', 'ratelimit-'] as const;
+/**
+ * Rate-limit header values are logged only when they are numbers or
+ * `unlimited` (e.g. `250`, `-8626`, `0.5`, `unlimited`), so upstream values
+ * that could carry URLs, API keys or other text never reach logs.
+ */
+const LOGGABLE_HEADER_VALUE_PATTERN = /^(-?\d{1,15}(\.\d{1,6})?|unlimited)$/i;
 
 const WaitSource = {
   RetryAfter: 'retry-after',
@@ -354,7 +360,10 @@ function resolveWait(
 function getRateLimitHeaders(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
-    if (RATE_LIMIT_HEADER_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+    if (
+      RATE_LIMIT_HEADER_PREFIXES.some((prefix) => key.startsWith(prefix)) &&
+      LOGGABLE_HEADER_VALUE_PATTERN.test(value)
+    ) {
       out[key] = value;
     }
   });
@@ -379,9 +388,9 @@ function classifyRetryableFailure(
     return {
       waitMs,
       waitSource,
+      // The raw Retry-After is not logged; the parsed wait is.
       logContext: {
         statusCode,
-        retryAfter: headers.get(RETRY_AFTER_HEADER),
         rateLimit: getRateLimitHeaders(headers),
       },
     };
