@@ -29,7 +29,7 @@ import {
 
 import { compareVersions as compareSemver } from 'compare-versions';
 
-import { assert, rootLogger } from '@hyperlane-xyz/utils';
+import { assert, eqAddressSol, rootLogger } from '@hyperlane-xyz/utils';
 
 import { ByteCursor } from '../codecs/binary.js';
 import { buildGetProgramVersionInstruction } from '../instructions/version.js';
@@ -217,8 +217,9 @@ function decodeSimulationReturnDataString(raw: Uint8Array): string {
 /**
  * Queries the on-chain program version using the supplied owner as the
  * simulation fee payer when present, falling back to a known-funded
- * mainnet address if the owner is null or the owner-paid simulation fails
- * (e.g. production owners — multisigs, governance — often don't hold SOL).
+ * mainnet address if the owner is null, is the program itself (an invoked
+ * program can't pay its own fee), or the owner-paid simulation fails (e.g.
+ * production owners — multisigs, governance — often don't hold SOL).
  *
  * Only a simulation-level failure of the owner-paid probe triggers the
  * fallback; RPC/transport failures are not retried with another payer.
@@ -235,7 +236,9 @@ export async function queryProgramVersionWithOwnerFallback(
   owner: Address | null,
   { allowFailure = false }: { allowFailure?: boolean } = {},
 ): Promise<string | null> {
-  if (owner) {
+  // An invoked program can't pay its own fee, so a program that owns itself is
+  // probed with the fallback payer directly, like an ownerless one.
+  if (owner && !eqAddressSol(owner, programId)) {
     let ownerProbe: ProgramVersionProbeResult;
     try {
       ownerProbe = await probeProgramVersion(rpc, programId, owner);

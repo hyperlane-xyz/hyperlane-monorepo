@@ -189,6 +189,14 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       expectedPayers: [FALLBACK_PAYER],
     },
     {
+      name: 'uses only the fallback payer when the program owns itself',
+      owner: PROGRAM,
+      allowFailure: false,
+      steps: [versionResult],
+      expected: { version: VERSION },
+      expectedPayers: [FALLBACK_PAYER],
+    },
+    {
       name: 'propagates an owner-path transport error without a fallback simulation',
       owner: OWNER,
       allowFailure: false,
