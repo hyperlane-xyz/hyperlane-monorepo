@@ -10,11 +10,11 @@ import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 contract OnchainCheckpointStorage {
     using ECDSA for bytes32;
 
-    // Mapping from checkpoint indexes to their data
-    mapping(uint64 => bytes) private checkpoints;
+    // Mapping from publisher and checkpoint index to their data
+    mapping(address => mapping(uint64 => bytes)) private checkpoints;
 
     // Event emitted when a checkpoint is submitted
-    event CheckpointSubmitted(uint64 indexed index, address submitter);
+    event CheckpointSubmitted(uint64 indexed index, address indexed submitter);
 
     /**
      * @dev Submits a new checkpoint
@@ -31,20 +31,21 @@ contract OnchainCheckpointStorage {
         address signer = _getSigner(index, data, signature);
         require(signer != address(0), "Invalid signature");
 
-        // Store the checkpoint
-        checkpoints[index] = data;
+        // Store the checkpoint keyed by publisher and index
+        checkpoints[signer][index] = data;
 
         // Emit event
         emit CheckpointSubmitted(index, signer);
     }
 
     /**
-     * @dev Retrieves a checkpoint by index
+     * @dev Retrieves a checkpoint by publisher and index
+     * @param publisher The publisher address of the checkpoint
      * @param index The index of the checkpoint
      * @return data The checkpoint data
      */
-    function getCheckpoint(uint64 index) external view returns (bytes memory) {
-        return checkpoints[index];
+    function getCheckpoint(address publisher, uint64 index) external view returns (bytes memory) {
+        return checkpoints[publisher][index];
     }
 
     /**

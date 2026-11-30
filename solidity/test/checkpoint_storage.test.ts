@@ -15,13 +15,14 @@ describe("OnchainCheckpointStorage", function () {
     it("should submit and retrieve a checkpoint", async function () {
         const index = 12345;
         const data = ethers.utils.formatBytes32String("test-checkpoint");
-        const signer = ethers.Wallet.createRandom().address;
+        const wallet = ethers.Wallet.createRandom();
 
-        // Sign the checkpoint data
-        const digest = ethers.utils.keccak256(
-            ethers.utils.defaultAbiCoder.encode(["uint64", "bytes"], [index, data])
+        // Sign the checkpoint data using packed encoding matching contract's _getSigner
+        const digest = ethers.utils.solidityKeccak256(
+            ["uint64", "bytes"],
+            [index, data]
         );
-        const signature = await ethers.Wallet.createRandom().signMessage(
+        const signature = await wallet.signMessage(
             ethers.utils.arrayify(digest)
         );
 
@@ -29,13 +30,13 @@ describe("OnchainCheckpointStorage", function () {
         await contract.submitCheckpoint(index, data, signature);
 
         // Verify the checkpoint was stored
-        const retrievedData = await contract.getCheckpoint(index);
+        const retrievedData = await contract.getCheckpoint(wallet.address, index);
         expect(retrievedData).to.deep.equal(data);
 
         // Verify the event was emitted
         await expect(contract.submitCheckpoint(index, data, signature))
             .to.emit(contract, "CheckpointSubmitted")
-            .withArgs(index, signer);
+            .withArgs(index, wallet.address);
     });
 
     it("should reject invalid signatures", async function () {
@@ -45,6 +46,6 @@ describe("OnchainCheckpointStorage", function () {
 
         await expect(
             contract.submitCheckpoint(index, data, signature)
-        ).to.be.revertedWith("Invalid signature");
+        ).to.be.revertedWith("ECDSA: invalid signature length");
     });
 });

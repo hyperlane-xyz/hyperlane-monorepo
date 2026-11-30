@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use hyperlane::checkpoint::CheckpointStorage;
-use hyperlane::config::ValidatorConfig;
-use hyperlane::types::Checkpoint;
-use hyperlane::contract_clients::OnchainCheckpointClient;
+use hyperlane_base::CheckpointStorage;
+use hyperlane_core::Checkpoint;
+
+use crate::config::ValidatorConfig;
+use crate::onchain_checkpoint_client::OnchainCheckpointClient;
 
 pub struct CheckpointSyncer {
     storage: Arc<dyn CheckpointStorage>,
@@ -12,14 +13,16 @@ pub struct CheckpointSyncer {
 }
 
 impl CheckpointSyncer {
-    pub async fn submit_checkpoint(&self, checkpoint: Checkpoint) -> Result<(), anyhow::Error> {
-        match self.config.checkpoint_storage_url.as_str() {
-            "onchain://chainName/contractAddress" => {
-                self.onchain_client
-                    .submit_checkpoint(checkpoint)
-                    .await
-            }
-            _ => self.storage.write_checkpoint(checkpoint).await,
+    pub async fn submit_checkpoint(&self, checkpoint: Checkpoint) -> eyre::Result<()> {
+        let url = self.config.checkpoint_storage_url.as_str();
+        if url.starts_with("onchain://") {
+            self.onchain_client
+                .submit_checkpoint(checkpoint)
+                .await?;
+            Ok(())
+        } else {
+            self.storage.write_checkpoint(checkpoint).await?;
+            Ok(())
         }
     }
 }

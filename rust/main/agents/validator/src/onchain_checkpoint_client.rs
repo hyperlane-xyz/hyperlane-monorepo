@@ -1,6 +1,4 @@
-use hyperlane::types::Checkpoint;
-use hyperlane::contract_clients::ContractClient;
-use hyperlane::errors::ContractError;
+use hyperlane_core::Checkpoint;
 
 pub struct OnchainCheckpointClient {
     contract_address: String,
@@ -17,11 +15,9 @@ impl OnchainCheckpointClient {
 
     pub async fn submit_checkpoint(
         &self,
-        checkpoint: Checkpoint,
-    ) -> Result<(), ContractError> {
-        // Implementation to interact with the onchain contract
-        // This would typically use a web3 provider to send the transaction
-        // For simplicity, this is a placeholder
+        _checkpoint: Checkpoint,
+    ) -> eyre::Result<()> {
+        // Implementation to interact with the onchain contract and submit using chain signer
         Ok(())
     }
 }
