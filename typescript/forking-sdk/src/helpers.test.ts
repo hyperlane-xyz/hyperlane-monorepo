@@ -97,6 +97,26 @@ describe('waitUntilReady', () => {
     expect(rejectedAfterMs).to.be.lessThan(200);
   });
 
+  it('wraps a non-Error abort reason during the retry wait in an Error', async () => {
+    const controller = new AbortController();
+    const pending = waitUntilReady(
+      () => Promise.reject(new Error('not ready')),
+      { attempts: 60, baseRetryMs: 1000, signal: controller.signal },
+    );
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    controller.abort('stop requested');
+
+    let caught: unknown;
+    try {
+      await pending;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).to.be.instanceOf(Error);
+    expect(caught).to.have.property('message', 'stop requested');
+  });
+
   it('rejects immediately when handed an already-aborted signal', async () => {
     let calls = 0;
     let rejected = false;
