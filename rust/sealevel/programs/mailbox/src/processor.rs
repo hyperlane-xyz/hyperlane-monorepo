@@ -194,6 +194,15 @@ fn inbox_process_from_account(
     let (buffer, process_accounts) = accounts
         .split_first()
         .ok_or(ProgramError::NotEnoughAccountKeys)?;
+    // Verify encodes an 8-byte discriminator and two Borsh Vec lengths before
+    // the metadata and message. Reject input that cannot fit its CPI data.
+    let max_message_len = (solana_program::syscalls::MAX_CPI_INSTRUCTION_DATA_LEN as usize)
+        .checked_sub(8 + 4 + 4)
+        .and_then(|remaining| remaining.checked_sub(process.metadata.len()))
+        .ok_or(ProgramError::InvalidInstructionData)?;
+    if buffer.data_len() > max_message_len {
+        return Err(ProgramError::InvalidInstructionData);
+    }
     // Snapshot the untrusted bytes and release the borrow before any CPIs.
     let message = buffer.try_borrow_data()?.to_vec();
     inbox_process(

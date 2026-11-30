@@ -170,7 +170,7 @@ From `rust/sealevel`:
 cargo test -p hyperlane-sealevel-interchain-account-router
 cargo clippy -p hyperlane-sealevel-interchain-account-router --all-targets --no-deps -- -D warnings
 cargo build-sbf --manifest-path programs/interchain-account-router/Cargo.toml
-BPF_OUT_DIR=target/deploy cargo test -p hyperlane-sealevel-interchain-account-router --test functional
+BPF_OUT_DIR="$PWD/target/deploy" cargo test -p hyperlane-sealevel-interchain-account-router --test functional
 ```
 
 Setting `BPF_OUT_DIR` executes the compiled router; the test mailbox, ISM, and warp
