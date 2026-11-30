@@ -64,6 +64,7 @@ export type EvmIcaTxSubmitterProps = {
   originInterchainAccountRouter?: Address;
   destinationInterchainAccountRouter?: Address;
   interchainSecurityModule?: Address;
+  gasLimit?: string;
   internalSubmitter: EvmSubmitterMetadata;
 };
 
@@ -83,8 +84,11 @@ export const buildEvmIcaTxSubmitterPropsSchema = <TInternalSubmitter>(
       owner: ZHash,
       destinationChain: ZChainName,
       originInterchainAccountRouter: ZHash.optional(),
-      destinationInterchainAccountRouter: ZHash.optional(),
+      destinationInterchainAccountRouter: z
+        .union([ZHash, z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/)])
+        .optional(),
       interchainSecurityModule: ZHash.optional(),
+      gasLimit: z.string().regex(/^\d+$/).optional(),
       internalSubmitter: getInternalSubmitterSchema(),
     }),
   );

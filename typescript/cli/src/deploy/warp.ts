@@ -62,6 +62,7 @@ import {
   type RoutingMessageIdMultisigIsmConfig,
   type SubmissionStrategy,
   type SubmitterMetadata,
+  type SubmitterGetter,
   type TokenMetadataMap,
   TokenType,
   type TrustedRelayerIsmConfig,
@@ -133,6 +134,7 @@ import {
 } from '../logger.js';
 import { WarpSendLogs } from '../send/transfer.js';
 import { EV5FileSubmitter } from '../submitters/EV5FileSubmitter.js';
+import { SvmIcaTxSubmitter } from '../submitters/SvmIcaTxSubmitter.js';
 import {
   CustomTxSubmitterType,
   type ExtendedChainSubmissionStrategy,
@@ -1719,6 +1721,12 @@ function transformCompositeIsmNodeForDisplay(
 
 type AltVmSubmitterFactories = {
   jsonRpc: () => AltVMJsonRpcSubmitter;
+  [TxSubmitterType.INTERCHAIN_ACCOUNT]: (
+    multiProvider: MultiProvider,
+    metadata: SubmitterMetadata,
+    coreAddressesByChain: ChainMap<Record<string, string>>,
+    getSubmitterFn: SubmitterGetter,
+  ) => Promise<SvmIcaTxSubmitter>;
   [CustomTxSubmitterType.IMPERSONATED_ACCOUNT]: (
     multiProvider: MultiProvider,
     metadata: SubmitterMetadata,
@@ -1742,6 +1750,28 @@ function buildAltVmSubmitterFactories({
 }): AltVmSubmitterFactories {
   return {
     jsonRpc: () => new AltVMJsonRpcSubmitter(signer, { chain }),
+    [TxSubmitterType.INTERCHAIN_ACCOUNT]: (
+      _multiProvider: MultiProvider,
+      metadata: SubmitterMetadata,
+      coreAddressesByChain: ChainMap<Record<string, string>>,
+      getSubmitterFn: SubmitterGetter,
+    ) => {
+      assert(
+        protocol === ProtocolType.Sealevel &&
+          metadata.type === TxSubmitterType.INTERCHAIN_ACCOUNT,
+        `ICA submitter is only supported for Sealevel, got ${protocol}`,
+      );
+      assert(
+        metadata.destinationChain === chain,
+        `ICA destinationChain must be ${chain}`,
+      );
+      return SvmIcaTxSubmitter.fromConfig(
+        metadata,
+        multiProvider,
+        coreAddressesByChain,
+        getSubmitterFn,
+      );
+    },
     [CustomTxSubmitterType.IMPERSONATED_ACCOUNT]: (
       _multiProvider: MultiProvider,
       metadata: SubmitterMetadata,
