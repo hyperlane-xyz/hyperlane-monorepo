@@ -854,6 +854,59 @@ describe('createResilientRpcTransport', () => {
     expect(h.sleeps).to.deep.equal([]);
   });
 
+  it('rejects with the caller reason when the caller aborts as the start selection fails', async () => {
+    const h = createHarness([[{ result: 'unused' }]]);
+    h.cooldowns.block(endpointKey(0), 90_000);
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    // The deadline callback logs, then throws; the abort lands in between.
+    h.warn.callsFake(() => controller.abort(reason));
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([]);
+  });
+
+  it('rejects with the caller reason when the caller aborts as a post-failure reselection fails', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    let h: Harness | undefined;
+    h = createHarness(
+      [
+        [
+          { error: httpError(429, { 'retry-after': '10' }) },
+          { result: 'unused' },
+        ],
+      ],
+      {
+        // While this request sleeps, a concurrent failure extends the
+        // cooldown past the deadline.
+        sleep: async (ms) => {
+          assert(h, 'harness not ready');
+          h.sleeps.push(ms);
+          h.clock.ms += ms;
+          h.cooldowns.block(endpointKey(0), 120_000);
+        },
+      },
+    );
+    h.warn.callsFake((_fields: unknown, message: unknown) => {
+      if (message === 'RPC request failed; deadline exceeded') {
+        controller.abort(reason);
+      }
+    });
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([10_000]);
+  });
+
   it('never shortens an existing cooldown with a shorter later wait', async () => {
     let h: Harness | undefined;
     h = createHarness([

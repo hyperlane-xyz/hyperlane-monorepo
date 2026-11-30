@@ -473,8 +473,22 @@ export function createResilientRpcTransport(
       );
     };
 
+    // A caller abort that lands while a selection is rejecting wins over the
+    // selection's deadline error.
+    const selectFreeEndpoint = async (
+      afterIndex: number,
+      onDeadline: (urlIndex: number, sleepMs: number) => never,
+    ): Promise<number> => {
+      try {
+        return await awaitFreeEndpoint(afterIndex, onDeadline);
+      } catch (error: unknown) {
+        signal?.throwIfAborted();
+        throw error;
+      }
+    };
+
     signal?.throwIfAborted();
-    let urlIndex = await awaitFreeEndpoint(
+    let urlIndex = await selectFreeEndpoint(
       endpoints.length - 1,
       failBeforeFirstAttempt,
     );
@@ -487,7 +501,7 @@ export function createResilientRpcTransport(
         signal?.throwIfAborted();
         if (!isOnCooldown(urlIndex, deps.now())) break;
         const blockedIndex = urlIndex;
-        urlIndex = await awaitFreeEndpoint(
+        urlIndex = await selectFreeEndpoint(
           blockedIndex,
           attempt === 1
             ? failBeforeFirstAttempt
@@ -625,7 +639,7 @@ export function createResilientRpcTransport(
       }
       await deps.sleep(sleepMs, signal);
       const failedIndex = urlIndex;
-      urlIndex = await awaitFreeEndpoint(
+      urlIndex = await selectFreeEndpoint(
         failedIndex,
         (blockedIndex, nextSleepMs) => {
           deps.logger.warn(
