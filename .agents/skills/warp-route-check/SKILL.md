@@ -230,11 +230,15 @@ For every batch tx, decode the inner call targets and query each one's owner:
 
 ```bash
 # Decode a Timelock scheduleBatch/executeBatch payload (targets[], values[], payloads[]) with heimdall or cast abi-decode,
-# then for EACH inner target:
+# then for EACH inner target, inspect the access control the decoded function actually applies:
+# - Ownable target: compare owner() with the batch executor
 cast call <inner-target> "owner()(address)" --rpc-url http://localhost:<ACTUAL-PORT-FOR-CHAIN>
+# - AccessControl/role-based target: check the executor holds the required role
+#   cast call <inner-target> "hasRole(bytes32,address)(bool)" <role> <executor> --rpc-url ...
+# - No owner()/role (call reverts or permissionless): record authorization as UNKNOWN, do not treat as a failure
 ```
 
-Add every inner target + owner to the owner mapping from 5b. **Assert each inner-call target is owned by the batch executor** (the timelock/Safe that will run `executeBatch`). If an inner target is owned by a different authority (e.g. a `RoutingFee` fee contract owned by the separate `warpFees` Safe/ICA rather than the timelock), FLAG it: that inner call will revert and take the whole batch down. Those calls must be re-routed to their actual owner, not bundled into this batch.
+Add every inner target + its authorization result to the owner mapping from 5b. For each inner call, confirm the batch executor (the timelock/Safe that will run `executeBatch`) is authorized by whatever access control that target uses: `owner()` equals the executor for Ownable targets, or the executor holds the required role for role-based targets. If a target exposes neither, record it as **unknown**, not a failure. If an Ownable target is owned by a **different** authority (e.g. a `RoutingFee` fee contract owned by the separate `warpFees` Safe/ICA rather than the timelock), FLAG it: that inner call **can revert** and take the whole atomic batch down. Those calls likely belong with their actual owner, not this batch. The authoritative check is the full batch simulation in Step 6c — this mapping scopes which inner call to blame when `executeBatch` reverts; it does not on its own prove a revert for role-based or permissionless targets.
 
 #### 5c. Detect Multiple Owners Per Chain
 
@@ -381,15 +385,24 @@ hyperlane submit \
 If the submitted txs are timelock `scheduleBatch` calls, you MUST drive the full lifecycle on the fork before any "verified" verdict:
 
 ```bash
-# 1. After scheduleBatch landed on the fork, warp past the timelock minDelay:
-DELAY=$(cast call <timelock> "getMinDelay()(uint256)" --rpc-url http://localhost:<PORT>)
-cast rpc evm_increaseTime $((DELAY + 60)) --rpc-url http://localhost:<PORT>
-cast rpc evm_mine --rpc-url http://localhost:<PORT>   # or anvil_setNextBlockTimestamp
+# 1. After scheduleBatch landed on the fork, advance the fork to the operation's ready timestamp.
+#    Do NOT assume the scheduled delay equals getMinDelay() — a proposal may schedule a LONGER delay,
+#    and getTimestamp() returns the actual ready time, avoiding both that bug and cast's scientific-notation
+#    arithmetic. Compute the operation id, then read its ready timestamp and set the next block to it:
+OPID=$(cast call <timelock> "hashOperationBatch(address[],uint256[],bytes[],bytes32,bytes32)(bytes32)" <...> --rpc-url http://localhost:<PORT>)
+READY=$(cast call <timelock> "getTimestamp(bytes32)(uint256)" $OPID --rpc-url http://localhost:<PORT>)
+cast rpc anvil_setNextBlockTimestamp $((READY + 60)) --rpc-url http://localhost:<PORT>
+cast rpc evm_mine --rpc-url http://localhost:<PORT>
 
-# 2. Call executeBatch with the EXACT same (targets, values, payloads, predecessor, salt) used to schedule,
-#    impersonating an address with EXECUTOR_ROLE (fund it via anvil_setBalance):
+# 2. Impersonate an address with EXECUTOR_ROLE, then call executeBatch with the EXACT same
+#    (targets, values, payloads, predecessor, salt) used to schedule. Funding + --unlocked alone does NOT
+#    unlock the account — you must anvil_impersonateAccount it first.
+cast rpc anvil_impersonateAccount <executor> --rpc-url http://localhost:<PORT>
+cast rpc anvil_setBalance <executor> 0xde0b6b3a7640000 --rpc-url http://localhost:<PORT>  # fund gas (+ any inner call value)
+# If the planned on-chain execution supplies ETH to cover inner call values, pass that total via --value
+# and fund <executor> accordingly; otherwise a value-bearing inner call reverts on insufficient balance.
 cast send <timelock> "executeBatch(address[],uint256[],bytes[],bytes32,bytes32)" <...> \
-  --from <executor> --rpc-url http://localhost:<PORT> --unlocked
+  --from <executor> --rpc-url http://localhost:<PORT> --unlocked [--value <total-inner-value>]
 ```
 
 - **Assert `executeBatch` succeeds.** If it reverts (atomically), the proposal is NOT verified — identify which inner call failed (cross-check 5b-inner) and report it. Do not let it be scheduled on-chain.
