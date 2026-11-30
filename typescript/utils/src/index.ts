@@ -106,6 +106,7 @@ export {
   retryAsync,
   runWithTimeout,
   sleep,
+  sleepWithSignal,
   timedAsync,
   timeout,
   tryFn,
