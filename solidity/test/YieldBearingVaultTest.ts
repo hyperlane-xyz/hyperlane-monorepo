@@ -10,14 +10,14 @@ describe("YieldBearingVault", () => {
                 vault.claimYieldOnChain(destinationChainId)
             ).to.emit(mailbox, "Dispatch")
                 .withArgs(
-                    destinationChainId,
-                    vault.address,
-                    abi.encodeWithSelector(
-                        yieldClaimHandler.handleClaim.selector,
+                    chainId,
+                    bytes32(uint256(address(YieldClaimHandler(address(0x123))))),
+                    abi.encode(
+                        IYieldClaimHandler.handleClaim.selector,
                         owner.address,
                         vault.address
                     ),
-                    0
+                    ""
                 );
         });
 

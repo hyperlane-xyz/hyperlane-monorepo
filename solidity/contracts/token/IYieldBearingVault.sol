@@ -1,0 +1,1 @@
+    function claimYieldOnChain(uint32 destinationChainId) external;

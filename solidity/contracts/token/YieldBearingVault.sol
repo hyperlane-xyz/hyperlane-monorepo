@@ -1,7 +1,7 @@
 contract YieldBearingVault is IYieldBearingVault, Ownable {
     // ... existing code ...
 
-    function claimYieldOnChain(uint16 destinationChainId) external {
+    function claimYieldOnChain(uint32 destinationChainId) external {
         require(destinationChainId != chainId(), "Cannot claim yield on same chain");
         
         // Use Warp Route to send claim instruction to destination chain
@@ -15,11 +15,11 @@ contract YieldBearingVault is IYieldBearingVault, Ownable {
             address(this)
         );
         
-        mailbox.dispatch(
+        mailbox.dispatchMessage(
             destinationChainId,
-            address(this),
+            bytes32(uint256(address(YieldClaimHandler(address(0x123))))),
             payload,
-            0
+            ""
         );
     }
 
