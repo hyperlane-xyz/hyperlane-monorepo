@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-agent: Hyperlane
 pragma solidity >=0.8.0;
 
 import {AbstractMessageIdAuthorizedIsm} from "../../isms/libs/AbstractMessageIdAuthorizedIsm.sol";
