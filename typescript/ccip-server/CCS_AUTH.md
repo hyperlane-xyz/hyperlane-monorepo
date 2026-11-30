@@ -57,7 +57,8 @@ signatures. Use HTTPS and avoid logging signatures. Protected responses use `Cac
 
 The body must carry a v2 signature: it requires `message_id`, an integer `issued_at`, and
 a non-empty hex `origin_tx_hash`. A body without these fields (including one signed with
-v1), or a malformed, expired, or future-dated one, returns 401, whichever signer signed it. With a valid
+v1), or a malformed or expired one, or one with `issued_at` more than 5 seconds ahead of the server
+clock, returns 401, whichever signer signed it. With a valid
 signature, a `message_id` that is not the id of the reveal message in `data` returns 403.
 
 The signed URL is the configured public endpoint URL, including
