@@ -20,7 +20,7 @@ import { MultiProvider } from '../providers/MultiProvider.js';
 import { EvmEventLogsReader } from '../rpc/evm/EvmEventLogsReader.js';
 import { GetEventLogsResponse } from '../rpc/evm/types.js';
 import { ChainName, ChainNameOrId } from '../types.js';
-import { throwIfNotMissingSelector } from '../utils/contract.js';
+import { throwIfNotMissingSelectorRevert } from '../utils/contract.js';
 import { WarpCoreConfig } from '../warp/types.js';
 
 import { EVM_TOKEN_TYPE_TO_STANDARD, TokenStandard } from './TokenStandard.js';
@@ -681,7 +681,7 @@ async function hasAevoOutstandingGetter(
     await adapter.getOutstanding(ethers.constants.AddressZero);
     return true;
   } catch (error: unknown) {
-    throwIfNotMissingSelector(error);
+    throwIfNotMissingSelectorRevert(error);
     return false;
   }
 }

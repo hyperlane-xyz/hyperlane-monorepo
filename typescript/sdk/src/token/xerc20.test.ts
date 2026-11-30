@@ -72,6 +72,9 @@ const TRANSPORT_FAILURE = Object.assign(new Error('429 Too Many Requests'), {
   status: 429,
 });
 
+// The provider answered with nothing, which is not a revert of the token either.
+const EMPTY_PROVIDER_RESPONSE = new Error('Invalid response from provider');
+
 interface Case {
   name: string;
   // The token the type is derived for, the proxy at PROXY_ADDRESS unless set.
@@ -85,7 +88,7 @@ interface Case {
   // What the token answers to the call of its outstanding getter, which only
   // the derivation of the standard of an Aevo token makes. When it is omitted
   // the stub throws, proving no such call is made.
-  outstanding?: 'answers' | 'reverts' | 'fails';
+  outstanding?: 'answers' | 'reverts' | 'fails' | 'empty';
   // Set when the type is derived but the standard of the token is not.
   standardErrorIncludes?: string;
 }
@@ -267,6 +270,14 @@ const cases: Case[] = [
     standardErrorIncludes: '429 Too Many Requests',
   },
   {
+    name: 'returns Aevo for a token whose getter call gets an empty response from the provider, and fails its standard with that response',
+    code: { [PROXY_ADDRESS]: aevoCodeWithoutOutstanding },
+    storage: {},
+    outstanding: 'empty',
+    expected: { type: XERC20Type.Aevo },
+    standardErrorIncludes: EMPTY_PROVIDER_RESPONSE.message,
+  },
+  {
     // Standard wins over Aevo, so the missing getter says nothing of it.
     name: 'prefers Standard over Aevo for a token without the outstanding getter',
     code: {
@@ -383,6 +394,7 @@ function stubChain(
       throw new Error(`Unexpected call to ${to} with ${data}`);
     }
     if (c.outstanding === 'fails') throw TRANSPORT_FAILURE;
+    if (c.outstanding === 'empty') throw EMPTY_PROVIDER_RESPONSE;
     if (c.outstanding === 'reverts') {
       throw Object.assign(new Error('call revert exception'), {
         code: 'CALL_EXCEPTION',
@@ -474,19 +486,24 @@ describe('deriveEvmXERC20Standard', () => {
       : TokenStandard.EvmHypXERC20;
   }
 
-  it('rethrows a failure of the call of the getter as it is, not as a token without it', async () => {
-    const c = cases.find(({ outstanding }) => outstanding === 'fails');
-    assert(c, 'Expected a case whose getter cannot be called');
-    stubChain(sandbox, multiProvider, c);
+  for (const { outstanding, failure } of [
+    { outstanding: 'fails', failure: TRANSPORT_FAILURE },
+    { outstanding: 'empty', failure: EMPTY_PROVIDER_RESPONSE },
+  ]) {
+    it(`rethrows ${failure.message} of the call of the getter as it is, not as a token without it`, async () => {
+      const c = cases.find((c) => c.outstanding === outstanding);
+      assert(c, 'Expected a case whose getter cannot be called');
+      stubChain(sandbox, multiProvider, c);
 
-    await expect(
-      deriveEvmXERC20Standard(
-        multiProvider,
-        TestChainName.test1,
-        c.address ?? PROXY_ADDRESS,
-      ),
-    ).to.be.rejectedWith(TRANSPORT_FAILURE);
-  });
+      await expect(
+        deriveEvmXERC20Standard(
+          multiProvider,
+          TestChainName.test1,
+          c.address ?? PROXY_ADDRESS,
+        ),
+      ).to.be.rejectedWith(failure);
+    });
+  }
 
   for (const c of cases) {
     const rejected = rejection(c);
