@@ -1,11 +1,14 @@
+# syntax=docker/dockerfile:1.4
 ARG NODE_VERSION=26.12.1
-FROM node:${NODE_VERSION}-slim
+FROM node:${NODE_VERSION}-slim AS base
 
 WORKDIR /hyperlane-monorepo
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git g++ make python3 python3-pip jq bash curl ca-certificates unzip \
     && rm -rf /var/lib/apt/lists/*
+
+FROM base AS compilers
 
 # Install Foundry (Linux binaries) - pinned version for reproducibility
 ARG FOUNDRY_VERSION
@@ -16,12 +19,37 @@ RUN set -o pipefail && \
     curl --fail -L "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_${ARCH}.tar.gz" | tar -xzC /usr/local/bin forge cast
 SHELL ["/bin/sh", "-c"]
 
-# Copy package.json first for dependency layer caching
-COPY package.json ./
+# Pre-download solc compiler to avoid flaky network issues during build.
+# Hardhat downloads this on-demand, but the network request can timeout in CI.
+#
+# To update when changing solidity version in solidity/rootHardhatConfig.cts:
+#   1. Find the commit hash: curl -s "https://binaries.soliditylang.org/linux-amd64/list.json" | jq '.releases["X.Y.Z"]'
+#   2. Update SOLC_VERSION and SOLC_COMMIT below
+ARG SOLC_VERSION=0.8.33
+ARG SOLC_COMMIT=64118f21
+RUN SOLC_BINARY="solc-linux-amd64-v${SOLC_VERSION}+commit.${SOLC_COMMIT}" && \
+    SOLC_LIST_URL="https://binaries.soliditylang.org/linux-amd64/list.json" && \
+    SOLC_BIN_URL="https://binaries.soliditylang.org/linux-amd64/${SOLC_BINARY}" && \
+    CACHE_DIR="/root/.cache/hardhat-nodejs/compilers-v2/linux-amd64" && \
+    mkdir -p "$CACHE_DIR" && \
+    curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "$SOLC_LIST_URL" -o "$CACHE_DIR/list.json" && \
+    curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "$SOLC_BIN_URL" -o "$CACHE_DIR/${SOLC_BINARY}" && \
+    chmod +x "$CACHE_DIR/${SOLC_BINARY}"
+
+# Keep the registry checkout independent of application source and build args.
+FROM base AS registry
+ARG REGISTRY_COMMIT="main"
+RUN git clone https://github.com/hyperlane-xyz/hyperlane-registry.git /hyperlane-registry \
+    && cd /hyperlane-registry \
+    && git fetch origin "$REGISTRY_COMMIT" \
+    && git checkout "$REGISTRY_COMMIT"
+
+FROM base
+
 RUN npm install --global pnpm@12.3.0
 
-# Copy remaining config files
-COPY pnpm-lock.yaml pnpm-workspace.yaml ./
+# Copy dependency inputs before application source.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches ./patches
 
 COPY typescript/aleo-sdk/package.json ./typescript/aleo-sdk/
@@ -61,49 +89,35 @@ COPY starknet/package.json ./starknet/
 # Set dummy DATABASE_URL for ccip-server prisma generate during install
 ENV DATABASE_URL="postgresql://placeholder:placeholder@localhost:5432/placeholder"
 
-RUN pnpm install --frozen-lockfile && pnpm store prune
-
-# Copy everything else
-COPY turbo.json ./
-COPY typescript ./typescript
-COPY solidity ./solidity
-COPY solhint-plugin ./solhint-plugin
-COPY starknet ./starknet
-# infra test/solaxy-igp.test.ts imports this file and the infra build compiles tests
-COPY rust/sealevel/environments/mainnet3/gas-oracle-configs.json ./rust/sealevel/environments/mainnet3/gas-oracle-configs.json
-
-# Pre-download solc compiler to avoid flaky network issues during build.
-# Hardhat downloads this on-demand, but the network request can timeout in CI.
-#
-# To update when changing solidity version in solidity/rootHardhatConfig.cts:
-#   1. Find the commit hash: curl -s "https://binaries.soliditylang.org/linux-amd64/list.json" | jq '.releases["X.Y.Z"]'
-#   2. Update SOLC_VERSION and SOLC_COMMIT below
-ARG SOLC_VERSION=0.8.33
-ARG SOLC_COMMIT=64118f21
-RUN SOLC_BINARY="solc-linux-amd64-v${SOLC_VERSION}+commit.${SOLC_COMMIT}" && \
-    SOLC_LIST_URL="https://binaries.soliditylang.org/linux-amd64/list.json" && \
-    SOLC_BIN_URL="https://binaries.soliditylang.org/linux-amd64/${SOLC_BINARY}" && \
-    CACHE_DIR="/root/.cache/hardhat-nodejs/compilers-v2/linux-amd64" && \
-    mkdir -p "$CACHE_DIR" && \
-    curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "$SOLC_LIST_URL" -o "$CACHE_DIR/list.json" && \
-    curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "$SOLC_BIN_URL" -o "$CACHE_DIR/${SOLC_BINARY}" && \
-    chmod +x "$CACHE_DIR/${SOLC_BINARY}"
-
+# Use the same store path for installs at build time and from the entrypoint.
+ENV PNPM_CONFIG_STORE_DIR=/pnpm/store
 ARG TARGETARCH
+RUN --mount=type=cache,id=monorepo-pnpm-${TARGETARCH},target=/pnpm/store \
+    pnpm install --frozen-lockfile
+
+COPY --from=compilers /usr/local/bin/forge /usr/local/bin/cast /usr/local/bin/
+COPY --from=compilers /root/.cache/hardhat-nodejs/compilers-v2 /root/.cache/hardhat-nodejs/compilers-v2
+
+# Keep source layers reusable when other source trees or dependencies change.
+COPY --link turbo.json ./
+COPY --link typescript ./typescript
+COPY --link solidity ./solidity
+COPY --link solhint-plugin ./solhint-plugin
+COPY --link starknet ./starknet
+# infra test/solaxy-igp.test.ts imports this file and the infra build compiles tests
+COPY --link rust/sealevel/environments/mainnet3/gas-oracle-configs.json ./rust/sealevel/environments/mainnet3/gas-oracle-configs.json
+
+# The frozen install already checked the patches. pnpm 12.3.0 can report
+# unchanged patches as modified and start a second install before a script.
 RUN --mount=type=cache,id=monorepo-turbo-${TARGETARCH},target=/hyperlane-monorepo/.turbo/cache \
     --mount=type=cache,target=/root/.tron/solc \
-    pnpm build
+    PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false pnpm build
 
 # Baked-in registry version
 # keep for back-compat until we update all usage of the monorepo image (e.g. key-funder)
 ENV REGISTRY_URI="/hyperlane-registry"
-ARG REGISTRY_COMMIT="main"
-RUN git clone https://github.com/hyperlane-xyz/hyperlane-registry.git "$REGISTRY_URI" \
-    && cd "$REGISTRY_URI" \
-    && git fetch origin "$REGISTRY_COMMIT" \
-    && git checkout "$REGISTRY_COMMIT"
+COPY --link --from=registry /hyperlane-registry /hyperlane-registry
 
 # Add entrypoint script that allows overriding the registry commit
-COPY docker-entrypoint.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+COPY --link --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENTRYPOINT ["docker-entrypoint.sh"]
