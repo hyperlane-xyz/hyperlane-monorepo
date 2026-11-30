@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import { describe, it } from 'mocha';
+import sinon from 'sinon';
 
 import {
   AltVMImpersonatedSubmitter,
@@ -81,25 +82,24 @@ describe('SvmProtocolProvider', () => {
       );
     });
 
-    interface InvalidUrlCase {
+    interface InvalidFirstUrlCase {
       name: string;
       rpcUrls: { http: string }[];
     }
 
-    const invalidUrlCases: InvalidUrlCase[] = [
+    const invalidFirstUrlCases: InvalidFirstUrlCase[] = [
       { name: 'the only RPC URL is empty', rpcUrls: [{ http: '' }] },
       {
-        name: 'a later RPC URL is empty',
-        rpcUrls: [{ http: 'https://a.example' }, { http: '' }],
+        name: 'the first RPC URL does not parse',
+        rpcUrls: [{ http: 'not-a-url' }],
       },
-      { name: 'an RPC URL does not parse', rpcUrls: [{ http: 'not-a-url' }] },
       {
-        name: 'a later RPC URL is not http(s)',
-        rpcUrls: [{ http: 'https://a.example' }, { http: 'ftp://x' }],
+        name: 'the first RPC URL is not http(s)',
+        rpcUrls: [{ http: 'ftp://x' }, { http: 'https://a.example' }],
       },
     ];
 
-    for (const c of invalidUrlCases) {
+    for (const c of invalidFirstUrlCases) {
       it(`throws when ${c.name}`, () => {
         const metadata: ChainMetadataForAltVM = {
           name: FAKE_METADATA.name,
@@ -110,10 +110,63 @@ describe('SvmProtocolProvider', () => {
         };
         // Exact match: the message names the chain, never the URL.
         expect(() => provider.createIsmArtifactManager(metadata)).to.throw(
-          /^RPC URLs must be valid http\(s\) URLs for chain solanamainnet$/,
+          /^The first RPC URL must be a valid http\(s\) URL for chain solanamainnet$/,
         );
       });
     }
+
+    it('skips invalid backup RPC URLs with a warning and uses the valid ones', async () => {
+      const urlA = 'https://a.example/key-a';
+      const urlB = 'https://b.example/key-b';
+      const freshProvider = new SvmProtocolProvider();
+      const warn = sinon.stub(freshProvider['logger'], 'warn');
+      // url A throttles; url B answers with a non-retryable JSON-RPC error.
+      const fetchStub = sinon
+        .stub(globalThis, 'fetch')
+        .callsFake(async (input) =>
+          input === urlA
+            ? new Response('', { status: 429 })
+            : new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: '0',
+                  error: { code: -32602, message: 'invalid params' },
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              ),
+        );
+      const metadata: ChainMetadataForAltVM = {
+        name: FAKE_METADATA.name,
+        protocol: FAKE_METADATA.protocol,
+        domainId: FAKE_METADATA.domainId,
+        chainId: FAKE_METADATA.chainId,
+        rpcUrls: [
+          { http: urlA },
+          { http: '' },
+          { http: 'ftp://x.example/key-c' },
+          { http: urlB },
+        ],
+      };
+
+      try {
+        // Warp token type detection is a single getMultipleAccounts request,
+        // so the read settles only after every fetch it made.
+        const manager = freshProvider.createWarpArtifactManager(metadata);
+        await manager.readWarpToken(FAKE_MAILBOX).catch(() => undefined);
+
+        expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
+        expect(warn.args.map(([fields]) => fields)).to.deep.equal([
+          { chain: 'solanamainnet', urlIndex: 1 },
+          { chain: 'solanamainnet', urlIndex: 2 },
+        ]);
+        expect(JSON.stringify(warn.args)).to.not.include('key-c');
+      } finally {
+        sinon.restore();
+      }
+    });
   });
 
   describe('createSubmitter', () => {

@@ -21,9 +21,10 @@ import type {
 } from '@hyperlane-xyz/provider-sdk/module';
 import { type IRawWarpArtifactManager } from '@hyperlane-xyz/provider-sdk/warp';
 import {
+  type Logger,
   type NonEmptyArray,
   assert,
-  isNonEmptyArray,
+  rootLogger,
 } from '@hyperlane-xyz/utils';
 import { address as parseAddress } from '@solana/kit';
 
@@ -64,6 +65,9 @@ import { SvmSigner } from './signer.js';
 export class SvmProtocolProvider implements ProtocolProvider {
   /** Shared by the read clients of this provider instance only. */
   private readonly rpcCooldowns = new RpcEndpointCooldowns();
+  private readonly logger: Logger = rootLogger.child({
+    module: 'SvmProtocolProvider',
+  });
 
   createProvider(chainMetadata: ChainMetadataForAltVM): Promise<IProvider> {
     return SvmProvider.connect(chainMetadata);
@@ -198,16 +202,34 @@ export class SvmProtocolProvider implements ProtocolProvider {
     };
   }
 
+  /**
+   * The first URL must be a valid http(s) URL. Invalid backup URLs are skipped
+   * with a warning, so configs that only ever used the first URL keep working.
+   * Messages name the chain and URL index, never the URL (it may embed keys).
+   */
   private getRpcUrls(
     chainMetadata: ChainMetadataForAltVM,
   ): NonEmptyArray<string> {
-    const urls = (chainMetadata.rpcUrls ?? []).map((rpc) => rpc.http);
-    assert(isNonEmptyArray(urls), 'At least one RPC URL is required');
-    assert(
-      urls.every(isHttpUrl),
-      `RPC URLs must be valid http(s) URLs for chain ${chainMetadata.name}`,
+    const [firstUrl, ...backupUrls] = (chainMetadata.rpcUrls ?? []).map(
+      (rpc) => rpc.http,
     );
-    return urls;
+    assert(firstUrl !== undefined, 'At least one RPC URL is required');
+    assert(
+      isHttpUrl(firstUrl),
+      `The first RPC URL must be a valid http(s) URL for chain ${chainMetadata.name}`,
+    );
+    const validBackupUrls: string[] = [];
+    backupUrls.forEach((url, i) => {
+      if (isHttpUrl(url)) {
+        validBackupUrls.push(url);
+        return;
+      }
+      this.logger.warn(
+        { chain: chainMetadata.name, urlIndex: i + 1 },
+        'Skipping backup RPC URL that is not a valid http(s) URL',
+      );
+    });
+    return [firstUrl, ...validBackupUrls];
   }
 }
 
