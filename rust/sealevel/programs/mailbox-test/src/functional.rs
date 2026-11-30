@@ -1048,7 +1048,11 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
         Ok(())
     }
 
-    fn receive(_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    fn receive<const BODY_SIZE: usize>(
+        _id: &Pubkey,
+        accounts: &[AccountInfo],
+        data: &[u8],
+    ) -> ProgramResult {
         match MessageRecipientInstruction::decode(data)? {
             MessageRecipientInstruction::InterchainSecurityModule => {
                 set_return_data(&borsh::to_vec(&Some(ISM)).unwrap());
@@ -1063,7 +1067,7 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
                 assert!(accounts[0].is_signer);
                 assert_eq!(handle.origin, 7);
                 assert_eq!(handle.sender, [13; 32].into());
-                assert!(handle.message.iter().all(|byte| *byte == 42));
+                assert_eq!(handle.message, vec![42; BODY_SIZE]);
             }
             _ => return Err(ProgramError::InvalidInstructionData),
         }
@@ -1088,8 +1092,23 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
             mailbox_id(),
             processor!(hyperlane_sealevel_mailbox::processor::process_instruction),
         );
+        test.prefer_bpf(false);
+        // The SBF mailbox needs more than ProgramTest's default 200k CU.
+        test.set_compute_max_units(1_400_000);
         test.add_program("buffer_test_ism", ISM, processor!(verify));
-        test.add_program("buffer_test_recipient", RECIPIENT, processor!(receive));
+        match body_size {
+            32 => test.add_program(
+                "buffer_test_recipient",
+                RECIPIENT,
+                processor!(receive::<32>),
+            ),
+            2048 => test.add_program(
+                "buffer_test_recipient",
+                RECIPIENT,
+                processor!(receive::<2048>),
+            ),
+            _ => unreachable!(),
+        }
         test.add_account(
             buffer,
             Account {
@@ -1211,7 +1230,7 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
 }
 
 #[test]
-fn test_process_from_account_missing_or_malformed_buffer() {
+fn test_process_from_account_missing_malformed_or_oversized_buffer() {
     let instruction =
         MailboxInstruction::InboxProcessFromAccount(InboxProcessFromAccount { metadata: vec![] })
             .into_instruction_data()
@@ -1231,6 +1250,23 @@ fn test_process_from_account_missing_or_malformed_buffer() {
         process(&mailbox_id(), &[buffer], &instruction),
         Err(MailboxError::DecodeError.into())
     );
+
+    let max_verify_data = solana_program::syscalls::MAX_CPI_INSTRUCTION_DATA_LEN as usize;
+    for (metadata_len, buffer_len) in [(0, 32 * 1024 + 1), (64, max_verify_data - 16 - 64 + 1)] {
+        let instruction = MailboxInstruction::InboxProcessFromAccount(InboxProcessFromAccount {
+            metadata: vec![0; metadata_len],
+        })
+        .into_instruction_data()
+        .unwrap();
+        let key = Pubkey::new_unique();
+        let mut lamports = 1;
+        let mut data = vec![0; buffer_len];
+        let buffer = AccountInfo::new(&key, false, false, &mut lamports, &mut data, &owner, false);
+        assert_eq!(
+            process(&mailbox_id(), &[buffer], &instruction),
+            Err(ProgramError::InvalidInstructionData)
+        );
+    }
 }
 
 #[tokio::test]
