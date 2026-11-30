@@ -1,4 +1,4 @@
-import { assert, sleep } from '@hyperlane-xyz/utils';
+import { assert, sleepWithSignal } from '@hyperlane-xyz/utils';
 
 const MAX_PORT = 65535;
 
@@ -56,9 +56,9 @@ export async function waitUntilReady(
       lastError = error;
       if (i < attempts - 1) {
         try {
-          await sleep(baseRetryMs, opts?.signal);
+          await sleepWithSignal(baseRetryMs, opts?.signal);
         } catch (sleepError: unknown) {
-          // sleep only rejects on abort, with the raw signal reason.
+          // sleepWithSignal only rejects on abort, with the raw signal reason.
           throw toAbortError(sleepError);
         }
       }
