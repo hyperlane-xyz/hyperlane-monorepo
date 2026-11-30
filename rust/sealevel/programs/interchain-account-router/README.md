@@ -126,6 +126,47 @@ The Hyperlane message sender is the router program; the ICA message owner is the
 The payer funds the normal mailbox fee and message storage. Return data is the
 mailbox's message ID.
 
+### Client builders
+
+The TypeScript SDK exports `deriveSealevelInterchainAccount`,
+`getEvmInterchainAccountForSealevelOwner`,
+`encodeEvmToSealevelIcaCallRemote`, and `buildSealevelToEvmIcaInstruction`.
+`buildSealevelIcaCall` Borsh-encodes a native Solana instruction and rejects
+signers other than the derived ICA. The CLI provides `hyperlane ica svm-address`
+and `hyperlane ica svm-call` for EVM-origin address derivation and calldata
+generation. `svm-call` reads a JSON array of `{ programId, keys, data }`
+instructions and prints the ICA address, EVM router address, and calldata.
+The caller supplies the EVM transaction's gas-payment value separately.
+
+An SVM entry in a warp apply strategy can use the EVM ICA submitter:
+
+```yaml
+solanatestnet:
+  submitter:
+    type: interchainAccount
+    chain: sepolia
+    destinationChain: solanatestnet
+    owner: "<EVM_OWNER_OR_SAFE>"
+    originInterchainAccountRouter: "<EVM_ICA_ROUTER>"
+    destinationInterchainAccountRouter: "<SVM_ICA_ROUTER_PROGRAM_ID>"
+    internalSubmitter:
+      type: gnosisSafeTxBuilder
+      chain: sepolia
+      safeAddress: "<EVM_OWNER_OR_SAFE>"
+      version: "1.0"
+```
+
+`gasLimit` is optional. By default the CLI quotes 1,400,000 destination compute
+units, the Sealevel relayer's per-transaction ceiling. A smaller explicit
+`gasLimit` can reduce the gas payment when the delivery's compute usage is known.
+The CLI quotes and sets the EVM origin transaction value, as with an EVM ICA
+strategy. The SVM warp router and any other affected programs must be owned by the
+derived ICA PDA. The strategy uses one message for the ordered SVM instructions.
+It rejects additional signers, slot-advance requirements, and custom transaction
+memory budgets. Program upgrades requiring direct Solana signing are not handled
+by this strategy. SVM fee changes are included in the same instruction batch, so
+no separate `feeSubmitter` is needed when the fee contract has the same owner.
+
 ### Router administration
 
 Owner-only instructions mirror the EVM ICA enrollment methods:
@@ -159,7 +200,7 @@ entries instead of EVM's parallel arrays.
   requested destination ISM.
 - Only CALLS messages are supported; no commitments, reveals, or delegatecalls.
 - Outbound calls are inline. No outbound buffer loading, automatic callbacks,
-  gas-payment integration, custom hooks, or CLI/relayer changes.
+  gas-payment integration, custom hooks, or relayer changes.
 - Existing transaction, CPI, account-meta return-data, heap, and compute limits apply.
 
 ## Validation
