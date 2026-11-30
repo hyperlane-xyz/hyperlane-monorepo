@@ -206,7 +206,9 @@ export class SvmProtocolProvider implements ProtocolProvider {
    * The first URL must be a valid http(s) URL without embedded credentials
    * (`user:pass@`, which fetch rejects). Invalid backup URLs are skipped with a
    * warning, so configs that only ever used the first URL keep working.
-   * Messages name the chain and URL index, never the URL (it may embed keys).
+   * Exact duplicate URLs keep only their first occurrence, so a repeated URL
+   * doesn't take several failover slots. Messages name the chain and URL
+   * index, never the URL (it may embed keys).
    */
   private getRpcUrls(
     chainMetadata: ChainMetadataForAltVM,
@@ -230,7 +232,10 @@ export class SvmProtocolProvider implements ProtocolProvider {
         'Skipping backup RPC URL that is not a valid http(s) URL',
       );
     });
-    return [firstUrl, ...validBackupUrls];
+    const uniqueBackupUrls = [...new Set(validBackupUrls)].filter(
+      (url) => url !== firstUrl,
+    );
+    return [firstUrl, ...uniqueBackupUrls];
   }
 }
 

@@ -124,6 +124,53 @@ describe('SvmProtocolProvider', () => {
       });
     }
 
+    it('keeps one failover slot per distinct RPC URL', async () => {
+      const urlA = 'https://a.example/key-a';
+      const urlB = 'https://b.example/key-b';
+      const freshProvider = new SvmProtocolProvider();
+      // url A rejects credentials; url B answers with a non-retryable error.
+      const fetchStub = sinon
+        .stub(globalThis, 'fetch')
+        .callsFake(async (input) =>
+          input === urlA
+            ? new Response('', { status: 401 })
+            : new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: '0',
+                  error: { code: -32602, message: 'invalid params' },
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              ),
+        );
+      const metadata: ChainMetadataForAltVM = {
+        name: FAKE_METADATA.name,
+        protocol: FAKE_METADATA.protocol,
+        domainId: FAKE_METADATA.domainId,
+        chainId: FAKE_METADATA.chainId,
+        rpcUrls: [{ http: urlA }, { http: urlA }, { http: urlB }],
+      };
+
+      try {
+        const manager = freshProvider.createWarpArtifactManager(metadata);
+        let caught: unknown;
+        try {
+          await manager.readWarpToken(FAKE_MAILBOX);
+        } catch (error) {
+          caught = error;
+        }
+        expect(
+          isSolanaError(caught, SOLANA_ERROR__JSON_RPC__INVALID_PARAMS),
+        ).to.equal(true);
+        expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
+      } finally {
+        sinon.restore();
+      }
+    });
+
     it('skips invalid backup RPC URLs with a warning and uses the valid ones', async () => {
       const urlA = 'https://a.example/key-a';
       const urlB = 'https://b.example/key-b';
