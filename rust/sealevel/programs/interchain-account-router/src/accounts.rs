@@ -80,7 +80,9 @@ impl RouterConfig {
             domain,
             router: Some(router),
         });
-        self.isms.insert(domain, ism);
+        if ism != H256::zero() {
+            self.isms.insert(domain, ism);
+        }
         msg!("Enrolled domain {} ISM {:?}", domain, ism);
         Ok(())
     }

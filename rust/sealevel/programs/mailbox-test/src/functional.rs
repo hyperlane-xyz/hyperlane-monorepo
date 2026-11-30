@@ -1074,8 +1074,8 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
         Ok(())
     }
 
-    // Exercise a normal-sized message and one too large to fit in a legacy/v0 tx.
-    for body_size in [32, 2048] {
+    // Exercise inline, buffered, and near the heap-safe buffered bound.
+    for body_size in [32, 2048, 2450] {
         let message = HyperlaneMessage {
             version: 3,
             nonce: 0,
@@ -1106,6 +1106,11 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
                 "buffer_test_recipient",
                 RECIPIENT,
                 processor!(receive::<2048>),
+            ),
+            2450 => test.add_program(
+                "buffer_test_recipient",
+                RECIPIENT,
+                processor!(receive::<2450>),
             ),
             _ => unreachable!(),
         }
@@ -1191,7 +1196,7 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
             &[&payer],
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("body size {body_size}: {error:?}"));
         assert_processed_message(&mut client, signature, processed, &message, 0).await;
         assert_eq!(
             client.get_account(buffer).await.unwrap().unwrap().data,
@@ -1252,7 +1257,12 @@ fn test_process_from_account_missing_malformed_or_oversized_buffer() {
     );
 
     let max_verify_data = solana_program::syscalls::MAX_CPI_INSTRUCTION_DATA_LEN as usize;
-    for (metadata_len, buffer_len) in [(0, 32 * 1024 + 1), (64, max_verify_data - 16 - 64 + 1)] {
+    for (metadata_len, buffer_len) in [
+        (0, 2561),
+        (64, 2560 - 64 + 1),
+        (0, 32 * 1024 + 1),
+        (64, max_verify_data - 16 - 64 + 1),
+    ] {
         let instruction = MailboxInstruction::InboxProcessFromAccount(InboxProcessFromAccount {
             metadata: vec![0; metadata_len],
         })

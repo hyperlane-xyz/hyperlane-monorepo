@@ -13,6 +13,7 @@ use hyperlane_sealevel_interchain_account_router::{
 };
 use hyperlane_sealevel_mailbox::{
     accounts::DispatchedMessageAccount,
+    error::Error as MailboxError,
     instruction::{InboxProcess, InboxProcessFromAccount, Instruction as MailboxInstruction},
     mailbox_dispatched_message_pda_seeds, mailbox_process_authority_pda_seeds,
     mailbox_processed_message_pda_seeds,
@@ -518,7 +519,15 @@ async fn handle_executes_warp_calls_and_mailbox_prevents_replay() {
         assert!(test.delivered(&message).await);
         // A fresh buffer ensures this is a distinct transaction for the same message.
         let replay = test.buffered_delivery_instruction(&message).await;
-        assert!(test.submit(replay).await.is_err());
+        assert!(matches!(
+            test.submit(replay).await,
+            Err(BanksClientError::TransactionError(
+                TransactionError::InstructionError(
+                    0,
+                    InstructionError::Custom(code)
+                )
+            )) if code == MailboxError::MessageAlreadyProcessed as u32
+        ));
     }
 }
 
@@ -620,7 +629,50 @@ async fn uses_mailbox_default_ism_and_rejects_nonzero_incoming_ism() {
 
     let mut custom = body(vec![]);
     custom.ism = Pubkey::new_unique().to_bytes().into();
-    assert!(handle_account_metas(&ROUTER, &handle(&message(custom))).is_err());
+    let rejected = message(custom);
+    assert!(handle_account_metas(&ROUTER, &handle(&rejected)).is_err());
+    let zero = message(body(vec![]));
+    let mut delivery = test.delivery_instruction(&zero).await;
+    let old_processed = Pubkey::find_program_address(
+        mailbox_processed_message_pda_seeds!(zero.id()),
+        &mailbox_id(),
+    )
+    .0;
+    let new_processed = Pubkey::find_program_address(
+        mailbox_processed_message_pda_seeds!(rejected.id()),
+        &mailbox_id(),
+    )
+    .0;
+    let rejected_body = InterchainAccountMessage::decode(&rejected.body).unwrap();
+    let rejected_ica = interchain_account_address(
+        &ROUTER,
+        rejected.origin,
+        &rejected_body.owner,
+        &rejected.sender,
+        &rejected_body.ism,
+        &rejected_body.salt,
+    )
+    .0;
+    for meta in &mut delivery.accounts {
+        if meta.pubkey == old_processed {
+            meta.pubkey = new_processed;
+        } else if meta.pubkey == ica() {
+            meta.pubkey = rejected_ica;
+        }
+    }
+    delivery.data = MailboxInstruction::InboxProcess(InboxProcess {
+        metadata: vec![],
+        message: rejected.to_vec(),
+    })
+    .into_instruction_data()
+    .unwrap();
+    assert!(matches!(
+        test.submit(delivery).await,
+        Err(BanksClientError::TransactionError(
+            TransactionError::InstructionError(0, InstructionError::InvalidInstructionData)
+        ))
+    ));
+    assert!(!test.delivered(&rejected).await);
 
     let accepted = message(body(vec![]));
     let delivery = test.delivery_instruction(&accepted).await;
@@ -632,6 +684,21 @@ async fn uses_mailbox_default_ism_and_rejects_nonzero_incoming_ism() {
     assert!(test.submit(delivery).await.is_err());
     assert!(!test.delivered(&accepted).await);
     ism.set_accept(true).await.unwrap();
+    let old_blockhash = test
+        .context
+        .banks_client
+        .get_latest_blockhash()
+        .await
+        .unwrap();
+    test.context.warp_to_slot(100).unwrap();
+    assert_ne!(
+        old_blockhash,
+        test.context
+            .banks_client
+            .get_latest_blockhash()
+            .await
+            .unwrap()
+    );
     let delivery = test.delivery_instruction(&accepted).await;
     test.submit(delivery).await.unwrap();
     assert!(test.delivered(&accepted).await);
@@ -873,6 +940,8 @@ async fn enrollment_matches_evm_immutability_and_unenrollment() {
         test.query::<Vec<u32>>(RouterInstruction::Domains).await,
         vec![1, 2, 3, 4, 5]
     );
+    assert!(!test.router_config().await.isms.contains_key(&2));
+    assert!(!test.router_config().await.isms.contains_key(&4));
     let config = test
         .context
         .banks_client
@@ -919,12 +988,15 @@ async fn enrollment_matches_evm_immutability_and_unenrollment() {
     test.configure(RouterInstruction::UnenrollRemoteRouters(vec![2, 3]))
         .await
         .unwrap();
+    assert!(!test.router_config().await.isms.contains_key(&2));
+    assert!(!test.router_config().await.isms.contains_key(&3));
     test.configure(RouterInstruction::EnrollRemoteRouter(2, [40; 32].into()))
         .await
         .unwrap();
     test.configure(RouterInstruction::UnenrollRemoteRouter(1))
         .await
         .unwrap();
+    assert_eq!(test.router_config().await.isms.get(&1), Some(&remote.ism));
     assert_eq!(
         test.query::<H256>(RouterInstruction::Routers(1)).await,
         H256::zero()
