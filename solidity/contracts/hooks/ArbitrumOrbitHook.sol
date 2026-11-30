@@ -91,7 +91,7 @@ contract ArbitrumOrbitHook is MailboxClient {
      * @notice Returns the required quote for dispatching a message.
      */
     function quoteDispatch(
-        bytes calldata, /*_message*/
+        bytes calldata _message,
         bytes calldata _metadata
     ) public view virtual returns (uint256) {
         uint256 gasLimit = _metadata.gasLimit();
@@ -100,7 +100,7 @@ contract ArbitrumOrbitHook is MailboxClient {
         }
         uint256 maxFeePerGas = tx.gasprice;
         uint256 maxSubmissionCost = inbox.calculateRetryableSubmissionFee(
-            _metadata.length
+            _message.length
         );
         return maxSubmissionCost + (gasLimit * maxFeePerGas);
     }
