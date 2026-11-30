@@ -117,4 +117,7 @@ export const regularIcas: ChainMap<Address> = {
   // Nov 10, 2026 - Aevo (v2 router, core 9.0.5)
   // ----------------------------------------------------------
   aevo: '0xaE2af12a7c18aAa441b290b7C40Bc3f07C8B9Ab7',
+
+  // Nov 30, 2026 - Collect (v2 router)
+  collect: '0x4EEcb6fd6018270f9F12959DFCBf2f597C001b0c',
 } as const;
