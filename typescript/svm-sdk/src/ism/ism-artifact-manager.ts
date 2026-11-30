@@ -81,6 +81,9 @@ export class SvmIsmArtifactManager implements IRawIsmArtifactManager {
     type: T,
     signer: SvmSigner,
   ): ArtifactWriter<RawIsmArtifactConfigs[T], SvmDeployedIsm> {
+    // Writers read through the signer's RPC so tx contents derive from
+    // the endpoint that submits them, never a failover endpoint that may lag.
+    const rpc = signer.getRpc();
     const writers: {
       [K in keyof RawIsmArtifactConfigs]?: () => ArtifactWriter<
         RawIsmArtifactConfigs[K],
@@ -90,7 +93,7 @@ export class SvmIsmArtifactManager implements IRawIsmArtifactManager {
       testIsm: () =>
         new SvmTestIsmWriter(
           { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.testIsm } },
-          this.rpc,
+          rpc,
           signer,
         ),
       compositeIsm: () =>
@@ -98,7 +101,7 @@ export class SvmIsmArtifactManager implements IRawIsmArtifactManager {
           {
             program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
           },
-          this.rpc,
+          rpc,
           signer,
         ),
       routingMessageIdMultisigIsm: () => {
@@ -110,7 +113,7 @@ export class SvmIsmArtifactManager implements IRawIsmArtifactManager {
           {
             program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.multisigIsm },
           },
-          this.rpc,
+          rpc,
           signer,
           this.knownDomainIds,
         );

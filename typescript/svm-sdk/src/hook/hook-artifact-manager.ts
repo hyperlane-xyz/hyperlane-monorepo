@@ -88,6 +88,9 @@ export class SvmHookArtifactManager implements IRawHookArtifactManager {
     RawHookArtifactConfigs[T],
     SvmDeployedHook | SvmDeployedIgpHook
   > {
+    // Writers read through the signer's RPC so tx contents derive from
+    // the endpoint that submits them, never a failover endpoint that may lag.
+    const rpc = signer.getRpc();
     const writers: Partial<{
       [K in keyof RawHookArtifactConfigs]: () => ArtifactWriter<
         RawHookArtifactConfigs[K],
@@ -101,7 +104,7 @@ export class SvmHookArtifactManager implements IRawHookArtifactManager {
         );
         return new SvmMerkleTreeHookWriter(
           { mailboxAddress: this.mailboxAddress },
-          this.rpc,
+          rpc,
           signer,
         );
       },
@@ -111,7 +114,7 @@ export class SvmHookArtifactManager implements IRawHookArtifactManager {
             program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.igp },
             domainId: this.domainId,
           },
-          this.rpc,
+          rpc,
           this.salt,
           signer,
         ),
