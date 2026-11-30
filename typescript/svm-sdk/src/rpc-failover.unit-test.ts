@@ -468,6 +468,30 @@ describe('createResilientRpcTransport', () => {
       expectedWaitSource: 'default',
     },
     {
+      name: 'asctime Retry-After read as UTC',
+      error: httpError(429, { 'retry-after': 'Sun Nov  6 08:49:37 1994' }),
+      wallNowMs: Date.UTC(1994, 10, 6, 8, 49, 27),
+      expectedSleepMs: 10_000,
+      expectedWaitSource: 'retry-after',
+    },
+    {
+      name: 'reset header when an asctime Retry-After has day Feb 30',
+      error: httpError(429, {
+        'retry-after': 'Mon Feb 30 08:49:37 1994',
+        'ratelimit-reset': '6',
+      }),
+      wallNowMs: Date.UTC(1994, 1, 1),
+      expectedSleepMs: 6_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'default when an asctime Retry-After has hour 99',
+      error: httpError(429, { 'retry-after': 'Sun Nov  6 99:49:37 1994' }),
+      wallNowMs: Date.UTC(1994, 10, 6),
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
       name: 'default for an out-of-range Retry-After',
       error: httpError(429, { 'retry-after': '9'.repeat(400) }),
       wallNowMs: 0,
@@ -1123,6 +1147,89 @@ describe('createResilientRpcTransport', () => {
 
     expect(h.calls).to.deep.equal([0]);
     expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('parses an asctime Retry-After without Date.parse and an IMF-fixdate with it', async () => {
+    const wallStartMs = Date.UTC(1994, 10, 6, 8, 49, 27);
+    const imfFixdate = 'Sun, 06 Nov 1994 08:49:37 GMT';
+    // In a UTC host Date.parse reads asctime correctly too, so only the
+    // absence of the call proves asctime is parsed as UTC independent of TZ.
+    const parse = sinon.spy(Date, 'parse');
+    try {
+      const asctime = createHarness(
+        [
+          [
+            {
+              error: httpError(429, {
+                'retry-after': 'Sun Nov  6 08:49:37 1994',
+              }),
+            },
+            { result: 'ok' },
+          ],
+        ],
+        { wallStartMs },
+      );
+      await asctime.transport<string>({ payload: PAYLOAD });
+      expect(asctime.sleeps).to.deep.equal([10_000]);
+      expect(parse.called).to.equal(false);
+
+      const imf = createHarness(
+        [
+          [
+            { error: httpError(429, { 'retry-after': imfFixdate }) },
+            { result: 'ok' },
+          ],
+        ],
+        { wallStartMs },
+      );
+      await imf.transport<string>({ payload: PAYLOAD });
+      expect(imf.sleeps).to.deep.equal([10_000]);
+      expect(parse.calledWith(imfFixdate)).to.equal(true);
+    } finally {
+      parse.restore();
+    }
+  });
+
+  it('rejects with the caller reason when the caller aborts as a response lands', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    const h = createHarness([
+      [{ result: 'ok', beforeResolve: () => controller.abort(reason) }],
+    ]);
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.disposals.count).to.equal(1);
+  });
+
+  it('rejects with the caller reason when the caller aborts as a cooldown sleep fulfils', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    let h: Harness | undefined;
+    h = createHarness([[{ result: 'unused' }]], {
+      // The sleep fulfils, and before the request resumes the caller aborts
+      // and a concurrent failure extends the cooldown past the deadline.
+      sleep: async (ms) => {
+        assert(h, 'harness not ready');
+        h.sleeps.push(ms);
+        h.clock.ms += ms;
+        h.cooldowns.block(endpointKey(0), 120_000);
+        controller.abort(reason);
+      },
+    });
+    h.cooldowns.block(endpointKey(0), 10_000);
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([]);
+    expect(h.sleeps).to.deep.equal([10_000]);
   });
 
   it('reselects without using an attempt when the chosen url is put on cooldown before dispatch', async () => {

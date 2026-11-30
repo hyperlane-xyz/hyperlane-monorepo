@@ -64,6 +64,23 @@ const RETRY_AFTER_HEADER = 'retry-after';
 const DELTA_SECONDS_PATTERN = /^\d+(\.\d+)?$/;
 // Every HTTP-date form (IMF-fixdate, RFC 850, asctime) starts with a day name.
 const HTTP_DATE_PATTERN = /^[A-Za-z]{3,9},?\s/;
+// asctime HTTP-date, e.g. `Sun Nov  6 08:49:37 1994`: no zone, UTC by RFC 9110.
+const ASCTIME_PATTERN =
+  /^[A-Za-z]{3} ([A-Za-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+const MONTH_ABBREVIATIONS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
 const RESET_HEADERS = ['ratelimit-reset', 'x-ratelimit-reset'] as const;
 const RATE_LIMIT_HEADER_PREFIXES = ['x-ratelimit-', 'ratelimit-'] as const;
 
@@ -148,8 +165,52 @@ function asUsableWaitMs(ms: number): number | undefined {
 }
 
 /**
+ * Parses an asctime HTTP-date as UTC. `Date.parse` would read this zone-less
+ * form in the host's local time zone.
+ */
+function parseAsctimeMs(value: string): number | undefined {
+  const match = ASCTIME_PATTERN.exec(value);
+  if (match === null) return undefined;
+  const [, month, day, hours, minutes, seconds, year] = match;
+  assert(
+    month && day && hours && minutes && seconds && year,
+    'asctime pattern must capture every date field',
+  );
+  const monthIndex = MONTH_ABBREVIATIONS.findIndex((name) => name === month);
+  if (monthIndex < 0) return undefined;
+  const fields = {
+    year: Number(year),
+    month: monthIndex,
+    day: Number(day.trim()),
+    hours: Number(hours),
+    minutes: Number(minutes),
+    seconds: Number(seconds),
+  };
+  const ms = Date.UTC(
+    fields.year,
+    fields.month,
+    fields.day,
+    fields.hours,
+    fields.minutes,
+    fields.seconds,
+  );
+  // Date.UTC rolls out-of-range fields over (Feb 30 → Mar 2, hour 99 → days
+  // later); such a date is malformed, not a different valid one.
+  const date = new Date(ms);
+  const roundTrips =
+    date.getUTCFullYear() === fields.year &&
+    date.getUTCMonth() === fields.month &&
+    date.getUTCDate() === fields.day &&
+    date.getUTCHours() === fields.hours &&
+    date.getUTCMinutes() === fields.minutes &&
+    date.getUTCSeconds() === fields.seconds;
+  return roundTrips ? ms : undefined;
+}
+
+/**
  * Parses a Retry-After value into ms. Delta-seconds (fractions allowed) are
- * rounded up; 0 is honored. An HTTP-date is used only when it lies in the
+ * rounded up; 0 is honored. An HTTP-date (IMF-fixdate, RFC 850, or asctime,
+ * which is read as UTC) is used only when it lies in the
  * future of `wallNowMs` — a past or present date (e.g. clock skew) is
  * unusable, as is any other value or a wait too large to represent, so the
  * caller falls through to the next wait source.
@@ -164,7 +225,10 @@ function parseRetryAfterMs(
     return asUsableWaitMs(Math.ceil(Number(trimmed) * 1000));
   }
   if (!HTTP_DATE_PATTERN.test(trimmed)) return undefined;
-  const dateMs = Date.parse(trimmed);
+  const dateMs = ASCTIME_PATTERN.test(trimmed)
+    ? parseAsctimeMs(trimmed)
+    : Date.parse(trimmed);
+  if (dateMs === undefined) return undefined;
   if (Number.isNaN(dateMs) || dateMs <= wallNowMs) return undefined;
   return asUsableWaitMs(dateMs - wallNowMs);
 }
@@ -370,6 +434,9 @@ export function createResilientRpcTransport(
       onDeadline: (urlIndex: number, sleepMs: number) => never,
     ): Promise<number> => {
       for (;;) {
+        // A caller abort that lands as a sleep fulfils wins over any deadline
+        // error from the re-read cooldowns.
+        signal?.throwIfAborted();
         const nowMs = deps.now();
         const urlIndex = selectNextUrlIndex(
           blockedUntilSnapshot(),
@@ -454,13 +521,16 @@ export function createResilientRpcTransport(
         attemptTimeoutMs,
         signal,
       );
+      let result: { response: RpcResponse<TResponse> } | undefined;
       let caught: unknown;
-      let timedOut: boolean;
+      let timedOut = false;
       try {
-        return await endpoint.transport<TResponse>({
-          payload,
-          signal: attemptSignal,
-        });
+        result = {
+          response: await endpoint.transport<TResponse>({
+            payload,
+            signal: attemptSignal,
+          }),
+        };
       } catch (error: unknown) {
         caught = error;
         timedOut = attemptSignal.aborted;
@@ -468,7 +538,9 @@ export function createResilientRpcTransport(
         dispose();
       }
 
+      // A caller abort wins over both a result and a failure that landed first.
       signal?.throwIfAborted();
+      if (result) return result.response;
 
       const failedAtMs = deps.now();
       const failure = timedOut
