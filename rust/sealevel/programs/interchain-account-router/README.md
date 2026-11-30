@@ -32,8 +32,7 @@ authority. Initialization checks the canonical upgradeable-loader ProgramData
 account, its owner, its state variant, and the authority signature. Initialize
 before revoking upgrade authority. The mailbox address is immutable; the initial
 router administrator is the upgrade authority. Configuration is stored at the
-standard ISM `VERIFY_ACCOUNT_METAS_PDA_SEEDS` PDA, which also serves account discovery.
-Earlier PoC config layouts are not migrated; use a fresh deployment and initialization.
+`["ica_router"]` PDA.
 
 The router accepts `Handle` only from the configured mailbox's signed process
 authority. As on EVM, the origin router need not be enrolled: its identity is part
@@ -53,8 +52,7 @@ Delivery executes the calls immediately, following the Hyp token recipient patte
 
 ```text
 Mailbox.process / InboxProcessFromAccount
-  -> ICA.Verify selects body.ism, or Inbox.default_ism when body.ism is zero
-     -> selected ISM verifies the full message and metadata
+  -> Inbox.default_ism verifies the full message and metadata
   -> ICA.Handle authenticates the mailbox's process authority
   -> executes all calls, signing only for the derived ICA
   -> mailbox delivery completes
@@ -75,26 +73,12 @@ creation, upload, and cleanup remain the caller's responsibility. Both entrypoin
 use the same ISM verification and `Handle` path; CPI, heap, and compute limits still
 apply.
 
-### Incoming ISM selection
+### Incoming ISM
 
-The router returns itself as the recipient ISM. A nonzero message-body ISM selects
-that program directly. Zero selects the configured mailbox's current default ISM,
-read from its canonical, mailbox-owned Inbox PDA. Failed custom verification never
-falls back to the default. Changing the default does not change a zero-ISM ICA's address.
-
-This requires the mailbox change that passes its Inbox read-only during ISM
-verification. The router never calls back into the mailbox. Self-referential ISMs
-and selecting the active mailbox as an ISM are rejected.
-
-The router exposes `Type = Composite`, `VerifyAccountMetas`, and
-`VerifyMetadataSpec` for the existing Sealevel relayer's iterative discovery.
-Verification accounts are config/VAM, Inbox, selected ISM program, selected ISM
-VAM, then the selected ISM's remaining accounts. The child's metadata is forwarded
-unchanged. Metadata discovery requires the selected ISM's `VerifyMetadataSpec`
-interface; older deployments lacking it need an upgrade or manually supplied metadata.
-
-ISMs requiring their own mailbox-signed process authority (such as composite
-`RateLimited`) cannot be nested here: the mailbox signs for the ICA router only.
+The router returns `None` as its recipient ISM, so the mailbox uses its current
+default ISM for every incoming ICA message. The message body's ISM must be zero;
+nonzero values are rejected during account discovery and handling. This leaves
+the ICA authority derivation tied to the zero ISM field.
 
 ### No callbacks into the active mailbox
 
@@ -162,7 +146,7 @@ ICA adds EVM's stricter semantics around those primitives: enrollment requires
 both existing values to be zero. Unenrollment fails for an absent router and
 retains its ISM. Consequently, a nonzero retained ISM blocks re-enrollment, exactly
 as on EVM. Batches are atomic. There is no standalone ISM setter on EVM ICA or here.
-The mappings never restrict incoming messages or override their ISM selection.
+The mappings never restrict incoming messages or affect their verification.
 
 `Routers(domain)`, `Isms(domain)`, `Domains`, and `GetOwner` take only the read-only
 config account and return Borsh `SimulationReturnData` wrapping `H256`, `H256`,
@@ -171,8 +155,8 @@ entries instead of EVM's parallel arrays.
 
 ## Initial scope
 
-- Incoming messages select a custom ISM or the live mailbox default as above.
-  Outgoing messages preserve the requested ISM.
+- Incoming messages use the mailbox default ISM. Outgoing messages preserve the
+  requested destination ISM.
 - Only CALLS messages are supported; no commitments, reveals, or delegatecalls.
 - Outbound calls are inline. No outbound buffer loading, automatic callbacks,
   gas-payment integration, custom hooks, or CLI/relayer changes.
