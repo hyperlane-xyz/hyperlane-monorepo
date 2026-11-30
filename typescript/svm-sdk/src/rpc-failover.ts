@@ -23,6 +23,22 @@ const DEFAULT_WAIT_MS = 15_000;
  */
 const WAKE_JITTER_MAX_MS = 250;
 /**
+ * Upper bound on how long a failure keeps an endpoint on cooldown in the
+ * shared store, so a huge (but representable) wait header can't block a URL
+ * for the store's lifetime: later requests probe it at most once a minute.
+ * The request that received the header is unaffected — a stored cooldown of
+ * this length ends at or after its deadline (failedAt >= start), so it still
+ * fails fast instead of sleeping and re-probing.
+ */
+const MAX_STORED_COOLDOWN_MS = 60_000;
+/**
+ * Least time an attempt must have before the deadline for it to be worth
+ * sending. A sleep that would leave less than this fails the request instead,
+ * so a request never wakes into a sliver of budget, times itself out, and
+ * puts a healthy endpoint on cooldown.
+ */
+const MIN_ATTEMPT_BUDGET_MS = 5_000;
+/**
  * Reset header values at or above this are Unix epoch seconds (2001-09-09
  * onwards); smaller values are delta-seconds. No real delta is ~31 years.
  */
@@ -68,7 +84,16 @@ export interface ResilientRpcEndpoint {
 export interface ResilientTransportDeps {
   logger: Logger;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Monotonic clock in ms. Drives deadlines, attempt timing and cooldowns so a
+   * wall-clock jump can't stretch or shrink them.
+   */
   now: () => number;
+  /**
+   * Wall-clock time in ms since the Unix epoch. Used only to turn absolute
+   * HTTP-date / epoch-seconds wait headers into a delay.
+   */
+  wallNow: () => number;
   /** Uniform in [0, 1); drives the wake jitter. */
   random: () => number;
   createTimeoutSignal: (
@@ -85,8 +110,9 @@ interface RetryableFailure {
 }
 
 /**
- * Per-endpoint cooldowns (blocked-until timestamps in ms) shared by every
- * request of every client given the same instance. Cooldowns only ever
+ * Per-endpoint cooldowns (blocked-until timestamps on the transport's
+ * monotonic clock, in ms) shared by every request of every client given the
+ * same instance. Cooldowns only ever
  * extend and expire by time: a shorter later wait or a successful response
  * (possibly from a request in flight before the block) never shortens one.
  */
@@ -116,57 +142,67 @@ export class RpcAttemptTimeoutError extends Error {
   }
 }
 
+/** A wait is usable only as a finite, non-negative safe integer of ms. */
+function asUsableWaitMs(ms: number): number | undefined {
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
+}
+
 /**
  * Parses a Retry-After value into ms. Delta-seconds (fractions allowed) are
  * rounded up; 0 is honored. An HTTP-date is used only when it lies in the
- * future — a past or present date (e.g. clock skew) is unusable, as is any
- * other value, so the caller falls through to the next wait source.
+ * future of `wallNowMs` — a past or present date (e.g. clock skew) is
+ * unusable, as is any other value or a wait too large to represent, so the
+ * caller falls through to the next wait source.
  */
 function parseRetryAfterMs(
   value: string | null,
-  nowMs: number,
+  wallNowMs: number,
 ): number | undefined {
   if (value === null) return undefined;
   const trimmed = value.trim();
   if (DELTA_SECONDS_PATTERN.test(trimmed)) {
-    return Math.ceil(Number(trimmed) * 1000);
+    return asUsableWaitMs(Math.ceil(Number(trimmed) * 1000));
   }
   if (!HTTP_DATE_PATTERN.test(trimmed)) return undefined;
   const dateMs = Date.parse(trimmed);
-  if (Number.isNaN(dateMs) || dateMs <= nowMs) return undefined;
-  return dateMs - nowMs;
+  if (Number.isNaN(dateMs) || dateMs <= wallNowMs) return undefined;
+  return asUsableWaitMs(dateMs - wallNowMs);
 }
 
 /**
  * Parses a RateLimit-Reset / X-RateLimit-Reset value into ms: integer
  * delta-seconds per the IETF RateLimit header draft, or Unix epoch seconds
- * when at or above EPOCH_SECONDS_THRESHOLD. An epoch at or before now (e.g.
- * clock skew) is unusable, so the caller falls through to the next source.
+ * when at or above EPOCH_SECONDS_THRESHOLD. An epoch at or before `wallNowMs`
+ * (e.g. clock skew), or a value too large to represent, is unusable, so the
+ * caller falls through to the next source.
  */
-function parseResetMs(value: string | null, nowMs: number): number | undefined {
+function parseResetMs(
+  value: string | null,
+  wallNowMs: number,
+): number | undefined {
   if (value === null) return undefined;
   const trimmed = value.trim();
   if (!/^\d+$/.test(trimmed)) return undefined;
-  const seconds = Number(trimmed);
-  if (seconds < EPOCH_SECONDS_THRESHOLD) return seconds * 1000;
-  const resetMs = seconds * 1000;
-  if (resetMs <= nowMs) return undefined;
-  return resetMs - nowMs;
+  const ms = asUsableWaitMs(Number(trimmed) * 1000);
+  if (ms === undefined) return undefined;
+  if (ms < EPOCH_SECONDS_THRESHOLD * 1000) return ms;
+  if (ms <= wallNowMs) return undefined;
+  return asUsableWaitMs(ms - wallNowMs);
 }
 
 function resolveWait(
   headers: Headers | undefined,
-  nowMs: number,
+  wallNowMs: number,
 ): { waitMs: number; waitSource: WaitSource } {
   const retryAfterMs = parseRetryAfterMs(
     headers?.get(RETRY_AFTER_HEADER) ?? null,
-    nowMs,
+    wallNowMs,
   );
   if (retryAfterMs !== undefined) {
     return { waitMs: retryAfterMs, waitSource: WaitSource.RetryAfter };
   }
   for (const header of RESET_HEADERS) {
-    const resetMs = parseResetMs(headers?.get(header) ?? null, nowMs);
+    const resetMs = parseResetMs(headers?.get(header) ?? null, wallNowMs);
     if (resetMs !== undefined) {
       return { waitMs: resetMs, waitSource: WaitSource.RateLimitReset };
     }
@@ -193,12 +229,12 @@ function getErrorCode(cause: unknown): string | undefined {
 
 function classifyRetryableFailure(
   error: unknown,
-  nowMs: number,
+  wallNowMs: number,
 ): RetryableFailure | null {
   if (isSolanaError(error, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR)) {
     const { statusCode, headers } = error.context;
     if (!RETRYABLE_HTTP_STATUSES.has(statusCode)) return null;
-    const { waitMs, waitSource } = resolveWait(headers, nowMs);
+    const { waitMs, waitSource } = resolveWait(headers, wallNowMs);
     return {
       waitMs,
       waitSource,
@@ -217,7 +253,7 @@ function classifyRetryableFailure(
     error instanceof TypeError &&
     NETWORK_FAILURE_MESSAGES.has(error.message)
   ) {
-    const { waitMs, waitSource } = resolveWait(undefined, nowMs);
+    const { waitMs, waitSource } = resolveWait(undefined, wallNowMs);
     return {
       waitMs,
       waitSource,
@@ -269,17 +305,23 @@ function attemptTimeoutFailure(timeoutMs: number): RetryableFailure {
  * MAX_ATTEMPTS attempts within DEADLINE_MS of the request start. Each attempt
  * is cut off after ATTEMPT_TIMEOUT_MS (or the remaining deadline).
  *
- * A failed endpoint is put on cooldown in the shared `cooldowns` for exactly
- * the wait the server asked for — Retry-After, else RateLimit-Reset /
- * X-RateLimit-Reset, else DEFAULT_WAIT_MS. A request starts at the first
+ * A failed endpoint is put on cooldown in the shared `cooldowns` for the wait
+ * the server asked for — Retry-After, else RateLimit-Reset /
+ * X-RateLimit-Reset, else DEFAULT_WAIT_MS — capped at MAX_STORED_COOLDOWN_MS. A request starts at the first
  * endpoint (in config order) not on cooldown and, after a failure, moves to
  * the next one in rotation immediately; it sleeps only while every endpoint
  * is on cooldown, until the earliest one is free plus up to
- * WAKE_JITTER_MAX_MS of jitter, then re-checks the shared cooldowns before
- * calling. If a sleep would reach the deadline, the last error is rethrown
- * instead. Other errors and caller
- * aborts propagate unchanged; an attempt timeout surfaces as
- * RpcAttemptTimeoutError.
+ * WAKE_JITTER_MAX_MS of jitter. Right before each dispatch it re-checks the
+ * shared cooldowns and reselects (without using up an attempt) if another
+ * request put the chosen endpoint on cooldown meanwhile. If a sleep would
+ * leave less than MIN_ATTEMPT_BUDGET_MS before the deadline, the request fails
+ * instead (rethrowing the last error, if any); an attempt the deadline cut
+ * short that times out doesn't put its endpoint on cooldown. Waits that are not
+ * representable (non-finite or beyond safe integers) are ignored in favour of
+ * the next wait source. Deadlines and cooldowns run on the monotonic
+ * `deps.now`; wall time is used only to interpret absolute wait headers.
+ * Other errors propagate unchanged, a caller abort rejects with the caller's
+ * reason, and an attempt timeout surfaces as RpcAttemptTimeoutError.
  *
  * Retries every method, so it must only back read-only clients: a retried
  * sendTransaction could land twice.
@@ -298,9 +340,12 @@ export function createResilientRpcTransport(
     endpoints.map(({ key }) => cooldowns.getBlockedUntil(key));
   // Sleeping only happens when every endpoint is on cooldown; jitter spreads
   // out concurrent waiters on the same expiry.
+  const isOnCooldown = (index: number, nowMs: number): boolean =>
+    cooldowns.getBlockedUntil(endpointAt(index).key) > nowMs;
   const sleepBeforeMs = (index: number, nowMs: number): number => {
-    const remainingMs =
-      cooldowns.getBlockedUntil(endpointAt(index).key) - nowMs;
+    const remainingMs = Math.ceil(
+      cooldowns.getBlockedUntil(endpointAt(index).key) - nowMs,
+    );
     if (remainingMs <= 0) return 0;
     return remainingMs + Math.round(deps.random() * WAKE_JITTER_MAX_MS);
   };
@@ -333,7 +378,9 @@ export function createResilientRpcTransport(
         );
         const sleepMs = sleepBeforeMs(urlIndex, nowMs);
         if (sleepMs === 0) return urlIndex;
-        if (nowMs + sleepMs >= deadlineMs) onDeadline(urlIndex, sleepMs);
+        if (nowMs + sleepMs + MIN_ATTEMPT_BUDGET_MS >= deadlineMs) {
+          onDeadline(urlIndex, sleepMs);
+        }
         deps.logger.warn(
           { method, urlIndex, sleepMs },
           'Every RPC endpoint is on cooldown; waiting',
@@ -342,37 +389,66 @@ export function createResilientRpcTransport(
       }
     };
 
+    let lastError: unknown;
+    // Before any attempt has failed there is no last error to rethrow.
+    const failBeforeFirstAttempt = (
+      blockedIndex: number,
+      sleepMs: number,
+    ): never => {
+      deps.logger.warn(
+        { method, urlIndex: blockedIndex, sleepMs },
+        'RPC request not attempted; every endpoint is on cooldown too close to the deadline',
+      );
+      throw new Error(
+        `Every RPC endpoint is on cooldown for at least ${sleepMs}ms, leaving under ${MIN_ATTEMPT_BUDGET_MS}ms of the ${DEADLINE_MS}ms request deadline`,
+      );
+    };
+
     signal?.throwIfAborted();
     let urlIndex = await awaitFreeEndpoint(
       endpoints.length - 1,
-      (blockedIndex, sleepMs) => {
-        deps.logger.warn(
-          { method, urlIndex: blockedIndex, sleepMs },
-          'RPC request not attempted; every endpoint is on cooldown past the deadline',
-        );
-        throw new Error(
-          `Every RPC endpoint is on cooldown for at least ${sleepMs}ms, past the ${DEADLINE_MS}ms request deadline`,
-        );
-      },
+      failBeforeFirstAttempt,
     );
 
-    let lastError: unknown;
     for (let attempt = 1; ; attempt++) {
-      signal?.throwIfAborted();
+      // Another request may have put the selected endpoint on cooldown since it
+      // was chosen; re-check synchronously right before dispatch and reselect
+      // without consuming an attempt.
+      for (;;) {
+        signal?.throwIfAborted();
+        if (!isOnCooldown(urlIndex, deps.now())) break;
+        const blockedIndex = urlIndex;
+        urlIndex = await awaitFreeEndpoint(
+          blockedIndex,
+          attempt === 1
+            ? failBeforeFirstAttempt
+            : (nextIndex, sleepMs) => {
+                deps.logger.warn(
+                  {
+                    method,
+                    urlIndex: blockedIndex,
+                    nextUrlIndex: nextIndex,
+                    attempt,
+                    sleepMs,
+                  },
+                  'RPC request failed; deadline exceeded',
+                );
+                throw lastError;
+              },
+        );
+      }
       const endpoint = endpointAt(urlIndex);
-      const attemptTimeoutMs = Math.min(
-        ATTEMPT_TIMEOUT_MS,
-        deadlineMs - deps.now(),
-      );
-      if (attemptTimeoutMs <= 0) {
+      const remainingMs = deadlineMs - deps.now();
+      if (remainingMs < MIN_ATTEMPT_BUDGET_MS) {
         deps.logger.warn(
-          { method, urlIndex, attempt },
+          { method, urlIndex, attempt, remainingMs },
           'RPC request failed; deadline exceeded',
         );
         throw attempt === 1
           ? new Error(`RPC request deadline of ${DEADLINE_MS}ms exceeded`)
           : lastError;
       }
+      const attemptTimeoutMs = Math.min(ATTEMPT_TIMEOUT_MS, remainingMs);
 
       const { signal: attemptSignal, dispose } = deps.createTimeoutSignal(
         attemptTimeoutMs,
@@ -392,18 +468,27 @@ export function createResilientRpcTransport(
         dispose();
       }
 
-      if (signal?.aborted) throw caught;
+      signal?.throwIfAborted();
 
       const failedAtMs = deps.now();
       const failure = timedOut
         ? attemptTimeoutFailure(attemptTimeoutMs)
-        : classifyRetryableFailure(caught, failedAtMs);
+        : classifyRetryableFailure(caught, deps.wallNow());
       if (!failure) throw caught;
 
       lastError = timedOut
         ? new RpcAttemptTimeoutError(attemptTimeoutMs, { cause: caught })
         : caught;
-      cooldowns.block(endpoint.key, failedAtMs + failure.waitMs);
+      // A timeout on an attempt the deadline cut short says nothing about the
+      // endpoint's health, so it doesn't put the endpoint on cooldown.
+      const truncatedTimeout =
+        timedOut && attemptTimeoutMs < ATTEMPT_TIMEOUT_MS;
+      const cooldownMs = truncatedTimeout
+        ? 0
+        : Math.min(failure.waitMs, MAX_STORED_COOLDOWN_MS);
+      if (cooldownMs > 0) {
+        cooldowns.block(endpoint.key, failedAtMs + cooldownMs);
+      }
 
       if (attempt >= MAX_ATTEMPTS) {
         deps.logger.warn(
@@ -412,6 +497,7 @@ export function createResilientRpcTransport(
             urlIndex,
             attempt,
             waitMs: failure.waitMs,
+            cooldownMs,
             waitSource: failure.waitSource,
             failure: failure.logContext,
           },
@@ -427,7 +513,7 @@ export function createResilientRpcTransport(
       );
       const sleepMs = sleepBeforeMs(nextUrlIndex, failedAtMs);
 
-      if (failedAtMs + sleepMs >= deadlineMs) {
+      if (failedAtMs + sleepMs + MIN_ATTEMPT_BUDGET_MS >= deadlineMs) {
         deps.logger.warn(
           {
             method,
@@ -435,6 +521,7 @@ export function createResilientRpcTransport(
             nextUrlIndex,
             attempt,
             waitMs: failure.waitMs,
+            cooldownMs,
             waitSource: failure.waitSource,
             sleepMs,
             failure: failure.logContext,
@@ -451,6 +538,7 @@ export function createResilientRpcTransport(
           nextUrlIndex,
           attempt,
           waitMs: failure.waitMs,
+          cooldownMs,
           waitSource: failure.waitSource,
           sleepMs,
           failure: failure.logContext,

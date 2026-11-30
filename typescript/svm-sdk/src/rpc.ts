@@ -29,8 +29,9 @@ export function createRpc(url: string): Rpc<SolanaRpcApi> {
  * Creates a read-only RPC client over `urls` (at least one), retrying
  * throttling (429), gateway (502/503/504), network failures and per-attempt
  * timeouts (20s) up to 4 attempts within a 60s per-request deadline. A failed
- * URL is put on cooldown in `cooldowns` for exactly the wait its response asks
- * for (Retry-After, else RateLimit-Reset / X-RateLimit-Reset, else 15s), so
+ * URL is put on cooldown in `cooldowns` for the wait its response asks for
+ * (Retry-After, else RateLimit-Reset / X-RateLimit-Reset, else 15s; capped at
+ * 1 minute so a URL is probed again at least once a minute), so
  * every client sharing `cooldowns` skips it; the next URL not on cooldown is
  * tried immediately, and a request sleeps (plus up to 250ms of jitter) only
  * while every URL is on cooldown. Never use it to submit transactions:
@@ -56,7 +57,8 @@ export function createResilientRpc(
     createResilientRpcTransport(endpoints, cooldowns, {
       logger: resilientRpcLogger,
       sleep,
-      now: () => Date.now(),
+      now: () => performance.now(),
+      wallNow: () => Date.now(),
       random: () => Math.random(),
       createTimeoutSignal,
     }),

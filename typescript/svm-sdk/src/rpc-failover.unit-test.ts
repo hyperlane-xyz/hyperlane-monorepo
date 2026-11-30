@@ -80,6 +80,27 @@ function connectionError(): TypeError {
 
 const endpointKey = (urlIndex: number) => `url-${urlIndex}`;
 
+/** Counts events and lets a test await a count without polling. */
+function createCounter() {
+  let count = 0;
+  const waiters: { target: number; resolve: () => void }[] = [];
+  return {
+    increment(): void {
+      count++;
+      for (const waiter of waiters.filter(({ target }) => target <= count)) {
+        waiters.splice(waiters.indexOf(waiter), 1);
+        waiter.resolve();
+      }
+    },
+    reached(target: number): Promise<void> {
+      if (count >= target) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        waiters.push({ target, resolve });
+      });
+    },
+  };
+}
+
 interface AttemptTimer {
   timeoutMs: number;
   controller: AbortController;
@@ -90,8 +111,12 @@ interface Harness {
   /** Another client over the same endpoints, clock and cooldown store. */
   newTransport: () => RpcTransport;
   cooldowns: RpcEndpointCooldowns;
+  /** Monotonic clock (`deps.now`). */
   clock: { ms: number };
+  /** Wall clock (`deps.wallNow`); advances with `clock` unless a test jumps it. */
+  wallClock: { ms: number };
   calls: number[];
+  callsReached: (count: number) => Promise<void>;
   sleeps: number[];
   attemptTimeouts: number[];
   disposals: { count: number };
@@ -100,19 +125,25 @@ interface Harness {
 
 interface HarnessOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  startMs?: number;
+  wallStartMs?: number;
   random?: () => number;
 }
 
 function createHarness(
   stepsPerUrl: NonEmptyArray<Step[]>,
-  { sleep, startMs = 0, random = () => 0 }: HarnessOptions = {},
+  { sleep, wallStartMs = 0, random = () => 0 }: HarnessOptions = {},
 ): Harness {
   const calls: number[] = [];
+  const callCounter = createCounter();
   const sleeps: number[] = [];
   const timers: AttemptTimer[] = [];
   const disposals = { count: 0 };
-  const clock = { ms: startMs };
+  const clock = { ms: 0 };
+  const wallClock = { ms: wallStartMs };
+  const elapse = (ms: number) => {
+    clock.ms += ms;
+    wallClock.ms += ms;
+  };
   const cooldowns = new RpcEndpointCooldowns();
   const logger = rootLogger.child({ module: 'resilient-rpc-test' });
   const warn = sinon.stub(logger, 'warn');
@@ -123,6 +154,7 @@ function createHarness(
       signal,
     }: Parameters<RpcTransport>[0]): Promise<RpcResponse<TResponse>> => {
       calls.push(urlIndex);
+      callCounter.increment();
       const step = steps.shift();
       assert(step, `No scripted response left for url ${urlIndex}`);
       if ('result' in step) {
@@ -135,14 +167,14 @@ function createHarness(
       if ('hang' in step) {
         const timer = timers.at(-1);
         assert(timer, 'Hanging attempt has no timeout signal');
-        clock.ms += timer.timeoutMs;
+        elapse(timer.timeoutMs);
         timer.controller.abort();
         assert(signal, 'Hanging attempt has no signal');
         signal.throwIfAborted();
         throw new Error('Attempt signal did not abort');
       }
       step.beforeThrow?.();
-      clock.ms += step.elapseMs ?? 0;
+      elapse(step.elapseMs ?? 0);
       throw step.error;
     };
 
@@ -162,9 +194,10 @@ function createHarness(
         sleep ??
         (async (ms) => {
           sleeps.push(ms);
-          clock.ms += ms;
+          elapse(ms);
         }),
       now: () => clock.ms,
+      wallNow: () => wallClock.ms,
       random,
       createTimeoutSignal: (timeoutMs, parent) => {
         const controller = new AbortController();
@@ -187,7 +220,9 @@ function createHarness(
     newTransport,
     cooldowns,
     clock,
+    wallClock,
     calls,
+    callsReached: (count) => callCounter.reached(count),
     sleeps,
     get attemptTimeouts() {
       return timers.map(({ timeoutMs }) => timeoutMs);
@@ -233,6 +268,7 @@ describe('createResilientRpcTransport', () => {
       nextUrlIndex: 1,
       attempt: 1,
       waitMs: 5000,
+      cooldownMs: 5000,
       waitSource: 'retry-after',
       sleepMs: 0,
       failure: { statusCode: 429, retryAfter: '5', rateLimit: {} },
@@ -242,7 +278,7 @@ describe('createResilientRpcTransport', () => {
   interface WaitCase {
     name: string;
     error: unknown;
-    nowMs: number;
+    wallNowMs: number;
     expectedSleepMs: number;
     expectedWaitSource: string;
   }
@@ -254,112 +290,112 @@ describe('createResilientRpcTransport', () => {
     {
       name: 'Retry-After delta-seconds',
       error: httpError(429, { 'retry-after': '10' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 10_000,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'Retry-After HTTP-date',
       error: httpError(429, { 'retry-after': 'Mon, 30 Nov 2026 00:00:10 GMT' }),
-      nowMs: DATE_NOW_MS,
+      wallNowMs: DATE_NOW_MS,
       expectedSleepMs: 9_750,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'Retry-After over RateLimit-Reset',
       error: httpError(429, { 'retry-after': '2', 'ratelimit-reset': '9' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 2_000,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'RateLimit-Reset delta-seconds',
       error: httpError(429, { 'ratelimit-reset': '7' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 7_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'X-RateLimit-Reset delta-seconds',
       error: httpError(429, { 'x-ratelimit-reset': '3' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 3_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'X-RateLimit-Reset epoch seconds',
       error: httpError(429, { 'x-ratelimit-reset': '1795996812' }),
-      nowMs: EPOCH_NOW_MS,
+      wallNowMs: EPOCH_NOW_MS,
       expectedSleepMs: 12_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'RateLimit-Reset when Retry-After is unparseable',
       error: httpError(429, { 'retry-after': 'soon', 'ratelimit-reset': '4' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 4_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default for a 429 without wait headers',
       error: httpError(429),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for an unparseable reset header',
       error: httpError(429, { 'x-ratelimit-reset': 'soon' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for HTTP 502',
       error: httpError(502),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for HTTP 503',
       error: httpError(503),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for HTTP 504',
       error: httpError(504),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Node fetch network failure',
       error: connectionError(),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Chrome fetch network failure',
       error: networkError('Failed to fetch'),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Firefox fetch network failure',
       error: networkError('NetworkError when attempting to fetch resource.'),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Safari fetch network failure',
       error: networkError('Load failed'),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
@@ -368,42 +404,42 @@ describe('createResilientRpcTransport', () => {
       error: new TypeError('terminated', {
         cause: { code: 'UND_ERR_SOCKET', message: 'other side closed' },
       }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'fractional Retry-After rounded up',
       error: httpError(429, { 'retry-after': '1.5' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 1_500,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'sub-second Retry-After',
       error: httpError(429, { 'retry-after': '0.5' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 500,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'fractional Retry-After over a reset header',
       error: httpError(429, { 'retry-after': '1.5', 'x-ratelimit-reset': '5' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 1_500,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'reset header when Retry-After is negative',
       error: httpError(429, { 'retry-after': '-5', 'x-ratelimit-reset': '5' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 5_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default for a garbage Retry-After',
       error: httpError(429, { 'retry-after': 'soon' }),
-      nowMs: 0,
+      wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
@@ -413,21 +449,52 @@ describe('createResilientRpcTransport', () => {
         'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT',
         'ratelimit-reset': '6',
       }),
-      nowMs: DATE_NOW_MS,
+      wallNowMs: DATE_NOW_MS,
       expectedSleepMs: 6_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default when the Retry-After HTTP-date is past',
       error: httpError(429, { 'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT' }),
-      nowMs: DATE_NOW_MS,
+      wallNowMs: DATE_NOW_MS,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default when the epoch reset is past',
       error: httpError(429, { 'x-ratelimit-reset': '1795996700' }),
-      nowMs: EPOCH_NOW_MS,
+      wallNowMs: EPOCH_NOW_MS,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for an out-of-range Retry-After',
+      error: httpError(429, { 'retry-after': '9'.repeat(400) }),
+      wallNowMs: 0,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'reset header when Retry-After is out of range',
+      error: httpError(429, {
+        'retry-after': '9'.repeat(400),
+        'ratelimit-reset': '7',
+      }),
+      wallNowMs: 0,
+      expectedSleepMs: 7_000,
+      expectedWaitSource: 'ratelimit-reset',
+    },
+    {
+      name: 'default for an out-of-range reset header',
+      error: httpError(429, { 'x-ratelimit-reset': '9'.repeat(400) }),
+      wallNowMs: EPOCH_NOW_MS,
+      expectedSleepMs: 15_000,
+      expectedWaitSource: 'default',
+    },
+    {
+      name: 'default for a reset header beyond safe integer ms',
+      error: httpError(429, { 'x-ratelimit-reset': '9'.repeat(20) }),
+      wallNowMs: EPOCH_NOW_MS,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
@@ -436,7 +503,7 @@ describe('createResilientRpcTransport', () => {
   for (const c of waitCases) {
     it(`waits per ${c.name} when the only url is blocked`, async () => {
       const h = createHarness([[{ error: c.error }, { result: 'ok' }]], {
-        startMs: c.nowMs,
+        wallStartMs: c.wallNowMs,
       });
 
       const result = await h.transport<string>({ payload: PAYLOAD });
@@ -444,6 +511,10 @@ describe('createResilientRpcTransport', () => {
       expect(result).to.equal('ok');
       expect(h.calls).to.deep.equal([0, 0]);
       expect(h.sleeps).to.deep.equal([c.expectedSleepMs]);
+      // Cooldowns live on the monotonic clock, which starts at 0 here.
+      expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(
+        c.expectedSleepMs,
+      );
       expect(h.warn.firstCall.args[0]).to.include({
         waitMs: c.expectedSleepMs,
         waitSource: c.expectedWaitSource,
@@ -557,7 +628,105 @@ describe('createResilientRpcTransport', () => {
     expect(h.warn.lastCall.args[1]).to.equal(
       'RPC request failed; deadline exceeded',
     );
-    expect(h.warn.lastCall.args[0]).to.include({ sleepMs: 120_000 });
+    expect(h.warn.lastCall.args[0]).to.include({
+      waitMs: 120_000,
+      cooldownMs: 60_000,
+      sleepMs: 60_000,
+    });
+  });
+
+  it('caps a day-long Retry-After cooldown at one minute while still failing fast', async () => {
+    const error = httpError(429, { 'retry-after': '86400' });
+    const h = createHarness([[{ error, elapseMs: 500 }, { result: 'ok' }]]);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.warn.lastCall.args[0]).to.include({
+      waitMs: 86_400_000,
+      cooldownMs: 60_000,
+    });
+    // failedAt is 500 on the monotonic clock.
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(60_500);
+
+    h.clock.ms = 60_500;
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('ok');
+    expect(h.calls).to.deep.equal([0, 0]);
+    expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('fails a request without calling or sleeping when a capped cooldown leaves too little of its deadline', async () => {
+    const error = httpError(429, { 'retry-after': '86400' });
+    const h = createHarness([[{ error }, { result: 'unused' }]]);
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    h.clock.ms = 100;
+    let caught: unknown;
+    try {
+      await h.transport({ payload: PAYLOAD });
+    } catch (e) {
+      caught = e;
+    }
+
+    assert(caught instanceof Error, 'Expected an error');
+    expect(caught.message).to.equal(
+      'Every RPC endpoint is on cooldown for at least 59900ms, leaving under 5000ms of the 60000ms request deadline',
+    );
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([]);
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(60_000);
+  });
+
+  it('waits out a capped cooldown when enough of the deadline remains', async () => {
+    const error = httpError(429, { 'retry-after': '86400' });
+    const h = createHarness([[{ error }, { result: 'ok' }]]);
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    h.clock.ms = 10_000;
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('ok');
+
+    expect(h.sleeps).to.deep.equal([50_000]);
+    expect(h.calls).to.deep.equal([0, 0]);
+    expect(h.attemptTimeouts).to.deep.equal([20_000, 10_000]);
+  });
+
+  it('does not put an endpoint on cooldown for a timeout the deadline cut short', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '45' }) }, { hang: true }],
+    ]);
+
+    let caught: unknown;
+    try {
+      await h.transport({ payload: PAYLOAD });
+    } catch (e) {
+      caught = e;
+    }
+
+    assert(caught instanceof RpcAttemptTimeoutError, 'Expected a timeout');
+    expect(caught.timeoutMs).to.equal(15_000);
+    expect(h.attemptTimeouts).to.deep.equal([20_000, 15_000]);
+    // Still the cooldown from the 429; the truncated timeout added none.
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(45_000);
+    expect(h.warn.lastCall.args[0]).to.include({
+      waitMs: 15_000,
+      cooldownMs: 0,
+    });
+  });
+
+  it('stores cooldowns under one minute unchanged', async () => {
+    const h = createHarness([
+      [{ error: httpError(429, { 'retry-after': '59' }) }],
+      [{ result: 'b' }],
+    ]);
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('b');
+
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(59_000);
+    expect(h.warn.firstCall.args[0]).to.include({
+      waitMs: 59_000,
+      cooldownMs: 59_000,
+    });
   });
 
   it('retries a hung attempt on the next url once its timeout fires', async () => {
@@ -576,6 +745,7 @@ describe('createResilientRpcTransport', () => {
       nextUrlIndex: 1,
       attempt: 1,
       waitMs: 15_000,
+      cooldownMs: 15_000,
       waitSource: 'default',
       sleepMs: 0,
       failure: { errorName: 'AttemptTimeout', timeoutMs: 20_000 },
@@ -654,7 +824,7 @@ describe('createResilientRpcTransport', () => {
 
     assert(caught instanceof Error, 'Expected an error');
     expect(caught.message).to.equal(
-      'Every RPC endpoint is on cooldown for at least 70000ms, past the 60000ms request deadline',
+      'Every RPC endpoint is on cooldown for at least 70000ms, leaving under 5000ms of the 60000ms request deadline',
     );
     expect(h.calls).to.deep.equal([]);
     expect(h.sleeps).to.deep.equal([]);
@@ -747,9 +917,7 @@ describe('createResilientRpcTransport', () => {
     ]);
 
     const first = h.transport<string>({ payload: PAYLOAD });
-    while (h.calls.length < 2) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
+    await h.callsReached(2);
     const second = await h.transport<string>({ payload: PAYLOAD });
     release();
 
@@ -760,6 +928,7 @@ describe('createResilientRpcTransport', () => {
 
   it('re-checks shared cooldowns after waking instead of calling a url refreshed meanwhile', async () => {
     const pendingSleeps: { ms: number; wake: () => void }[] = [];
+    const sleepCounter = createCounter();
     const h = createHarness(
       [
         [
@@ -772,14 +941,11 @@ describe('createResilientRpcTransport', () => {
         sleep: (ms) =>
           new Promise<void>((resolve) => {
             pendingSleeps.push({ ms, wake: resolve });
+            sleepCounter.increment();
           }),
       },
     );
-    const settle = async (sleepCount: number) => {
-      while (pendingSleeps.length < sleepCount) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
-    };
+    const settle = (sleepCount: number) => sleepCounter.reached(sleepCount);
     const wake = (index: number) => {
       const pending = pendingSleeps[index];
       assert(pending, `No pending sleep at ${index}`);
@@ -937,6 +1103,64 @@ describe('createResilientRpcTransport', () => {
     expect(h.calls).to.deep.equal([0]);
   });
 
+  it('rejects with the caller reason when the caller aborts as a retryable failure lands', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller aborted');
+    const h = createHarness([
+      [
+        {
+          error: httpError(429, { 'retry-after': '1' }),
+          beforeThrow: () => controller.abort(reason),
+        },
+      ],
+      [{ result: 'unused' }],
+    ]);
+
+    await expectRejection(
+      h.transport({ payload: PAYLOAD, signal: controller.signal }),
+      reason,
+    );
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([]);
+  });
+
+  it('reselects without using an attempt when the chosen url is put on cooldown before dispatch', async () => {
+    const h = createHarness([
+      [{ result: 'unused' }],
+      [{ error: httpError(429, { 'retry-after': '0' }) }, { result: 'b' }],
+    ]);
+
+    const pending = h.transport<string>({ payload: PAYLOAD });
+    // url0 is already selected but not yet dispatched; a concurrent request's
+    // failure lands now.
+    h.cooldowns.block(endpointKey(0), 30_000);
+
+    expect(await pending).to.equal('b');
+    expect(h.calls).to.deep.equal([1, 1]);
+    expect(h.warn.firstCall.args[0]).to.include({ urlIndex: 1, attempt: 1 });
+  });
+
+  it('keeps deadlines and cooldowns on the monotonic clock when the wall clock jumps back', async () => {
+    const h = createHarness(
+      [[{ error: httpError(429, { 'retry-after': '45' }) }, { result: 'ok' }]],
+      {
+        wallStartMs: EPOCH_NOW_MS,
+        sleep: async (ms) => {
+          h.sleeps.push(ms);
+          h.clock.ms += ms;
+          h.wallClock.ms -= 3_600_000;
+        },
+      },
+    );
+
+    expect(await h.transport<string>({ payload: PAYLOAD })).to.equal('ok');
+
+    expect(h.sleeps).to.deep.equal([45_000]);
+    expect(h.attemptTimeouts).to.deep.equal([20_000, 15_000]);
+    expect(h.cooldowns.getBlockedUntil(endpointKey(0))).to.equal(45_000);
+  });
+
   it('rethrows an error raised after abort unchanged, even if otherwise retryable', async () => {
     const controller = new AbortController();
     const reason = connectionError();
@@ -979,6 +1203,7 @@ describe('createResilientRpcTransport', () => {
         nextUrlIndex: 0,
         attempt: 1,
         waitMs: 15_000,
+        cooldownMs: 15_000,
         waitSource: 'default',
         sleepMs: 15_000,
         failure: { errorName: 'TypeError', errorCode: 'ECONNRESET' },
@@ -989,6 +1214,7 @@ describe('createResilientRpcTransport', () => {
         nextUrlIndex: 0,
         attempt: 2,
         waitMs: 1_000,
+        cooldownMs: 1_000,
         waitSource: 'retry-after',
         sleepMs: 1_000,
         failure: {
@@ -1066,9 +1292,11 @@ describe('createResilientRpc', () => {
   });
 
   it('rejects with the caller abort reason when aborted mid-attempt on the real transport', async () => {
+    const fetchCalls = createCounter();
     const fetchStub = sinon
       .stub(globalThis, 'fetch')
       .callsFake(async (_input, init) => {
+        fetchCalls.increment();
         const signal = init?.signal;
         assert(signal, 'Expected fetch to receive an abort signal');
         await new Promise<void>((resolve) => {
@@ -1088,9 +1316,7 @@ describe('createResilientRpc', () => {
     const pending = rpc
       .getBalance(address('4QwSwNriKPrz8DLW4ju5uxC2TN5cksJx6tPUPj7DGLAW'))
       .send({ abortSignal: controller.signal });
-    while (fetchStub.callCount === 0) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
+    await fetchCalls.reached(1);
     controller.abort(reason);
 
     await expectRejection(pending, reason);
