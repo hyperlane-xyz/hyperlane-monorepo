@@ -52,7 +52,7 @@ contract ArbitrumOrbitHook is MailboxClient {
     function postDispatch(
         bytes calldata _message,
         bytes calldata _metadata
-    ) external payable virtual {
+    ) external payable virtual override {
         require(msg.sender == address(mailbox), "!mailbox");
 
         uint256 gasLimit = _metadata.gasLimit();
