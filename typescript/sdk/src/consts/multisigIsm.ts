@@ -66,6 +66,7 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
         address: '0x774ac679b8ccd9781213432ba19e8226301732f6',
         alias: 'Luganodes',
       },
+      DEFAULT_ENIGMA_VALIDATOR,
     ],
   },
   elysium: {
