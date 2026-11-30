@@ -58,19 +58,29 @@ import {
   withIntermediateWarpOwner,
 } from './warp.js';
 
+// What the derivation of the standard of an Aevo token calls the token with: the
+// selector of the getter of what a minter has minted, with the zero address as
+// the minter.
+const OUTSTANDING_GETTER_CALL_DATA = `0x963aee20${'0'.repeat(64)}`;
+
 // The standard of an Aevo token is derived with a call of the getter of what a
 // minter has minted: a token that has it answers, and one that has not reverts
-// without data. Any other call to the provider is one that is not expected.
+// without data. Any other call to the provider, and any other call data to
+// these tokens, is one that is not expected.
 function stubOutstandingGetter(
   provider: ethers.providers.Provider,
   getters: { answering: string[]; reverting: string[] },
 ): void {
   sinon.stub(provider, 'call').callsFake(async (transaction) => {
     const to = await transaction.to;
-    if (!isNullish(to) && getters.answering.includes(to)) {
-      return ethers.utils.hexZeroPad('0x00', 32);
+    const data = await transaction.data;
+    const answering = !isNullish(to) && getters.answering.includes(to);
+    const reverting = !isNullish(to) && getters.reverting.includes(to);
+    if ((answering || reverting) && data !== OUTSTANDING_GETTER_CALL_DATA) {
+      throw new Error(`Unexpected call data ${data}`);
     }
-    if (!isNullish(to) && getters.reverting.includes(to)) {
+    if (answering) return ethers.utils.hexZeroPad('0x00', 32);
+    if (reverting) {
       throw Object.assign(new Error('call revert exception'), {
         code: 'CALL_EXCEPTION',
         data: '0x',
@@ -465,6 +475,7 @@ describe('the standards of the routers of a route', () => {
       };
       const warpCoreConfig: WarpCoreConfig = { tokens: [existing] };
       const addWarpRoute = sinon.stub().resolves();
+      const warn = sinon.stub(rootLogger, 'warn');
       sinon
         .stub(multiProvider, 'getSigner')
         .returns(ethers.Wallet.createRandom());
@@ -523,6 +534,9 @@ describe('the standards of the routers of a route', () => {
       expect(getCodes[0].callCount).to.equal(1);
       expect(getCodes[1].callCount).to.equal(1);
       expect(getCodes[2].called).to.equal(false);
+      // The standard of the existing chain is derived, not reused from its
+      // registry token, which holds the same one.
+      expect(warn.called).to.equal(false);
     });
 
     // A chain of a protocol the context does not support is left out of the
