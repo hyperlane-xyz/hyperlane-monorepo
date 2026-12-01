@@ -4571,7 +4571,8 @@
       "domainId": 201400007,
       "gasCurrencyCoinGeckoId": "ethereum",
       "index": {
-        "from": 81612
+        "from": 81612,
+        "chunk": 999
       },
       "name": "collect",
       "nativeToken": {

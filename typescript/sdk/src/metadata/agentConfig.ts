@@ -1037,12 +1037,11 @@ export function buildAgentConfig(
       ...metadata,
       ...coreAddresses,
       ...(additionalConfig ? additionalConfig[chain] : {}),
-      ...(startBlocks[chain] !== undefined && {
-        index: {
-          from: startBlocks[chain],
-        },
-      }),
     };
+    const startBlock = startBlocks[chain];
+    if (startBlock !== undefined) {
+      chainConfig.index = { ...chainConfig.index, from: startBlock };
+    }
     chainConfigs[chain] = chainConfig;
   }
 
