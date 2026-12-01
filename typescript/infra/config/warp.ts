@@ -15,6 +15,14 @@ import { getRouterConfigsForAllVms } from '../scripts/core-utils.js';
 import { EnvironmentConfig } from '../src/config/environment.js';
 import { RouterConfigWithoutOwner } from '../src/config/warp.js';
 
+import {
+  getAevoUSDCStagingWarpConfig,
+  getAevoUSDCWarpConfig,
+} from './environments/mainnet3/warp/configGetters/getAevoUSDCWarpConfig.js';
+import {
+  getAevoWETHStagingWarpConfig,
+  getAevoWETHWarpConfig,
+} from './environments/mainnet3/warp/configGetters/getAevoWETHWarpConfig.js';
 import { getAleoUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getAleoUSDCWarpConfig.js';
 
 import {
@@ -155,6 +163,10 @@ export const warpConfigGetterMap: Record<string, WarpConfigGetter> = {
     getUSDTCitreaMoonpayStagingWarpConfig,
   [WarpRouteIds.CROSSMoonpayLocalBridgeUSDT]:
     getCrossMoonpayLocalBridgeWarpConfig,
+  [WarpRouteIds.USDCAevo]: getAevoUSDCWarpConfig,
+  [WarpRouteIds.WETHAevo]: getAevoWETHWarpConfig,
+  [WarpRouteIds.USDCAevoSTAGING]: getAevoUSDCStagingWarpConfig,
+  [WarpRouteIds.WETHAevoSTAGING]: getAevoWETHStagingWarpConfig,
 };
 
 type StrategyConfigGetter = () => ChainSubmissionStrategy;
