@@ -1,5 +1,13 @@
 # @hyperlane-xyz/metrics
 
+## 1.0.8
+
+### Patch Changes
+
+- @hyperlane-xyz/sdk@46.0.1
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/core@12.4.0
+
 ## 1.0.7
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @hyperlane-xyz/http-registry-server
 
+## 46.0.1
+
+### Patch Changes
+
+- @hyperlane-xyz/sdk@46.0.1
+- @hyperlane-xyz/utils@46.0.1
+
 ## 46.0.0
 
 ### Patch Changes

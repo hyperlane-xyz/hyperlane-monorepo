@@ -1,5 +1,13 @@
 # @hyperlane-xyz/sealevel-sdk
 
+## 46.0.1
+
+### Patch Changes
+
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/forking-sdk@10.0.5
+- @hyperlane-xyz/provider-sdk@11.0.5
+
 ## 46.0.0
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @hyperlane-xyz/aleo-sdk
 
+## 46.0.1
+
+### Patch Changes
+
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/provider-sdk@11.0.5
+
 ## 46.0.0
 
 ### Patch Changes

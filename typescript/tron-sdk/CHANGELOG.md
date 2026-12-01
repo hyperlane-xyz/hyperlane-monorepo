@@ -1,5 +1,13 @@
 # @hyperlane-xyz/tron-sdk
 
+## 26.1.1
+
+### Patch Changes
+
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/core@12.4.0
+- @hyperlane-xyz/provider-sdk@11.0.5
+
 ## 26.1.0
 
 ### Minor Changes

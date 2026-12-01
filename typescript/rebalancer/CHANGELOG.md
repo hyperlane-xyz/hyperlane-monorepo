@@ -1,5 +1,17 @@
 # @hyperlane-xyz/rebalancer
 
+## 29.2.1
+
+### Patch Changes
+
+- a25567b: The rebalancer monitor no longer stalls every cycle when a chain's reorgPeriod is a named finality tag (e.g. `finalized`) that the active provider backend cannot serve. `getConfirmedBlockTag` now degrades to a numeric confirmation depth when `getBlock(<tag>)` returns null or throws, instead of asserting and aborting the whole poll cycle for all chains.
+  - @hyperlane-xyz/sdk@46.0.1
+  - @hyperlane-xyz/utils@46.0.1
+  - @hyperlane-xyz/metrics@1.0.8
+  - @hyperlane-xyz/core@12.4.0
+  - @hyperlane-xyz/provider-sdk@11.0.5
+  - @hyperlane-xyz/tron-sdk@26.1.1
+
 ## 29.2.0
 
 ### Minor Changes

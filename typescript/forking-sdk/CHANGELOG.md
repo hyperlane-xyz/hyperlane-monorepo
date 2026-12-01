@@ -1,5 +1,12 @@
 # @hyperlane-xyz/forking-sdk
 
+## 10.0.5
+
+### Patch Changes
+
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/provider-sdk@11.0.5
+
 ## 10.0.4
 
 ### Patch Changes

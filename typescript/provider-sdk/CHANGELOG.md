@@ -1,5 +1,11 @@
 # @hyperlane-xyz/provider-sdk
 
+## 11.0.5
+
+### Patch Changes
+
+- @hyperlane-xyz/utils@46.0.1
+
 ## 11.0.4
 
 ### Patch Changes
