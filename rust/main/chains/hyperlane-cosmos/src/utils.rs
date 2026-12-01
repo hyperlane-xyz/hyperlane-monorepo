@@ -30,6 +30,12 @@ use tracing::warn;
 use hyperlane_core::{AccountAddressType, ChainResult, FixedPointNumber, TxOutcome, H256};
 
 const INJECTIVE_PUBLIC_KEY_TYPE_URL: &str = "/injective.crypto.v1beta1.ethsecp256k1.PubKey";
+/// The eth_secp256k1 key of chains built on cosmos/evm.
+const COSMOS_EVM_PUBLIC_KEY_TYPE_URL: &str = "/cosmos.evm.crypto.v1.ethsecp256k1.PubKey";
+
+fn is_eth_secp256k1_type_url(type_url: &str) -> bool {
+    type_url == INJECTIVE_PUBLIC_KEY_TYPE_URL || type_url == COSMOS_EVM_PUBLIC_KEY_TYPE_URL
+}
 
 use crate::HyperlaneCosmosError;
 
@@ -51,19 +57,20 @@ pub fn normalize_public_key(
         SignerPublicKey::Any(pk) => {
             if pk.type_url != PublicKey::ED25519_TYPE_URL
                 && pk.type_url != PublicKey::SECP256K1_TYPE_URL
-                && pk.type_url != INJECTIVE_PUBLIC_KEY_TYPE_URL
+                && !is_eth_secp256k1_type_url(&pk.type_url)
             {
                 let msg = format!(
-                    "can only normalize public keys with a known TYPE_URL: {}, {}, {}",
+                    "can only normalize public keys with a known TYPE_URL: {}, {}, {}, {}",
                     PublicKey::ED25519_TYPE_URL,
                     PublicKey::SECP256K1_TYPE_URL,
-                    INJECTIVE_PUBLIC_KEY_TYPE_URL
+                    INJECTIVE_PUBLIC_KEY_TYPE_URL,
+                    COSMOS_EVM_PUBLIC_KEY_TYPE_URL
                 );
                 warn!(pk.type_url, msg);
                 Err(HyperlaneCosmosError::PublicKeyError(msg.to_owned()))?
             }
 
-            let (pub_key, account_address_type) = if pk.type_url == INJECTIVE_PUBLIC_KEY_TYPE_URL {
+            let (pub_key, account_address_type) = if is_eth_secp256k1_type_url(&pk.type_url) {
                 let any = Any {
                     type_url: PublicKey::SECP256K1_TYPE_URL.to_owned(),
                     value: pk.value,

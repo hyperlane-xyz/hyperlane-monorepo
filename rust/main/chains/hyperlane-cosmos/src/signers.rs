@@ -61,6 +61,22 @@ impl Signer {
     pub fn address_h256(&self) -> H256 {
         self.address.digest()
     }
+
+    /// Sign a 32-byte prehash the way eth_secp256k1 verifiers (cosmos/evm,
+    /// go-ethereum) expect: a 64-byte R||S with S in the lower half of the
+    /// curve order. No recovery id: those verifiers reject 65 bytes or
+    /// ignore the 65th.
+    pub fn sign_eth_prehash(&self, digest: &[u8; 32]) -> ChainResult<[u8; 64]> {
+        use k256::ecdsa::signature::hazmat::PrehashSigner;
+
+        let key = k256::ecdsa::SigningKey::from_slice(self.private_key.expose_secret())
+            .map_err(|e| HyperlaneCosmosError::SignerInfoError(e.to_string()))?;
+        let signature: k256::ecdsa::Signature = key
+            .sign_prehash(digest)
+            .map_err(|e| HyperlaneCosmosError::SignerInfoError(e.to_string()))?;
+        let signature = signature.normalize_s().unwrap_or(signature);
+        Ok(signature.to_bytes().into())
+    }
 }
 
 #[cfg(test)]

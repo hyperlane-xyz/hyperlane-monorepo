@@ -338,6 +338,13 @@ pub fn build_cosmos_connection_conf(
         .parse_string()
         .end();
 
+    let eth_secp256k1_pub_key_type_url = chain
+        .chain(err)
+        .get_opt_key("ethSecp256k1PubKeyTypeUrl")
+        .parse_string()
+        .end()
+        .map(str::to_owned);
+
     if !local_err.is_ok() {
         err.merge(local_err);
         return None;
@@ -369,7 +376,8 @@ pub fn build_cosmos_connection_conf(
         native_token,
         gas_multiplier,
         compat_mode,
-    );
+    )
+    .map(|config| config.with_eth_secp256k1_pub_key_type_url(eth_secp256k1_pub_key_type_url));
 
     match config {
         Err(e) => {
@@ -1126,6 +1134,44 @@ mod tests {
             });
             assert_eq!(version, expected);
             assert_eq!(errors.is_ok(), expected.is_some());
+        }
+    }
+
+    #[test]
+    fn cosmos_eth_secp256k1_pub_key_type_url_is_opt_in() {
+        const TYPE_URL: &str = "/cosmos.evm.crypto.v1.ethsecp256k1.PubKey";
+        for (extra, expected) in [
+            (json!({}), None),
+            (
+                json!({"ethsecp256k1pubkeytypeurl": TYPE_URL}),
+                Some(TYPE_URL),
+            ),
+        ] {
+            let mut value = json!({
+                "chainid": "evm-test-1",
+                "grpcurls": [{"http": "http://localhost:9090"}],
+                "bech32prefix": "cosmos",
+                "gasprice": {"denom": "atest", "amount": "0.1"},
+                "contractaddressbytes": 32,
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let chain = ValueParser::new(ConfigPath::default(), &value);
+            let mut errors = ConfigParsingError::default();
+            let connection = build_cosmos_connection_conf(
+                &[Url::parse("http://localhost:26657").unwrap()],
+                &chain,
+                &mut errors,
+                OpSubmissionConfig::default(),
+                HyperlaneDomainProtocol::CosmosNative,
+            );
+            assert!(errors.is_ok(), "{errors:?}");
+            let Some(ChainConnectionConf::CosmosNative(connection)) = connection else {
+                panic!("expected a cosmos native connection");
+            };
+            assert_eq!(connection.get_eth_secp256k1_pub_key_type_url(), expected);
         }
     }
 
