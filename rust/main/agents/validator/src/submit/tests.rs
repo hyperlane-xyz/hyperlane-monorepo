@@ -3099,11 +3099,16 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
         }
         for position in start..=start + 1 {
             let leaf = leaves[0];
+            let range = if matches!(mode, IndexMode::Block) && position > start {
+                position..=position + 1
+            } else {
+                position..=position
+            };
             indexer
                 .expect_fetch_logs_in_range()
                 .once()
                 .in_sequence(&mut calls)
-                .with(mockall::predicate::eq(position..=position))
+                .with(mockall::predicate::eq(range))
                 .returning(move |_| {
                     if position == start {
                         Ok(vec![(leaf.into(), hyperlane_core::LogMeta::default())])
@@ -3112,6 +3117,18 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
                             "RPC unavailable",
                         ))
                     }
+                });
+        }
+        if matches!(mode, IndexMode::Block) {
+            indexer
+                .expect_fetch_logs_in_range()
+                .once()
+                .in_sequence(&mut calls)
+                .with(mockall::predicate::eq(start + 1..=start + 1))
+                .returning(|_| {
+                    Err(hyperlane_core::ChainCommunicationError::from_other_str(
+                        "RPC unavailable",
+                    ))
                 });
         }
         let (mut recovery, _dir) = rpc_recovery_fixture(indexer);
@@ -3154,6 +3171,57 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
             .expect("Explorer completes history after the RPC failure");
         assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
+}
+
+#[tokio::test]
+async fn historical_backfill_restores_span_after_transient_rpc_error() {
+    use crate::merkle_tree_hook_sync::MerkleTreeHookWebSocketSync;
+
+    let (_, leaves, _, mut target, _) = three_leaf_snapshot_fixture();
+    target.block_height = Some(12);
+    let mut indexer = MockRecoveryIndexer::new();
+    let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = ranges.clone();
+    indexer
+        .expect_fetch_logs_in_range()
+        .returning(move |range| {
+            let mut calls = observed.lock().expect("RPC ranges");
+            calls.push(range.clone());
+            if calls.len() == 1 {
+                return Err(eyre::eyre!("temporary RPC error").into());
+            }
+            Ok(leaves
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| range.contains(&(10 + *index as u32)))
+                .map(|(index, leaf)| {
+                    (
+                        (*leaf).into(),
+                        hyperlane_core::LogMeta {
+                            block_number: 10 + index as u64,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect())
+        });
+    let (mut recovery, _directory) = rpc_recovery_fixture(indexer);
+    recovery.index_settings.chunk_size = 3;
+    let sync = MerkleTreeHookWebSocketSync::new(
+        recovery.db.clone(),
+        0,
+        H256::zero(),
+        "ws://localhost/validators".parse().expect("url"),
+        IntGauge::new("ws_span", "test").expect("gauge"),
+        IntGauge::new("rpc_span", "test").expect("gauge"),
+    );
+    tokio::time::timeout(Duration::from_secs(5), sync.fill_history(recovery, target))
+        .await
+        .expect("history completes");
+    assert_eq!(
+        *ranges.lock().expect("RPC ranges"),
+        vec![10..=12, 10..=10, 11..=12]
+    );
 }
 
 #[tokio::test]
@@ -4249,7 +4317,7 @@ async fn chain_frontier_requires_matching_rpc_threshold_and_tip_leaf() {
         let reader =
             CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("configured reader");
         let result = submitter
-            .chain_start(&reader, |index, _, _| async move {
+            .chain_start(&reader, |_, index, _, _| async move {
                 let id = if valid_leaf {
                     H256::from_low_u64_be(8)
                 } else {
@@ -4277,7 +4345,7 @@ async fn chain_frontier_tries_another_endpoint_after_candidate_timeout() {
     let calls = Arc::new(AtomicUsize::new(0));
     let start = tokio::time::timeout(
         Duration::from_secs(30),
-        submitter.chain_start(&reader, |index, _, _| {
+        submitter.chain_start(&reader, |_, index, _, _| {
             let calls = calls.clone();
             async move {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -4311,7 +4379,7 @@ async fn chain_frontier_timeout_retries_when_other_candidates_are_empty() {
     let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
     let result = tokio::time::timeout(
         Duration::from_secs(30),
-        submitter.chain_start(&reader, |_, _, _| async {
+        submitter.chain_start(&reader, |_, _, _, _| async {
             std::future::pending::<()>().await;
             unreachable!("page read must be cancelled")
         }),
@@ -4344,7 +4412,7 @@ async fn exact_frontier_votes_use_candidate_height_for_tip_leaf() {
     }
     let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
     let start = submitter
-        .chain_start(&reader, |first, end, height| async move {
+        .chain_start(&reader, |_, first, end, height| async move {
             if first == 7 {
                 assert_eq!((end, height), (8, Some(100)));
                 Ok(vec![(
@@ -4389,7 +4457,7 @@ async fn mixed_frontier_votes_scan_near_height_before_distant_tip() {
     let pages = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = pages.clone();
     let start = submitter
-        .chain_start(&reader, move |first, end, height| {
+        .chain_start(&reader, move |_, first, end, height| {
             let seen = seen.clone();
             async move {
                 seen.lock().expect("pages").push((first, end, height));
@@ -4443,7 +4511,7 @@ async fn frontier_uses_matching_votes_without_waiting_for_surplus_endpoint() {
     let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
     let start = tokio::time::timeout(
         Duration::from_secs(5),
-        submitter.chain_start(&reader, |first, _, _| async move {
+        submitter.chain_start(&reader, |_, first, _, _| async move {
             Ok(vec![(
                 MerkleTreeInsertion::new(first, H256::from_low_u64_be(u64::from(first) + 1)),
                 110,
@@ -4488,7 +4556,7 @@ async fn frontier_retries_later_height_without_counting_bad_vote() {
     let heights = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = heights.clone();
     let start = submitter
-        .chain_start(&reader, move |first, _, height| {
+        .chain_start(&reader, move |_, first, _, height| {
             let seen = seen.clone();
             async move {
                 seen.lock().expect("heights").push((first, height));
@@ -4518,7 +4586,7 @@ async fn announced_restart_without_a_publication_snapshot_cannot_skip_a_gap() {
     submitter.checkpoint_syncer = Arc::new(store);
     let reader = CheckpointReader::single(Arc::new(MockMerkleTreeHook::new()));
     assert!(submitter
-        .chain_start(&reader, |_, _, _| async {
+        .chain_start(&reader, |_, _, _, _| async {
             panic!("an announced restart must recover publication history")
         })
         .await
@@ -4604,7 +4672,7 @@ async fn chain_bootstrap_signs_every_live_insertion_while_history_is_missing() {
             .expect("checkpoint reader"),
     );
     let live = submitter
-        .chain_start(&reader, |a, b, _| api.page(a, b))
+        .chain_start(&reader, |_, a, b, _| api.page(a, b))
         .await
         .expect("verified fixture")
         .expect("snapshot")
@@ -4666,7 +4734,7 @@ async fn signed_restart_replays_history_before_using_a_new_frontier() {
     submitter.checkpoint_syncer = Arc::new(store);
     let reader = CheckpointReader::single(Arc::new(MockMerkleTreeHook::new()));
     assert!(submitter
-        .chain_start(&reader, |_, _, _| async {
+        .chain_start(&reader, |_, _, _, _| async {
             panic!("signed restart must replay stored checkpoint history")
         })
         .await
@@ -4685,7 +4753,7 @@ async fn first_signed_checkpoint_without_an_index_prevents_frontier_bootstrap() 
     submitter.checkpoint_syncer = Arc::new(store);
     let reader = CheckpointReader::single(Arc::new(MockMerkleTreeHook::new()));
     assert!(submitter
-        .chain_start(&reader, |_, _, _| async {
+        .chain_start(&reader, |_, _, _, _| async {
             panic!("stored signature must be checked during historical replay")
         })
         .await
@@ -5241,6 +5309,7 @@ async fn recovery_sources_repair_only_the_prefix_verified_by_rpc_votes() {
 #[derive(Debug)]
 struct SlowRecoveryIndexer {
     ranges: Arc<std::sync::Mutex<Vec<u32>>>,
+    count_stalls: bool,
 }
 #[async_trait]
 impl hyperlane_core::Indexer<MerkleTreeInsertion> for SlowRecoveryIndexer {
@@ -5270,8 +5339,13 @@ impl hyperlane_core::Indexer<MerkleTreeInsertion> for SlowRecoveryIndexer {
 }
 #[async_trait]
 impl hyperlane_core::SequenceAwareIndexer<MerkleTreeInsertion> for SlowRecoveryIndexer {
-    async fn sequence_count_at_block(&self, _: u32) -> ChainResult<Option<u32>> {
-        std::future::pending().await
+    async fn sequence_count_at_block(&self, block: u32) -> ChainResult<Option<u32>> {
+        if self.count_stalls {
+            std::future::pending().await
+        } else {
+            sleep(Duration::from_millis(100)).await;
+            Ok(Some(u32::from(block >= 1_000_000)))
+        }
     }
 
     async fn latest_sequence_count_and_tip(&self) -> ChainResult<(Option<u32>, u32)> {
@@ -5302,6 +5376,7 @@ async fn bootstrap_retries_unverified_explorer_leaves_only_with_rpc_indexing_ena
         let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut recovery, _dir) = rpc_recovery_fixture(SlowRecoveryIndexer {
             ranges: ranges.clone(),
+            count_stalls: true,
         });
         if !allow_rpc {
             recovery.source = RecoverySource::Explorer(api.clone());
@@ -5348,6 +5423,7 @@ async fn eight_endpoint_bootstrap_scans_logs_after_count_lookup_stalls() {
     let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (recovery, _directory) = rpc_recovery_fixture(SlowRecoveryIndexer {
         ranges: ranges.clone(),
+        count_stalls: true,
     });
     let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![];
     for slot in 0..8 {
@@ -5376,10 +5452,49 @@ async fn eight_endpoint_bootstrap_scans_logs_after_count_lookup_stalls() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn count_lookup_budget_starts_with_each_candidate_page() {
+    let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut recovery, _directory) = rpc_recovery_fixture(SlowRecoveryIndexer {
+        ranges: ranges.clone(),
+        count_stalls: false,
+    });
+    recovery.index_settings.chunk_size = 4;
+    let mut candidate = MockMerkleTreeHook::new();
+    candidate.expect_tree().returning(|_| {
+        let mut tree = frontier_fixture(1);
+        tree.block_height = Some(1_000_000);
+        Ok(tree)
+    });
+    candidate
+        .expect_latest_checkpoint()
+        .returning(|_| Ok(consensus_checkpoints(1).pop().expect("vote")));
+    let vote = consensus_checkpoints(1).pop().expect("vote");
+    let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![Arc::new(candidate)];
+    for _ in 1..8 {
+        hooks.push(Arc::new(DelayedCheckpointHook {
+            delay: Duration::from_secs(2),
+            historical_delay: Duration::ZERO,
+            checkpoint: vote.clone(),
+        }));
+    }
+    let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let start = tokio::time::timeout(
+        Duration::from_secs(5),
+        submitter.bootstrap_frontier(&reader, &recovery, None),
+    )
+    .await
+    .expect("candidate deadline");
+    assert!(start.is_some());
+    assert_eq!(*ranges.lock().expect("RPC scans"), vec![1_000_000]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn recovery_resumes_completed_ranges_after_resample_timeout() {
     let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (mut recovery, _dir) = rpc_recovery_fixture(SlowRecoveryIndexer {
         ranges: ranges.clone(),
+        count_stalls: true,
     });
     recovery.from_block = None;
     recovery.index_settings.chunk_size = 1000;

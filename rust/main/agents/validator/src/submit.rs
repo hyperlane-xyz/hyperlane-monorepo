@@ -374,15 +374,19 @@ impl ValidatorSubmitter {
             if attempt > 0 {
                 sleep(Duration::from_secs(1)).await;
             }
-            // Share a short count-lookup budget across pages so even a five-second
-            // candidate has time to scan logs when historical counts stall.
-            let count_lookup_deadline = tokio::time::Instant::now()
-                .checked_add(Duration::from_secs(1))
-                .expect("one-second deadline fits");
+            // Each candidate shares a short count-lookup budget across its pages.
+            // Start it on the first page read, after storage and checkpoint reads.
+            let count_lookup_deadlines: Vec<std::sync::OnceLock<tokio::time::Instant>> =
+                vec![std::sync::OnceLock::new(); reader.endpoint_count()];
             let bootstrap = async {
                 let start = self
-                    .chain_start(reader, |first, end, height| {
-                        recovery.frontier_page(api, first, end, height, Some(count_lookup_deadline))
+                    .chain_start(reader, |slot, first, end, height| {
+                        let deadline = *count_lookup_deadlines[slot].get_or_init(|| {
+                            tokio::time::Instant::now()
+                                .checked_add(Duration::from_secs(1))
+                                .expect("one-second deadline fits")
+                        });
+                        recovery.frontier_page(api, first, end, height, Some(deadline))
                     })
                     .await?;
                 start.map(|start| start.resume(&recovery.db)).transpose()
@@ -402,7 +406,7 @@ impl ValidatorSubmitter {
         page: F,
     ) -> eyre::Result<Option<VerifiedStart>>
     where
-        F: Fn(u32, u32, Option<u64>) -> Fut,
+        F: Fn(usize, u32, u32, Option<u64>) -> Fut,
         Fut: std::future::Future<Output = eyre::Result<Vec<(MerkleTreeInsertion, u64)>>>,
     {
         let previous = self.checkpoint_syncer.latest_index().await?;
@@ -424,7 +428,10 @@ impl ValidatorSubmitter {
                 if candidate.count() == 0 {
                     return Ok(None);
                 }
-                self.verify_frontier(reader, candidate, &page).await
+                self.verify_frontier(reader, candidate, &|first, end, height| {
+                    page(slot, first, end, height)
+                })
+                .await
             })
             .await;
             match verified {

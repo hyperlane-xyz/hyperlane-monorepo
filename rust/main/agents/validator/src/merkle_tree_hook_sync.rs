@@ -644,6 +644,10 @@ impl MerkleTreeHookWebSocketSync {
                         Err(err) => return Err(err),
                     }
                 };
+                // Recover the configured range after transient RPC failures.
+                span = span
+                    .saturating_mul(2)
+                    .min(recovery.index_settings.chunk_size.max(1));
                 logs.sort_unstable_by_key(|(row, _)| row.inner().index());
                 let first = next;
                 // Restart a block scan if the returned leaves expose an earlier gap.
