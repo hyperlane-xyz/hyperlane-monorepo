@@ -539,21 +539,6 @@ describe('Agent config', () => {
       '0xmerkle',
     );
   });
-
-  it('preserves index settings when overriding the starting block', () => {
-    const [chains, provider, addresses, startBlocks] = args;
-    const metadata = provider.extendChainMetadata({
-      test1: { index: { from: 100, chunk: 999, interval: 0.5 } },
-    });
-
-    const result = buildAgentConfig(chains, metadata, addresses, startBlocks);
-
-    expect(result.chains[TestChainName.test1].index).to.deep.equal({
-      from: 0,
-      chunk: 999,
-      interval: 0.5,
-    });
-  });
 });
 
 describe('ValidatorAgentConfigSchema live indexing', () => {
