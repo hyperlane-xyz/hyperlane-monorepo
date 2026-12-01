@@ -5735,13 +5735,13 @@ async fn consensus_loop_consumes_ready_and_mid_replay_votes_before_minority_tail
 }
 
 #[tokio::test(start_paused = true)]
-async fn classic_signing_continues_while_the_initial_snapshot_retries() {
+async fn classic_signing_keeps_snapshots_current_after_initial_retry() {
     let available = Arc::new(AtomicUsize::new(1));
     let wake = Arc::new(Notify::new());
     let mut submitter = consensus_test_submitter(available.clone(), Arc::default())
         .with_checkpoint_wake(Some(wake.clone()));
     let tip = available.clone();
-    let checkpoints = consensus_checkpoints(2);
+    let checkpoints = consensus_checkpoints(3);
     let mut hook = MockMerkleTreeHook::new();
     hook.expect_domain().return_const(dummy_domain(0, "test"));
     hook.expect_address().return_const(H256::zero());
@@ -5778,6 +5778,10 @@ async fn classic_signing_continues_while_the_initial_snapshot_retries() {
         wake.notify_one();
         assert_eq!(signatures.recv().await, Some(1));
         assert_eq!(writes.recv().await, Some(1));
+        available.store(3, Ordering::SeqCst);
+        wake.notify_one();
+        assert_eq!(signatures.recv().await, Some(2));
+        assert_eq!(writes.recv().await, Some(2));
     })
     .await
     .expect("signing and snapshot retry progress");

@@ -1195,7 +1195,7 @@ impl ValidatorSubmitter {
         let (published, mut pending) = watch::channel(tree.clone());
         let signer = self.clone();
         let persist = async move {
-            if pending.changed().await.is_ok() {
+            while pending.changed().await.is_ok() {
                 loop {
                     let tree = pending.borrow_and_update().clone();
                     if self.persist_consensus_snapshot(&tree).await {
