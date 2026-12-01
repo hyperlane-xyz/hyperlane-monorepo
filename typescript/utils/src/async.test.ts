@@ -71,13 +71,14 @@ describe('Async Utilities', () => {
       expect(clock.countTimers()).to.equal(0);
     });
 
-    const reasons: { name: string; reason: unknown }[] = [
-      { name: 'an Error reason', reason: new Error('aborted') },
-      { name: 'a non-Error reason', reason: 'aborted' },
+    const reasons: { name: string; reason: () => unknown }[] = [
+      { name: 'an Error reason', reason: () => new Error('aborted') },
+      { name: 'a non-Error reason', reason: () => 'aborted' },
     ];
 
-    for (const { name, reason } of reasons) {
+    for (const { name, reason: createReason } of reasons) {
       it(`rejects with ${name} unchanged when already aborted`, async () => {
+        const reason = createReason();
         const controller = new AbortController();
         controller.abort(reason);
 
@@ -88,6 +89,7 @@ describe('Async Utilities', () => {
       });
 
       it(`rejects with ${name} unchanged and clears its timer when aborted mid-wait`, async () => {
+        const reason = createReason();
         const controller = new AbortController();
         const pending = sleepWithSignal(10_000, controller.signal);
         expect(clock.countTimers()).to.equal(1);
