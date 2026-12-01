@@ -170,9 +170,9 @@ describe('getConfirmedBlockTag', () => {
 
     // 100 - DEFAULT_REORG_PERIOD (32)
     expect(await getConfirmedBlockTag(mpp, 'bsc')).to.equal(68);
-    expect(ethereumProvider.send.calledOnceWith('eth_blockNumber', [])).to.equal(
-      true,
-    );
+    expect(
+      ethereumProvider.send.calledOnceWith('eth_blockNumber', []),
+    ).to.equal(true);
   });
 
   it('falls back to a numeric depth when a provider throws for a named finality tag', async () => {
