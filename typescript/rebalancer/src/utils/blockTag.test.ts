@@ -150,6 +150,51 @@ describe('getConfirmedBlockTag', () => {
     });
   }
 
+  it('falls back to a numeric depth when a provider returns null for a named finality tag', async () => {
+    const ethereumProvider = Sinon.createStubInstance(
+      providers.JsonRpcProvider,
+    );
+    mpp.getChainMetadata.returns({
+      ...tronMetadata,
+      protocol: ProtocolType.Ethereum,
+      name: 'bsc',
+      blocks: {
+        confirmations: 1,
+        reorgPeriod: EthJsonRpcBlockParameterTag.Finalized,
+      },
+    });
+    mpp.getEthersV5Provider.returns(ethereumProvider);
+    // Mirrors a provider backend that does not serve named finality tags.
+    ethereumProvider.getBlock.resolves();
+    ethereumProvider.send.resolves('0x64'); // 100
+
+    // 100 - DEFAULT_REORG_PERIOD (32)
+    expect(await getConfirmedBlockTag(mpp, 'bsc')).to.equal(68);
+    expect(ethereumProvider.send.calledOnceWith('eth_blockNumber', [])).to.equal(
+      true,
+    );
+  });
+
+  it('falls back to a numeric depth when a provider throws for a named finality tag', async () => {
+    const ethereumProvider = Sinon.createStubInstance(
+      providers.JsonRpcProvider,
+    );
+    mpp.getChainMetadata.returns({
+      ...tronMetadata,
+      protocol: ProtocolType.Ethereum,
+      name: 'bsc',
+      blocks: {
+        confirmations: 1,
+        reorgPeriod: EthJsonRpcBlockParameterTag.Finalized,
+      },
+    });
+    mpp.getEthersV5Provider.returns(ethereumProvider);
+    ethereumProvider.getBlock.rejects(new Error('finalized not supported'));
+    ethereumProvider.send.resolves('0x64'); // 100
+
+    expect(await getConfirmedBlockTag(mpp, 'bsc')).to.equal(68);
+  });
+
   it('propagates failed numeric EVM block reads', async () => {
     const failure = new Error('block unavailable');
     const warn = Sinon.stub(logger, 'warn');
