@@ -355,6 +355,43 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
       expect(await delayedRecipient.lastData()).to.equal('0x03');
     });
 
+    it('should defer the execute of a scheduled call the caller can now execute immediately', async () => {
+      const tx = fooBarTx(delayedRecipient, 'rescheduled role');
+      await (await getJsonRpcAccessManagerSubmitter(admin.address)).submit(tx);
+      await (
+        await accessManager.setTargetFunctionRole(
+          delayedRecipient.address,
+          [delayedRecipient.interface.getSighash('fooBar')],
+          IMMEDIATE_ROLE,
+        )
+      ).wait();
+
+      const proposer = new CapturingSubmitter();
+      const submitter = await getCapturingAccessManagerSubmitter(
+        proposer,
+        admin.address,
+      );
+      const { receipts, deferred } = splitOutput(await submitter.submit(tx));
+
+      expect(proposer.submitCalls).to.equal(0);
+      expect(receipts).to.have.lengthOf(0);
+      expect(
+        deferred.map((executeTx) => {
+          const { name, args } = decode(executeTx);
+          return [name, args[1]];
+        }),
+      ).to.deep.equal([['execute', tx.data]]);
+
+      await expect(
+        admin.sendTransaction(toTxRequest(deferred[0])),
+      ).to.be.rejectedWith(customErrorSelector('AccessManagerNotReady'));
+      await increaseTime(EXECUTION_DELAY);
+      await (await admin.sendTransaction(toTxRequest(deferred[0]))).wait();
+      expect(await delayedRecipient.lastCallMessage()).to.equal(
+        'rescheduled role',
+      );
+    });
+
     it('should only schedule the calls that are not already scheduled and defer all executes in order', async () => {
       const scheduledTx = fooBarTx(delayedRecipient, 'scheduled');
       const unscheduledTx = fooBarTx(delayedRecipient, 'unscheduled');

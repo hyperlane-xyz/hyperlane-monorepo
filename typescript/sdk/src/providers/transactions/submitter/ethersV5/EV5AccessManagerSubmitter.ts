@@ -256,21 +256,26 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
       call.to,
       call.selector,
     );
-    if (immediate) {
-      return { mode: AccessManagerCallMode.Execute };
-    }
 
-    if (delay > 0) {
+    if (immediate || delay > 0) {
+      // Checked for immediate calls too: AccessManager.execute consumes a
+      // pending schedule even when the caller needs no delay, and reverts
+      // until it is ready
       const operationId = await this.accessManager.hashOperation(
         caller,
         call.to,
         call.data,
       );
-      // Returns 0 once the operation expired, so expired calls get rescheduled
+      // Returns 0 once the operation expired, so expired calls are handled as
+      // unscheduled
       const readyAt = await this.accessManager.getSchedule(operationId);
-      return readyAt === 0
-        ? { mode: AccessManagerCallMode.Schedule, delay }
-        : { mode: AccessManagerCallMode.AlreadyScheduled, readyAt };
+      if (readyAt !== 0) {
+        return { mode: AccessManagerCallMode.AlreadyScheduled, readyAt };
+      }
+
+      return immediate
+        ? { mode: AccessManagerCallMode.Execute }
+        : { mode: AccessManagerCallMode.Schedule, delay };
     }
 
     const role = await this.accessManager.getTargetFunctionRole(
