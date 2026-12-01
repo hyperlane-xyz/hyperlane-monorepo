@@ -101,6 +101,30 @@ impl CheckpointSyncer for LocalStorage {
         Ok(())
     }
 
+    async fn update_latest_index(&self, index: u32) -> Result<()> {
+        match tokio::fs::read_to_string(self.latest_index_file_path()).await {
+            Ok(data) => {
+                let current = data.parse::<u32>()?;
+                if let Some(gauge) = &self.latest_index {
+                    gauge.set(current as i64);
+                }
+                if index > current {
+                    self.write_latest_index(index).await?;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                self.write_latest_index(index).await?;
+            }
+            Err(err) => return Err(err).context("Reading latest checkpoint index"),
+        }
+        Ok(())
+    }
+
     async fn read_merkle_snapshot(&self) -> Result<Option<MerkleTreeSnapshot>> {
         let file = match tokio::fs::File::open(self.merkle_snapshot_file_path()).await {
             Ok(file) => file,
@@ -281,6 +305,22 @@ mod tests {
             .has_checkpoint_objects()
             .await
             .expect("checkpoint object"));
+    }
+
+    #[tokio::test]
+    async fn publisher_replaces_invalid_utf8_index() {
+        let directory = tempfile::tempdir().expect("temporary checkpoint directory");
+        let storage =
+            LocalStorage::new(directory.path().to_owned(), None).expect("local checkpoint storage");
+        tokio::fs::write(storage.latest_index_file_path(), [0xff])
+            .await
+            .expect("corrupt index");
+        assert!(storage.latest_index().await.is_err());
+        storage.update_latest_index(7).await.expect("repair index");
+        assert_eq!(
+            storage.latest_index().await.expect("repaired index"),
+            Some(7)
+        );
     }
 
     #[test]

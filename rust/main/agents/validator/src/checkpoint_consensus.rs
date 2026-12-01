@@ -140,17 +140,16 @@ impl CheckpointReader {
 
     /// Try a historical read only when that endpoint places the requested
     /// height inside its own finalized prefix. Some VMs always return the tip.
-    pub(crate) async fn frontier_checkpoints(
-        &self,
-        period: &ReorgPeriod,
+    pub(crate) fn frontier_checkpoint_stream<'a>(
+        &'a self,
+        period: &'a ReorgPeriod,
         height: Option<u64>,
         expected: Checkpoint,
-        reads: &IntCounter,
-    ) -> Vec<CheckpointAtBlock> {
+        reads: &'a IntCounter,
+    ) -> BoxStream<'a, CheckpointAtBlock> {
         let index = expected.index;
-        let mut stream = self
-            .checkpoint_stream(period, reads)
-            .map(|(slot, latest)| async move {
+        self.checkpoint_stream(period, reads)
+            .map(move |(slot, latest)| async move {
                 let latest = latest?;
                 if let Some(height) = height.filter(|h| {
                     latest.index > index && latest.block_height.is_some_and(|tip| *h <= tip)
@@ -171,17 +170,9 @@ impl CheckpointReader {
                 }
                 Some(latest)
             })
-            .buffer_unordered(self.endpoint_count());
-        let mut votes = Vec::new();
-        while let Some(vote) = stream.next().await {
-            votes.extend(vote);
-            if votes.iter().filter(|v| v.checkpoint == expected).count()
-                >= self.consensus.required(self.endpoint_count())
-            {
-                break;
-            }
-        }
-        votes
+            .buffer_unordered(self.endpoint_count())
+            .filter_map(|vote| async move { vote })
+            .boxed()
     }
 
     /// Count each endpoint attempt before awaiting it, including failures and cancellations.
@@ -259,8 +250,9 @@ mod tests {
             });
         let reader = CheckpointReader::single(Arc::new(hook));
         let calls = IntCounter::new("reads", "test reads").expect("counter");
-        let votes = reader
-            .frontier_checkpoints(&ReorgPeriod::None, Some(10), expected, &calls)
+        let votes: Vec<_> = reader
+            .frontier_checkpoint_stream(&ReorgPeriod::None, Some(10), expected, &calls)
+            .collect()
             .await;
         assert_eq!(votes.len(), 1);
         assert_eq!(votes[0].checkpoint, checkpoint(2).checkpoint);

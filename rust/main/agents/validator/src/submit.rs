@@ -42,10 +42,7 @@ impl VerifiedStart {
         db: &hyperlane_base::db::HyperlaneRocksDB,
     ) -> eyre::Result<IncrementalMerkle> {
         let (leaf, height) = self.last_insertion;
-        let existing = db.store_tree_insertion_if_absent(&leaf, height)?;
-        if existing.is_some_and(|row| row != leaf) {
-            db.store_tree_insertion(&leaf, height)?;
-        }
+        db.process_tree_insertion(&leaf, height)?;
         Ok(self.previous_tree)
     }
 }
@@ -377,10 +374,15 @@ impl ValidatorSubmitter {
             if attempt > 0 {
                 sleep(Duration::from_secs(1)).await;
             }
+            // Share a short count-lookup budget across pages so even a five-second
+            // candidate has time to scan logs when historical counts stall.
+            let count_lookup_deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(1))
+                .expect("one-second deadline fits");
             let bootstrap = async {
                 let start = self
                     .chain_start(reader, |first, end, height| {
-                        recovery.frontier_page(api, first, end, height)
+                        recovery.frontier_page(api, first, end, height, Some(count_lookup_deadline))
                     })
                     .await?;
                 start.map(|start| start.resume(&recovery.db)).transpose()
@@ -460,33 +462,58 @@ impl ValidatorSubmitter {
         F: Fn(u32, u32, Option<u64>) -> Fut,
         Fut: std::future::Future<Output = eyre::Result<Vec<(MerkleTreeInsertion, u64)>>>,
     {
-        let tree = candidate.tree;
-        let expected = self.checkpoint(tree.root(), tree.index());
+        let expected = self.checkpoint(candidate.root(), candidate.index());
         let required = reader.consensus.required(reader.endpoint_count());
-        let votes = reader
-            .frontier_checkpoints(
-                &self.reorg_period,
-                candidate.block_height,
-                expected,
-                &self.metrics.checkpoint_reads,
-            )
-            .await;
-        let mut tree = tree;
+        let mut stream = reader.frontier_checkpoint_stream(
+            &self.reorg_period,
+            candidate.block_height,
+            expected,
+            &self.metrics.checkpoint_reads,
+        );
+        let index = expected.index;
+        let mut votes = Vec::new();
+        let mut failure = None;
+        while let Some(vote) = stream.next().await {
+            if vote.mailbox_domain != expected.mailbox_domain
+                || vote.merkle_tree_hook_address != expected.merkle_tree_hook_address
+                || !(index..u32::MAX).contains(&vote.index)
+            {
+                continue;
+            }
+            votes.push(vote);
+            if votes.len() < required {
+                continue;
+            }
+            match self
+                .verify_frontier_votes(&candidate, &votes, page, required)
+                .await
+            {
+                Ok(start) => return Ok(Some(start)),
+                Err(err) => failure = Some(err),
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => eyre::bail!("Insufficient finalized checkpoints for frontier"),
+        }
+    }
+
+    async fn verify_frontier_votes<F, Fut>(
+        &self,
+        candidate: &IncrementalMerkleAtBlock,
+        votes: &[CheckpointAtBlock],
+        page: &F,
+        required: usize,
+    ) -> eyre::Result<VerifiedStart>
+    where
+        F: Fn(u32, u32, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = eyre::Result<Vec<(MerkleTreeInsertion, u64)>>>,
+    {
+        let mut tree = candidate.tree.clone();
+        let expected = self.checkpoint(tree.root(), tree.index());
         let index = expected.index;
         tree.count = index as usize;
         let start = tree.clone();
-        let votes: Vec<_> = votes
-            .iter()
-            .filter(|v| {
-                v.mailbox_domain == expected.mailbox_domain
-                    && v.merkle_tree_hook_address == expected.merkle_tree_hook_address
-                    && (index..u32::MAX).contains(&v.index)
-            })
-            .collect();
-        ensure!(
-            votes.len() >= required,
-            "Insufficient finalized checkpoints for frontier"
-        );
         // Verify the candidate leaf first, then extend through voted indices in
         // order. A distant tip must not set the scan height for a nearer vote.
         let end = votes
@@ -512,17 +539,39 @@ impl ValidatorSubmitter {
             let page_end = target
                 .checked_add(1)
                 .context("Invalid frontier vote index")?;
-            let height = if target == index {
-                candidate.block_height
-            } else {
-                votes
-                    .iter()
-                    .filter(|v| v.index == target)
-                    .filter_map(|v| v.block_height)
-                    .min()
+            let mut heights: Vec<_> = votes
+                .iter()
+                .filter(|v| v.index >= target)
+                .filter_map(|v| v.block_height)
+                .map(Some)
+                .collect();
+            heights.sort_unstable();
+            heights.dedup();
+            if target == index {
+                if let Some(height) = candidate.block_height {
+                    heights.retain(|voted| *voted != Some(height));
+                    heights.insert(0, Some(height));
+                }
+            }
+            let mut failure = eyre::eyre!("Missing frontier insertion {next}");
+            let mut leaves = None;
+            if heights.is_empty() {
+                heights.push(None);
+            }
+            for height in heights {
+                match page(next, page_end, height).await {
+                    Ok(rows) if !rows.is_empty() => {
+                        leaves = Some(rows);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => failure = err,
+                }
+            }
+            let leaves = match leaves {
+                Some(leaves) => leaves,
+                None => return Err(failure),
             };
-            let leaves = page(next, page_end, height).await?;
-            ensure!(!leaves.is_empty(), "Missing frontier insertion");
             for (leaf, block) in leaves {
                 ensure!(
                     leaf.index() == next && next < page_end,
@@ -546,10 +595,10 @@ impl ValidatorSubmitter {
                             .count(),
                     );
                     if matching >= required {
-                        return Ok(Some(VerifiedStart {
+                        return Ok(VerifiedStart {
                             previous_tree: start,
                             last_insertion: last_insertion.context("Missing frontier tip")?,
-                        }));
+                        });
                     }
                 }
             }

@@ -96,6 +96,7 @@ impl MerkleTreeRecovery {
         first: u32,
         end: u32,
         height: Option<u64>,
+        count_lookup_deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<(MerkleTreeInsertion, u64)>> {
         let sync = match &self.source {
             RecoverySource::Explorer(api) => return api.page(first, end).await,
@@ -123,7 +124,12 @@ impl MerkleTreeRecovery {
         // Providers can cap log queries at a few blocks. When historical counts
         // are available, locate the insertion and request only its block.
         let exact_block = if matches!(self.index_settings.mode, IndexMode::Block) {
-            match timeout(Duration::from_secs(5), insertion_block(sync, first, cursor)).await {
+            let deadline = count_lookup_deadline.unwrap_or_else(|| {
+                tokio::time::Instant::now()
+                    .checked_add(Duration::from_secs(5))
+                    .expect("five-second deadline fits")
+            });
+            match tokio::time::timeout_at(deadline, insertion_block(sync, first, cursor)).await {
                 Ok(block) => block,
                 Err(_) => {
                     tracing::debug!(
