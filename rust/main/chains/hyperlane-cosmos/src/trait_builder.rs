@@ -39,6 +39,12 @@ pub struct ConnectionConf {
     /// RPC Compatibility Mode
     /// This is useful to support different tendermin/cometbft spec versions
     pub compat_mode: CompatMode,
+    /// Set for chains built on cosmos/evm (and ethermint descendants), whose
+    /// ante handler accepts only eth_secp256k1 signers: the signer public key
+    /// is sent under this type URL and the SignDoc is signed as
+    /// keccak256(SignDoc) with a 64-byte low-S signature. Unset keeps the
+    /// standard cosmos secp256k1 / sha256 signing.
+    eth_secp256k1_pub_key_type_url: Option<String>,
 }
 
 /// Untyped cosmos amount
@@ -135,6 +141,12 @@ impl ConnectionConf {
         self.gas_multiplier
     }
 
+    /// The eth_secp256k1 public key type URL, when the chain requires
+    /// cosmos/evm transaction signing
+    pub fn get_eth_secp256k1_pub_key_type_url(&self) -> Option<&str> {
+        self.eth_secp256k1_pub_key_type_url.as_deref()
+    }
+
     /// Create a new connection configuration
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -166,7 +178,15 @@ impl ConnectionConf {
             native_token,
             gas_multiplier,
             compat_mode,
+            eth_secp256k1_pub_key_type_url: None,
         })
+    }
+
+    /// Sign transactions the way cosmos/evm chains require; see
+    /// `eth_secp256k1_pub_key_type_url`.
+    pub fn with_eth_secp256k1_pub_key_type_url(mut self, type_url: Option<String>) -> Self {
+        self.eth_secp256k1_pub_key_type_url = type_url;
+        self
     }
 }
 

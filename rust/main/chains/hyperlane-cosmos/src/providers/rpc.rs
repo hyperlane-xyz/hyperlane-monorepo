@@ -459,7 +459,12 @@ impl RpcProvider {
             String::default(),
             current_height.saturating_add(TX_TIMEOUT_BLOCKS),
         );
-        let signer_info = SignerInfo::single_direct(Some(signer.public_key), account_info.sequence);
+        let signer_info = match self.conf.get_eth_secp256k1_pub_key_type_url() {
+            Some(type_url) => {
+                eth_secp256k1_signer_info(type_url, &signer.public_key, account_info.sequence)
+            }
+            None => SignerInfo::single_direct(Some(signer.public_key), account_info.sequence),
+        };
 
         let amount: u128 = (FixedPointNumber::from(gas_limit).mul(self.gas_price()))
             .ceil_to_integer()
@@ -539,10 +544,13 @@ impl RpcProvider {
         let sign_doc = self.generate_sign_doc(msgs, gas_limit).await?;
         let signer = self.get_signer()?;
 
-        let signed_tx = sign_doc
-            .sign(&signer.signing_key()?)
-            .map_err(HyperlaneCosmosError::from)?;
-        let signed_tx = signed_tx.to_bytes()?;
+        let signed_tx = match self.conf.get_eth_secp256k1_pub_key_type_url() {
+            Some(_) => sign_eth_secp256k1(sign_doc, signer)?,
+            None => sign_doc
+                .sign(&signer.signing_key()?)
+                .map_err(HyperlaneCosmosError::from)?
+                .to_bytes()?,
+        };
 
         // broadcast tx commit blocks until the tx is included in a block
         self.provider
@@ -798,5 +806,120 @@ impl BlockNumberGetter for RpcProvider {
                 Box::pin(future)
             })
             .await
+    }
+}
+
+/// SignerInfo for a chain whose ante handler accepts only eth_secp256k1
+/// signers. cosmrs knows only the cosmos secp256k1 type URL, so the same
+/// 33-byte compressed key is wrapped under the chain's own type URL; the
+/// ethsecp256k1 PubKey message has the cosmos secp256k1 layout (`bytes key = 1`).
+fn eth_secp256k1_signer_info(
+    type_url: &str,
+    public_key: &cosmrs::crypto::PublicKey,
+    sequence: u64,
+) -> SignerInfo {
+    let key = cosmrs::proto::cosmos::crypto::secp256k1::PubKey {
+        key: public_key.to_bytes(),
+    };
+    SignerInfo {
+        public_key: Some(tx::SignerPublicKey::Any(Any {
+            type_url: type_url.to_owned(),
+            value: key.encode_to_vec(),
+        })),
+        mode_info: tx::ModeInfo::single(tx::SignMode::Direct),
+        sequence,
+    }
+}
+
+/// Signs a SignDoc the cosmos/evm way: keccak256 over the SignDoc bytes, not
+/// the sha256 cosmrs applies, and a 64-byte low-S signature.
+fn sign_eth_secp256k1(sign_doc: SignDoc, signer: &Signer) -> ChainResult<Vec<u8>> {
+    use sha3::{Digest, Keccak256};
+
+    let body_bytes = sign_doc.body_bytes.clone();
+    let auth_info_bytes = sign_doc.auth_info_bytes.clone();
+    let sign_bytes = sign_doc
+        .into_bytes()
+        .map_err(|e| HyperlaneCosmosError::SignerInfoError(e.to_string()))?;
+    let digest: [u8; 32] = Keccak256::digest(&sign_bytes).into();
+    let signature = signer.sign_eth_prehash(&digest)?;
+    let raw = TxRaw {
+        body_bytes,
+        auth_info_bytes,
+        signatures: vec![signature.to_vec()],
+    };
+    raw.to_bytes().map_err(ChainCommunicationError::from_other)
+}
+
+#[cfg(test)]
+mod eth_secp256k1_signing_tests {
+    use super::*;
+    use hyperlane_core::AccountAddressType;
+    use k256::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
+    use sha3::{Digest, Keccak256};
+
+    const TYPE_URL: &str = "/cosmos.evm.crypto.v1.ethsecp256k1.PubKey";
+
+    fn signer() -> Signer {
+        Signer::new(
+            vec![0x11; 32],
+            "cosmos".to_owned(),
+            &AccountAddressType::Ethereum,
+        )
+        .unwrap()
+    }
+
+    fn sign_doc(signer: &Signer) -> SignDoc {
+        let body = tx::Body::new(
+            vec![Any {
+                type_url: "/hyperlane.core.v1.MsgProcessMessage".to_owned(),
+                value: vec![1, 2, 3],
+            }],
+            String::default(),
+            100u32,
+        );
+        let auth_info = eth_secp256k1_signer_info(TYPE_URL, &signer.public_key, 7).auth_info(
+            Fee::from_amount_and_gas(Coin::new(1000, "atest").unwrap(), 200_000u64),
+        );
+        SignDoc::new(&body, &auth_info, &"evm-test-1".parse().unwrap(), 42).unwrap()
+    }
+
+    #[test]
+    fn signer_info_carries_the_chain_type_url_and_compressed_key() {
+        let signer = signer();
+        let info = eth_secp256k1_signer_info(TYPE_URL, &signer.public_key, 7);
+        let Some(tx::SignerPublicKey::Any(any)) = info.public_key else {
+            panic!("expected an Any public key");
+        };
+        assert_eq!(any.type_url, TYPE_URL);
+        let key =
+            cosmrs::proto::cosmos::crypto::secp256k1::PubKey::decode(any.value.as_slice()).unwrap();
+        assert_eq!(key.key.len(), 33);
+        assert_eq!(key.key, signer.public_key.to_bytes());
+        assert_eq!(info.sequence, 7);
+    }
+
+    #[test]
+    fn tx_signature_is_keccak_low_s_and_64_bytes() {
+        let signer = signer();
+        let doc = sign_doc(&signer);
+        let expected_sign_bytes = doc.clone().into_bytes().unwrap();
+
+        let tx_bytes = sign_eth_secp256k1(doc.clone(), &signer).unwrap();
+        let raw = TxRaw::decode(tx_bytes.as_slice()).unwrap();
+        assert_eq!(raw.body_bytes, doc.body_bytes);
+        assert_eq!(raw.auth_info_bytes, doc.auth_info_bytes);
+        assert_eq!(raw.signatures.len(), 1);
+        assert_eq!(raw.signatures[0].len(), 64);
+
+        let signature = Signature::from_slice(&raw.signatures[0]).unwrap();
+        assert!(signature.normalize_s().is_none(), "S must already be low");
+        let verifying = VerifyingKey::from_sec1_bytes(&signer.public_key.to_bytes()).unwrap();
+        let digest = Keccak256::digest(&expected_sign_bytes);
+        verifying.verify_prehash(&digest, &signature).unwrap();
+        // The cosmos sha256 digest must not verify: that is the scheme the
+        // chain rejects.
+        let sha = <sha2::Sha256 as sha2::Digest>::digest(&expected_sign_bytes);
+        assert!(verifying.verify_prehash(&sha, &signature).is_err());
     }
 }
