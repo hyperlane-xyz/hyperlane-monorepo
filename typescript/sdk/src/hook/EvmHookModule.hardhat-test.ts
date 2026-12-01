@@ -2815,6 +2815,75 @@ describe('EvmHookModule', async () => {
         expect(eqAddress(await oracle.owner(), oracleKey)).to.be.true;
       });
 
+      // An update in place sets the remotes of the target, and does not remove
+      // the other ones from the gas config of the IGP.
+      it('redeploys the aggregation when an IGP member loses a remote from its overhead', async () => {
+        const config = await createDeployerOwnedIgpHookConfig();
+        const { hook, initialHookAddress } = await createHook(
+          aggregationOf(pausableMember(signerAddress), deepCopy(config)),
+        );
+        const dropped = TestChainName.test2;
+        const changed = deepCopy(config);
+        delete changed.overhead[dropped];
+
+        await expectTxsAndUpdate(
+          hook,
+          aggregationOf(pausableMember(randomAddress()), changed),
+          0,
+        );
+
+        const deployedHook = hook.serialize().deployedHook;
+        expect(deployedHook).to.not.equal(initialHookAddress);
+        const igp = InterchainGasPaymaster__factory.connect(
+          memberOfType(
+            await membersOf(deployedHook),
+            HookType.INTERCHAIN_GAS_PAYMASTER,
+          ),
+          multiProvider.getProvider(chain),
+        );
+        const { gasOracle, gasOverhead } = await igp.destinationGasConfigs(
+          multiProvider.getDomainId(dropped),
+        );
+        expect(gasOracle).to.equal(hre.ethers.constants.AddressZero);
+        expect(gasOverhead.toString()).to.equal('0');
+      });
+
+      it('redeploys the aggregation when an IGP member loses a remote from its oracle config', async () => {
+        const config = await createDeployerOwnedIgpHookConfig();
+        const { hook, initialHookAddress } = await createHook(
+          aggregationOf(pausableMember(signerAddress), deepCopy(config)),
+        );
+        const dropped = TestChainName.test2;
+        const changed = deepCopy(config);
+        delete changed.oracleConfig[dropped];
+
+        await expectTxsAndUpdate(
+          hook,
+          aggregationOf(pausableMember(randomAddress()), changed),
+          0,
+        );
+
+        const deployedHook = hook.serialize().deployedHook;
+        expect(deployedHook).to.not.equal(initialHookAddress);
+        const igp = InterchainGasPaymaster__factory.connect(
+          memberOfType(
+            await membersOf(deployedHook),
+            HookType.INTERCHAIN_GAS_PAYMASTER,
+          ),
+          multiProvider.getProvider(chain),
+        );
+        const { gasOracle } = await igp.destinationGasConfigs(
+          multiProvider.getDomainId(TestChainName.test1),
+        );
+        const { tokenExchangeRate, gasPrice } =
+          await StorageGasOracle__factory.connect(
+            gasOracle,
+            multiProvider.getProvider(chain),
+          ).remoteGasData(multiProvider.getDomainId(dropped));
+        expect(tokenExchangeRate.toString()).to.equal('0');
+        expect(gasPrice.toString()).to.equal('0');
+      });
+
       it('redeploys the aggregation when a nested aggregation is given the address of a hook that is not one of its members', async () => {
         const { initialHookAddress: member } = await createHook(
           pausableMember(signerAddress),

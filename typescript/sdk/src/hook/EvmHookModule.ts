@@ -577,11 +577,20 @@ export class EvmHookModule extends HyperlaneModule<
         : this.canUpdateSubHookInPlace(deployedFallback, targetConfig.fallback);
     }
 
-    // An update in place reuses the gas oracle, and does not transfer its ownership
+    // An update in place reuses the gas oracle, and does not transfer its ownership. It sets
+    // the remotes of the target and keeps the other ones
     if (
       current.type === HookType.INTERCHAIN_GAS_PAYMASTER &&
       target.type === HookType.INTERCHAIN_GAS_PAYMASTER &&
-      !eqAddress(current.oracleKey, target.oracleKey)
+      (!eqAddress(current.oracleKey, target.oracleKey) ||
+        difference(
+          new Set(Object.keys(current.overhead)),
+          new Set(Object.keys(target.overhead)),
+        ).size > 0 ||
+        difference(
+          new Set(Object.keys(current.oracleConfig)),
+          new Set(Object.keys(target.oracleConfig)),
+        ).size > 0)
     ) {
       return false;
     }
