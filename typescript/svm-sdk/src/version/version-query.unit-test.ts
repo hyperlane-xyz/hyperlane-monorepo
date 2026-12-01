@@ -51,28 +51,30 @@ function encodeVersionReturnData(version: string): string {
   return out.toString('base64');
 }
 
-const versionResult: SimulatedResult = {
-  err: null,
-  returnData: {
-    programId: PROGRAM,
-    data: [encodeVersionReturnData(VERSION), 'base64'],
-  },
-};
+function versionResult(): SimulatedResult {
+  return {
+    err: null,
+    returnData: {
+      programId: PROGRAM,
+      data: [encodeVersionReturnData(VERSION), 'base64'],
+    },
+  };
+}
 
-const accountNotFound: SimulatedResult = {
-  err: 'AccountNotFound',
-  returnData: null,
-};
+function accountNotFound(): SimulatedResult {
+  return { err: 'AccountNotFound', returnData: null };
+}
 
-const insufficientFunds: SimulatedResult = {
-  err: 'InsufficientFundsForFee',
-  returnData: null,
-};
+function insufficientFunds(): SimulatedResult {
+  return { err: 'InsufficientFundsForFee', returnData: null };
+}
 
-const preVersioned: SimulatedResult = {
-  err: { InstructionError: [0, 'InvalidInstructionData'] },
-  returnData: null,
-};
+function preVersioned(): SimulatedResult {
+  return {
+    err: { InstructionError: [0, 'InvalidInstructionData'] },
+    returnData: null,
+  };
+}
 
 function rateLimited(): SolanaError<
   typeof SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR
@@ -135,16 +137,14 @@ function createSimulationRpc(steps: SimStep[], payers: Address[]) {
 }
 
 describe('queryProgramVersionWithOwnerFallback', () => {
-  const ownerRateLimited = rateLimited();
-  const fallbackRateLimited = rateLimited();
-
   interface Case {
     name: string;
     owner: Address | null;
     allowFailure: boolean;
-    steps: SimStep[];
-    expected: { version: string | null } | { error: unknown };
-    expectedPayers: string[];
+    /** `transportError` is built per test so its identity can be asserted. */
+    steps: (transportError: unknown) => SimStep[];
+    expected: { version: string | null } | { rethrowsTransportError: true };
+    expectedPayers: readonly string[];
   }
 
   const cases: Case[] = [
@@ -152,7 +152,7 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'returns the owner-paid version without a fallback simulation',
       owner: OWNER,
       allowFailure: false,
-      steps: [versionResult],
+      steps: () => [versionResult()],
       expected: { version: VERSION },
       expectedPayers: [OWNER],
     },
@@ -160,7 +160,7 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'falls back when the owner account does not exist',
       owner: OWNER,
       allowFailure: false,
-      steps: [accountNotFound, versionResult],
+      steps: () => [accountNotFound(), versionResult()],
       expected: { version: VERSION },
       expectedPayers: [OWNER, FALLBACK_PAYER],
     },
@@ -168,7 +168,7 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'falls back when the owner cannot pay the fee',
       owner: OWNER,
       allowFailure: false,
-      steps: [insufficientFunds, versionResult],
+      steps: () => [insufficientFunds(), versionResult()],
       expected: { version: VERSION },
       expectedPayers: [OWNER, FALLBACK_PAYER],
     },
@@ -176,7 +176,7 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'returns null for a pre-versioned program without a fallback simulation',
       owner: OWNER,
       allowFailure: false,
-      steps: [preVersioned],
+      steps: () => [preVersioned()],
       expected: { version: null },
       expectedPayers: [OWNER],
     },
@@ -184,7 +184,7 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'uses only the fallback payer when the owner is null',
       owner: null,
       allowFailure: false,
-      steps: [versionResult],
+      steps: () => [versionResult()],
       expected: { version: VERSION },
       expectedPayers: [FALLBACK_PAYER],
     },
@@ -192,7 +192,7 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'uses only the fallback payer when the program owns itself',
       owner: PROGRAM,
       allowFailure: false,
-      steps: [versionResult],
+      steps: () => [versionResult()],
       expected: { version: VERSION },
       expectedPayers: [FALLBACK_PAYER],
     },
@@ -200,15 +200,15 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'propagates an owner-path transport error without a fallback simulation',
       owner: OWNER,
       allowFailure: false,
-      steps: [{ throws: ownerRateLimited }],
-      expected: { error: ownerRateLimited },
+      steps: (transportError) => [{ throws: transportError }],
+      expected: { rethrowsTransportError: true },
       expectedPayers: [OWNER],
     },
     {
       name: 'returns null on an owner-path transport error when allowFailure is set',
       owner: OWNER,
       allowFailure: true,
-      steps: [{ throws: ownerRateLimited }],
+      steps: (transportError) => [{ throws: transportError }],
       expected: { version: null },
       expectedPayers: [OWNER],
     },
@@ -216,15 +216,21 @@ describe('queryProgramVersionWithOwnerFallback', () => {
       name: 'propagates a fallback-path transport error',
       owner: OWNER,
       allowFailure: false,
-      steps: [accountNotFound, { throws: fallbackRateLimited }],
-      expected: { error: fallbackRateLimited },
+      steps: (transportError) => [
+        accountNotFound(),
+        { throws: transportError },
+      ],
+      expected: { rethrowsTransportError: true },
       expectedPayers: [OWNER, FALLBACK_PAYER],
     },
     {
       name: 'returns null on a fallback-path transport error when allowFailure is set',
       owner: OWNER,
       allowFailure: true,
-      steps: [accountNotFound, { throws: fallbackRateLimited }],
+      steps: (transportError) => [
+        accountNotFound(),
+        { throws: transportError },
+      ],
       expected: { version: null },
       expectedPayers: [OWNER, FALLBACK_PAYER],
     },
@@ -233,7 +239,8 @@ describe('queryProgramVersionWithOwnerFallback', () => {
   for (const c of cases) {
     it(c.name, async () => {
       const payers: Address[] = [];
-      const rpc = createSimulationRpc([...c.steps], payers);
+      const transportError = rateLimited();
+      const rpc = createSimulationRpc(c.steps(transportError), payers);
 
       const query = queryProgramVersionWithOwnerFallback(
         rpc,
@@ -244,14 +251,14 @@ describe('queryProgramVersionWithOwnerFallback', () => {
         },
       );
 
-      if ('error' in c.expected) {
+      if ('rethrowsTransportError' in c.expected) {
         let caught: unknown;
         try {
           await query;
         } catch (error) {
           caught = error;
         }
-        expect(caught).to.equal(c.expected.error);
+        expect(caught).to.equal(transportError);
       } else {
         expect(await query).to.equal(c.expected.version);
       }
@@ -263,7 +270,7 @@ describe('queryProgramVersionWithOwnerFallback', () => {
 describe('queryProgramVersion', () => {
   it('throws the simulation error for a non-pre-versioned failure', async () => {
     const payers: Address[] = [];
-    const rpc = createSimulationRpc([accountNotFound], payers);
+    const rpc = createSimulationRpc([accountNotFound()], payers);
 
     let caught: unknown;
     try {
@@ -279,7 +286,7 @@ describe('queryProgramVersion', () => {
   });
 
   it('returns null for a pre-versioned program', async () => {
-    const rpc = createSimulationRpc([preVersioned], []);
+    const rpc = createSimulationRpc([preVersioned()], []);
 
     expect(await queryProgramVersion(rpc, PROGRAM, OWNER)).to.equal(null);
   });

@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { describe, it } from 'mocha';
+import { beforeEach, describe, it } from 'mocha';
 import sinon from 'sinon';
 
 import {
@@ -37,7 +37,11 @@ const TEST_PRIVATE_KEY =
   '0x0000000000000000000000000000000000000000000000000000000000000001';
 
 describe('SvmProtocolProvider', () => {
-  const provider = new SvmProtocolProvider();
+  let provider: SvmProtocolProvider;
+
+  beforeEach(() => {
+    provider = new SvmProtocolProvider();
+  });
 
   describe('createHookArtifactManager', () => {
     it('returns SvmHookArtifactManager with mailbox from context', () => {
@@ -89,7 +93,7 @@ describe('SvmProtocolProvider', () => {
 
     interface InvalidFirstUrlCase {
       name: string;
-      rpcUrls: { http: string }[];
+      rpcUrls: readonly { http: string }[];
     }
 
     const invalidFirstUrlCases: InvalidFirstUrlCase[] = [
@@ -115,7 +119,7 @@ describe('SvmProtocolProvider', () => {
           protocol: FAKE_METADATA.protocol,
           domainId: FAKE_METADATA.domainId,
           chainId: FAKE_METADATA.chainId,
-          rpcUrls: c.rpcUrls,
+          rpcUrls: c.rpcUrls.map(({ http }) => ({ http })),
         };
         // Exact match: the message names the chain, never the URL.
         expect(() => provider.createIsmArtifactManager(metadata)).to.throw(

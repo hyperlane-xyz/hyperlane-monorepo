@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { before, describe, it } from 'mocha';
+import { beforeEach, describe, it } from 'mocha';
 
 import { generateKeyPairSigner } from '@solana/kit';
 
@@ -7,7 +7,7 @@ import { ProtocolType } from '@hyperlane-xyz/provider-sdk';
 import { IsmType } from '@hyperlane-xyz/provider-sdk/ism';
 
 import { SvmSigner } from '../clients/signer.js';
-import { createRpc } from '../rpc.js';
+import { type SolanaRpcClient, createRpc } from '../rpc.js';
 
 import { SvmIsmArtifactManager } from './ism-artifact-manager.js';
 import {
@@ -19,10 +19,11 @@ import { SvmTestIsmReader, SvmTestIsmWriter } from './test-ism.js';
 const ROUTING_ERROR = 'routingMessageIdMultisigIsm requires known domain ids';
 
 describe('SvmIsmArtifactManager', () => {
-  const rpc = createRpc('http://127.0.0.1:8899');
+  let rpc: SolanaRpcClient;
   let signer: SvmSigner;
 
-  before(async () => {
+  beforeEach(async () => {
+    rpc = createRpc('http://127.0.0.1:8899');
     signer = await SvmSigner.connectWithSigner(
       {
         name: 'solanamainnet',

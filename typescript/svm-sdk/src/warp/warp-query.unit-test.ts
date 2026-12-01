@@ -74,49 +74,51 @@ function createAccountsRpc(
 }
 
 describe('detectWarpTokenType', () => {
-  const someData = new Uint8Array([1, 2, 3]);
+  const someData = () => new Uint8Array([1, 2, 3]);
 
   interface Case {
     name: string;
-    accounts: ReadonlyMap<string, Uint8Array>;
+    accounts: () => ReadonlyMap<string, Uint8Array>;
     expected: { type: SvmWarpTokenType } | { error: string };
   }
 
   const cases: Case[] = [
     {
       name: 'detects native from a 0-byte native collateral PDA',
-      accounts: new Map([[NATIVE_COLLATERAL_PDA, new Uint8Array(0)]]),
+      accounts: () => new Map([[NATIVE_COLLATERAL_PDA, new Uint8Array(0)]]),
       expected: { type: SvmWarpTokenType.Native },
     },
     {
       name: 'detects synthetic from the mint PDA',
-      accounts: new Map([[SYNTHETIC_MINT_PDA, someData]]),
+      accounts: () => new Map([[SYNTHETIC_MINT_PDA, someData()]]),
       expected: { type: SvmWarpTokenType.Synthetic },
     },
     {
       name: 'detects collateral from the escrow PDA',
-      accounts: new Map([[ESCROW_PDA, someData]]),
+      accounts: () => new Map([[ESCROW_PDA, someData()]]),
       expected: { type: SvmWarpTokenType.Collateral },
     },
     {
       name: 'detects cross-collateral from escrow plus CC state PDAs',
-      accounts: new Map([
-        [ESCROW_PDA, someData],
-        [CC_STATE_PDA, someData],
-      ]),
+      accounts: () =>
+        new Map([
+          [ESCROW_PDA, someData()],
+          [CC_STATE_PDA, someData()],
+        ]),
       expected: { type: SvmWarpTokenType.CrossCollateral },
     },
     {
       name: 'throws when no type-specific PDA exists',
-      accounts: new Map(),
+      accounts: () => new Map(),
       expected: { error: 'no type-specific PDA found' },
     },
     {
       name: 'throws when multiple type-specific PDAs exist',
-      accounts: new Map([
-        [NATIVE_COLLATERAL_PDA, new Uint8Array(0)],
-        [SYNTHETIC_MINT_PDA, someData],
-      ]),
+      accounts: () =>
+        new Map([
+          [NATIVE_COLLATERAL_PDA, new Uint8Array(0)],
+          [SYNTHETIC_MINT_PDA, someData()],
+        ]),
       expected: { error: 'Ambiguous warp token type' },
     },
   ];
@@ -124,7 +126,7 @@ describe('detectWarpTokenType', () => {
   for (const c of cases) {
     it(c.name, async () => {
       const calls: RpcCall[] = [];
-      const rpc = createAccountsRpc(c.accounts, calls);
+      const rpc = createAccountsRpc(c.accounts(), calls);
 
       if ('error' in c.expected) {
         let caught: unknown;
