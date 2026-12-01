@@ -3,10 +3,10 @@ import { ContractFactory, Signer } from 'ethers';
 import { IAccessManager, IAccessManager__factory } from '@hyperlane-xyz/core';
 import { Address } from '@hyperlane-xyz/utils';
 
-import AccessManagerArtifact from './fixtures/AccessManager.json' with { type: 'json' };
+import { ACCESS_MANAGER_CREATION_CODE } from './accessManagerCode.js';
 
 /**
- * Deploys an OpenZeppelin v5 AccessManager from the build artifact fixture, as
+ * Deploys an OpenZeppelin v5 AccessManager from its recorded creation code, as
  * `@hyperlane-xyz/core` does not ship one.
  */
 export async function deployTestAccessManager(
@@ -14,8 +14,8 @@ export async function deployTestAccessManager(
   initialAdmin: Address,
 ): Promise<IAccessManager> {
   const factory = new ContractFactory(
-    AccessManagerArtifact.abi,
-    AccessManagerArtifact.bytecode,
+    [...IAccessManager__factory.abi, 'constructor(address initialAdmin)'],
+    ACCESS_MANAGER_CREATION_CODE,
     signer,
   );
   const contract = await factory.deploy(initialAdmin);
