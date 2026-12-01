@@ -4525,6 +4525,58 @@ async fn frontier_uses_matching_votes_without_waiting_for_surplus_endpoint() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn frontier_accepts_new_vote_while_distant_page_is_pending() {
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let mut candidate = MockMerkleTreeHook::new();
+    candidate.expect_tree().returning(|_| {
+        let mut tree = frontier_fixture(8);
+        tree.block_height = None;
+        Ok(tree)
+    });
+    candidate
+        .expect_latest_checkpoint()
+        .returning(|_| Ok(consensus_checkpoints(8).pop().expect("candidate vote")));
+    let near = consensus_checkpoints(9).pop().expect("near vote");
+    let far = consensus_checkpoints(100).pop().expect("far vote");
+    let hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![
+        Arc::new(candidate),
+        Arc::new(DelayedCheckpointHook {
+            delay: Duration::ZERO,
+            historical_delay: Duration::ZERO,
+            checkpoint: near.clone(),
+        }),
+        Arc::new(DelayedCheckpointHook {
+            delay: Duration::ZERO,
+            historical_delay: Duration::ZERO,
+            checkpoint: far,
+        }),
+        Arc::new(DelayedCheckpointHook {
+            delay: Duration::from_secs(1),
+            historical_delay: Duration::ZERO,
+            checkpoint: near,
+        }),
+    ];
+    let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
+    let start = tokio::time::timeout(
+        Duration::from_secs(5),
+        submitter.chain_start(&reader, |_, first, end, _| async move {
+            if end > 9 {
+                sleep(Duration::from_secs(60)).await;
+                return Err(eyre::eyre!("distant page unavailable"));
+            }
+            Ok(vec![(
+                MerkleTreeInsertion::new(first, H256::from_low_u64_be(u64::from(first) + 1)),
+                110,
+            )])
+        }),
+    )
+    .await
+    .expect("new vote must preempt distant page")
+    .expect("verified frontier");
+    assert!(start.is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn frontier_retries_later_height_without_counting_bad_vote() {
     let submitter = consensus_test_submitter(Arc::default(), Arc::default());
     let mut candidate = MockMerkleTreeHook::new();

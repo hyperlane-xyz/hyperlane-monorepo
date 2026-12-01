@@ -480,23 +480,50 @@ impl ValidatorSubmitter {
         let index = expected.index;
         let mut votes = Vec::new();
         let mut failure = None;
+        let valid_vote = |vote: &CheckpointAtBlock| {
+            vote.mailbox_domain == expected.mailbox_domain
+                && vote.merkle_tree_hook_address == expected.merkle_tree_hook_address
+                && (index..u32::MAX).contains(&vote.index)
+        };
+        enum FrontierUpdate {
+            Verified(eyre::Result<Box<VerifiedStart>>),
+            Vote(CheckpointAtBlock),
+        }
         while let Some(vote) = stream.next().await {
-            if vote.mailbox_domain != expected.mailbox_domain
-                || vote.merkle_tree_hook_address != expected.merkle_tree_hook_address
-                || !(index..u32::MAX).contains(&vote.index)
-            {
+            if !valid_vote(&vote) {
                 continue;
             }
             votes.push(vote);
             if votes.len() < required {
                 continue;
             }
-            match self
-                .verify_frontier_votes(&candidate, &votes, page, required)
-                .await
-            {
-                Ok(start) => return Ok(Some(start)),
-                Err(err) => failure = Some(err),
+            loop {
+                let update = {
+                    let verification =
+                        self.verify_frontier_votes(&candidate, &votes, page, required);
+                    tokio::pin!(verification);
+                    let mut stream_exhausted = false;
+                    loop {
+                        tokio::select! {
+                            result = &mut verification => break FrontierUpdate::Verified(result.map(Box::new)),
+                            vote = stream.next(), if !stream_exhausted => match vote {
+                                Some(vote) if valid_vote(&vote) => break FrontierUpdate::Vote(vote),
+                                Some(_) => {}
+                                None => stream_exhausted = true,
+                            },
+                        }
+                    }
+                };
+                match update {
+                    FrontierUpdate::Verified(Ok(start)) => return Ok(Some(*start)),
+                    FrontierUpdate::Verified(Err(err)) => {
+                        failure = Some(err);
+                        break;
+                    }
+                    // Recheck with the additional vote instead of waiting for a
+                    // distant page that the new vote may make unnecessary.
+                    FrontierUpdate::Vote(vote) => votes.push(vote),
+                }
             }
         }
         match failure {
