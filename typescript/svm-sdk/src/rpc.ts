@@ -11,6 +11,7 @@ import {
 } from '@solana/kit';
 
 import {
+  type Logger,
   type NonEmptyArray,
   rootLogger,
   sleepWithSignal,
@@ -23,7 +24,9 @@ import {
   createResilientRpcTransport,
 } from './rpc-failover.js';
 
-const resilientRpcLogger = rootLogger.child({ module: 'svm-resilient-rpc' });
+export const resilientRpcLogger: Logger = rootLogger.child({
+  module: 'svm-resilient-rpc',
+});
 
 export function createRpc(url: string): Rpc<SolanaRpcApi> {
   return createSolanaRpc(url);
@@ -45,18 +48,22 @@ export function createRpc(url: string): Rpc<SolanaRpcApi> {
  * avoid lagging fallback state. High-level writer orchestration still reads
  * through this client and can make transaction decisions using stale fallback
  * reads; pinning those reads to the signer is a separate follow-up.
+ * Logs name a URL by its position in `urls` and its host only, never its
+ * path, query or credentials, which can carry API keys.
  */
 export function createResilientRpc(
   urls: NonEmptyArray<string>,
   cooldowns: RpcEndpointCooldowns,
 ): Rpc<SolanaRpcApi> {
+  const toEndpoint = (url: string): ResilientRpcEndpoint => ({
+    key: url,
+    host: new URL(url).host,
+    transport: createDefaultRpcTransport({ url }),
+  });
   const [firstUrl, ...otherUrls] = urls;
   const endpoints: NonEmptyArray<ResilientRpcEndpoint> = [
-    { key: firstUrl, transport: createDefaultRpcTransport({ url: firstUrl }) },
-    ...otherUrls.map((url) => ({
-      key: url,
-      transport: createDefaultRpcTransport({ url }),
-    })),
+    toEndpoint(firstUrl),
+    ...otherUrls.map((url) => toEndpoint(url)),
   ];
   return createSolanaRpcFromTransport(
     createResilientRpcTransport(endpoints, cooldowns, {

@@ -118,6 +118,11 @@ type WaitSource = (typeof WaitSource)[keyof typeof WaitSource];
 export interface ResilientRpcEndpoint {
   /** Cooldown key (the endpoint URL). Kept in memory only, never logged. */
   key: string;
+  /**
+   * The URL's host, including a non-default port. The only part of the URL
+   * that may be logged: path, query and userinfo can carry API keys.
+   */
+  host: string;
   transport: RpcTransport;
 }
 
@@ -483,7 +488,8 @@ function attemptTimeoutFailure(timeoutMs: number): RetryableFailure {
  * An HTTP 401/403 skips that endpoint for the rest of the request without a
  * cooldown, moving on to the next one; if none is left, it is rethrown
  * unchanged. Other errors propagate unchanged, a caller abort rejects with the caller's
- * reason, and an attempt timeout surfaces as RpcAttemptTimeoutError.
+ * reason, and an attempt timeout surfaces as RpcAttemptTimeoutError. Logs
+ * identify an endpoint by its position and host, never by its full URL.
  *
  * Retries every method, so it must only back read-only clients: a retried
  * sendTransaction could land twice.
@@ -498,6 +504,7 @@ export function createResilientRpcTransport(
     assert(endpoint, `Missing RPC endpoint at index ${index}`);
     return endpoint;
   };
+  const hostAt = (index: number): string => endpointAt(index).host;
   // Endpoints excluded for the current request read as blocked forever, so
   // selection never returns one while any other endpoint remains.
   const blockedUntilSnapshot = (excluded: ReadonlySet<number>): number[] =>
@@ -555,7 +562,7 @@ export function createResilientRpcTransport(
           onDeadline(urlIndex, sleepMs);
         }
         deps.logger.warn(
-          { method, urlIndex, sleepMs },
+          { method, urlIndex, host: hostAt(urlIndex), sleepMs },
           'Every RPC endpoint is on cooldown; waiting',
         );
         await deps.sleep(sleepMs, signal);
@@ -569,7 +576,12 @@ export function createResilientRpcTransport(
       sleepMs: number,
     ): never => {
       deps.logger.warn(
-        { method, urlIndex: blockedIndex, sleepMs },
+        {
+          method,
+          urlIndex: blockedIndex,
+          host: hostAt(blockedIndex),
+          sleepMs,
+        },
         'RPC request not attempted; every endpoint is on cooldown too close to the deadline',
       );
       throw new Error(
@@ -614,7 +626,9 @@ export function createResilientRpcTransport(
                   {
                     method,
                     urlIndex: blockedIndex,
+                    host: hostAt(blockedIndex),
                     nextUrlIndex: nextIndex,
+                    nextHost: hostAt(nextIndex),
                     attempt,
                     sleepMs,
                   },
@@ -628,7 +642,7 @@ export function createResilientRpcTransport(
       const remainingMs = deadlineMs - deps.now();
       if (remainingMs < MIN_ATTEMPT_BUDGET_MS) {
         deps.logger.warn(
-          { method, urlIndex, attempt, remainingMs },
+          { method, urlIndex, host: hostAt(urlIndex), attempt, remainingMs },
           'RPC request failed; deadline exceeded',
         );
         throw attempt === 1
@@ -669,7 +683,13 @@ export function createResilientRpcTransport(
         excluded.add(urlIndex);
         lastError = caught;
         deps.logger.warn(
-          { method, urlIndex, statusCode: authFailureStatus, attempt },
+          {
+            method,
+            urlIndex,
+            host: hostAt(urlIndex),
+            statusCode: authFailureStatus,
+            attempt,
+          },
           'RPC endpoint rejected the request credentials; skipping it for the rest of this request',
         );
         if (excluded.size === endpoints.length || attempt >= MAX_ATTEMPTS) {
@@ -683,7 +703,9 @@ export function createResilientRpcTransport(
               {
                 method,
                 urlIndex: failedIndex,
+                host: hostAt(failedIndex),
                 nextUrlIndex: nextIndex,
+                nextHost: hostAt(nextIndex),
                 attempt,
                 sleepMs,
               },
@@ -720,6 +742,7 @@ export function createResilientRpcTransport(
           {
             method,
             urlIndex,
+            host: hostAt(urlIndex),
             attempt,
             waitMs: failure.waitMs,
             cooldownMs,
@@ -743,7 +766,9 @@ export function createResilientRpcTransport(
           {
             method,
             urlIndex,
+            host: hostAt(urlIndex),
             nextUrlIndex,
+            nextHost: hostAt(nextUrlIndex),
             attempt,
             waitMs: failure.waitMs,
             cooldownMs,
@@ -760,7 +785,9 @@ export function createResilientRpcTransport(
         {
           method,
           urlIndex,
+          host: hostAt(urlIndex),
           nextUrlIndex,
+          nextHost: hostAt(nextUrlIndex),
           attempt,
           waitMs: failure.waitMs,
           cooldownMs,
@@ -783,7 +810,9 @@ export function createResilientRpcTransport(
             {
               method,
               urlIndex: failedIndex,
+              host: hostAt(failedIndex),
               nextUrlIndex: blockedIndex,
+              nextHost: hostAt(blockedIndex),
               attempt,
               sleepMs: nextSleepMs,
             },

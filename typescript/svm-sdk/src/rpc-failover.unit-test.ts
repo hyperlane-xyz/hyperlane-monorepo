@@ -23,14 +23,14 @@ import {
   createResilientRpcTransport,
   selectNextUrlIndex,
 } from './rpc-failover.js';
-import { createResilientRpc } from './rpc.js';
+import { createResilientRpc, resilientRpcLogger } from './rpc.js';
 
 const PAYLOAD = {
   jsonrpc: '2.0',
   id: '1',
   method: 'getAccountInfo',
   params: [],
-};
+} as const;
 
 const SECRET_HOST = 'secret-rpc.example';
 
@@ -79,6 +79,7 @@ function connectionError(): TypeError {
 }
 
 const endpointKey = (urlIndex: number) => `url-${urlIndex}`;
+const endpointHost = (urlIndex: number) => `rpc-${urlIndex}.example`;
 
 /** Counts events and lets a test await a count without polling. */
 function createCounter() {
@@ -148,14 +149,14 @@ function createHarness(
   const logger = rootLogger.child({ module: 'resilient-rpc-test' });
   const warn = sinon.stub(logger, 'warn');
 
-  const createFake =
-    (urlIndex: number, steps: Step[]): RpcTransport =>
-    async <TResponse>({
+  const createFake = (urlIndex: number, steps: Step[]): RpcTransport => {
+    const queue = [...steps];
+    return async <TResponse>({
       signal,
     }: Parameters<RpcTransport>[0]): Promise<RpcResponse<TResponse>> => {
       calls.push(urlIndex);
       callCounter.increment();
-      const step = steps.shift();
+      const step = queue.shift();
       assert(step, `No scripted response left for url ${urlIndex}`);
       if ('result' in step) {
         await step.gate;
@@ -177,12 +178,18 @@ function createHarness(
       elapse(step.elapseMs ?? 0);
       throw step.error;
     };
+  };
 
   const [firstSteps, ...otherSteps] = stepsPerUrl;
   const endpoints: NonEmptyArray<ResilientRpcEndpoint> = [
-    { key: endpointKey(0), transport: createFake(0, firstSteps) },
+    {
+      key: endpointKey(0),
+      host: endpointHost(0),
+      transport: createFake(0, firstSteps),
+    },
     ...otherSteps.map((steps, i) => ({
       key: endpointKey(i + 1),
+      host: endpointHost(i + 1),
       transport: createFake(i + 1, steps),
     })),
   ];
@@ -265,7 +272,9 @@ describe('createResilientRpcTransport', () => {
     expect(h.warn.firstCall.args[0]).to.deep.equal({
       method: 'getAccountInfo',
       urlIndex: 0,
+      host: 'rpc-0.example',
       nextUrlIndex: 1,
+      nextHost: 'rpc-1.example',
       attempt: 1,
       waitMs: 5000,
       cooldownMs: 5000,
@@ -277,7 +286,7 @@ describe('createResilientRpcTransport', () => {
 
   interface WaitCase {
     name: string;
-    error: unknown;
+    error: () => unknown;
     wallNowMs: number;
     expectedSleepMs: number;
     expectedWaitSource: string;
@@ -289,189 +298,199 @@ describe('createResilientRpcTransport', () => {
   const waitCases: WaitCase[] = [
     {
       name: 'Retry-After delta-seconds',
-      error: httpError(429, { 'retry-after': '10' }),
+      error: () => httpError(429, { 'retry-after': '10' }),
       wallNowMs: 0,
       expectedSleepMs: 10_000,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'Retry-After HTTP-date',
-      error: httpError(429, { 'retry-after': 'Mon, 30 Nov 2026 00:00:10 GMT' }),
+      error: () =>
+        httpError(429, { 'retry-after': 'Mon, 30 Nov 2026 00:00:10 GMT' }),
       wallNowMs: DATE_NOW_MS,
       expectedSleepMs: 9_750,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'Retry-After over RateLimit-Reset',
-      error: httpError(429, { 'retry-after': '2', 'ratelimit-reset': '9' }),
+      error: () =>
+        httpError(429, { 'retry-after': '2', 'ratelimit-reset': '9' }),
       wallNowMs: 0,
       expectedSleepMs: 2_000,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'RateLimit-Reset delta-seconds',
-      error: httpError(429, { 'ratelimit-reset': '7' }),
+      error: () => httpError(429, { 'ratelimit-reset': '7' }),
       wallNowMs: 0,
       expectedSleepMs: 7_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'X-RateLimit-Reset delta-seconds',
-      error: httpError(429, { 'x-ratelimit-reset': '3' }),
+      error: () => httpError(429, { 'x-ratelimit-reset': '3' }),
       wallNowMs: 0,
       expectedSleepMs: 3_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'X-RateLimit-Reset epoch seconds',
-      error: httpError(429, { 'x-ratelimit-reset': '1795996812' }),
+      error: () => httpError(429, { 'x-ratelimit-reset': '1795996812' }),
       wallNowMs: EPOCH_NOW_MS,
       expectedSleepMs: 12_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'RateLimit-Reset when Retry-After is unparseable',
-      error: httpError(429, { 'retry-after': 'soon', 'ratelimit-reset': '4' }),
+      error: () =>
+        httpError(429, { 'retry-after': 'soon', 'ratelimit-reset': '4' }),
       wallNowMs: 0,
       expectedSleepMs: 4_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default for a 429 without wait headers',
-      error: httpError(429),
+      error: () => httpError(429),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for an unparseable reset header',
-      error: httpError(429, { 'x-ratelimit-reset': 'soon' }),
+      error: () => httpError(429, { 'x-ratelimit-reset': 'soon' }),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for HTTP 502',
-      error: httpError(502),
+      error: () => httpError(502),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for HTTP 503',
-      error: httpError(503),
+      error: () => httpError(503),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for HTTP 504',
-      error: httpError(504),
+      error: () => httpError(504),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Node fetch network failure',
-      error: connectionError(),
+      error: () => connectionError(),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Chrome fetch network failure',
-      error: new TypeError('Failed to fetch'),
+      error: () => new TypeError('Failed to fetch'),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Firefox fetch network failure',
-      error: new TypeError('NetworkError when attempting to fetch resource.'),
+      error: () =>
+        new TypeError('NetworkError when attempting to fetch resource.'),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a Safari fetch network failure',
-      error: new TypeError('Load failed'),
+      error: () => new TypeError('Load failed'),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for an undici mid-body connection reset',
-      error: new TypeError('terminated', {
-        cause: { code: 'UND_ERR_SOCKET', message: 'other side closed' },
-      }),
+      error: () =>
+        new TypeError('terminated', {
+          cause: { code: 'UND_ERR_SOCKET', message: 'other side closed' },
+        }),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'fractional Retry-After rounded up',
-      error: httpError(429, { 'retry-after': '1.5' }),
+      error: () => httpError(429, { 'retry-after': '1.5' }),
       wallNowMs: 0,
       expectedSleepMs: 1_500,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'sub-second Retry-After',
-      error: httpError(429, { 'retry-after': '0.5' }),
+      error: () => httpError(429, { 'retry-after': '0.5' }),
       wallNowMs: 0,
       expectedSleepMs: 500,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'fractional Retry-After over a reset header',
-      error: httpError(429, { 'retry-after': '1.5', 'x-ratelimit-reset': '5' }),
+      error: () =>
+        httpError(429, { 'retry-after': '1.5', 'x-ratelimit-reset': '5' }),
       wallNowMs: 0,
       expectedSleepMs: 1_500,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'reset header when Retry-After is negative',
-      error: httpError(429, { 'retry-after': '-5', 'x-ratelimit-reset': '5' }),
+      error: () =>
+        httpError(429, { 'retry-after': '-5', 'x-ratelimit-reset': '5' }),
       wallNowMs: 0,
       expectedSleepMs: 5_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default for a garbage Retry-After',
-      error: httpError(429, { 'retry-after': 'soon' }),
+      error: () => httpError(429, { 'retry-after': 'soon' }),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'reset header when the Retry-After HTTP-date is past',
-      error: httpError(429, {
-        'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT',
-        'ratelimit-reset': '6',
-      }),
+      error: () =>
+        httpError(429, {
+          'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT',
+          'ratelimit-reset': '6',
+        }),
       wallNowMs: DATE_NOW_MS,
       expectedSleepMs: 6_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default when the Retry-After HTTP-date is past',
-      error: httpError(429, { 'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT' }),
+      error: () =>
+        httpError(429, { 'retry-after': 'Sun, 29 Nov 2026 23:59:00 GMT' }),
       wallNowMs: DATE_NOW_MS,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default when the epoch reset is past',
-      error: httpError(429, { 'x-ratelimit-reset': '1795996700' }),
+      error: () => httpError(429, { 'x-ratelimit-reset': '1795996700' }),
       wallNowMs: EPOCH_NOW_MS,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'RFC 850 Retry-After',
-      error: httpError(429, {
-        'retry-after': 'Friday, 06-Nov-26 08:49:37 GMT',
-      }),
+      error: () =>
+        httpError(429, {
+          'retry-after': 'Friday, 06-Nov-26 08:49:37 GMT',
+        }),
       wallNowMs: Date.UTC(2026, 10, 6, 8, 49, 27),
       expectedSleepMs: 10_000,
       expectedWaitSource: 'retry-after',
@@ -479,84 +498,91 @@ describe('createResilientRpcTransport', () => {
     {
       name: 'default when an RFC 850 year over 50 years ahead is read as past',
       // `99` would be 2099; RFC 9110 makes it 1999, which is in the past.
-      error: httpError(429, {
-        'retry-after': 'Saturday, 06-Nov-99 08:49:37 GMT',
-      }),
+      error: () =>
+        httpError(429, {
+          'retry-after': 'Saturday, 06-Nov-99 08:49:37 GMT',
+        }),
       wallNowMs: Date.UTC(2026, 10, 6, 8, 49, 27),
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'reset header when an IMF-fixdate Retry-After has day Feb 30',
-      error: httpError(429, {
-        'retry-after': 'Mon, 30 Feb 2026 08:49:37 GMT',
-        'ratelimit-reset': '6',
-      }),
+      error: () =>
+        httpError(429, {
+          'retry-after': 'Mon, 30 Feb 2026 08:49:37 GMT',
+          'ratelimit-reset': '6',
+        }),
       wallNowMs: Date.UTC(2026, 1, 1),
       expectedSleepMs: 6_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'reset header when an RFC 850 Retry-After has day Feb 30',
-      error: httpError(429, {
-        'retry-after': 'Monday, 30-Feb-26 08:49:37 GMT',
-        'ratelimit-reset': '6',
-      }),
+      error: () =>
+        httpError(429, {
+          'retry-after': 'Monday, 30-Feb-26 08:49:37 GMT',
+          'ratelimit-reset': '6',
+        }),
       wallNowMs: Date.UTC(2026, 1, 1),
       expectedSleepMs: 6_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'asctime Retry-After read as UTC',
-      error: httpError(429, { 'retry-after': 'Sun Nov  6 08:49:37 1994' }),
+      error: () =>
+        httpError(429, { 'retry-after': 'Sun Nov  6 08:49:37 1994' }),
       wallNowMs: Date.UTC(1994, 10, 6, 8, 49, 27),
       expectedSleepMs: 10_000,
       expectedWaitSource: 'retry-after',
     },
     {
       name: 'reset header when an asctime Retry-After has day Feb 30',
-      error: httpError(429, {
-        'retry-after': 'Mon Feb 30 08:49:37 1994',
-        'ratelimit-reset': '6',
-      }),
+      error: () =>
+        httpError(429, {
+          'retry-after': 'Mon Feb 30 08:49:37 1994',
+          'ratelimit-reset': '6',
+        }),
       wallNowMs: Date.UTC(1994, 1, 1),
       expectedSleepMs: 6_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default when an asctime Retry-After has hour 99',
-      error: httpError(429, { 'retry-after': 'Sun Nov  6 99:49:37 1994' }),
+      error: () =>
+        httpError(429, { 'retry-after': 'Sun Nov  6 99:49:37 1994' }),
       wallNowMs: Date.UTC(1994, 10, 6),
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for an out-of-range Retry-After',
-      error: httpError(429, { 'retry-after': '9'.repeat(400) }),
+      error: () => httpError(429, { 'retry-after': '9'.repeat(400) }),
       wallNowMs: 0,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'reset header when Retry-After is out of range',
-      error: httpError(429, {
-        'retry-after': '9'.repeat(400),
-        'ratelimit-reset': '7',
-      }),
+      error: () =>
+        httpError(429, {
+          'retry-after': '9'.repeat(400),
+          'ratelimit-reset': '7',
+        }),
       wallNowMs: 0,
       expectedSleepMs: 7_000,
       expectedWaitSource: 'ratelimit-reset',
     },
     {
       name: 'default for an out-of-range reset header',
-      error: httpError(429, { 'x-ratelimit-reset': '9'.repeat(400) }),
+      error: () => httpError(429, { 'x-ratelimit-reset': '9'.repeat(400) }),
       wallNowMs: EPOCH_NOW_MS,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
     },
     {
       name: 'default for a reset header beyond safe integer ms',
-      error: httpError(429, { 'x-ratelimit-reset': '9'.repeat(20) }),
+      error: () => httpError(429, { 'x-ratelimit-reset': '9'.repeat(20) }),
       wallNowMs: EPOCH_NOW_MS,
       expectedSleepMs: 15_000,
       expectedWaitSource: 'default',
@@ -565,7 +591,7 @@ describe('createResilientRpcTransport', () => {
 
   for (const c of waitCases) {
     it(`waits per ${c.name} when the only url is blocked`, async () => {
-      const h = createHarness([[{ error: c.error }, { result: 'ok' }]], {
+      const h = createHarness([[{ error: c.error() }, { result: 'ok' }]], {
         wallStartMs: c.wallNowMs,
       });
 
@@ -605,9 +631,9 @@ describe('createResilientRpcTransport', () => {
 
   interface SelectionCase {
     name: string;
-    stepsPerUrl: NonEmptyArray<Step[]>;
-    expectedCalls: number[];
-    expectedSleeps: number[];
+    stepsPerUrl: () => NonEmptyArray<Step[]>;
+    expectedCalls: readonly number[];
+    expectedSleeps: readonly number[];
   }
 
   const ra = (seconds: string) => httpError(429, { 'retry-after': seconds });
@@ -615,7 +641,7 @@ describe('createResilientRpcTransport', () => {
   const selectionCases: SelectionCase[] = [
     {
       name: 'sleeps for the url that unblocks earliest, not the next in rotation',
-      stepsPerUrl: [
+      stepsPerUrl: () => [
         [{ error: ra('30') }],
         [{ error: ra('5') }, { result: 'ok' }],
         [{ error: ra('20') }],
@@ -625,7 +651,7 @@ describe('createResilientRpcTransport', () => {
     },
     {
       name: 'skips a still-blocked url across the wrap to reach an unblocked one',
-      stepsPerUrl: [
+      stepsPerUrl: () => [
         [{ error: ra('30') }],
         [{ error: ra('0') }, { result: 'ok' }],
         [{ error: ra('10') }],
@@ -635,7 +661,7 @@ describe('createResilientRpcTransport', () => {
     },
     {
       name: 'breaks an unblock-time tie in rotation order after the failed url',
-      stepsPerUrl: [
+      stepsPerUrl: () => [
         [{ error: ra('10') }, { error: ra('10') }],
         [{ error: ra('20') }, { result: 'ok' }],
       ],
@@ -644,7 +670,7 @@ describe('createResilientRpcTransport', () => {
     },
     {
       name: 're-selects the failed url without sleeping when its wait is zero',
-      stepsPerUrl: [
+      stepsPerUrl: () => [
         [{ error: ra('30') }],
         [{ error: ra('0') }, { result: 'ok' }],
       ],
@@ -655,7 +681,7 @@ describe('createResilientRpcTransport', () => {
 
   for (const c of selectionCases) {
     it(c.name, async () => {
-      const h = createHarness(c.stepsPerUrl);
+      const h = createHarness(c.stepsPerUrl());
 
       const result = await h.transport<string>({ payload: PAYLOAD });
 
@@ -805,7 +831,9 @@ describe('createResilientRpcTransport', () => {
     expect(h.warn.firstCall.args[0]).to.deep.equal({
       method: 'getAccountInfo',
       urlIndex: 0,
+      host: 'rpc-0.example',
       nextUrlIndex: 1,
+      nextHost: 'rpc-1.example',
       attempt: 1,
       waitMs: 15_000,
       cooldownMs: 15_000,
@@ -871,6 +899,17 @@ describe('createResilientRpcTransport', () => {
 
     expect(h.calls).to.deep.equal([1]);
     expect(h.sleeps).to.deep.equal([5_000]);
+    expect(h.warn.args).to.deep.equal([
+      [
+        {
+          method: 'getAccountInfo',
+          urlIndex: 1,
+          host: 'rpc-1.example',
+          sleepMs: 5_000,
+        },
+        'Every RPC endpoint is on cooldown; waiting',
+      ],
+    ]);
   });
 
   it('fails without calling any url when every cooldown outlasts the deadline', async () => {
@@ -891,6 +930,17 @@ describe('createResilientRpcTransport', () => {
     );
     expect(h.calls).to.deep.equal([]);
     expect(h.sleeps).to.deep.equal([]);
+    expect(h.warn.args).to.deep.equal([
+      [
+        {
+          method: 'getAccountInfo',
+          urlIndex: 1,
+          host: 'rpc-1.example',
+          sleepMs: 70_000,
+        },
+        'RPC request not attempted; every endpoint is on cooldown too close to the deadline',
+      ],
+    ]);
   });
 
   it('rejects with the caller reason when the caller aborts as the start selection fails', async () => {
@@ -961,6 +1011,7 @@ describe('createResilientRpcTransport', () => {
     expect(h.warn.secondCall.args[0]).to.deep.equal({
       method: 'getAccountInfo',
       urlIndex: 1,
+      host: 'rpc-1.example',
       statusCode: 401,
       attempt: 2,
     });
@@ -1219,40 +1270,51 @@ describe('createResilientRpcTransport', () => {
     expect(h.calls).to.deep.equal([0, 1, 0, 1]);
     expect(h.sleeps).to.deep.equal([15_000]);
     expect(h.warn.callCount).to.equal(4);
+    expect(h.warn.lastCall.args[1]).to.equal(
+      'RPC request failed; retry attempts exhausted',
+    );
+    expect(h.warn.lastCall.args[0]).to.include({
+      urlIndex: 1,
+      host: 'rpc-1.example',
+      attempt: 4,
+    });
   });
 
   interface NonRetryableCase {
     name: string;
-    error: unknown;
+    error: () => unknown;
   }
 
   const nonRetryableCases: NonRetryableCase[] = [
-    { name: 'HTTP 400', error: httpError(400) },
-    { name: 'HTTP 404', error: httpError(404) },
-    { name: 'HTTP 500', error: httpError(500) },
+    { name: 'HTTP 400', error: () => httpError(400) },
+    { name: 'HTTP 404', error: () => httpError(404) },
+    { name: 'HTTP 500', error: () => httpError(500) },
     {
       name: 'JSON-RPC error',
-      error: new SolanaError(SOLANA_ERROR__JSON_RPC__INVALID_PARAMS, {
-        __serverMessage: 'invalid params',
-      }),
+      error: () =>
+        new SolanaError(SOLANA_ERROR__JSON_RPC__INVALID_PARAMS, {
+          __serverMessage: 'invalid params',
+        }),
     },
-    { name: 'SyntaxError', error: new SyntaxError('Unexpected token') },
+    { name: 'SyntaxError', error: () => new SyntaxError('Unexpected token') },
     {
       name: 'invalid-URL TypeError',
-      error: new TypeError('Failed to parse URL from not-a-url'),
+      error: () => new TypeError('Failed to parse URL from not-a-url'),
     },
     {
       name: 'generic TypeError',
-      error: new TypeError("Cannot read properties of undefined (reading 'x')"),
+      error: () =>
+        new TypeError("Cannot read properties of undefined (reading 'x')"),
     },
-    { name: 'generic Error', error: new Error('boom') },
+    { name: 'generic Error', error: () => new Error('boom') },
   ];
 
   for (const c of nonRetryableCases) {
     it(`does not retry ${c.name}`, async () => {
-      const h = createHarness([[{ error: c.error }], [{ result: 'unused' }]]);
+      const error = c.error();
+      const h = createHarness([[{ error }], [{ result: 'unused' }]]);
 
-      await expectRejection(h.transport({ payload: PAYLOAD }), c.error);
+      await expectRejection(h.transport({ payload: PAYLOAD }), error);
 
       expect(h.calls).to.deep.equal([0]);
       expect(h.sleeps).to.deep.equal([]);
@@ -1419,7 +1481,11 @@ describe('createResilientRpcTransport', () => {
 
     expect(await pending).to.equal('b');
     expect(h.calls).to.deep.equal([1, 1]);
-    expect(h.warn.firstCall.args[0]).to.include({ urlIndex: 1, attempt: 1 });
+    expect(h.warn.firstCall.args[0]).to.include({
+      urlIndex: 1,
+      host: 'rpc-1.example',
+      attempt: 1,
+    });
   });
 
   it('keeps deadlines and cooldowns on the monotonic clock when the wall clock jumps back', async () => {
@@ -1459,6 +1525,133 @@ describe('createResilientRpcTransport', () => {
     expect(h.sleeps).to.deep.equal([]);
   });
 
+  it('logs both hosts when a url put on cooldown before a retry dispatch leaves no time', async () => {
+    const error = httpError(429, { 'retry-after': '59' });
+    const h = createHarness([[{ error }], [{ result: 'unused' }]]);
+    // Lands between selecting url1 and dispatching to it.
+    h.warn.callsFake((_fields: unknown, message: unknown) => {
+      if (message === 'RPC request failed; retrying') {
+        h.cooldowns.block(endpointKey(1), 120_000);
+      }
+    });
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.warn.lastCall.args).to.deep.equal([
+      {
+        method: 'getAccountInfo',
+        urlIndex: 1,
+        host: 'rpc-1.example',
+        nextUrlIndex: 0,
+        nextHost: 'rpc-0.example',
+        attempt: 2,
+        sleepMs: 59_000,
+      },
+      'RPC request failed; deadline exceeded',
+    ]);
+  });
+
+  it('logs the host when too little of the deadline remains for a retry', async () => {
+    const error = httpError(503);
+    const h = createHarness([[{ error }], [{ result: 'unused' }]]);
+    h.warn.callsFake((_fields: unknown, message: unknown) => {
+      if (message === 'RPC request failed; retrying') h.clock.ms = 56_000;
+    });
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.warn.lastCall.args).to.deep.equal([
+      {
+        method: 'getAccountInfo',
+        urlIndex: 1,
+        host: 'rpc-1.example',
+        attempt: 2,
+        remainingMs: 4_000,
+      },
+      'RPC request failed; deadline exceeded',
+    ]);
+  });
+
+  it('logs both hosts when no url is free in time after a credential failure', async () => {
+    const error = httpError(401);
+    const h = createHarness([[{ error }], [{ result: 'unused' }]]);
+    h.cooldowns.block(endpointKey(1), 90_000);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.warn.lastCall.args).to.deep.equal([
+      {
+        method: 'getAccountInfo',
+        urlIndex: 0,
+        host: 'rpc-0.example',
+        nextUrlIndex: 1,
+        nextHost: 'rpc-1.example',
+        attempt: 1,
+        sleepMs: 90_000,
+      },
+      'RPC request failed; deadline exceeded',
+    ]);
+  });
+
+  it('logs both hosts when the wait for the next url reaches the deadline', async () => {
+    const error = httpError(429, { 'retry-after': '120' });
+    const h = createHarness([[{ error }], [{ result: 'unused' }]]);
+    h.cooldowns.block(endpointKey(1), 58_000);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.warn.lastCall.args).to.deep.equal([
+      {
+        method: 'getAccountInfo',
+        urlIndex: 0,
+        host: 'rpc-0.example',
+        nextUrlIndex: 1,
+        nextHost: 'rpc-1.example',
+        attempt: 1,
+        waitMs: 120_000,
+        cooldownMs: 60_000,
+        waitSource: 'retry-after',
+        sleepMs: 58_000,
+        failure: { statusCode: 429, rateLimit: {} },
+      },
+      'RPC request failed; deadline exceeded',
+    ]);
+  });
+
+  it('logs both hosts when reselecting after a sleep reaches the deadline', async () => {
+    const error = httpError(429, { 'retry-after': '10' });
+    const h = createHarness([[{ error }], [{ result: 'unused' }]], {
+      // A concurrent failure extends url0's cooldown while this request sleeps.
+      sleep: async (ms) => {
+        h.sleeps.push(ms);
+        h.clock.ms += ms;
+        h.cooldowns.block(endpointKey(0), 120_000);
+      },
+    });
+    h.cooldowns.block(endpointKey(1), 58_000);
+
+    await expectRejection(h.transport({ payload: PAYLOAD }), error);
+
+    expect(h.calls).to.deep.equal([0]);
+    expect(h.sleeps).to.deep.equal([10_000]);
+    expect(h.warn.lastCall.args).to.deep.equal([
+      {
+        method: 'getAccountInfo',
+        urlIndex: 0,
+        host: 'rpc-0.example',
+        nextUrlIndex: 1,
+        nextHost: 'rpc-1.example',
+        attempt: 1,
+        sleepMs: 48_000,
+      },
+      'RPC request failed; deadline exceeded',
+    ]);
+  });
+
   it('logs failure details and wait source without endpoint urls', async () => {
     const h = createHarness([
       [
@@ -1481,7 +1674,9 @@ describe('createResilientRpcTransport', () => {
       {
         method: 'getAccountInfo',
         urlIndex: 0,
+        host: 'rpc-0.example',
         nextUrlIndex: 0,
+        nextHost: 'rpc-0.example',
         attempt: 1,
         waitMs: 15_000,
         cooldownMs: 15_000,
@@ -1492,7 +1687,9 @@ describe('createResilientRpcTransport', () => {
       {
         method: 'getAccountInfo',
         urlIndex: 0,
+        host: 'rpc-0.example',
         nextUrlIndex: 0,
+        nextHost: 'rpc-0.example',
         attempt: 2,
         waitMs: 1_000,
         cooldownMs: 1_000,
@@ -1542,7 +1739,7 @@ describe('createResilientRpcTransport', () => {
 describe('selectNextUrlIndex', () => {
   interface Case {
     name: string;
-    blockedUntil: number[];
+    blockedUntil: readonly number[];
     failedIndex: number;
     nowMs: number;
     expected: number;
@@ -1632,9 +1829,10 @@ describe('createResilientRpc', () => {
     expect(fetchStub.callCount).to.equal(1);
   });
 
-  it('fails over to the next url on an HTTP 429 from the real transport', async () => {
-    const urlA = `https://${SECRET_HOST}/a`;
-    const urlB = `https://${SECRET_HOST}/b`;
+  it('fails over to the next url on an HTTP 429 from the real transport, logging only hosts', async () => {
+    const urlA = 'https://rpc-a.example/v2/KEY_IN_PATH?api-key=KEY_IN_QUERY';
+    const urlB = 'https://rpc-b.example:8443/KEY_B_IN_PATH';
+    const warn = sinon.stub(resilientRpcLogger, 'warn');
     const fetchStub = sinon.stub(globalThis, 'fetch');
     fetchStub.onFirstCall().resolves(new Response('', { status: 429 }));
     fetchStub.onSecondCall().resolves(
@@ -1655,5 +1853,16 @@ describe('createResilientRpc', () => {
 
     expect(value).to.equal(5n);
     expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
+    expect(warn.callCount).to.equal(1);
+    expect(warn.firstCall.args[0]).to.include({
+      urlIndex: 0,
+      host: 'rpc-a.example',
+      nextUrlIndex: 1,
+      nextHost: 'rpc-b.example:8443',
+    });
+    const logged = JSON.stringify(warn.args);
+    for (const secret of ['KEY_IN_PATH', 'KEY_IN_QUERY', 'KEY_B_IN_PATH']) {
+      expect(logged).to.not.include(secret);
+    }
   });
 });
