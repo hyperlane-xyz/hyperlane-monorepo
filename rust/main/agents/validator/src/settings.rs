@@ -69,7 +69,8 @@ pub struct ValidatorSettings {
     pub websocket_url: Option<Secret<url::Url>>,
     /// Explorer endpoint for confirmed Merkle insertions.
     pub explorer_api_url: Option<Secret<url::Url>>,
-    /// Permit insertion log scans through configured RPCs when Explorer cannot supply them.
+    /// Permit routine RPC insertion indexing when Explorer cannot supply pages.
+    /// Root-mismatch recovery and WebSocket session failures can still use RPC.
     pub allow_rpc_indexing_fallback: bool,
     /// Root verification policy; single/fallback retain the classic signing path.
     pub(crate) checkpoint_consensus: Option<CheckpointConsensus>,

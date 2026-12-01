@@ -946,7 +946,7 @@ export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
     .boolean()
     .optional()
     .describe(
-      'Allow routine RPC insertion indexing when Explorer is unavailable. Defaults to true. Recovery from failed Explorer reads or root mismatches still uses RPC logs. Checkpoint verification always uses configured RPCs.',
+      'Allow routine RPC insertion indexing when Explorer is unavailable. Defaults to true. When false, a healthy WebSocket waits for missing Explorer pages and historical fill retries Explorer. Root mismatches and WebSocket session failures can still use RPC logs. Checkpoint verification always uses configured RPCs.',
     ),
   explorerApiUrl: z
     .url({ protocol: /^https?$/ })

@@ -4273,6 +4273,31 @@ async fn chain_frontier_tries_another_endpoint_after_candidate_timeout() {
     assert!(start.is_some());
 }
 
+#[tokio::test(start_paused = true)]
+async fn chain_frontier_timeout_retries_when_other_candidates_are_empty() {
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![];
+    for slot in 0..3 {
+        let mut rpc = MockMerkleTreeHook::new();
+        rpc.expect_tree()
+            .returning(move |_| Ok(frontier_fixture(if slot == 0 { 8 } else { 0 })));
+        rpc.expect_latest_checkpoint()
+            .returning(|_| Ok(consensus_checkpoints(8).pop().expect("vote")));
+        hooks.push(Arc::new(rpc));
+    }
+    let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        submitter.chain_start(&reader, |_, _, _| async {
+            std::future::pending::<()>().await;
+            unreachable!("page read must be cancelled")
+        }),
+    )
+    .await
+    .expect("candidate timeout");
+    assert!(result.is_err(), "timeout must trigger bootstrap retry");
+}
+
 #[tokio::test]
 async fn exact_frontier_votes_use_candidate_height_for_tip_leaf() {
     let submitter = consensus_test_submitter(Arc::default(), Arc::default());
@@ -4306,6 +4331,52 @@ async fn exact_frontier_votes_use_candidate_height_for_tip_leaf() {
         .await
         .expect("frontier verification");
     assert!(start.is_some());
+}
+
+#[tokio::test]
+async fn mixed_frontier_votes_scan_near_height_before_distant_tip() {
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![];
+    for slot in 0..3 {
+        let mut rpc = MockMerkleTreeHook::new();
+        if slot == 0 {
+            rpc.expect_tree().returning(|_| Ok(frontier_fixture(8)));
+        }
+        let mut vote = consensus_checkpoints(8 + slot).pop().expect("vote");
+        vote.block_height = Some(match slot {
+            0 => 100,
+            1 => 110,
+            _ => 1_000_000,
+        });
+        rpc.expect_latest_checkpoint()
+            .returning(move |_| Ok(vote.clone()));
+        if slot > 0 {
+            rpc.expect_latest_checkpoint_at_block()
+                .returning(|_| Err(eyre::eyre!("historical lookup unavailable").into()));
+        }
+        hooks.push(Arc::new(rpc));
+    }
+    let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
+    let pages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = pages.clone();
+    let start = submitter
+        .chain_start(&reader, move |first, end, height| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().expect("pages").push((first, end, height));
+                Ok(vec![(
+                    MerkleTreeInsertion::new(first, H256::from_low_u64_be(u64::from(first) + 1)),
+                    height.expect("voted height"),
+                )])
+            }
+        })
+        .await
+        .expect("frontier verification");
+    assert!(start.is_some());
+    assert_eq!(
+        *pages.lock().expect("pages"),
+        vec![(7, 8, Some(100)), (8, 9, Some(110))]
+    );
 }
 
 #[tokio::test]
@@ -4521,6 +4592,54 @@ async fn live_only_publishes_intermediates_without_a_full_history_snapshot() {
     let mut actual = signed.lock().expect("signed checkpoint list").clone();
     actual.sort_unstable();
     assert_eq!(actual, [4, 5, 6]); // The verifier has already published index 7.
+}
+
+#[tokio::test]
+async fn pre_start_publication_persists_snapshot_without_a_live_target() {
+    let signed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut submitter = consensus_test_submitter(Arc::new(AtomicUsize::new(3)), signed.clone());
+    let mut store = MockCheckpointSyncer::new();
+    store.expect_fetch_checkpoint().returning(|_| Ok(None));
+    store
+        .expect_write_checkpoint()
+        .returning(move |checkpoint| {
+            signed
+                .lock()
+                .expect("signed checkpoints")
+                .push(checkpoint.value.index);
+            Ok(())
+        });
+    let persisted = Arc::new(AtomicBool::new(false));
+    let wrote = persisted.clone();
+    store
+        .expect_write_merkle_snapshot()
+        .returning(move |snapshot| {
+            assert_eq!(snapshot.index, 2);
+            wrote.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+    submitter.checkpoint_syncer = Arc::new(store);
+    let mut live = IncrementalMerkle::default();
+    for i in 1..=3 {
+        live.ingest(H256::from_low_u64_be(i));
+    }
+    let (send, receive) = watch::channel(None);
+    let metrics = submitter.metrics.clone();
+    let task = tokio::spawn(submitter.checkpoint_history_submitter(
+        Some(IncrementalMerkle::default()),
+        live,
+        receive,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !persisted.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pre-start snapshot");
+    assert_eq!(metrics.backfill_complete.get(), 1);
+    drop(send);
+    task.await.expect("history worker");
 }
 
 // Mirror production startup: authenticate once, then pass that same tree to signing.

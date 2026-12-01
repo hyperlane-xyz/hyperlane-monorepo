@@ -371,8 +371,8 @@ impl ValidatorSubmitter {
         recovery: &MerkleTreeRecovery,
         explorer: Option<&crate::explorer::Explorer>,
     ) -> Option<IncrementalMerkle> {
-        // On retry use the configured recovery source directly. This bypasses
-        // a reachable Explorer serving incorrect leaves when RPC indexing is allowed.
+        // On retry use the configured recovery source directly. With RPC indexing
+        // allowed, this bypasses a reachable Explorer serving incorrect leaves.
         for (attempt, api) in [explorer, None].into_iter().enumerate() {
             if attempt > 0 {
                 sleep(Duration::from_secs(1)).await;
@@ -410,7 +410,8 @@ impl ValidatorSubmitter {
             return Ok(None);
         }
         let mut failure = None;
-        let candidate_timeout = Duration::from_secs(45)
+        // Leave time for the outer bootstrap attempt to observe the failure.
+        let candidate_timeout = Duration::from_secs(40)
             .checked_div(
                 u32::try_from(reader.endpoint_count()).expect("endpoint count fits in u32"),
             )
@@ -427,6 +428,9 @@ impl ValidatorSubmitter {
             match verified {
                 Err(_) => {
                     warn!(endpoint_index = slot, "Timed out verifying Merkle frontier");
+                    failure = Some(eyre::eyre!(
+                        "Timed out verifying Merkle frontier from endpoint {slot}"
+                    ));
                 }
                 Ok(Err(err)) => {
                     warn!(
@@ -483,42 +487,45 @@ impl ValidatorSubmitter {
             votes.len() >= required,
             "Insufficient finalized checkpoints for frontier"
         );
-        // Stop at the nearest set of votes that matches the candidate history.
-        let exact_votes = votes
+        // Verify the candidate leaf first, then extend through voted indices in
+        // order. A distant tip must not set the scan height for a nearer vote.
+        let end = votes
             .iter()
-            .filter(|v| v.index == index && v.root == expected.root)
-            .count();
-        let (end, height) = if exact_votes >= required {
-            (
-                index
-                    .checked_add(1)
-                    .context("Invalid frontier vote index")?,
-                candidate.block_height,
-            )
-        } else {
-            (
-                votes
-                    .iter()
-                    .map(|v| v.index)
-                    .max()
-                    .and_then(|index| index.checked_add(1))
-                    .context("Invalid frontier vote index")?,
-                votes
-                    .iter()
-                    .filter_map(|v| v.block_height)
-                    .max()
-                    .or(candidate.block_height),
-            )
-        };
+            .map(|v| v.index)
+            .max()
+            .and_then(|index| index.checked_add(1))
+            .context("Invalid frontier vote index")?;
         let mut next = index;
         let mut matching = 0usize;
         let mut last_insertion = None;
         while next < end {
-            let leaves = page(next, end, height).await?;
+            let target = if next == index {
+                index
+            } else {
+                votes
+                    .iter()
+                    .filter(|v| v.index >= next)
+                    .map(|v| v.index)
+                    .min()
+                    .context("Missing next frontier vote")?
+            };
+            let page_end = target
+                .checked_add(1)
+                .context("Invalid frontier vote index")?;
+            let height = if target == index {
+                candidate.block_height
+            } else {
+                votes
+                    .iter()
+                    .filter(|v| v.index == target)
+                    .filter_map(|v| v.block_height)
+                    .min()
+            };
+            let leaves = page(next, page_end, height).await?;
             ensure!(!leaves.is_empty(), "Missing frontier insertion");
             for (leaf, block) in leaves {
                 ensure!(
-                    leaf.index() == next && next < end,
+                    leaf.index() == next && next < page_end,
                     "Non-contiguous frontier insertions"
                 );
                 tree.ingest(leaf.message_id());
@@ -789,6 +796,7 @@ impl ValidatorSubmitter {
         let finish_history = async {
             // A live-only run cannot attest to a fully published prefix.
             let Some(mut restored) = restored else { return };
+            let mut initial = true;
             if let Some(target) = pre_start_target {
                 info!(
                     reconstructed_leaf_count = restored.count(),
@@ -803,8 +811,25 @@ impl ValidatorSubmitter {
                     false,
                 )
                 .await;
+                while !self.persist_consensus_snapshot(&restored).await {
+                    sleep(hyperlane_core::rpc_clients::RPC_RETRY_SLEEP_DURATION).await;
+                }
+                let progress = &self.metrics.historical_reconstruction_leaf_count;
+                progress.set(
+                    progress.get().max(
+                        i64::try_from(restored.count()).expect("Merkle leaf count fits in i64"),
+                    ),
+                );
+                self.metrics.backfill_complete.set(1);
+                info!(
+                    domain = self.merkle_tree_hook.domain().id(),
+                    through_index = restored.index(),
+                    root = ?restored.root(),
+                    elapsed = ?started.elapsed(),
+                    "Initial historical checkpoint publication complete"
+                );
+                initial = false;
             }
-            let mut initial = true;
             while snapshots.changed().await.is_ok() {
                 let mut tree = snapshots
                     .borrow_and_update()

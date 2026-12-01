@@ -670,7 +670,7 @@ impl BaseAgent for Validator {
                 .as_ref()
                 .and_then(|ws| ws.explorer.as_ref());
             submitter
-                .bootstrap_frontier(&reader, &self.insertion_recovery(), api)
+                .bootstrap_frontier(&reader, &self.indexing_recovery(), api)
                 .await
         } else {
             None
@@ -705,12 +705,7 @@ impl BaseAgent for Validator {
         if let Some(history) = history.as_ref().filter(|h| h.count() < tip_tree.count()) {
             if let Some(sync) = self.websocket_sync.clone() {
                 let target = submitter.checkpoint_at_block(&tip_tree);
-                let mut recovery = self.insertion_recovery();
-                if !sync.allow_rpc_indexing_fallback {
-                    if let Some(api) = &sync.explorer {
-                        recovery.source = RecoverySource::Explorer(api.clone());
-                    }
-                }
+                let recovery = self.indexing_recovery();
                 tasks.push(tokio::spawn(async move {
                     sync.fill_history(recovery, target).await
                 }));
@@ -813,6 +808,18 @@ impl Validator {
             index_settings: self.origin_chain_conf.index_settings(),
             from_block: None,
         }
+    }
+
+    fn indexing_recovery(&self) -> MerkleTreeRecovery {
+        let mut recovery = self.insertion_recovery();
+        if let Some(sync) = &self.websocket_sync {
+            if !sync.allow_rpc_indexing_fallback {
+                if let Some(api) = &sync.explorer {
+                    recovery.source = RecoverySource::Explorer(api.clone());
+                }
+            }
+        }
+        recovery
     }
 
     fn run_checkpoint_submitters(
