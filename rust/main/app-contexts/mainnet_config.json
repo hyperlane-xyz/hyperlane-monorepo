@@ -41354,6 +41354,506 @@
       ]
     },
     {
+      "name": "USDC/aevo",
+      "matchingList": [
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x000000000000000000000000b9f8893b6451c47ac8cdd4a29739d8deec825e57"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x00000000000000000000000055833fc00a13098db98d72c22ceae145bae59baa"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x000000000000000000000000b9f8893b6451c47ac8cdd4a29739d8deec825e57"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x000000000000000000000000e3bf833267c5daec0867cbc676506fa4bb265746"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x000000000000000000000000b9f8893b6451c47ac8cdd4a29739d8deec825e57"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000003eea2c6627c1ed87d880b0acc0281071a2b9dcdd"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x00000000000000000000000055833fc00a13098db98d72c22ceae145bae59baa"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x000000000000000000000000b9f8893b6451c47ac8cdd4a29739d8deec825e57"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x00000000000000000000000055833fc00a13098db98d72c22ceae145bae59baa"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x000000000000000000000000e3bf833267c5daec0867cbc676506fa4bb265746"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x00000000000000000000000055833fc00a13098db98d72c22ceae145bae59baa"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000003eea2c6627c1ed87d880b0acc0281071a2b9dcdd"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x000000000000000000000000e3bf833267c5daec0867cbc676506fa4bb265746"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x000000000000000000000000b9f8893b6451c47ac8cdd4a29739d8deec825e57"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x000000000000000000000000e3bf833267c5daec0867cbc676506fa4bb265746"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x00000000000000000000000055833fc00a13098db98d72c22ceae145bae59baa"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x000000000000000000000000e3bf833267c5daec0867cbc676506fa4bb265746"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000003eea2c6627c1ed87d880b0acc0281071a2b9dcdd"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000003eea2c6627c1ed87d880b0acc0281071a2b9dcdd"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x000000000000000000000000b9f8893b6451c47ac8cdd4a29739d8deec825e57"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000003eea2c6627c1ed87d880b0acc0281071a2b9dcdd"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x00000000000000000000000055833fc00a13098db98d72c22ceae145bae59baa"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000003eea2c6627c1ed87d880b0acc0281071a2b9dcdd"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x000000000000000000000000e3bf833267c5daec0867cbc676506fa4bb265746"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "WETH/aevo",
+      "matchingList": [
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x000000000000000000000000f4414fdfa7fd376d1d73e4e0735626ae243c3f62"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x00000000000000000000000037306f0c41bfda6afbd9a5eec4b3f2c891bafc84"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x000000000000000000000000f4414fdfa7fd376d1d73e4e0735626ae243c3f62"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x0000000000000000000000002d1b3abce6698d4da626abcd7ad0c72f68c0d3b5"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x000000000000000000000000f4414fdfa7fd376d1d73e4e0735626ae243c3f62"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000001d7c125cef3a9fd0ea66cea91994bde76bd6ffe1"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x00000000000000000000000037306f0c41bfda6afbd9a5eec4b3f2c891bafc84"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x000000000000000000000000f4414fdfa7fd376d1d73e4e0735626ae243c3f62"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x00000000000000000000000037306f0c41bfda6afbd9a5eec4b3f2c891bafc84"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x0000000000000000000000002d1b3abce6698d4da626abcd7ad0c72f68c0d3b5"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x00000000000000000000000037306f0c41bfda6afbd9a5eec4b3f2c891bafc84"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000001d7c125cef3a9fd0ea66cea91994bde76bd6ffe1"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x0000000000000000000000002d1b3abce6698d4da626abcd7ad0c72f68c0d3b5"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x000000000000000000000000f4414fdfa7fd376d1d73e4e0735626ae243c3f62"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x0000000000000000000000002d1b3abce6698d4da626abcd7ad0c72f68c0d3b5"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x00000000000000000000000037306f0c41bfda6afbd9a5eec4b3f2c891bafc84"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x0000000000000000000000002d1b3abce6698d4da626abcd7ad0c72f68c0d3b5"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000001d7c125cef3a9fd0ea66cea91994bde76bd6ffe1"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000001d7c125cef3a9fd0ea66cea91994bde76bd6ffe1"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x000000000000000000000000f4414fdfa7fd376d1d73e4e0735626ae243c3f62"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000001d7c125cef3a9fd0ea66cea91994bde76bd6ffe1"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x00000000000000000000000037306f0c41bfda6afbd9a5eec4b3f2c891bafc84"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000001d7c125cef3a9fd0ea66cea91994bde76bd6ffe1"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x0000000000000000000000002d1b3abce6698d4da626abcd7ad0c72f68c0d3b5"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "USDC/aevo-staging",
+      "matchingList": [
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x00000000000000000000000081db8b4bc6f2e95781eea2a21d0a453ac046efc0"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x000000000000000000000000bd69a52e43feebaf07bd4d0dd5560e99364d4534"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x00000000000000000000000081db8b4bc6f2e95781eea2a21d0a453ac046efc0"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x00000000000000000000000034a5acee33458a87f74b057b40fd906ee234e557"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x00000000000000000000000081db8b4bc6f2e95781eea2a21d0a453ac046efc0"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000005161622edbc753cf8792b6029b7757d04893c72f"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x000000000000000000000000bd69a52e43feebaf07bd4d0dd5560e99364d4534"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x00000000000000000000000081db8b4bc6f2e95781eea2a21d0a453ac046efc0"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x000000000000000000000000bd69a52e43feebaf07bd4d0dd5560e99364d4534"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x00000000000000000000000034a5acee33458a87f74b057b40fd906ee234e557"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x000000000000000000000000bd69a52e43feebaf07bd4d0dd5560e99364d4534"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000005161622edbc753cf8792b6029b7757d04893c72f"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x00000000000000000000000034a5acee33458a87f74b057b40fd906ee234e557"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x00000000000000000000000081db8b4bc6f2e95781eea2a21d0a453ac046efc0"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x00000000000000000000000034a5acee33458a87f74b057b40fd906ee234e557"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x000000000000000000000000bd69a52e43feebaf07bd4d0dd5560e99364d4534"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x00000000000000000000000034a5acee33458a87f74b057b40fd906ee234e557"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x0000000000000000000000005161622edbc753cf8792b6029b7757d04893c72f"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000005161622edbc753cf8792b6029b7757d04893c72f"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x00000000000000000000000081db8b4bc6f2e95781eea2a21d0a453ac046efc0"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000005161622edbc753cf8792b6029b7757d04893c72f"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x000000000000000000000000bd69a52e43feebaf07bd4d0dd5560e99364d4534"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x0000000000000000000000005161622edbc753cf8792b6029b7757d04893c72f"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x00000000000000000000000034a5acee33458a87f74b057b40fd906ee234e557"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "WETH/aevo-staging",
+      "matchingList": [
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x00000000000000000000000094930cbfed2483b69dfbed9d96a9cdd7c27d1393"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x0000000000000000000000002b19c3d0c92424a88e8adcb4a0470614ae6b621a"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x00000000000000000000000094930cbfed2483b69dfbed9d96a9cdd7c27d1393"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x000000000000000000000000b0b08c81749846c2c9569701ed320265032897ed"
+          ]
+        },
+        {
+          "originDomain": 2999,
+          "senderAddress": [
+            "0x00000000000000000000000094930cbfed2483b69dfbed9d96a9cdd7c27d1393"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x000000000000000000000000fe726d94c53f7520e70bf57185d5a1bb4b044782"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x0000000000000000000000002b19c3d0c92424a88e8adcb4a0470614ae6b621a"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x00000000000000000000000094930cbfed2483b69dfbed9d96a9cdd7c27d1393"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x0000000000000000000000002b19c3d0c92424a88e8adcb4a0470614ae6b621a"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x000000000000000000000000b0b08c81749846c2c9569701ed320265032897ed"
+          ]
+        },
+        {
+          "originDomain": 42161,
+          "senderAddress": [
+            "0x0000000000000000000000002b19c3d0c92424a88e8adcb4a0470614ae6b621a"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x000000000000000000000000fe726d94c53f7520e70bf57185d5a1bb4b044782"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x000000000000000000000000b0b08c81749846c2c9569701ed320265032897ed"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x00000000000000000000000094930cbfed2483b69dfbed9d96a9cdd7c27d1393"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x000000000000000000000000b0b08c81749846c2c9569701ed320265032897ed"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x0000000000000000000000002b19c3d0c92424a88e8adcb4a0470614ae6b621a"
+          ]
+        },
+        {
+          "originDomain": 8453,
+          "senderAddress": [
+            "0x000000000000000000000000b0b08c81749846c2c9569701ed320265032897ed"
+          ],
+          "destinationDomain": 10,
+          "recipientAddress": [
+            "0x000000000000000000000000fe726d94c53f7520e70bf57185d5a1bb4b044782"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x000000000000000000000000fe726d94c53f7520e70bf57185d5a1bb4b044782"
+          ],
+          "destinationDomain": 2999,
+          "recipientAddress": [
+            "0x00000000000000000000000094930cbfed2483b69dfbed9d96a9cdd7c27d1393"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x000000000000000000000000fe726d94c53f7520e70bf57185d5a1bb4b044782"
+          ],
+          "destinationDomain": 42161,
+          "recipientAddress": [
+            "0x0000000000000000000000002b19c3d0c92424a88e8adcb4a0470614ae6b621a"
+          ]
+        },
+        {
+          "originDomain": 10,
+          "senderAddress": [
+            "0x000000000000000000000000fe726d94c53f7520e70bf57185d5a1bb4b044782"
+          ],
+          "destinationDomain": 8453,
+          "recipientAddress": [
+            "0x000000000000000000000000b0b08c81749846c2c9569701ed320265032897ed"
+          ]
+        }
+      ]
+    },
+    {
       "name": "merkly_erc20",
       "matchingList": [
         {
