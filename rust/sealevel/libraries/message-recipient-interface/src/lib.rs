@@ -69,6 +69,24 @@ impl HandleInstruction {
 const HANDLE_DISCRIMINATOR: [u8; Discriminator::LENGTH] = [33, 210, 5, 66, 196, 212, 239, 142];
 const HANDLE_DISCRIMINATOR_SLICE: &[u8] = &HANDLE_DISCRIMINATOR;
 
+/// Encodes `Handle` into a reusable buffer without copying the message body.
+pub fn encode_handle_into(
+    buf: &mut Vec<u8>,
+    origin: u32,
+    sender: &H256,
+    body: &[u8],
+) -> Result<(), ProgramError> {
+    let encoded_len = 48usize
+        .checked_add(body.len())
+        .ok_or(ProgramError::InvalidInstructionData)?;
+    buf.clear();
+    buf.reserve(encoded_len);
+    buf.extend_from_slice(HANDLE_DISCRIMINATOR_SLICE);
+    (origin, sender, body)
+        .serialize(buf)
+        .map_err(|_| ProgramError::BorshIoError)
+}
+
 /// First 8 bytes of `hash::hashv(&[b"hyperlane-message-recipient:handle-account-metas"])`
 const HANDLE_ACCOUNT_METAS_DISCRIMINATOR: [u8; Discriminator::LENGTH] =
     [194, 141, 30, 82, 241, 41, 169, 52];
@@ -165,6 +183,19 @@ mod test {
                 [..Discriminator::LENGTH],
             HANDLE_ACCOUNT_METAS_DISCRIMINATOR_SLICE,
         );
+    }
+
+    #[test]
+    fn test_encode_handle_into_matches_wire_format() {
+        let sender = H256::repeat_byte(3);
+        let body = vec![7; 9_819];
+        let expected =
+            MessageRecipientInstruction::Handle(HandleInstruction::new(1, sender, body.clone()))
+                .encode()
+                .unwrap();
+        let mut buf = vec![0; 32];
+        encode_handle_into(&mut buf, 1, &sender, &body).unwrap();
+        assert_eq!(buf, expected);
     }
 
     #[test]

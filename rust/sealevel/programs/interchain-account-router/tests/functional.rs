@@ -50,6 +50,8 @@ use solana_sdk::{
 
 const ROUTER: Pubkey = Pubkey::new_from_array([41; 32]);
 const WARP: Pubkey = Pubkey::new_from_array([42; 32]);
+const LARGE_TARGET: Pubkey = Pubkey::new_from_array([43; 32]);
+const MULTISIG_ISM: Pubkey = Pubkey::new_from_array([44; 32]);
 const ORIGIN: u32 = 1;
 const DESTINATION: u32 = 1399811149;
 
@@ -124,14 +126,27 @@ impl TestContext {
             ROUTER,
             processor!(router_processor),
         );
-        // BPF_OUT_DIR selects the compiled router; dependencies remain native so
-        // testing this program does not require building every other artifact.
-        test.prefer_bpf(false);
+        test.set_compute_max_units(1_400_000);
+        // SBF_OUT_DIR selects compiled programs when available.
         test.add_program(
             "hyperlane_sealevel_mailbox",
             mailbox_id(),
             processor!(hyperlane_sealevel_mailbox::processor::process_instruction),
         );
+        test.add_program(
+            "hyperlane_sealevel_multisig_ism_message_id",
+            MULTISIG_ISM,
+            processor!(hyperlane_sealevel_multisig_ism_message_id::processor::process_instruction),
+        );
+        test.prefer_bpf(false);
+        fn large_target(
+            _program_id: &Pubkey,
+            _accounts: &[solana_program::account_info::AccountInfo],
+            _data: &[u8],
+        ) -> solana_program::entrypoint::ProgramResult {
+            Ok(())
+        }
+        test.add_program("large_target", LARGE_TARGET, processor!(large_target));
         test.add_program(
             "hyperlane_sealevel_test_ism",
             hyperlane_sealevel_test_ism::id(),
@@ -570,6 +585,121 @@ async fn handle_executes_a_large_buffered_sol_batch() {
 }
 
 #[tokio::test]
+async fn handle_executes_a_large_buffered_instruction() {
+    use hyperlane_core::{Checkpoint, CheckpointWithMessageId, Signable};
+    use hyperlane_sealevel_mailbox::instruction::set_default_ism_instruction;
+    use hyperlane_sealevel_multisig_ism_message_id::instruction::{
+        init_instruction as init_ism_instruction, set_validators_and_threshold_instruction,
+        ValidatorsAndThreshold,
+    };
+    use hyperlane_test_utils::{eth_address, sign_hash};
+    use k256::ecdsa::SigningKey;
+
+    let mut test = TestContext::new().await;
+    let signers: Vec<SigningKey> = (1..=4)
+        .map(|i| SigningKey::from_slice(&[i; 32]).unwrap())
+        .collect();
+    let mut validators = signers.iter().map(eth_address).collect::<Vec<_>>();
+    while validators.len() < 9 {
+        validators.push(hyperlane_core::H160::from_low_u64_be(
+            100 + validators.len() as u64,
+        ));
+    }
+    process_instruction(
+        &mut test.context.banks_client,
+        init_ism_instruction(MULTISIG_ISM, test.context.payer.pubkey()).unwrap(),
+        &test.context.payer,
+        &[&test.context.payer],
+    )
+    .await
+    .unwrap();
+    process_instruction(
+        &mut test.context.banks_client,
+        set_validators_and_threshold_instruction(
+            MULTISIG_ISM,
+            test.context.payer.pubkey(),
+            ORIGIN,
+            ValidatorsAndThreshold {
+                validators,
+                threshold: 4,
+            },
+        )
+        .unwrap(),
+        &test.context.payer,
+        &[&test.context.payer],
+    )
+    .await
+    .unwrap();
+    process_instruction(
+        &mut test.context.banks_client,
+        set_default_ism_instruction(mailbox_id(), test.context.payer.pubkey(), MULTISIG_ISM)
+            .unwrap(),
+        &test.context.payer,
+        &[&test.context.payer],
+    )
+    .await
+    .unwrap();
+
+    let target_accounts: Vec<_> = (0..10).map(|_| Pubkey::new_unique()).collect();
+    for key in &target_accounts {
+        test.context.set_account(
+            key,
+            &Account {
+                lamports: 1_000_000,
+                owner: LARGE_TARGET,
+                ..Account::default()
+            }
+            .into(),
+        );
+    }
+    for (nonce, account_count, data_len) in [(0, 0, 5_000), (1, 10, 5_000)] {
+        let call = native_call(Instruction {
+            program_id: LARGE_TARGET,
+            accounts: target_accounts[..account_count]
+                .iter()
+                .map(|key| AccountMeta::new(*key, false))
+                .collect(),
+            data: vec![7; data_len],
+        });
+        let mut message = message(body(vec![call]));
+        message.nonce = nonce;
+        let checkpoint = CheckpointWithMessageId {
+            checkpoint: Checkpoint {
+                merkle_tree_hook_address: [21; 32].into(),
+                mailbox_domain: ORIGIN,
+                root: [22; 32].into(),
+                index: message.nonce,
+            },
+            message_id: message.id(),
+        };
+        let mut metadata = Vec::with_capacity(328);
+        metadata.extend_from_slice(checkpoint.merkle_tree_hook_address.as_bytes());
+        metadata.extend_from_slice(checkpoint.root.as_bytes());
+        metadata.extend_from_slice(&checkpoint.index.to_be_bytes());
+        for signer in &signers {
+            metadata.extend_from_slice(&sign_hash(
+                signer,
+                checkpoint.eth_signed_message_hash().as_fixed_bytes(),
+            ));
+        }
+        assert_eq!(metadata.len(), 328);
+        assert!(
+            message.to_vec().len() + metadata.len() <= 6_500,
+            "{}",
+            message.to_vec().len() + metadata.len()
+        );
+
+        let mut delivery = test.buffered_delivery_instruction(&message).await;
+        delivery.data =
+            MailboxInstruction::InboxProcessFromAccount(InboxProcessFromAccount { metadata })
+                .into_instruction_data()
+                .unwrap();
+        test.submit(delivery).await.unwrap();
+        assert!(test.delivered(&message).await);
+    }
+}
+
+#[tokio::test]
 async fn failed_handle_rolls_back_calls_and_mailbox_delivery() {
     for buffered in [false, true] {
         let mut test = TestContext::new().await;
@@ -912,6 +1042,8 @@ async fn enrollment_matches_evm_immutability_and_unenrollment() {
         .configure(RouterInstruction::EnrollRemoteRouter(1, H256::zero()))
         .await
         .is_err());
+    // Change the blockhash so this replay is executed, not deduplicated.
+    test.context.warp_to_slot(10).unwrap();
     assert!(test
         .configure(RouterInstruction::EnrollRemoteRouterAndIsm(remote.clone()))
         .await

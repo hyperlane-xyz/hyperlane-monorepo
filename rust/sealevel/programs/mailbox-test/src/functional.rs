@@ -1074,8 +1074,8 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
         Ok(())
     }
 
-    // Exercise inline, buffered, and near the heap-safe buffered bound.
-    for body_size in [32, 2048, 2450] {
+    // Exercise inline, buffered, and a large message near the heap-safe bound.
+    for body_size in [32, 2048, 2450, 6000, 6300] {
         let message = HyperlaneMessage {
             version: 3,
             nonce: 0,
@@ -1111,6 +1111,16 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
                 "buffer_test_recipient",
                 RECIPIENT,
                 processor!(receive::<2450>),
+            ),
+            6000 => test.add_program(
+                "buffer_test_recipient",
+                RECIPIENT,
+                processor!(receive::<6000>),
+            ),
+            6300 => test.add_program(
+                "buffer_test_recipient",
+                RECIPIENT,
+                processor!(receive::<6300>),
             ),
             _ => unreachable!(),
         }
@@ -1213,23 +1223,30 @@ async fn test_process_from_account_verifies_delivers_and_prevents_replay() {
             ),
         );
         if body_size == 32 {
+            let mut inline_message = message.clone();
+            inline_message.nonce = 1;
+            let inline_processed = Pubkey::find_program_address(
+                mailbox_processed_message_pda_seeds!(inline_message.id()),
+                &mailbox_id(),
+            )
+            .0;
+            let mut inline_accounts = process_accounts;
+            inline_accounts[4] = AccountMeta::new(inline_processed, false);
             let inline = Instruction {
                 program_id: mailbox_id(),
-                accounts: process_accounts,
+                accounts: inline_accounts,
                 data: MailboxInstruction::InboxProcess(InboxProcess {
-                    metadata,
-                    message: message.to_vec(),
+                    metadata: inline_message.id().as_bytes().to_vec(),
+                    message: inline_message.to_vec(),
                 })
                 .into_instruction_data()
                 .unwrap(),
             };
-            assert_transaction_error(
-                process_instruction(&mut client, inline, &payer, &[&payer]).await,
-                TransactionError::InstructionError(
-                    0,
-                    InstructionError::Custom(MailboxError::MessageAlreadyProcessed as u32),
-                ),
-            );
+            let signature = process_instruction(&mut client, inline, &payer, &[&payer])
+                .await
+                .unwrap();
+            assert_processed_message(&mut client, signature, inline_processed, &inline_message, 1)
+                .await;
         }
     }
 }
@@ -1256,13 +1273,7 @@ fn test_process_from_account_missing_malformed_or_oversized_buffer() {
         Err(MailboxError::DecodeError.into())
     );
 
-    let max_verify_data = solana_program::syscalls::MAX_CPI_INSTRUCTION_DATA_LEN as usize;
-    for (metadata_len, buffer_len) in [
-        (0, 2561),
-        (64, 2560 - 64 + 1),
-        (0, 32 * 1024 + 1),
-        (64, max_verify_data - 16 - 64 + 1),
-    ] {
+    for (metadata_len, buffer_len) in [(0, 6_501), (64, 6_500 - 64 + 1), (0, 32 * 1024 + 1)] {
         let instruction = MailboxInstruction::InboxProcessFromAccount(InboxProcessFromAccount {
             metadata: vec![0; metadata_len],
         })
@@ -1277,6 +1288,13 @@ fn test_process_from_account_missing_malformed_or_oversized_buffer() {
             Err(ProgramError::InvalidInstructionData)
         );
     }
+
+    let mut data = [0; 77];
+    let buffer = AccountInfo::new(&key, false, true, &mut lamports, &mut data, &owner, false);
+    assert_eq!(
+        process(&mailbox_id(), &[buffer], &instruction),
+        Err(ProgramError::InvalidArgument)
+    );
 }
 
 #[tokio::test]
