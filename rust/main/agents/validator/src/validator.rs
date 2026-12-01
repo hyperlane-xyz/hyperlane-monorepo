@@ -705,7 +705,12 @@ impl BaseAgent for Validator {
         if let Some(history) = history.as_ref().filter(|h| h.count() < tip_tree.count()) {
             if let Some(sync) = self.websocket_sync.clone() {
                 let target = submitter.checkpoint_at_block(&tip_tree);
-                let recovery = self.insertion_recovery();
+                let mut recovery = self.insertion_recovery();
+                if !sync.allow_rpc_indexing_fallback {
+                    if let Some(api) = &sync.explorer {
+                        recovery.source = RecoverySource::Explorer(api.clone());
+                    }
+                }
                 tasks.push(tokio::spawn(async move {
                     sync.fill_history(recovery, target).await
                 }));

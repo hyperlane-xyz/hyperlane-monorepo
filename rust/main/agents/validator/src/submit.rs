@@ -410,23 +410,25 @@ impl ValidatorSubmitter {
             return Ok(None);
         }
         let mut failure = None;
+        let candidate_timeout = Duration::from_secs(45)
+            .checked_div(
+                u32::try_from(reader.endpoint_count()).expect("endpoint count fits in u32"),
+            )
+            .expect("nonempty endpoint set");
         for slot in 0..reader.endpoint_count() {
-            let candidate = match reader.frontier(slot, &self.reorg_period).await {
-                Ok(tree) if tree.count() == 0 => continue,
-                Ok(tree) => tree,
-                Err(err) => {
-                    warn!(
-                        ?err,
-                        endpoint_index = slot,
-                        "Could not read Merkle frontier"
-                    );
-                    failure = Some(err);
-                    continue;
+            let verified = tokio::time::timeout(candidate_timeout, async {
+                let candidate = reader.frontier(slot, &self.reorg_period).await?;
+                if candidate.count() == 0 {
+                    return Ok(None);
                 }
-            };
-            let verified = self.verify_frontier(reader, candidate, &page).await;
+                self.verify_frontier(reader, candidate, &page).await
+            })
+            .await;
             match verified {
-                Err(err) => {
+                Err(_) => {
+                    warn!(endpoint_index = slot, "Timed out verifying Merkle frontier");
+                }
+                Ok(Err(err)) => {
                     warn!(
                         ?err,
                         endpoint_index = slot,
@@ -434,7 +436,8 @@ impl ValidatorSubmitter {
                     );
                     failure = Some(err);
                 }
-                result => return result,
+                Ok(Ok(None)) => continue,
+                Ok(Ok(Some(start))) => return Ok(Some(start)),
             }
         }
         match failure {
@@ -481,17 +484,32 @@ impl ValidatorSubmitter {
             "Insufficient finalized checkpoints for frontier"
         );
         // Stop at the nearest set of votes that matches the candidate history.
-        let end = votes
+        let exact_votes = votes
             .iter()
-            .map(|v| v.index)
-            .max()
-            .and_then(|index| index.checked_add(1))
-            .context("Invalid frontier vote index")?;
-        let height = votes
-            .iter()
-            .filter_map(|v| v.block_height)
-            .max()
-            .or(candidate.block_height);
+            .filter(|v| v.index == index && v.root == expected.root)
+            .count();
+        let (end, height) = if exact_votes >= required {
+            (
+                index
+                    .checked_add(1)
+                    .context("Invalid frontier vote index")?,
+                candidate.block_height,
+            )
+        } else {
+            (
+                votes
+                    .iter()
+                    .map(|v| v.index)
+                    .max()
+                    .and_then(|index| index.checked_add(1))
+                    .context("Invalid frontier vote index")?,
+                votes
+                    .iter()
+                    .filter_map(|v| v.block_height)
+                    .max()
+                    .or(candidate.block_height),
+            )
+        };
         let mut next = index;
         let mut matching = 0usize;
         let mut last_insertion = None;
@@ -788,10 +806,20 @@ impl ValidatorSubmitter {
             }
             let mut initial = true;
             while snapshots.changed().await.is_ok() {
-                let tree = snapshots
+                let mut tree = snapshots
                     .borrow_and_update()
                     .clone()
                     .expect("published tree");
+                // Only a contiguous, durable prefix can be restored on restart.
+                while !self.persist_consensus_snapshot(&tree).await {
+                    sleep(hyperlane_core::rpc_clients::RPC_RETRY_SLEEP_DURATION).await;
+                    if snapshots.has_changed().unwrap_or(false) {
+                        tree = snapshots
+                            .borrow_and_update()
+                            .clone()
+                            .expect("published tree");
+                    }
+                }
                 // Live replay may have finished while reconstruction was waiting on old leaves.
                 let progress = &self.metrics.historical_reconstruction_leaf_count;
                 progress.set(
@@ -799,8 +827,6 @@ impl ValidatorSubmitter {
                         .get()
                         .max(i64::from(tree.index()).saturating_add(1)),
                 );
-                // Only a contiguous, durable prefix can be restored on restart.
-                self.persist_consensus_snapshot(&tree).await;
                 self.metrics.backfill_complete.set(1);
                 if initial {
                     info!(

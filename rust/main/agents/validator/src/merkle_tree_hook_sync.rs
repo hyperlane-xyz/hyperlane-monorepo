@@ -795,6 +795,10 @@ impl MerkleTreeHookWebSocketSync {
                             tracing::debug!(?err, "Waiting for missing handoff insertions");
                             last_page_failure = Some(tokio::time::Instant::now());
                         }
+                        Err(err) if !self.allow_rpc_indexing_fallback => {
+                            tracing::debug!(?err, "Waiting for Explorer handoff insertions");
+                            last_page_failure = Some(tokio::time::Instant::now());
+                        }
                         Err(err) => return Err(err),
                     }
                     None
@@ -1696,7 +1700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explorer_only_recovers_through_rpc_after_bad_history() {
+    async fn explorer_only_waits_on_same_socket_for_lagging_page() {
         reconnect_to_explorer(false).await;
     }
 
@@ -1709,7 +1713,7 @@ mod tests {
         use crate::explorer::tests::{fixture, serve_async};
         let (mut sync, _dir) = test_sync();
         let rpc_active = sync.fallback_active.clone();
-        // A failed Explorer page activates RPC recovery in either mode.
+        // Explorer-only indexing retains the socket and retries the unavailable page.
         let first_available = if allow_rpc_indexing_fallback { 2 } else { 1 };
         let queries = Arc::new(AtomicUsize::new(0));
         let calls = queries.clone();
@@ -1723,7 +1727,7 @@ mod tests {
                 async move {
                     let attempt = calls.fetch_add(1, Ordering::SeqCst);
                     if attempt == 1 {
-                        assert_eq!(rpc_active.get(), 1);
+                        assert_eq!(rpc_active.get(), i64::from(allow_rpc_indexing_fallback));
                     }
                     if attempt > first_available {
                         release.notified().await;
@@ -1769,10 +1773,15 @@ mod tests {
         assert_eq!(queries.load(Ordering::SeqCst), 0);
         floor.send(0).expect("use leaf zero");
         wait_until(|| queries.load(Ordering::SeqCst) > 0).await;
-        let mut socket = timeout(Duration::from_secs(5), connect())
-            .await
-            .expect("reconnect to start RPC recovery");
-        drop(first_socket);
+        let mut socket = if allow_rpc_indexing_fallback {
+            let next = timeout(Duration::from_secs(5), connect())
+                .await
+                .expect("reconnect to start RPC recovery");
+            drop(first_socket);
+            next
+        } else {
+            first_socket
+        };
         wait_until(|| queries.load(Ordering::SeqCst) > first_available).await;
         socket.send(frame(1)).await.expect("live insertion");
         // A pong proves the client consumed the preceding event before GraphQL returns its empty page.

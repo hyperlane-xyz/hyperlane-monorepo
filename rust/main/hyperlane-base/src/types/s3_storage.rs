@@ -278,7 +278,7 @@ impl CheckpointSyncer for S3Storage {
     async fn has_checkpoint_objects(&self) -> Result<bool> {
         let prefix = self.get_composite_key("checkpoint_".to_owned());
         let mut pages = self
-            .anonymous_client()
+            .authenticated_client()
             .await
             .list_objects_v2()
             .bucket(&self.bucket)

@@ -3948,9 +3948,14 @@ async fn consensus_live_signing_continues_while_history_uploads_retry() {
         .returning(|_| Ok(()));
     let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
     let stored = snapshots.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let fail_once = failed.clone();
     syncer
         .expect_write_merkle_snapshot()
         .returning(move |snapshot| {
+            if snapshot.index == 3 && !fail_once.swap(true, Ordering::SeqCst) {
+                return Err(eyre::eyre!("temporary snapshot write failure"));
+            }
             stored.lock().unwrap().push(snapshot.index);
             Ok(())
         });
@@ -3991,6 +3996,7 @@ async fn consensus_live_signing_continues_while_history_uploads_retry() {
     // The single stored snapshot may coalesce complete ranges while uploads catch up.
     let snapshots = snapshots.lock().unwrap().clone();
     assert_eq!(snapshots.last(), Some(&3));
+    assert!(failed.load(Ordering::SeqCst));
     assert!(snapshots.iter().all(|index| *index >= 2));
     assert!(snapshots.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(!task.is_finished());
@@ -4231,6 +4237,75 @@ async fn chain_frontier_requires_matching_rpc_threshold_and_tip_leaf() {
             .await;
         assert_eq!(result.is_ok_and(|v| v.is_some()), accepted);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chain_frontier_tries_another_endpoint_after_candidate_timeout() {
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![];
+    for _slot in 0..3 {
+        let mut rpc = MockMerkleTreeHook::new();
+        rpc.expect_tree().returning(|_| Ok(frontier_fixture(8)));
+        rpc.expect_latest_checkpoint()
+            .returning(|_| Ok(consensus_checkpoints(8).pop().expect("vote")));
+        hooks.push(Arc::new(rpc));
+    }
+    let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let start = tokio::time::timeout(
+        Duration::from_secs(30),
+        submitter.chain_start(&reader, |index, _, _| {
+            let calls = calls.clone();
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(vec![(
+                    MerkleTreeInsertion::new(index, H256::from_low_u64_be(8)),
+                    100,
+                )])
+            }
+        }),
+    )
+    .await
+    .expect("next endpoint must be tried")
+    .expect("frontier verification");
+    assert!(start.is_some());
+}
+
+#[tokio::test]
+async fn exact_frontier_votes_use_candidate_height_for_tip_leaf() {
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![];
+    for slot in 0..3 {
+        let mut rpc = MockMerkleTreeHook::new();
+        if slot == 0 {
+            rpc.expect_tree().returning(|_| Ok(frontier_fixture(8)));
+        }
+        let mut vote = consensus_checkpoints(if slot == 0 { 9 } else { 8 })
+            .pop()
+            .expect("vote");
+        vote.block_height = Some(if slot == 0 { 1_000_000 } else { 100 });
+        rpc.expect_latest_checkpoint()
+            .returning(move |_| Ok(vote.clone()));
+        if slot == 0 {
+            rpc.expect_latest_checkpoint_at_block()
+                .returning(|_| Err(eyre::eyre!("historical lookup unavailable").into()));
+        }
+        hooks.push(Arc::new(rpc));
+    }
+    let reader = CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("reader");
+    let start = submitter
+        .chain_start(&reader, |first, end, height| async move {
+            assert_eq!((first, end, height), (7, 8, Some(100)));
+            Ok(vec![(
+                MerkleTreeInsertion::new(first, H256::from_low_u64_be(8)),
+                100,
+            )])
+        })
+        .await
+        .expect("frontier verification");
+    assert!(start.is_some());
 }
 
 #[tokio::test]
