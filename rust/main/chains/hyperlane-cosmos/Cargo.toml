@@ -30,6 +30,8 @@ itertools = { workspace = true }
 once_cell = { workspace = true }
 pin-project.workspace = true
 prost = "0.13"
+k256 = { workspace = true }
+sha3 = { workspace = true }
 ripemd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
