@@ -3099,16 +3099,11 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
         }
         for position in start..=start + 1 {
             let leaf = leaves[0];
-            let range = if matches!(mode, IndexMode::Block) && position > start {
-                position..=position + 1
-            } else {
-                position..=position
-            };
             indexer
                 .expect_fetch_logs_in_range()
                 .once()
                 .in_sequence(&mut calls)
-                .with(mockall::predicate::eq(range))
+                .with(mockall::predicate::eq(position..=position))
                 .returning(move |_| {
                     if position == start {
                         Ok(vec![(leaf.into(), hyperlane_core::LogMeta::default())])
@@ -3117,18 +3112,6 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
                             "RPC unavailable",
                         ))
                     }
-                });
-        }
-        if matches!(mode, IndexMode::Block) {
-            indexer
-                .expect_fetch_logs_in_range()
-                .once()
-                .in_sequence(&mut calls)
-                .with(mockall::predicate::eq(start + 1..=start + 1))
-                .returning(|_| {
-                    Err(hyperlane_core::ChainCommunicationError::from_other_str(
-                        "RPC unavailable",
-                    ))
                 });
         }
         let (mut recovery, _dir) = rpc_recovery_fixture(indexer);
@@ -3174,7 +3157,7 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
 }
 
 #[tokio::test]
-async fn historical_backfill_restores_span_after_transient_rpc_error() {
+async fn historical_backfill_keeps_reduced_span_after_provider_limit() {
     use crate::merkle_tree_hook_sync::MerkleTreeHookWebSocketSync;
 
     let (_, leaves, _, mut target, _) = three_leaf_snapshot_fixture();
@@ -3187,8 +3170,8 @@ async fn historical_backfill_restores_span_after_transient_rpc_error() {
         .returning(move |range| {
             let mut calls = observed.lock().expect("RPC ranges");
             calls.push(range.clone());
-            if calls.len() == 1 {
-                return Err(eyre::eyre!("temporary RPC error").into());
+            if range.start() != range.end() {
+                return Err(eyre::eyre!("one block per request").into());
             }
             Ok(leaves
                 .iter()
@@ -3220,7 +3203,7 @@ async fn historical_backfill_restores_span_after_transient_rpc_error() {
         .expect("history completes");
     assert_eq!(
         *ranges.lock().expect("RPC ranges"),
-        vec![10..=12, 10..=10, 11..=12]
+        vec![10..=12, 10..=10, 11..=11, 12..=12]
     );
 }
 
