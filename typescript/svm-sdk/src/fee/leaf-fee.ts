@@ -43,7 +43,7 @@ import {
 import {
   FeeDataKind,
   type SvmDeployedFee,
-  type SvmFeeWriterConfig,
+  type SvmFeeWriterChainConfig,
 } from './types.js';
 
 /**
@@ -128,13 +128,11 @@ export abstract class SvmLeafFeeWriter<C extends LeafFeeConfig>
   implements ArtifactWriter<C, SvmDeployedFee>
 {
   constructor(
-    private readonly writerConfig: SvmFeeWriterConfig,
+    private readonly chainConfig: SvmFeeWriterChainConfig,
     rpc: SvmRpc,
-    private readonly domainId: number,
     private readonly svmSigner: SvmSigner,
-    salt: Uint8Array,
   ) {
-    super(rpc, salt);
+    super(rpc, chainConfig.salt);
   }
 
   async create(
@@ -142,7 +140,7 @@ export abstract class SvmLeafFeeWriter<C extends LeafFeeConfig>
   ): Promise<[ArtifactDeployed<C, SvmDeployedFee>, SvmReceipt[]]> {
     const feeConfig = artifact.config;
     const { programAddress: programId, receipts } = await resolveProgram(
-      this.writerConfig.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
       true,
@@ -163,7 +161,7 @@ export abstract class SvmLeafFeeWriter<C extends LeafFeeConfig>
             signers: null,
           },
         },
-        domainId: this.domainId,
+        domainId: this.chainConfig.domainId,
       },
     );
 

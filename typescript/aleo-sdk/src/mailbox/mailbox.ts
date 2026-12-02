@@ -21,7 +21,7 @@ import {
   SUFFIX_LENGTH_LONG,
 } from '../utils/helper.js';
 import {
-  type AleoArtifactNetworkConfig,
+  type AleoMailboxChainConfig,
   type AleoReceipt,
   type AnnotatedAleoTransaction,
 } from '../utils/types.js';
@@ -90,7 +90,7 @@ export class AleoMailboxWriter
   implements ArtifactWriter<MailboxOnChain, DeployedMailboxAddress>
 {
   constructor(
-    private readonly config: AleoArtifactNetworkConfig,
+    private readonly chainConfig: AleoMailboxChainConfig,
     aleoClient: AnyAleoNetworkClient,
     private readonly signer: AleoSigner,
   ) {
@@ -106,7 +106,7 @@ export class AleoMailboxWriter
     const allReceipts: AleoReceipt[] = [];
 
     // Deploy mailbox programs (mailbox, dispatch_proxy, ism_manager, hook_manager)
-    const prefix = getNetworkPrefix(this.config.aleoNetworkId);
+    const prefix = getNetworkPrefix(this.chainConfig.aleoNetworkId);
     const suffix = await getUnusedSuffix(
       this.aleoClient,
       prefix,
@@ -121,7 +121,10 @@ export class AleoMailboxWriter
     assert(dispatchProxyProgramId, 'dispatch_proxy program not deployed');
 
     // 1. Create mailbox
-    const createTx = getCreateMailboxTx(mailboxProgramId, this.config.domainId);
+    const createTx = getCreateMailboxTx(
+      mailboxProgramId,
+      this.chainConfig.domainId,
+    );
     const createReceipt = await this.signer.sendAndConfirmTransaction(createTx);
     allReceipts.push(createReceipt);
 
@@ -194,7 +197,7 @@ export class AleoMailboxWriter
       config: { ...config, owner: this.signer.getSignerAddress() },
       deployed: {
         address: mailboxAddress,
-        domainId: this.config.domainId,
+        domainId: this.chainConfig.domainId,
       },
     };
 

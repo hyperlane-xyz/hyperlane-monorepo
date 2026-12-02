@@ -4,7 +4,7 @@ import { keccak_256 } from '@noble/hashes/sha3';
 import type { DeployedFeeAddress } from '@hyperlane-xyz/provider-sdk/fee';
 import { assert, strip0x } from '@hyperlane-xyz/utils';
 
-import type { SvmProgramTarget } from '../types.js';
+import type { SvmChainConfig, SvmProgramTarget } from '../types.js';
 
 const INVALID_CHAIN_NAME_CHARACTERS_REGEX = /[^A-Z0-9_]/g;
 const H160_HEX_REGEX = /^[0-9a-fA-F]{40}$/;
@@ -17,10 +17,13 @@ export interface SvmDeployedFee extends DeployedFeeAddress {
 
 export type WithWildcardSigners<T> = T & { wildcardSigners: string[] };
 
-/** Writer config for fee program — how to obtain the deployed program. */
-export type SvmFeeWriterConfig = Readonly<{
-  program: SvmProgramTarget;
-}>;
+export type SvmFeeWriterChainConfig = SvmChainConfig &
+  Readonly<{
+    program: SvmProgramTarget;
+    domainId: number;
+    /** Salt for the fee account PDA derivation. */
+    salt: Uint8Array;
+  }>;
 
 /** Zero salt — matches default fee deployments (H256::zero() in Rust). */
 export const DEFAULT_FEE_SALT = new Uint8Array(32);

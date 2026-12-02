@@ -91,7 +91,13 @@ export class SvmProtocolProvider implements ProtocolProvider {
     context?: { knownDomainIds?: NonEmptyArray<number> },
   ): IRawIsmArtifactManager {
     const rpc = createRpc(this.getRpcUrl(chainMetadata));
-    return new SvmIsmArtifactManager(rpc, context?.knownDomainIds);
+    return new SvmIsmArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        knownDomainIds: context?.knownDomainIds,
+      },
+      rpc,
+    );
   }
 
   createHookArtifactManager(
@@ -102,7 +108,14 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const mailbox = context?.mailbox
       ? parseAddress(context.mailbox)
       : undefined;
-    return new SvmHookArtifactManager(rpc, chainMetadata.domainId, mailbox);
+    return new SvmHookArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        domainId: chainMetadata.domainId,
+        addresses: { mailbox },
+      },
+      rpc,
+    );
   }
 
   createWarpArtifactManager(
@@ -110,16 +123,17 @@ export class SvmProtocolProvider implements ProtocolProvider {
     _context?: { mailbox?: string },
   ): IRawWarpArtifactManager {
     const rpc = createRpc(this.getRpcUrl(chainMetadata));
-    return new SvmWarpArtifactManager(rpc, {
-      chainName: chainMetadata.name,
-    });
+    return new SvmWarpArtifactManager({ chainName: chainMetadata.name }, rpc);
   }
 
   createMailboxArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
   ): IRawMailboxArtifactManager {
     const rpc = createRpc(this.getRpcUrl(chainMetadata));
-    return new SvmMailboxArtifactManager(rpc, chainMetadata.domainId);
+    return new SvmMailboxArtifactManager(
+      { chainName: chainMetadata.name, domainId: chainMetadata.domainId },
+      rpc,
+    );
   }
 
   createValidatorAnnounceArtifactManager(
@@ -135,10 +149,13 @@ export class SvmProtocolProvider implements ProtocolProvider {
   ): IRawFeeArtifactManager | null {
     const rpc = createRpc(this.getRpcUrl(chainMetadata));
     return new SvmFeeArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        domainId: chainMetadata.domainId,
+        salt: resolveFeeSalt(chainMetadata.name),
+      },
       rpc,
       context,
-      { domainId: chainMetadata.domainId, chainName: chainMetadata.name },
-      resolveFeeSalt(chainMetadata.name),
     );
   }
 

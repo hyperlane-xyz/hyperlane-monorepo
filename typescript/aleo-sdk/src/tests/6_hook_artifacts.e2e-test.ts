@@ -48,7 +48,10 @@ describe('6. aleo sdk Hook artifacts e2e tests', async function () {
     const aleoClient = aleoSigner.getAleoClient();
 
     // Create ISM for mailbox
-    const ismArtifactManager = new AleoIsmArtifactManager(aleoClient);
+    const ismArtifactManager = new AleoIsmArtifactManager(
+      { chainName: TEST_ALEO_CHAIN_METADATA.name },
+      aleoClient,
+    );
     const ismWriter = ismArtifactManager.createWriter(
       AltVM.IsmType.TEST_ISM,
       aleoSigner,
@@ -59,7 +62,11 @@ describe('6. aleo sdk Hook artifacts e2e tests', async function () {
 
     // Create a mailbox for hook testing using artifact manager
     const mailboxArtifactManager = new AleoMailboxArtifactManager(
-      { domainId, aleoNetworkId: AleoNetworkId.TESTNET },
+      {
+        chainName: TEST_ALEO_CHAIN_METADATA.name,
+        domainId,
+        aleoNetworkId: AleoNetworkId.TESTNET,
+      },
       aleoClient,
     );
     const mailboxWriter = mailboxArtifactManager.createWriter(
@@ -85,7 +92,13 @@ describe('6. aleo sdk Hook artifacts e2e tests', async function () {
     });
     mailboxAddress = deployedMailbox.deployed.address;
 
-    artifactManager = new AleoHookArtifactManager(aleoClient, mailboxAddress);
+    artifactManager = new AleoHookArtifactManager(
+      {
+        chainName: TEST_ALEO_CHAIN_METADATA.name,
+        addresses: { mailbox: mailboxAddress },
+      },
+      aleoClient,
+    );
   });
 
   describe('MerkleTree Hook', () => {

@@ -38,9 +38,12 @@ describe('Radix ValidatorAnnounce (e2e)', function () {
     const base = radixSigner.getBaseClient();
     artifactManager = new RadixValidatorAnnounceArtifactManager(gateway, base);
     mailboxArtifactManager = new RadixMailboxArtifactManager(
+      {
+        chainName: DEPLOYED_TEST_CHAIN_METADATA.name,
+        domainId: TEST_DOMAIN_ID,
+      },
       gateway,
       base,
-      TEST_DOMAIN_ID,
     );
 
     // Create a test mailbox for validator announce to reference

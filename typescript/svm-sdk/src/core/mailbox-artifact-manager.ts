@@ -12,14 +12,19 @@ import type {
 
 import type { SvmSigner } from '../clients/signer.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
-import type { SvmRpc } from '../types.js';
+import type { SvmChainConfig, SvmRpc } from '../types.js';
 
 import { SvmMailboxReader, SvmMailboxWriter } from './mailbox.js';
 
+export type SvmMailboxArtifactManagerChainConfig = SvmChainConfig &
+  Readonly<{
+    domainId: number;
+  }>;
+
 export class SvmMailboxArtifactManager implements IRawMailboxArtifactManager {
   constructor(
+    private readonly chainConfig: SvmMailboxArtifactManagerChainConfig,
     private readonly rpc: SvmRpc,
-    private readonly domainId: number,
   ) {}
 
   async readMailbox(address: string): Promise<DeployedRawMailboxArtifact> {
@@ -39,8 +44,9 @@ export class SvmMailboxArtifactManager implements IRawMailboxArtifactManager {
   ): ArtifactWriter<RawMailboxArtifactConfigs[T], DeployedMailboxAddress> {
     return new SvmMailboxWriter(
       {
+        chainName: this.chainConfig.chainName,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.mailbox },
-        domainId: this.domainId,
+        domainId: this.chainConfig.domainId,
       },
       this.rpc,
       signer,

@@ -17,7 +17,10 @@ import { eqAddressCosmos } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import {
+  type AnnotatedEncodeObject,
+  type CosmosChainConfig,
+} from '../utils/types.js';
 
 import {
   type CosmosWarpQueryClient,
@@ -92,6 +95,7 @@ export class CosmosCollateralTokenWriter
     ArtifactWriter<RawCollateralWarpArtifactConfig, DeployedWarpAddress>
 {
   constructor(
+    protected readonly chainConfig: CosmosChainConfig,
     query: CosmosWarpQueryClient,
     private readonly signer: CosmosNativeSigner,
   ) {

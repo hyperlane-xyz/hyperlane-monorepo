@@ -15,7 +15,12 @@ import { assert } from '@hyperlane-xyz/utils';
 
 import type { SvmSigner } from '../clients/signer.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
-import type { SvmDeployedHook, SvmDeployedIgpHook, SvmRpc } from '../types.js';
+import type {
+  SvmChainConfig,
+  SvmDeployedHook,
+  SvmDeployedIgpHook,
+  SvmRpc,
+} from '../types.js';
 
 import { detectHookType } from './hook-query.js';
 import {
@@ -30,13 +35,25 @@ import {
 
 export type HookAccountDecoder = 'igpProgramData' | 'igp' | 'overheadIgp';
 
+export type SvmHookArtifactManagerChainConfig = SvmChainConfig &
+  Readonly<{
+    domainId: number;
+    /** Salt for the IGP account PDA derivation. Defaults to `DEFAULT_IGP_SALT`. */
+    salt?: Uint8Array;
+    addresses: Readonly<{
+      mailbox?: Address;
+    }>;
+  }>;
+
 export class SvmHookArtifactManager implements IRawHookArtifactManager {
+  private readonly salt: Uint8Array;
+
   constructor(
+    private readonly chainConfig: SvmHookArtifactManagerChainConfig,
     private readonly rpc: SvmRpc,
-    private readonly domainId: number,
-    private readonly mailboxAddress?: Address,
-    private readonly salt: Uint8Array = DEFAULT_IGP_SALT,
-  ) {}
+  ) {
+    this.salt = chainConfig.salt ?? DEFAULT_IGP_SALT;
+  }
 
   async readHook(address: string): Promise<DeployedHookArtifact> {
     const addr = parseAddress(address);
@@ -48,13 +65,14 @@ export class SvmHookArtifactManager implements IRawHookArtifactManager {
 
     // The only other supported hook on SVM is the merkle tree hook, which IS
     // the mailbox program. Validate the address matches before assuming.
+    const { mailbox } = this.chainConfig.addresses;
     assert(
-      this.mailboxAddress,
+      mailbox,
       'Mailbox address is required to detect merkle tree hooks on SVM',
     );
     assert(
-      addr === this.mailboxAddress,
-      `Unknown hook address ${address}: not an IGP program; expected the configured mailbox (${this.mailboxAddress}) for Merkle detection`,
+      addr === mailbox,
+      `Unknown hook address ${address}: not an IGP program; expected the configured mailbox (${mailbox}) for Merkle detection`,
     );
     return this.createReader('merkleTreeHook').read(address);
   }
@@ -95,12 +113,13 @@ export class SvmHookArtifactManager implements IRawHookArtifactManager {
       >;
     }> = {
       merkleTreeHook: () => {
+        const { mailbox } = this.chainConfig.addresses;
         assert(
-          this.mailboxAddress,
+          mailbox,
           'Mailbox address is required to create a merkle tree hook writer on SVM',
         );
         return new SvmMerkleTreeHookWriter(
-          { mailboxAddress: this.mailboxAddress },
+          { mailboxAddress: mailbox },
           this.rpc,
           signer,
         );
@@ -108,11 +127,12 @@ export class SvmHookArtifactManager implements IRawHookArtifactManager {
       interchainGasPaymaster: () =>
         new SvmIgpHookWriter(
           {
+            chainName: this.chainConfig.chainName,
             program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.igp },
-            domainId: this.domainId,
+            domainId: this.chainConfig.domainId,
+            salt: this.salt,
           },
           this.rpc,
-          this.salt,
           signer,
         ),
     };

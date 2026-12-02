@@ -14,7 +14,7 @@ import { type NonEmptyArray, assert } from '@hyperlane-xyz/utils';
 
 import type { SvmSigner } from '../clients/signer.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
-import type { SvmDeployedIsm, SvmRpc } from '../types.js';
+import type { SvmChainConfig, SvmDeployedIsm, SvmRpc } from '../types.js';
 
 import {
   SvmCompositeIsmReader,
@@ -29,14 +29,20 @@ import { SvmTestIsmReader, SvmTestIsmWriter } from './test-ism.js';
 
 const UNSUPPORTED_FLAT_MULTISIG_MESSAGE = `${IsmType.MESSAGE_ID_MULTISIG} is unsupported on SVM: the program stores validators and threshold per origin domain, use ${IsmType.ROUTING_MESSAGE_ID_MULTISIG} instead`;
 
+export type SvmIsmArtifactManagerChainConfig = SvmChainConfig &
+  Readonly<{
+    /**
+     * Candidate origin domains probed when reading a
+     * routingMessageIdMultisigIsm, whose per-domain accounts can't be
+     * enumerated.
+     */
+    knownDomainIds?: NonEmptyArray<number>;
+  }>;
+
 export class SvmIsmArtifactManager implements IRawIsmArtifactManager {
-  /**
-   * @param knownDomainIds Candidate origin domains probed when reading a
-   * routingMessageIdMultisigIsm, whose per-domain accounts can't be enumerated.
-   */
   constructor(
+    private readonly chainConfig: SvmIsmArtifactManagerChainConfig,
     private readonly rpc: SvmRpc,
-    private readonly knownDomainIds?: NonEmptyArray<number>,
   ) {}
 
   async readIsm(address: string): Promise<DeployedRawIsmArtifact> {
@@ -59,13 +65,14 @@ export class SvmIsmArtifactManager implements IRawIsmArtifactManager {
       testIsm: () => new SvmTestIsmReader(this.rpc),
       compositeIsm: () => new SvmCompositeIsmReader(this.rpc),
       routingMessageIdMultisigIsm: () => {
+        const { knownDomainIds } = this.chainConfig;
         assert(
-          this.knownDomainIds,
+          knownDomainIds,
           'routingMessageIdMultisigIsm requires known domain ids',
         );
         return new SvmRoutingMessageIdMultisigIsmReader(
           this.rpc,
-          this.knownDomainIds,
+          knownDomainIds,
         );
       },
       messageIdMultisigIsm: () => {
@@ -96,23 +103,27 @@ export class SvmIsmArtifactManager implements IRawIsmArtifactManager {
       compositeIsm: () =>
         new SvmCompositeIsmWriter(
           {
+            chainName: this.chainConfig.chainName,
             program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+            knownDomainIds: [],
           },
           this.rpc,
           signer,
         ),
       routingMessageIdMultisigIsm: () => {
+        const { knownDomainIds } = this.chainConfig;
         assert(
-          this.knownDomainIds,
+          knownDomainIds,
           'routingMessageIdMultisigIsm requires known domain ids',
         );
         return new SvmRoutingMessageIdMultisigIsmWriter(
           {
+            chainName: this.chainConfig.chainName,
             program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.multisigIsm },
+            knownDomainIds,
           },
           this.rpc,
           signer,
-          this.knownDomainIds,
         );
       },
       messageIdMultisigIsm: () => {

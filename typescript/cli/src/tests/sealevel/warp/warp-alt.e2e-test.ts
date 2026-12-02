@@ -162,9 +162,10 @@ describe('hyperlane warp alt CLI e2e tests (Sealevel)', function () {
       CHAIN_NAME,
       warpCorePath,
     );
-    const warp = await new SvmWarpArtifactManager(rpc, {
-      chainName: CHAIN_NAME,
-    }).readWarpToken(warpAddress);
+    const warp = await new SvmWarpArtifactManager(
+      { chainName: CHAIN_NAME },
+      rpc,
+    ).readWarpToken(warpAddress);
     const ism = warp.config.interchainSecurityModule;
     assert(
       ism && (isArtifactDeployed(ism) || isArtifactUnderived(ism)),

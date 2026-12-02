@@ -46,7 +46,10 @@ export async function deployCollateralToken(
   assert(denom, `Missing nativeToken denom for chain ${chain}`);
 
   const rpcUrls = signer.getRpcUrls();
-  const artifactManager = new CosmosWarpArtifactManager(rpcUrls);
+  const artifactManager = new CosmosWarpArtifactManager({
+    chainName: metadata.name,
+    rpcUrls,
+  });
   const writer = artifactManager.createWriter(
     AltVM.TokenType.collateral,
     signer,
@@ -85,7 +88,10 @@ export async function deploySyntheticToken(
   const signer = await CosmosNativeSigner.connectWithSigner(metadata, wallet);
 
   const rpcUrls = signer.getRpcUrls();
-  const artifactManager = new CosmosWarpArtifactManager(rpcUrls);
+  const artifactManager = new CosmosWarpArtifactManager({
+    chainName: metadata.name,
+    rpcUrls,
+  });
   const writer = artifactManager.createWriter(
     AltVM.TokenType.synthetic,
     signer,
