@@ -68,6 +68,13 @@ export class SvmProtocolProvider implements ProtocolProvider {
   private readonly logger: Logger = rootLogger.child({
     module: 'SvmProtocolProvider',
   });
+  /**
+   * Created per instance rather than at module load, so it follows a root
+   * logger reconfigured after import (e.g. by the CLI).
+   */
+  private readonly rpcLogger: Logger = rootLogger.child({
+    module: 'svm-resilient-rpc',
+  });
 
   createProvider(chainMetadata: ChainMetadataForAltVM): Promise<IProvider> {
     return SvmProvider.connect(chainMetadata);
@@ -120,6 +127,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const rpc = createResilientRpc(
       this.getRpcUrls(chainMetadata),
       this.rpcCooldowns,
+      this.rpcLogger,
     );
     return new SvmIsmArtifactManager(rpc, context?.knownDomainIds);
   }
@@ -131,6 +139,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const rpc = createResilientRpc(
       this.getRpcUrls(chainMetadata),
       this.rpcCooldowns,
+      this.rpcLogger,
     );
     const mailbox = context?.mailbox
       ? parseAddress(context.mailbox)
@@ -145,6 +154,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const rpc = createResilientRpc(
       this.getRpcUrls(chainMetadata),
       this.rpcCooldowns,
+      this.rpcLogger,
     );
     return new SvmWarpArtifactManager(rpc, {
       chainName: chainMetadata.name,
@@ -157,6 +167,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const rpc = createResilientRpc(
       this.getRpcUrls(chainMetadata),
       this.rpcCooldowns,
+      this.rpcLogger,
     );
     return new SvmMailboxArtifactManager(rpc, chainMetadata.domainId);
   }
@@ -167,6 +178,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const rpc = createResilientRpc(
       this.getRpcUrls(chainMetadata),
       this.rpcCooldowns,
+      this.rpcLogger,
     );
     return new SvmValidatorAnnounceArtifactManager(rpc, chainMetadata.domainId);
   }
@@ -178,6 +190,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const rpc = createResilientRpc(
       this.getRpcUrls(chainMetadata),
       this.rpcCooldowns,
+      this.rpcLogger,
     );
     return new SvmFeeArtifactManager(
       rpc,

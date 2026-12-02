@@ -23,7 +23,7 @@ import {
   createResilientRpcTransport,
   selectNextUrlIndex,
 } from './rpc-failover.js';
-import { createResilientRpc, resilientRpcLogger } from './rpc.js';
+import { createResilientRpc } from './rpc.js';
 
 const PAYLOAD = {
   jsonrpc: '2.0',
@@ -1815,6 +1815,7 @@ describe('createResilientRpc', () => {
     const rpc = createResilientRpc(
       [`https://${SECRET_HOST}/a`, `https://${SECRET_HOST}/b`],
       new RpcEndpointCooldowns(),
+      rootLogger.child({ module: 'resilient-rpc-test' }),
     );
     const controller = new AbortController();
     const reason = new Error('caller aborted');
@@ -1832,7 +1833,8 @@ describe('createResilientRpc', () => {
   it('fails over to the next url on an HTTP 429 from the real transport, logging only hosts', async () => {
     const urlA = 'https://rpc-a.example/v2/KEY_IN_PATH?api-key=KEY_IN_QUERY';
     const urlB = 'https://rpc-b.example:8443/KEY_B_IN_PATH';
-    const warn = sinon.stub(resilientRpcLogger, 'warn');
+    const logger = rootLogger.child({ module: 'resilient-rpc-test' });
+    const warn = sinon.stub(logger, 'warn');
     const fetchStub = sinon.stub(globalThis, 'fetch');
     fetchStub.onFirstCall().resolves(new Response('', { status: 429 }));
     fetchStub.onSecondCall().resolves(
@@ -1846,7 +1848,11 @@ describe('createResilientRpc', () => {
       ),
     );
 
-    const rpc = createResilientRpc([urlA, urlB], new RpcEndpointCooldowns());
+    const rpc = createResilientRpc(
+      [urlA, urlB],
+      new RpcEndpointCooldowns(),
+      logger,
+    );
     const { value } = await rpc
       .getBalance(address('4QwSwNriKPrz8DLW4ju5uxC2TN5cksJx6tPUPj7DGLAW'))
       .send();

@@ -13,7 +13,6 @@ import {
 import {
   type Logger,
   type NonEmptyArray,
-  rootLogger,
   sleepWithSignal,
 } from '@hyperlane-xyz/utils';
 
@@ -23,10 +22,6 @@ import {
   type RpcEndpointCooldowns,
   createResilientRpcTransport,
 } from './rpc-failover.js';
-
-export const resilientRpcLogger: Logger = rootLogger.child({
-  module: 'svm-resilient-rpc',
-});
 
 export function createRpc(url: string): Rpc<SolanaRpcApi> {
   return createSolanaRpc(url);
@@ -48,12 +43,14 @@ export function createRpc(url: string): Rpc<SolanaRpcApi> {
  * avoid lagging fallback state. High-level writer orchestration still reads
  * through this client and can make transaction decisions using stale fallback
  * reads; pinning those reads to the signer is a separate follow-up.
- * Logs name a URL by its position in `urls` and its host only, never its
- * path, query or credentials, which can carry API keys.
+ * Retry warnings go to `logger` and name a URL by its position in `urls` and
+ * its host only, never its path, query or credentials, which can carry API
+ * keys.
  */
 export function createResilientRpc(
   urls: NonEmptyArray<string>,
   cooldowns: RpcEndpointCooldowns,
+  logger: Logger,
 ): Rpc<SolanaRpcApi> {
   const toEndpoint = (url: string): ResilientRpcEndpoint => ({
     key: url,
@@ -65,9 +62,10 @@ export function createResilientRpc(
     toEndpoint(firstUrl),
     ...otherUrls.map((url) => toEndpoint(url)),
   ];
+
   return createSolanaRpcFromTransport(
     createResilientRpcTransport(endpoints, cooldowns, {
-      logger: resilientRpcLogger,
+      logger,
       sleep: sleepWithSignal,
       now: () => performance.now(),
       wallNow: () => Date.now(),
