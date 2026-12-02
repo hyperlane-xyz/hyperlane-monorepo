@@ -99,7 +99,13 @@ const MONTH_ABBREVIATIONS = [
   'Dec',
 ] as const;
 const RESET_HEADERS = ['ratelimit-reset', 'x-ratelimit-reset'] as const;
-const RATE_LIMIT_HEADER_PREFIXES = ['x-ratelimit-', 'ratelimit-'] as const;
+/**
+ * Rate-limit headers are logged only under well-known short names, e.g.
+ * `ratelimit-reset`, `x-ratelimit-remaining` or `x-ratelimit-rps-remaining`,
+ * so a header name that embeds an identifier (tenant, key) never reaches logs.
+ */
+const LOGGABLE_RATE_LIMIT_HEADER_PATTERN =
+  /^(x-)?ratelimit-([a-z]+-)?(limit|remaining|reset|used)$/;
 /**
  * Rate-limit header values are logged only when they are numbers or
  * `unlimited` (e.g. `250`, `-8626`, `0.5`, `unlimited`), so upstream values
@@ -366,7 +372,7 @@ function getRateLimitHeaders(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
     if (
-      RATE_LIMIT_HEADER_PREFIXES.some((prefix) => key.startsWith(prefix)) &&
+      LOGGABLE_RATE_LIMIT_HEADER_PATTERN.test(key) &&
       LOGGABLE_HEADER_VALUE_PATTERN.test(value)
     ) {
       out[key] = value;

@@ -1735,6 +1735,39 @@ describe('createResilientRpcTransport', () => {
     });
     expect(JSON.stringify(h.warn.args)).to.not.include(SECRET_HOST);
   });
+
+  it('logs only rate-limit headers with well-known short names', async () => {
+    const h = createHarness([
+      [
+        {
+          error: httpError(429, {
+            'retry-after': '1',
+            'ratelimit-reset': '1',
+            'x-ratelimit-rps-remaining': '10',
+            'x-ratelimit-method-limit': '100',
+            'ratelimit-used': '7',
+            'x-ratelimit-tenant-123': '5',
+            'x-ratelimit-1234567890-remaining': '5',
+            'x-ratelimit-key-abc-remaining': '5',
+            'ratelimit-policy': '100',
+          }),
+        },
+        { result: 'ok' },
+      ],
+    ]);
+
+    await h.transport<string>({ payload: PAYLOAD });
+
+    expect(h.warn.firstCall.args[0].failure).to.deep.equal({
+      statusCode: 429,
+      rateLimit: {
+        'ratelimit-reset': '1',
+        'ratelimit-used': '7',
+        'x-ratelimit-method-limit': '100',
+        'x-ratelimit-rps-remaining': '10',
+      },
+    });
+  });
 });
 
 describe('selectNextUrlIndex', () => {
