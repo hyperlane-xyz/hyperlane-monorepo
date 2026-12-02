@@ -10,6 +10,14 @@ import { type Annotated } from '@hyperlane-xyz/utils';
 export type AnnotatedEncodeObject = Annotated<EncodeObject>;
 
 /**
+ * Chain-scoped data passed as the first constructor parameter of artifact
+ * managers and writers.
+ */
+export type CosmosChainConfig = Readonly<{
+  chainName: string;
+}>;
+
+/**
  * Base warp token configuration shared by all token types.
  * Note: Cosmos doesn't store name/symbol/decimals on-chain, so these are provided
  * as empty/zero values for consistency with other chains.
