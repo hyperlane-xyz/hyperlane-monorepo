@@ -186,6 +186,9 @@ export class RadixMailboxWriter
     // Read current state
     const currentState = await this.read(deployed.address);
 
+    // This is the address that has to execute the update transactions
+    const currentOwner = currentState.config.owner;
+
     // Extract addresses from artifact references
     const expectedDefaultIsmAddress = config.defaultIsm.deployed.address;
     const expectedDefaultHookAddress = config.defaultHook.deployed.address;
@@ -209,7 +212,7 @@ export class RadixMailboxWriter
     ) {
       const setIsmTx = await getSetMailboxDefaultIsmTx(
         this.base,
-        this.signer.getAddress(),
+        currentOwner,
         {
           mailboxAddress: deployed.address,
           ismAddress: expectedDefaultIsmAddress,
@@ -232,7 +235,7 @@ export class RadixMailboxWriter
     ) {
       const setDefaultHookTx = await getSetMailboxDefaultHookTx(
         this.base,
-        this.signer.getAddress(),
+        currentOwner,
         {
           mailboxAddress: deployed.address,
           hookAddress: expectedDefaultHookAddress,
@@ -255,7 +258,7 @@ export class RadixMailboxWriter
     ) {
       const setRequiredHookTx = await getSetMailboxRequiredHookTx(
         this.base,
-        this.signer.getAddress(),
+        currentOwner,
         {
           mailboxAddress: deployed.address,
           hookAddress: expectedRequiredHookAddress,
@@ -273,7 +276,7 @@ export class RadixMailboxWriter
       const setOwnerTx = await getSetMailboxOwnerTx(
         this.base,
         this.gateway,
-        this.signer.getAddress(),
+        currentOwner,
         {
           mailboxAddress: deployed.address,
           newOwner: config.owner,
