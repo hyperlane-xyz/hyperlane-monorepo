@@ -11,6 +11,40 @@ import { TronJsonRpcProvider } from '@hyperlane-xyz/tron-sdk/runtime';
 import type { ConfirmedBlockTag } from '../interfaces/IMonitor.js';
 
 const HEX_BLOCK_NUMBER_REGEX = /^0x[0-9a-fA-F]+$/;
+const DEFAULT_REORG_PERIOD = 32;
+
+/**
+ * Resolve a confirmed EVM height as `latest - reorgPeriod` using a raw
+ * eth_blockNumber read when available, clamped at zero.
+ */
+async function resolveNumericConfirmedBlock(
+  provider: providers.Provider,
+  chainName: string,
+  reorgPeriod: number,
+): Promise<number> {
+  let latestBlock: number;
+  if (
+    provider instanceof providers.JsonRpcProvider ||
+    provider instanceof TronJsonRpcProvider
+  ) {
+    const latestBlockHex = await provider.send('eth_blockNumber', []);
+    if (
+      typeof latestBlockHex !== 'string' ||
+      !HEX_BLOCK_NUMBER_REGEX.test(latestBlockHex)
+    ) {
+      throw new Error(
+        `Invalid eth_blockNumber response for ${chainName}: ${latestBlockHex}`,
+      );
+    }
+    latestBlock = parseInt(latestBlockHex, 16);
+  } else {
+    latestBlock = await provider.getBlockNumber();
+  }
+  if (!Number.isSafeInteger(latestBlock) || latestBlock < 0) {
+    throw new Error(`Invalid block number for ${chainName}: ${latestBlock}`);
+  }
+  return Math.max(0, latestBlock - reorgPeriod);
+}
 
 /**
  * Get the confirmed-state query mode for a chain. EVM named finality resolves
@@ -37,7 +71,7 @@ export async function getConfirmedBlockTag(
     // explicit finalized-state mode; neither mode falls back to latest EVM state.
     if (!isEVMLike(metadata.protocol)) return undefined;
 
-    const reorgPeriod = metadata.blocks?.reorgPeriod ?? 32;
+    const reorgPeriod = metadata.blocks?.reorgPeriod ?? DEFAULT_REORG_PERIOD;
     const provider = multiProvider.getEthersV5Provider(chainName);
     if (metadata.protocol === ProtocolType.Tron) {
       assert(
@@ -49,37 +83,34 @@ export async function getConfirmedBlockTag(
       return EthJsonRpcBlockParameterTag.Finalized;
     }
     if (typeof reorgPeriod === 'string') {
-      const block = await provider.getBlock(reorgPeriod);
-      assert(
-        block && Number.isSafeInteger(block.number) && block.number >= 0,
-        `Invalid ${reorgPeriod} block for ${chainName}`,
-      );
-      return block.number;
-    }
-
-    let latestBlock: number;
-    if (
-      provider instanceof providers.JsonRpcProvider ||
-      provider instanceof TronJsonRpcProvider
-    ) {
-      const latestBlockHex = await provider.send('eth_blockNumber', []);
-      if (
-        typeof latestBlockHex !== 'string' ||
-        !HEX_BLOCK_NUMBER_REGEX.test(latestBlockHex)
-      ) {
-        throw new Error(
-          `Invalid eth_blockNumber response for ${chainName}: ${latestBlockHex}`,
+      // Prefer the chain's true finalized height. Some provider backends
+      // (e.g. explorer-backed) return null/error for named finality tags
+      // instead of serving them; degrade to a numeric confirmation depth so a
+      // single chain cannot stall the whole monitor cycle.
+      let block: providers.Block | null = null;
+      try {
+        block = await provider.getBlock(reorgPeriod);
+      } catch (error) {
+        logger?.warn(
+          { chain: chainName, blockTag: reorgPeriod, error },
+          `Provider threw resolving '${reorgPeriod}' block; falling back to numeric confirmation depth`,
         );
       }
-      latestBlock = parseInt(latestBlockHex, 16);
-    } else {
-      latestBlock = await provider.getBlockNumber();
+      if (block && Number.isSafeInteger(block.number) && block.number >= 0) {
+        return block.number;
+      }
+      logger?.warn(
+        { chain: chainName, blockTag: reorgPeriod },
+        `Provider could not resolve '${reorgPeriod}' block; falling back to numeric confirmation depth`,
+      );
+      return await resolveNumericConfirmedBlock(
+        provider,
+        chainName,
+        DEFAULT_REORG_PERIOD,
+      );
     }
-    if (!Number.isSafeInteger(latestBlock) || latestBlock < 0) {
-      throw new Error(`Invalid block number for ${chainName}: ${latestBlock}`);
-    }
-    const confirmedBlock = Math.max(0, latestBlock - reorgPeriod);
-    return confirmedBlock;
+
+    return await resolveNumericConfirmedBlock(provider, chainName, reorgPeriod);
   } catch (error) {
     logger?.warn(
       { chain: chainName, error },
