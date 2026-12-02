@@ -500,7 +500,7 @@ export async function assertCompositeIsmFitsSizeLimit(
   )) {
     const domainIx = await getSetCompositeIsmDomainInstruction(
       placeholderProgramId,
-      payer,
+      payer.address,
       Number(domainStr),
       artifactConfigToIsmNode(domainConfig),
     );
@@ -669,7 +669,7 @@ export class SvmCompositeIsmWriter
         domainEntries.map(([domainStr, domainConfig]) =>
           getSetCompositeIsmDomainInstruction(
             programAddress,
-            this.svmSigner.signer,
+            this.svmSigner.signer.address,
             Number(domainStr),
             artifactConfigToIsmNode(domainConfig),
           ),
@@ -691,7 +691,7 @@ export class SvmCompositeIsmWriter
     if (owner !== this.svmSigner.signer.address) {
       const transferIx = await getTransferCompositeIsmOwnershipInstruction(
         programAddress,
-        this.svmSigner.signer,
+        this.svmSigner.signer.address,
         owner,
       );
       receipts.push(await this.svmSigner.send({ instructions: [transferIx] }));
@@ -714,6 +714,7 @@ export class SvmCompositeIsmWriter
     const expected = artifact.config;
     assertValidCompositeIsmArtifact(expected, programId);
     const current = await this.read(programId);
+    const currentOwner = parseAddress(current.config.owner);
 
     const transactions: AnnotatedSvmTransaction[] = [];
 
@@ -723,11 +724,11 @@ export class SvmCompositeIsmWriter
     if (!deepEqualNode(expectedRootStripped, currentRootStripped)) {
       const ix = await getUpdateCompositeIsmConfigInstruction(
         programId,
-        this.svmSigner.signer,
+        currentOwner,
         artifactConfigToIsmNode(expectedRootStripped),
       );
       rootTx = {
-        feePayer: this.svmSigner.signer.address,
+        feePayer: currentOwner,
         instructions: [ix],
         annotation: 'Update composite ISM config',
       };
@@ -768,7 +769,7 @@ export class SvmCompositeIsmWriter
       domainIxs.push({
         instruction: await getSetCompositeIsmDomainInstruction(
           programId,
-          this.svmSigner.signer,
+          currentOwner,
           domain,
           artifactConfigToIsmNode(domainConfig),
         ),
@@ -781,7 +782,7 @@ export class SvmCompositeIsmWriter
       domainIxs.push({
         instruction: await getRemoveCompositeIsmDomainInstruction(
           programId,
-          this.svmSigner.signer,
+          currentOwner,
           domain,
         ),
         annotation: `Remove composite ISM domain ${domain}`,
@@ -791,13 +792,13 @@ export class SvmCompositeIsmWriter
     const domainIxChunks = chunkInstructionsBySize(
       domainIxs,
       (item) => item.instruction,
-      this.svmSigner.signer.address,
+      currentOwner,
       0,
       COMPOSITE_OVERSIZED_DOMAIN_DETAIL,
     );
     const domainTxs: AnnotatedSvmTransaction[] = domainIxChunks.map(
       (chunk) => ({
-        feePayer: this.svmSigner.signer.address,
+        feePayer: currentOwner,
         instructions: chunk.map((c) => c.instruction),
         annotation: chunk.map((c) => c.annotation).join(', '),
       }),
@@ -829,20 +830,19 @@ export class SvmCompositeIsmWriter
     }
 
     // Ownership transfer must be the last transaction: every other
-    // instruction above requires `this.svmSigner.signer` to still be the
+    // instruction above requires the current owner to still be the
     // on-chain owner (`ensure_owner_signer` checks against `storage.owner`
-    // at execution time), so transferring first would leave the signer
+    // at execution time), so transferring first would leave it
     // unauthorized for the root/domain updates built above.
     const expectedOwner = parseAddress(expected.owner);
-    const currentOwner = parseAddress(current.config.owner);
     if (expectedOwner !== currentOwner) {
       const ix = await getTransferCompositeIsmOwnershipInstruction(
         programId,
-        this.svmSigner.signer,
+        currentOwner,
         expectedOwner,
       );
       transactions.push({
-        feePayer: this.svmSigner.signer.address,
+        feePayer: currentOwner,
         instructions: [ix],
         annotation: 'Transfer composite ISM ownership',
       });

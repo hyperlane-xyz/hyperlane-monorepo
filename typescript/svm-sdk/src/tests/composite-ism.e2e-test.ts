@@ -1,4 +1,9 @@
-import { address, type Address, generateKeyPairSigner } from '@solana/kit';
+import {
+  AccountRole,
+  address,
+  type Address,
+  generateKeyPairSigner,
+} from '@solana/kit';
 import { expect } from 'chai';
 import { before, describe, it } from 'mocha';
 
@@ -302,19 +307,28 @@ describe('SVM Composite ISM E2E Tests', function () {
       const after = await writer.read(programId);
       expect(after.config.owner).to.equal(altOwnerSigner.signer.address);
 
-      // Restore ownership using the new owner's signer, for subsequent tests.
-      const altWriter = new SvmCompositeIsmWriter(
-        { program: { programId } },
-        rpc,
-        altOwnerSigner,
-      );
-      const restoreTxs = await altWriter.update({
+      // Restore ownership for subsequent tests. The writer's signer is no
+      // longer the owner, so the transactions must be built for, and signed
+      // by, the current on-chain owner.
+      const restoreTxs = await writer.update({
         ...after,
         config: { ...after.config, owner: signer.signer.address },
       });
+      expect(restoreTxs).to.have.length.greaterThan(0);
       for (const tx of restoreTxs) {
+        expect(tx.feePayer).to.equal(altOwnerSigner.signer.address);
+        for (const ix of tx.instructions) {
+          const [ownerMeta] = ix.accounts ?? [];
+          expect(ownerMeta).to.deep.equal({
+            address: altOwnerSigner.signer.address,
+            role: AccountRole.WRITABLE_SIGNER,
+          });
+        }
         await altOwnerSigner.send(tx);
       }
+
+      const restored = await writer.read(programId);
+      expect(restored.config.owner).to.equal(signer.signer.address);
     });
 
     it('edits a domain and transfers ownership in one update() call', async () => {
@@ -364,6 +378,63 @@ describe('SVM Composite ISM E2E Tests', function () {
       assert(after.config.root.type === 'routing', 'expected routing root');
       expect(after.config.root.domains).to.deep.equal({
         31: { type: 'test', accept: false },
+      });
+
+      // The writer's signer is no longer the owner: every root, domain and
+      // ownership transaction must be built for, and signed by, the current
+      // on-chain owner.
+      const ownerTxs = await writer.update({
+        artifactState: ArtifactState.DEPLOYED,
+        config: {
+          type: 'compositeIsm',
+          owner: signer.signer.address,
+          root: {
+            type: 'aggregation',
+            threshold: 1,
+            subIsms: [
+              { type: 'test', accept: true },
+              {
+                type: 'routing',
+                domains: { 42: { type: 'test', accept: true } },
+              },
+            ],
+          },
+        },
+        deployed: after.deployed,
+      });
+      const instructionKinds = ownerTxs.flatMap((tx) =>
+        tx.instructions.map((ix) => decodeCompositeIsmInstructionKind(ix.data)),
+      );
+      expect(instructionKinds).to.have.members([
+        CompositeIsmInstructionKind.UpdateConfig,
+        CompositeIsmInstructionKind.SetDomainIsm,
+        CompositeIsmInstructionKind.RemoveDomainIsm,
+        CompositeIsmInstructionKind.TransferOwnership,
+      ]);
+      for (const tx of ownerTxs) {
+        expect(tx.feePayer).to.equal(altOwnerSigner.signer.address);
+        for (const ix of tx.instructions) {
+          const [ownerMeta] = ix.accounts ?? [];
+          expect(ownerMeta).to.deep.equal({
+            address: altOwnerSigner.signer.address,
+            role: AccountRole.WRITABLE_SIGNER,
+          });
+        }
+        await altOwnerSigner.send(tx);
+      }
+
+      const final = await writer.read(localProgramId);
+      expect(final.config.owner).to.equal(signer.signer.address);
+      assert(
+        final.config.root.type === 'aggregation',
+        'expected aggregation root',
+      );
+      const routingSub = final.config.root.subIsms.find(
+        (sub) => sub.type === 'routing',
+      );
+      assert(routingSub?.type === 'routing', 'expected nested routing sub-ism');
+      expect(routingSub.domains).to.deep.equal({
+        42: { type: 'test', accept: true },
       });
     });
   });
