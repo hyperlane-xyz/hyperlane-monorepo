@@ -51,7 +51,10 @@ describe('7c. Aleo Warp Synthetic Token Artifact API (e2e)', function () {
     const ismManagerProgramId = await aleoSigner.getIsmManager();
 
     // Create ISM for mailbox
-    ismArtifactManager = new AleoIsmArtifactManager(aleoClient);
+    ismArtifactManager = new AleoIsmArtifactManager(
+      { chainName: TEST_ALEO_CHAIN_METADATA.name },
+      aleoClient,
+    );
     const ismWriter = ismArtifactManager.createWriter(
       AltVM.IsmType.TEST_ISM,
       aleoSigner,
@@ -62,7 +65,11 @@ describe('7c. Aleo Warp Synthetic Token Artifact API (e2e)', function () {
 
     // Create mailbox using artifact manager
     const mailboxArtifactManager = new AleoMailboxArtifactManager(
-      { domainId, aleoNetworkId: AleoNetworkId.TESTNET },
+      {
+        chainName: TEST_ALEO_CHAIN_METADATA.name,
+        domainId,
+        aleoNetworkId: AleoNetworkId.TESTNET,
+      },
       aleoClient,
     );
     const mailboxWriter = mailboxArtifactManager.createWriter(
@@ -93,14 +100,23 @@ describe('7c. Aleo Warp Synthetic Token Artifact API (e2e)', function () {
     const hookManagerProgramId = await aleoSigner.getHookManager(suffix);
 
     hookArtifactManager = new AleoHookArtifactManager(
+      {
+        chainName: TEST_ALEO_CHAIN_METADATA.name,
+        addresses: { mailbox: mailboxAddress },
+      },
       aleoClient,
-      mailboxAddress,
     );
 
-    artifactManager = new AleoWarpArtifactManager(aleoClient, {
-      ismManagerAddress: ismManagerProgramId,
-      hookManagerAddress: hookManagerProgramId,
-    });
+    artifactManager = new AleoWarpArtifactManager(
+      {
+        chainName: TEST_ALEO_CHAIN_METADATA.name,
+        onChainArtifactManagers: {
+          ismManagerAddress: ismManagerProgramId,
+          hookManagerAddress: hookManagerProgramId,
+        },
+      },
+      aleoClient,
+    );
   });
 
   after(() => {

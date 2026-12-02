@@ -86,7 +86,10 @@ export class AleoProtocolProvider implements ProtocolProvider {
         ? new AleoMainnetNetworkClient(rpcUrl)
         : new AleoTestnetNetworkClient(rpcUrl);
 
-    return new AleoIsmArtifactManager(aleoClient);
+    return new AleoIsmArtifactManager(
+      { chainName: chainMetadata.name },
+      aleoClient,
+    );
   }
 
   createHookArtifactManager(
@@ -107,7 +110,13 @@ export class AleoProtocolProvider implements ProtocolProvider {
         ? new AleoMainnetNetworkClient(rpcUrl)
         : new AleoTestnetNetworkClient(rpcUrl);
 
-    return new AleoHookArtifactManager(aleoClient, context?.mailbox);
+    return new AleoHookArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        addresses: { mailbox: context?.mailbox },
+      },
+      aleoClient,
+    );
   }
 
   createWarpArtifactManager(
@@ -144,10 +153,16 @@ export class AleoProtocolProvider implements ProtocolProvider {
         )
       : `${prefix}_hook_manager.aleo`;
 
-    return new AleoWarpArtifactManager(aleoClient, {
-      ismManagerAddress,
-      hookManagerAddress,
-    });
+    return new AleoWarpArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        onChainArtifactManagers: {
+          ismManagerAddress,
+          hookManagerAddress,
+        },
+      },
+      aleoClient,
+    );
   }
 
   createMailboxArtifactManager(
@@ -166,7 +181,11 @@ export class AleoProtocolProvider implements ProtocolProvider {
         : new AleoTestnetNetworkClient(rpcUrl);
 
     return new AleoMailboxArtifactManager(
-      { domainId: chainMetadata.domainId, aleoNetworkId },
+      {
+        chainName: chainMetadata.name,
+        domainId: chainMetadata.domainId,
+        aleoNetworkId,
+      },
       aleoClient,
     );
   }

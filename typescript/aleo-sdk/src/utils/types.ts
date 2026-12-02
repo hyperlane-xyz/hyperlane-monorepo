@@ -100,6 +100,19 @@ export interface OnChainArtifactManagers {
 }
 
 /**
+ * Chain-scoped data passed as the first constructor parameter of artifact
+ * managers and writers.
+ */
+export type AleoChainConfig = Readonly<{
+  chainName: string;
+}>;
+
+export type AleoWarpChainConfig = AleoChainConfig &
+  Readonly<{
+    onChainArtifactManagers: OnChainArtifactManagers;
+  }>;
+
+/**
  * Transform Aleo warp token's common fields to provider-sdk artifact format.
  * Handles ISM, remote routers, and destination gas transformations that are
  * identical across all token types.
@@ -173,3 +186,6 @@ export type AleoArtifactNetworkConfig = Readonly<{
   domainId: number;
   aleoNetworkId: AleoNetworkId;
 }>;
+
+export type AleoMailboxChainConfig = AleoChainConfig &
+  AleoArtifactNetworkConfig;

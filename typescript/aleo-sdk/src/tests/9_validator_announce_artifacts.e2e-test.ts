@@ -47,12 +47,16 @@ describe('9. aleo sdk ValidatorAnnounce artifacts e2e tests', async function () 
     );
     mailboxArtifactManager = new AleoMailboxArtifactManager(
       {
+        chainName: TEST_ALEO_CHAIN_METADATA.name,
         domainId,
         aleoNetworkId: AleoNetworkId.TESTNET,
       },
       aleoClient,
     );
-    ismArtifactManager = new AleoIsmArtifactManager(aleoClient);
+    ismArtifactManager = new AleoIsmArtifactManager(
+      { chainName: TEST_ALEO_CHAIN_METADATA.name },
+      aleoClient,
+    );
 
     // Create a fresh mailbox for test isolation
     const ismWriter = ismArtifactManager.createWriter(
