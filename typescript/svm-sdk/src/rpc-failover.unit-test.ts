@@ -424,9 +424,10 @@ describe('createResilientRpcTransport', () => {
     },
     {
       name: 'fractional Retry-After rounded up',
-      error: () => httpError(429, { 'retry-after': '1.5' }),
+      // 1.5001s is 1500.1ms, so only rounding up yields 1501ms.
+      error: () => httpError(429, { 'retry-after': '1.5001' }),
       wallNowMs: 0,
-      expectedSleepMs: 1_500,
+      expectedSleepMs: 1_501,
       expectedWaitSource: 'retry-after',
     },
     {
