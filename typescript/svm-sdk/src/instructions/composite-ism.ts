@@ -178,26 +178,26 @@ export async function getRemoveCompositeIsmDomainInstruction(
 
 export async function getPauseCompositeIsmInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
 ): Promise<Instruction> {
   const { address: storagePda } =
     await deriveCompositeIsmStoragePda(programAddress);
   return buildInstruction(
     programAddress,
-    [writableSigner(owner), writableAccount(storagePda)],
+    [writableSignerAddress(owner), writableAccount(storagePda)],
     encodeInstructionData(CompositeIsmInstructionKind.Pause, []),
   );
 }
 
 export async function getUnpauseCompositeIsmInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
 ): Promise<Instruction> {
   const { address: storagePda } =
     await deriveCompositeIsmStoragePda(programAddress);
   return buildInstruction(
     programAddress,
-    [writableSigner(owner), writableAccount(storagePda)],
+    [writableSignerAddress(owner), writableAccount(storagePda)],
     encodeInstructionData(CompositeIsmInstructionKind.Unpause, []),
   );
 }

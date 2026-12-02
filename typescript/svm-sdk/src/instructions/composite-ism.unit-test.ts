@@ -10,9 +10,11 @@ import { describe, it } from 'mocha';
 import { SYSTEM_PROGRAM_ADDRESS } from '../constants.js';
 
 import {
+  getPauseCompositeIsmInstruction,
   getRemoveCompositeIsmDomainInstruction,
   getSetCompositeIsmDomainInstruction,
   getTransferCompositeIsmOwnershipInstruction,
+  getUnpauseCompositeIsmInstruction,
   getUpdateCompositeIsmConfigInstruction,
 } from './composite-ism.js';
 
@@ -79,6 +81,22 @@ const cases: Case[] = [
       { address: OWNER, role: AccountRole.WRITABLE_SIGNER },
       { address: STORAGE_PDA, role: AccountRole.READONLY },
       { address: DOMAIN_PDA, role: AccountRole.WRITABLE },
+    ],
+  },
+  {
+    name: 'Pause',
+    build: () => getPauseCompositeIsmInstruction(PROGRAM_ID, OWNER),
+    expectedAccounts: [
+      { address: OWNER, role: AccountRole.WRITABLE_SIGNER },
+      { address: STORAGE_PDA, role: AccountRole.WRITABLE },
+    ],
+  },
+  {
+    name: 'Unpause',
+    build: () => getUnpauseCompositeIsmInstruction(PROGRAM_ID, OWNER),
+    expectedAccounts: [
+      { address: OWNER, role: AccountRole.WRITABLE_SIGNER },
+      { address: STORAGE_PDA, role: AccountRole.WRITABLE },
     ],
   },
 ];

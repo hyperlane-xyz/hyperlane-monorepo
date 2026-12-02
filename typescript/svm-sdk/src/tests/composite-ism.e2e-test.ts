@@ -274,6 +274,77 @@ describe('SVM Composite ISM E2E Tests', function () {
       assert(read.config.root.type === 'pausable', 'expected pausable root');
       expect(read.config.root.paused).to.equal(true);
     });
+
+    it('builds pause and unpause for the on-chain owner when it is not the signer', async () => {
+      const writer = new SvmCompositeIsmWriter(
+        { program: { programId } },
+        rpc,
+        signer,
+      );
+      const altOwner = altOwnerSigner.signer.address;
+
+      const current = await writer.read(programId);
+      expect(current.config.owner).to.equal(signer.signer.address);
+      const handoverTxs = await writer.update({
+        artifactState: ArtifactState.DEPLOYED,
+        config: {
+          type: 'compositeIsm',
+          owner: altOwner,
+          root: { type: 'pausable', paused: false },
+        },
+        deployed: current.deployed,
+      });
+      for (const tx of handoverTxs) {
+        await signer.send(tx);
+      }
+      const handedOver = await writer.read(programId);
+      expect(handedOver.config.owner).to.equal(altOwner);
+      assert(
+        handedOver.config.root.type === 'pausable',
+        'expected pausable root',
+      );
+      expect(handedOver.config.root.paused).to.equal(false);
+
+      const assertBuiltForAltOwner = (tx: AnnotatedSvmTransaction) => {
+        expect(tx.feePayer).to.equal(altOwner);
+        const [ix] = tx.instructions;
+        assert(ix, 'expected one instruction');
+        const [ownerMeta] = ix.accounts ?? [];
+        expect(ownerMeta).to.deep.equal({
+          address: altOwner,
+          role: AccountRole.WRITABLE_SIGNER,
+        });
+      };
+
+      const pauseTx = await writer.pause(programId);
+      assertBuiltForAltOwner(pauseTx);
+      await altOwnerSigner.send(pauseTx);
+      let read = await writer.read(programId);
+      assert(read.config.root.type === 'pausable', 'expected pausable root');
+      expect(read.config.root.paused).to.equal(true);
+
+      const unpauseTx = await writer.unpause(programId);
+      assertBuiltForAltOwner(unpauseTx);
+      await altOwnerSigner.send(unpauseTx);
+      read = await writer.read(programId);
+      assert(read.config.root.type === 'pausable', 'expected pausable root');
+      expect(read.config.root.paused).to.equal(false);
+
+      const restoreTxs = await writer.update({
+        artifactState: ArtifactState.DEPLOYED,
+        config: {
+          type: 'compositeIsm',
+          owner: signer.signer.address,
+          root: { type: 'pausable', paused: false },
+        },
+        deployed: current.deployed,
+      });
+      for (const tx of restoreTxs) {
+        await altOwnerSigner.send(tx);
+      }
+      const restored = await writer.read(programId);
+      expect(restored.config.owner).to.equal(signer.signer.address);
+    });
   });
 
   describe('update — ownership transfer', () => {

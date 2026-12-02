@@ -861,12 +861,11 @@ export class SvmCompositeIsmWriter
    * next `update()` (e.g. from an unrelated `apply`) will unpause it again.
    */
   async pause(programId: Address): Promise<AnnotatedSvmTransaction> {
-    const ix = await getPauseCompositeIsmInstruction(
-      programId,
-      this.svmSigner.signer,
-    );
+    const current = await this.read(programId);
+    const currentOwner = parseAddress(current.config.owner);
+    const ix = await getPauseCompositeIsmInstruction(programId, currentOwner);
     return {
-      feePayer: this.svmSigner.signer.address,
+      feePayer: currentOwner,
       instructions: [ix],
       annotation: 'Pause composite ISM',
     };
@@ -874,12 +873,11 @@ export class SvmCompositeIsmWriter
 
   /** Sets every `Pausable` node in the tree to unpaused. */
   async unpause(programId: Address): Promise<AnnotatedSvmTransaction> {
-    const ix = await getUnpauseCompositeIsmInstruction(
-      programId,
-      this.svmSigner.signer,
-    );
+    const current = await this.read(programId);
+    const currentOwner = parseAddress(current.config.owner);
+    const ix = await getUnpauseCompositeIsmInstruction(programId, currentOwner);
     return {
-      feePayer: this.svmSigner.signer.address,
+      feePayer: currentOwner,
       instructions: [ix],
       annotation: 'Unpause composite ISM',
     };
