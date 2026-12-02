@@ -42,6 +42,7 @@ import { SvmHookArtifactManager } from '../hook/hook-artifact-manager.js';
 import { SvmIsmArtifactManager } from '../ism/ism-artifact-manager.js';
 import { RpcEndpointCooldowns } from '../rpc-failover.js';
 import { createResilientRpc } from '../rpc.js';
+import type { SvmRpc } from '../types.js';
 import { SvmWarpArtifactManager } from '../warp/warp-artifact-manager.js';
 import { SvmImpersonatingSigner } from './impersonating-signer.js';
 import { SvmProvider, WARP_DEPLOY_BASE_LAMPORTS } from './provider.js';
@@ -67,13 +68,6 @@ export class SvmProtocolProvider implements ProtocolProvider {
   private readonly rpcCooldowns = new RpcEndpointCooldowns();
   private readonly logger: Logger = rootLogger.child({
     module: 'SvmProtocolProvider',
-  });
-  /**
-   * Created per instance rather than at module load, so it follows a root
-   * logger reconfigured after import (e.g. by the CLI).
-   */
-  private readonly rpcLogger: Logger = rootLogger.child({
-    module: 'svm-resilient-rpc',
   });
 
   createProvider(chainMetadata: ChainMetadataForAltVM): Promise<IProvider> {
@@ -124,11 +118,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context?: { knownDomainIds?: NonEmptyArray<number> },
   ): IRawIsmArtifactManager {
-    const rpc = createResilientRpc(
-      this.getRpcUrls(chainMetadata),
-      this.rpcCooldowns,
-      this.rpcLogger,
-    );
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmIsmArtifactManager(rpc, context?.knownDomainIds);
   }
 
@@ -136,11 +126,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context?: { mailbox?: string },
   ): IRawHookArtifactManager {
-    const rpc = createResilientRpc(
-      this.getRpcUrls(chainMetadata),
-      this.rpcCooldowns,
-      this.rpcLogger,
-    );
+    const rpc = this.createReadRpc(chainMetadata);
     const mailbox = context?.mailbox
       ? parseAddress(context.mailbox)
       : undefined;
@@ -151,11 +137,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     _context?: { mailbox?: string },
   ): IRawWarpArtifactManager {
-    const rpc = createResilientRpc(
-      this.getRpcUrls(chainMetadata),
-      this.rpcCooldowns,
-      this.rpcLogger,
-    );
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmWarpArtifactManager(rpc, {
       chainName: chainMetadata.name,
     });
@@ -164,22 +146,14 @@ export class SvmProtocolProvider implements ProtocolProvider {
   createMailboxArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
   ): IRawMailboxArtifactManager {
-    const rpc = createResilientRpc(
-      this.getRpcUrls(chainMetadata),
-      this.rpcCooldowns,
-      this.rpcLogger,
-    );
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmMailboxArtifactManager(rpc, chainMetadata.domainId);
   }
 
   createValidatorAnnounceArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
   ): IRawValidatorAnnounceArtifactManager {
-    const rpc = createResilientRpc(
-      this.getRpcUrls(chainMetadata),
-      this.rpcCooldowns,
-      this.rpcLogger,
-    );
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmValidatorAnnounceArtifactManager(rpc, chainMetadata.domainId);
   }
 
@@ -187,11 +161,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context: FeeReadContext,
   ): IRawFeeArtifactManager | null {
-    const rpc = createResilientRpc(
-      this.getRpcUrls(chainMetadata),
-      this.rpcCooldowns,
-      this.rpcLogger,
-    );
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmFeeArtifactManager(
       rpc,
       context,
@@ -213,6 +183,20 @@ export class SvmProtocolProvider implements ProtocolProvider {
       ISM_DEPLOY_GAS: 0n,
       HOOK_DEPLOY_GAS: 0n,
     };
+  }
+
+  /**
+   * Read client over every RPC URL of the chain, sharing this provider's
+   * cooldowns. Its logger is created with the client, not at module load or
+   * provider construction, so a root logger reconfigured after either (e.g.
+   * by the CLI) is honored.
+   */
+  private createReadRpc(chainMetadata: ChainMetadataForAltVM): SvmRpc {
+    return createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+      rootLogger.child({ module: 'svm-resilient-rpc' }),
+    );
   }
 
   /**
