@@ -1,3 +1,29 @@
+arbitrum:
+  feeSubmitter:
+    chain: ethereum
+    destinationChain: arbitrum
+    internalSubmitter:
+      chain: ethereum
+      safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+      type: gnosisSafeTxBuilder
+      version: "1"
+    originInterchainAccountRouter: "0xC00b94c115742f711a6F9EA90373c33e9B72A4A9"
+    owner: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+    type: interchainAccount
+  submitter:
+    chain: arbitrum
+    proposerSubmitter:
+      chain: ethereum
+      destinationChain: arbitrum
+      internalSubmitter:
+        chain: ethereum
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
+        type: gnosisSafeTxBuilder
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
+      type: interchainAccount
+    timelockAddress: "0x8abE651230Ce65f546eb78C9Ed7fe54e15650224"
+    type: timelockController
 base:
   submitter:
     chain: base
@@ -6,29 +32,51 @@ base:
       destinationChain: base
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0xe38714D00cAa906065D872D177C1374C847035fF'
+    timelockAddress: "0xe38714D00cAa906065D872D177C1374C847035fF"
     type: timelockController
-bob:
+bsc:
+  feeSubmitter:
+    chain: ethereum
+    destinationChain: bsc
+    internalSubmitter:
+      chain: ethereum
+      safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+      type: gnosisSafeTxBuilder
+      version: "1"
+    originInterchainAccountRouter: "0xC00b94c115742f711a6F9EA90373c33e9B72A4A9"
+    owner: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+    type: interchainAccount
   submitter:
-    chain: bob
+    chain: bsc
     proposerSubmitter:
       chain: ethereum
-      destinationChain: bob
+      destinationChain: bsc
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0x790306c30eFeeAF3943ee3700C71D7B7812c85a1'
+    timelockAddress: "0x09F4D4e765A911B867263d4Ff5e73323281De80D"
     type: timelockController
 celo:
+  feeSubmitter:
+    chain: ethereum
+    destinationChain: celo
+    internalSubmitter:
+      chain: ethereum
+      safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+      type: gnosisSafeTxBuilder
+      version: "1"
+    originInterchainAccountRouter: "0xC00b94c115742f711a6F9EA90373c33e9B72A4A9"
+    owner: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+    type: interchainAccount
   submitter:
     chain: celo
     proposerSubmitter:
@@ -36,22 +84,27 @@ celo:
       destinationChain: celo
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0xb527ea7ff1B14fEb9FFF98b5Cd750Bd311cD598F'
+    timelockAddress: "0xb527ea7ff1B14fEb9FFF98b5Cd750Bd311cD598F"
     type: timelockController
 ethereum:
+  feeSubmitter:
+    chain: ethereum
+    safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+    type: gnosisSafeTxBuilder
+    version: "1"
   submitter:
     chain: ethereum
     proposerSubmitter:
       chain: ethereum
-      safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+      safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: gnosisSafeTxBuilder
-      version: '1.0'
-    timelockAddress: '0x469f45d05F8C3B3cE40d1640ffE66b795B1d2d22'
+      version: "1.0"
+    timelockAddress: "0x469f45d05F8C3B3cE40d1640ffE66b795B1d2d22"
     type: timelockController
 fraxtal:
   submitter:
@@ -61,12 +114,12 @@ fraxtal:
       destinationChain: fraxtal
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0x09F478e8dEB9Ef466025bf96d13cd9DC56881E18'
+    timelockAddress: "0x09F478e8dEB9Ef466025bf96d13cd9DC56881E18"
     type: timelockController
 ink:
   submitter:
@@ -76,57 +129,12 @@ ink:
       destinationChain: ink
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0xED56728fb977b0bBdacf65bCdD5e17Bb7e84504f'
-    type: timelockController
-linea:
-  submitter:
-    chain: linea
-    proposerSubmitter:
-      chain: ethereum
-      destinationChain: linea
-      internalSubmitter:
-        chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-        type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-      type: interchainAccount
-    timelockAddress: '0x3A2e96403d076e9f953166A9E4c61bcD9D164CFe'
-    type: timelockController
-lisk:
-  submitter:
-    chain: lisk
-    proposerSubmitter:
-      chain: ethereum
-      destinationChain: lisk
-      internalSubmitter:
-        chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-        type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-      type: interchainAccount
-    timelockAddress: '0xfA96BCb61C7CbD7839689E807CD6d7FC27754Af3'
-    type: timelockController
-mantle:
-  submitter:
-    chain: mantle
-    proposerSubmitter:
-      chain: ethereum
-      destinationChain: mantle
-      internalSubmitter:
-        chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-        type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-      type: interchainAccount
-    timelockAddress: '0xA3C59Caa046Ac6234272c74ADaE5f202E57F6e33'
+    timelockAddress: "0xED56728fb977b0bBdacf65bCdD5e17Bb7e84504f"
     type: timelockController
 metal:
   submitter:
@@ -136,27 +144,12 @@ metal:
       destinationChain: metal
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0xA312a8329bCDc2e5EA5dc2849326a45D40C58e8F'
-    type: timelockController
-metis:
-  submitter:
-    chain: metis
-    proposerSubmitter:
-      chain: ethereum
-      destinationChain: metis
-      internalSubmitter:
-        chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-        type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-      type: interchainAccount
-    timelockAddress: '0xfc8b34Fa72310A2926A0668e05F17F21c9811b80'
+    timelockAddress: "0xA312a8329bCDc2e5EA5dc2849326a45D40C58e8F"
     type: timelockController
 mode:
   submitter:
@@ -166,12 +159,12 @@ mode:
       destinationChain: mode
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0x5CC74C639310B6865d2Ef2E92ed4B68fcd96Ff88'
+    timelockAddress: "0x5CC74C639310B6865d2Ef2E92ed4B68fcd96Ff88"
     type: timelockController
 optimism:
   submitter:
@@ -181,12 +174,12 @@ optimism:
       destinationChain: optimism
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0x1C9192aB4aDc226FF20121624590650b076492BE'
+    timelockAddress: "0x1C9192aB4aDc226FF20121624590650b076492BE"
     type: timelockController
 soneium:
   submitter:
@@ -196,42 +189,27 @@ soneium:
       destinationChain: soneium
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0x39d3c2Cf646447ee302178EDBe5a15E13B6F33aC'
+    timelockAddress: "0x39d3c2Cf646447ee302178EDBe5a15E13B6F33aC"
     type: timelockController
-sonic:
+tron:
   submitter:
-    chain: sonic
+    chain: tron
     proposerSubmitter:
       chain: ethereum
-      destinationChain: sonic
+      destinationChain: tron
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0x591273A518b59B4E9E4c104B001Fee4B9920244F'
-    type: timelockController
-swell:
-  submitter:
-    chain: swell
-    proposerSubmitter:
-      chain: ethereum
-      destinationChain: swell
-      internalSubmitter:
-        chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-        type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-      type: interchainAccount
-    timelockAddress: '0xc82C44E3b5fA9fa9915F4c09fB0b5bb9e417625c'
+    timelockAddress: "0xf354dE0536da38537fe751B586eB5CCc81101741"
     type: timelockController
 unichain:
   submitter:
@@ -241,29 +219,25 @@ unichain:
       destinationChain: unichain
       internalSubmitter:
         chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
         type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
       type: interchainAccount
-    timelockAddress: '0x6291596339A6EDD6cD68aca1d1c08B1fa2115F8C'
-    type: timelockController
-worldchain:
-  submitter:
-    chain: worldchain
-    proposerSubmitter:
-      chain: ethereum
-      destinationChain: worldchain
-      internalSubmitter:
-        chain: ethereum
-        safeAddress: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-        type: gnosisSafeTxBuilder
-        version: '1.0'
-      owner: '0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6'
-      type: interchainAccount
-    timelockAddress: '0x1008FAbD07aBd93a7D9bB81803a89cC3a834E1A9'
+    timelockAddress: "0x6291596339A6EDD6cD68aca1d1c08B1fa2115F8C"
     type: timelockController
 zerogravity:
   submitter:
     chain: zerogravity
-    type: jsonRpc
+    proposerSubmitter:
+      chain: ethereum
+      destinationChain: zerogravity
+      internalSubmitter:
+        chain: ethereum
+        safeAddress: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
+        type: gnosisSafeTxBuilder
+        version: "1.0"
+      owner: "0x3965AC3D295641E452E0ea896a086A9cD7C6C5b6"
+      type: interchainAccount
+    timelockAddress: "0x11EF91d17c5ad3330DbCa709a8841743d3Af6819"
+    type: timelockController

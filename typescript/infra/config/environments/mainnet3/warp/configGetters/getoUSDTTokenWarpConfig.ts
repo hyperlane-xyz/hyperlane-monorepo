@@ -19,8 +19,8 @@ import { Address, assert } from '@hyperlane-xyz/utils';
 
 import { RouterConfigWithoutOwner } from '../../../../../src/config/warp.js';
 import { warpFeesIcas } from '../../governance/ica/warpFees.js';
-import { warpFeesSafes } from '../../governance/safe/warpFees.js';
 import { awTimelocks } from '../../governance/timelock/aw.js';
+import { WARP_FEES_TURNKEY_OWNER } from '../../governance/utils.js';
 import { DEPLOYER } from '../../owners.js';
 import { usdtTokenAddresses } from '../tokens.js';
 import { WarpRouteIds } from '../warpIds.js';
@@ -126,12 +126,13 @@ const productionQuoteSigners: Address[] = [
 const stagingFeeOwnerByChain: ChainMap<Address> = Object.fromEntries(
   feeChains.map((chain) => [chain, DEPLOYER]),
 );
+// Fee contracts rotated to Turnkey treasury custody (matches USDT/USDC/eni/eclipse convention). tron keeps its WarpFees ICA (TVM; the EVM Turnkey key is not used there).
 const productionFeeOwnerByChain: ChainMap<Address> = {
-  ethereum: warpFeesSafes.ethereum,
-  celo: warpFeesIcas.celo,
+  ethereum: WARP_FEES_TURNKEY_OWNER,
+  celo: WARP_FEES_TURNKEY_OWNER,
   tron: warpFeesIcas.tron,
-  bsc: warpFeesIcas.bsc,
-  arbitrum: warpFeesIcas.arbitrum,
+  bsc: WARP_FEES_TURNKEY_OWNER,
+  arbitrum: WARP_FEES_TURNKEY_OWNER,
 };
 
 // Environment-specific configuration

@@ -8,10 +8,13 @@ import {
   TxSubmitterType,
   WarpRouteDeployConfigSchema,
 } from '@hyperlane-xyz/sdk';
-import { rootLogger } from '@hyperlane-xyz/utils';
+import { assert, rootLogger } from '@hyperlane-xyz/utils';
 import { writeYaml } from '@hyperlane-xyz/utils/fs';
 
+import { getWarpFeeSubmitter } from '../../../config/environments/mainnet3/warp/configGetters/utils.js';
+import { WARP_FEES_TURNKEY_OWNER } from '../../../config/environments/mainnet3/governance/utils.js';
 import { awSafes } from '../../../config/environments/mainnet3/governance/safe/aw.js';
+import { getChainAddresses } from '../../../config/registry.js';
 import { getWarpConfig } from '../../../config/warp.js';
 import { Owner, determineGovernanceType } from '../../../src/governance.js';
 import { getEnvironmentConfig } from '../../core-utils.js';
@@ -29,6 +32,16 @@ const strategyFilePath = resolve(
 
 const ICA_OWNER_CHAIN = 'ethereum';
 const ICA_OWNER_SAFE = awSafes[ICA_OWNER_CHAIN];
+
+type ChainSubmissionStrategyWithFeeSubmitter =
+  ChainSubmissionStrategy[string] & {
+    feeSubmitter?: ReturnType<typeof getWarpFeeSubmitter>;
+  };
+
+type OUSDTChainSubmissionStrategy = Record<
+  string,
+  ChainSubmissionStrategyWithFeeSubmitter
+>;
 
 async function main() {
   const envConfig = getEnvironmentConfig(environment);
@@ -48,7 +61,14 @@ async function main() {
     return;
   }
 
-  const chainSubmissionStrategy: ChainSubmissionStrategy = {};
+  const originInterchainAccountRouter =
+    getChainAddresses()[ICA_OWNER_CHAIN]?.interchainAccountRouter;
+  assert(
+    originInterchainAccountRouter,
+    `Could not fetch originInterchainAccountRouter for ${ICA_OWNER_CHAIN}`,
+  );
+
+  const chainSubmissionStrategy: OUSDTChainSubmissionStrategy = {};
   for (const [chain, config] of Object.entries(parsed.data)) {
     const { ownerType } = await determineGovernanceType(chain, config.owner);
 
@@ -104,6 +124,17 @@ async function main() {
           },
         };
         break;
+    }
+
+    if (
+      config.tokenFee !== undefined &&
+      config.tokenFee.owner === WARP_FEES_TURNKEY_OWNER
+    ) {
+      chainSubmissionStrategy[chain].feeSubmitter = getWarpFeeSubmitter(
+        chain,
+        ICA_OWNER_CHAIN,
+        originInterchainAccountRouter,
+      );
     }
   }
 
