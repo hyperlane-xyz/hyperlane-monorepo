@@ -64,7 +64,10 @@ export class CosmosNativeProtocolProvider implements ProtocolProvider {
     assert(chainMetadata.rpcUrls, 'rpc urls undefined');
     const rpcUrls = chainMetadata.rpcUrls.map((rpc) => rpc.http);
 
-    return new CosmosIsmArtifactManager(rpcUrls);
+    return new CosmosIsmArtifactManager({
+      chainName: chainMetadata.name,
+      rpcUrls,
+    });
   }
 
   createHookArtifactManager(
@@ -82,9 +85,10 @@ export class CosmosNativeProtocolProvider implements ProtocolProvider {
     const nativeTokenDenom = chainMetadata.nativeToken.denom;
 
     return new CosmosHookArtifactManager({
+      chainName: chainMetadata.name,
       rpcUrls: [mainRpcUrl, ...otherRpcUrls],
-      mailboxAddress,
       nativeTokenDenom,
+      addresses: { mailbox: mailboxAddress },
     });
   }
 
@@ -94,7 +98,10 @@ export class CosmosNativeProtocolProvider implements ProtocolProvider {
   ): IRawWarpArtifactManager {
     assert(chainMetadata.rpcUrls, 'rpc urls undefined');
     const rpcUrls = chainMetadata.rpcUrls.map((rpc) => rpc.http);
-    return new CosmosWarpArtifactManager(rpcUrls);
+    return new CosmosWarpArtifactManager({
+      chainName: chainMetadata.name,
+      rpcUrls,
+    });
   }
 
   createMailboxArtifactManager(
@@ -108,6 +115,7 @@ export class CosmosNativeProtocolProvider implements ProtocolProvider {
     );
 
     return new CosmosMailboxArtifactManager({
+      chainName: chainMetadata.name,
       domainId: chainMetadata.domainId,
       rpcUrls: [rpcUrl, ...otherRpcUrls],
     });

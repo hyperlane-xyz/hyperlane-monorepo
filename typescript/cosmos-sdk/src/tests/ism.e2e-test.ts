@@ -23,6 +23,7 @@ import { assert, normalizeConfig } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { CosmosIsmArtifactManager } from '../ism/ism-artifact-manager.js';
+import { TEST_COSMOS_CHAIN_METADATA } from '../testing/constants.js';
 import { createSigner } from '../testing/utils.js';
 
 describe('Cosmos ISM Artifact API (e2e)', function () {
@@ -36,7 +37,10 @@ describe('Cosmos ISM Artifact API (e2e)', function () {
     cosmosSigner = await createSigner('alice');
     signer = cosmosSigner;
 
-    artifactManager = new CosmosIsmArtifactManager(cosmosSigner.getRpcUrls());
+    artifactManager = new CosmosIsmArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
+      rpcUrls: cosmosSigner.getRpcUrls(),
+    });
   });
 
   describe('Non composite ISMs', () => {
