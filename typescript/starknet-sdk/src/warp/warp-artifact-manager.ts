@@ -36,7 +36,7 @@ import { getStarknetWarpType } from './token-artifact-manager.js';
 export class StarknetWarpArtifactManager implements IRawWarpArtifactManager {
   private readonly provider: StarknetProvider;
 
-  constructor(chainMetadata: ChainMetadataForAltVM) {
+  constructor(private readonly chainMetadata: ChainMetadataForAltVM) {
     this.provider = StarknetProvider.connect(chainMetadata);
   }
 
@@ -86,9 +86,21 @@ export class StarknetWarpArtifactManager implements IRawWarpArtifactManager {
         DeployedWarpAddress
       >;
     } = {
-      native: new StarknetNativeTokenWriter(this.provider, signer),
-      collateral: new StarknetCollateralTokenWriter(this.provider, signer),
-      synthetic: new StarknetSyntheticTokenWriter(this.provider, signer),
+      native: new StarknetNativeTokenWriter(
+        { chainName: this.chainMetadata.name },
+        this.provider,
+        signer,
+      ),
+      collateral: new StarknetCollateralTokenWriter(
+        { chainName: this.chainMetadata.name },
+        this.provider,
+        signer,
+      ),
+      synthetic: new StarknetSyntheticTokenWriter(
+        { chainName: this.chainMetadata.name },
+        this.provider,
+        signer,
+      ),
       crossCollateral: {
         read: async () => {
           throw new Error(
