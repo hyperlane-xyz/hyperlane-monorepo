@@ -16,6 +16,7 @@ import { assert } from '@hyperlane-xyz/utils';
 
 import { type AnyAleoNetworkClient } from '../clients/base.js';
 import { type AleoSigner } from '../clients/signer.js';
+import { type AleoChainConfig } from '../utils/types.js';
 
 import { getHookType } from './hook-query.js';
 import { AleoIgpHookReader, AleoIgpHookWriter } from './igp-hook.js';
@@ -23,6 +24,14 @@ import {
   AleoMerkleTreeHookReader,
   AleoMerkleTreeHookWriter,
 } from './merkle-tree-hook.js';
+
+export type AleoHookArtifactManagerChainConfig = AleoChainConfig &
+  Readonly<{
+    addresses: Readonly<{
+      // Required only for deployments
+      mailbox?: string;
+    }>;
+  }>;
 
 /**
  * Aleo Hook Artifact Manager implementing IRawHookArtifactManager.
@@ -38,8 +47,8 @@ import {
  */
 export class AleoHookArtifactManager implements IRawHookArtifactManager {
   constructor(
+    private readonly chainConfig: AleoHookArtifactManagerChainConfig,
     private readonly aleoClient: AnyAleoNetworkClient,
-    private readonly mailboxAddress?: string, // Required only for deployments
   ) {}
 
   async readHook(address: string): Promise<DeployedHookArtifact> {
@@ -85,7 +94,7 @@ export class AleoHookArtifactManager implements IRawHookArtifactManager {
     type: T,
     signer: AleoSigner,
   ): ArtifactWriter<RawHookArtifactConfigs[T], DeployedHookAddress> {
-    const mailboxAddress = this.mailboxAddress;
+    const mailboxAddress = this.chainConfig.addresses.mailbox;
     assert(mailboxAddress, 'mailbox address required for hook deployment');
 
     const writers: Partial<{
@@ -97,7 +106,14 @@ export class AleoHookArtifactManager implements IRawHookArtifactManager {
       [AltVM.HookType.MERKLE_TREE]: () =>
         new AleoMerkleTreeHookWriter(this.aleoClient, signer, mailboxAddress),
       [AltVM.HookType.INTERCHAIN_GAS_PAYMASTER]: () =>
-        new AleoIgpHookWriter(this.aleoClient, signer, mailboxAddress),
+        new AleoIgpHookWriter(
+          {
+            chainName: this.chainConfig.chainName,
+            addresses: { mailbox: mailboxAddress },
+          },
+          this.aleoClient,
+          signer,
+        ),
     };
 
     const writer = writers[type];

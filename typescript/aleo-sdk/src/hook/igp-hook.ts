@@ -17,6 +17,7 @@ import { type AleoSigner } from '../clients/signer.js';
 import { getNewContractExpectedNonce } from '../utils/base-query.js';
 import { fromAleoAddress, getProgramSuffix } from '../utils/helper.js';
 import {
+  type AleoChainConfig,
   type AleoReceipt,
   type AnnotatedAleoTransaction,
 } from '../utils/types.js';
@@ -80,14 +81,21 @@ export class AleoIgpHookReader implements ArtifactReader<
   }
 }
 
+export type AleoHookWriterChainConfig = AleoChainConfig &
+  Readonly<{
+    addresses: Readonly<{
+      mailbox: string;
+    }>;
+  }>;
+
 export class AleoIgpHookWriter
   extends AleoIgpHookReader
   implements ArtifactWriter<IgpHookConfig, DeployedHookAddress>
 {
   constructor(
+    private readonly chainConfig: AleoHookWriterChainConfig,
     aleoClient: AnyAleoNetworkClient,
     private readonly signer: AleoSigner,
-    private readonly mailboxAddress: string,
   ) {
     super(aleoClient);
   }
@@ -97,7 +105,7 @@ export class AleoIgpHookWriter
   ): Promise<
     [ArtifactDeployed<IgpHookConfig, DeployedHookAddress>, AleoReceipt[]]
   > {
-    const { programId } = fromAleoAddress(this.mailboxAddress);
+    const { programId } = fromAleoAddress(this.chainConfig.addresses.mailbox);
     const suffix = getProgramSuffix(programId);
 
     const hookManagerProgramId = await this.signer.getHookManager(suffix);
