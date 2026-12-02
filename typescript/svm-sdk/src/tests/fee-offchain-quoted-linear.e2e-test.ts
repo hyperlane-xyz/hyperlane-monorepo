@@ -13,7 +13,10 @@ import {
   SvmOffchainQuotedLinearFeeReader,
   SvmOffchainQuotedLinearFeeWriter,
 } from '../fee/offchain-quoted-linear-fee.js';
-import { DEFAULT_FEE_SALT, type SvmFeeWriterConfig } from '../fee/types.js';
+import {
+  DEFAULT_FEE_SALT,
+  type SvmFeeWriterChainConfig,
+} from '../fee/types.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
 import { createRpc } from '../rpc.js';
 import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
@@ -30,8 +33,11 @@ const SIGNER_C = '0x3333333333333333333333333333333333333333';
 describe('SVM OffchainQuotedLinear Fee E2E Tests', function () {
   this.timeout(180_000);
 
-  const writerConfig: SvmFeeWriterConfig = {
+  const writerConfig: SvmFeeWriterChainConfig = {
+    chainName: TEST_SVM_CHAIN_METADATA.name,
     program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+    domainId: 1,
+    salt: DEFAULT_FEE_SALT,
   };
 
   let rpc: ReturnType<typeof createRpc>;
@@ -47,13 +53,7 @@ describe('SVM OffchainQuotedLinear Fee E2E Tests', function () {
     );
     await airdropSol(rpc, address(signer.getSignerAddress()), 100_000_000_000n);
 
-    writer = new SvmOffchainQuotedLinearFeeWriter(
-      writerConfig,
-      rpc,
-      1,
-      signer,
-      DEFAULT_FEE_SALT,
-    );
+    writer = new SvmOffchainQuotedLinearFeeWriter(writerConfig, rpc, signer);
     reader = new SvmOffchainQuotedLinearFeeReader(rpc, DEFAULT_FEE_SALT);
   });
 
@@ -65,13 +65,7 @@ describe('SVM OffchainQuotedLinear Fee E2E Tests', function () {
     rpc,
     rpcUrl: TEST_SVM_CHAIN_METADATA.rpcUrl,
     makeWriter: (s) =>
-      new SvmOffchainQuotedLinearFeeWriter(
-        writerConfig,
-        rpc,
-        1,
-        s,
-        DEFAULT_FEE_SALT,
-      ),
+      new SvmOffchainQuotedLinearFeeWriter(writerConfig, rpc, s),
     makeConfig: (overrides) => ({
       type: FeeType.offchainQuotedLinear,
       owner: signer.getSignerAddress(),

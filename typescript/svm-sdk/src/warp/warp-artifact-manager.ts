@@ -14,6 +14,7 @@ import type {
 import type { SvmSigner } from '../clients/signer.js';
 import { resolveFeeSalt } from '../fee/types.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
+import type { SvmChainConfig } from '../types.js';
 import {
   SvmCollateralTokenReader,
   SvmCollateralTokenWriter,
@@ -29,15 +30,26 @@ import {
 } from './synthetic-token.js';
 import { detectWarpTokenType } from './warp-query.js';
 
+export type SvmWarpArtifactManagerChainConfig = SvmChainConfig &
+  Readonly<{
+    /** Lamports funded into the ATA payer PDA. Defaults to 0.1 SOL. */
+    ataPayerFundingAmount?: bigint;
+    /** Salt for fee account PDA derivation. Resolved from the chain name if unset. */
+    feeSalt?: Uint8Array;
+  }>;
+
 export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
+  private readonly ataPayerFundingAmount: bigint;
+  private readonly feeSalt: Uint8Array;
+
   constructor(
+    private readonly chainConfig: SvmWarpArtifactManagerChainConfig,
     private readonly rpc: Rpc<SolanaRpcApi>,
-    chainConfig: { chainName: string },
-    private readonly ataPayerFundingAmount: bigint = 100_000_000n,
-    private readonly feeSalt: Uint8Array = resolveFeeSalt(
-      chainConfig.chainName,
-    ),
-  ) {}
+  ) {
+    this.ataPayerFundingAmount =
+      chainConfig.ataPayerFundingAmount ?? 100_000_000n;
+    this.feeSalt = chainConfig.feeSalt ?? resolveFeeSalt(chainConfig.chainName);
+  }
 
   async readWarpToken(tokenAddress: string): Promise<DeployedRawWarpArtifact> {
     const tokenType = await detectWarpTokenType(
@@ -80,6 +92,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
       native: () =>
         new SvmNativeTokenWriter(
           {
+            chainName: this.chainConfig.chainName,
             program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenNative },
             ataPayerFundingAmount: this.ataPayerFundingAmount,
             feeSalt: this.feeSalt,
@@ -90,6 +103,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
       synthetic: () =>
         new SvmSyntheticTokenWriter(
           {
+            chainName: this.chainConfig.chainName,
             program: {
               programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenSynthetic,
             },
@@ -102,6 +116,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
       collateral: () =>
         new SvmCollateralTokenWriter(
           {
+            chainName: this.chainConfig.chainName,
             program: {
               programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCollateral,
             },
@@ -114,6 +129,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
       crossCollateral: () =>
         new SvmCrossCollateralTokenWriter(
           {
+            chainName: this.chainConfig.chainName,
             program: {
               programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCrossCollateral,
             },

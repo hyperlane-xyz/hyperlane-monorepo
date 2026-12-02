@@ -104,9 +104,13 @@ describe('SVM Hook E2E Tests', function () {
     it('should create and read IGP Hook with gas oracle configs', async function () {
       const salt = deriveIgpSalt('hyperlane-test');
       const writer = new SvmIgpHookWriter(
-        { program: { programId: TEST_PROGRAM_IDS.igp }, domainId: 1 },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId: TEST_PROGRAM_IDS.igp },
+          domainId: 1,
+          salt,
+        },
         rpc,
-        salt,
         signer,
       );
 
@@ -152,9 +156,13 @@ describe('SVM Hook E2E Tests', function () {
     it('should generate update transactions for config changes', async function () {
       const salt = deriveIgpSalt('hyperlane-update-test');
       const writer = new SvmIgpHookWriter(
-        { program: { programId: TEST_PROGRAM_IDS.igp }, domainId: 1 },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId: TEST_PROGRAM_IDS.igp },
+          domainId: 1,
+          salt,
+        },
         rpc,
-        salt,
         signer,
       );
 
@@ -206,9 +214,12 @@ describe('SVM Hook E2E Tests', function () {
   describe('Hook Artifact Manager', () => {
     it('should detect hook type from address', async () => {
       const manager = new SvmHookArtifactManager(
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          domainId: 1,
+          addresses: { mailbox: TEST_PROGRAM_IDS.mailbox },
+        },
         rpc,
-        1,
-        TEST_PROGRAM_IDS.mailbox,
       );
 
       const merkleHookArtifact = await manager.readHook(
@@ -219,9 +230,12 @@ describe('SVM Hook E2E Tests', function () {
 
     it('should create readers for different hook types', () => {
       const manager = new SvmHookArtifactManager(
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          domainId: 1,
+          addresses: { mailbox: TEST_PROGRAM_IDS.mailbox },
+        },
         rpc,
-        1,
-        TEST_PROGRAM_IDS.mailbox,
       );
 
       const merkleReader = manager.createReader(HookType.MERKLE_TREE);
@@ -233,9 +247,12 @@ describe('SVM Hook E2E Tests', function () {
 
     it('should create writers for different hook types', () => {
       const manager = new SvmHookArtifactManager(
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          domainId: 1,
+          addresses: { mailbox: TEST_PROGRAM_IDS.mailbox },
+        },
         rpc,
-        1,
-        TEST_PROGRAM_IDS.mailbox,
       );
 
       const merkleWriter = manager.createWriter(HookType.MERKLE_TREE, signer);
@@ -272,9 +289,13 @@ describe('SVM Hook E2E Tests', function () {
       domainId: number,
     ): Promise<SvmIgpHookWriter> {
       const writer = new SvmIgpHookWriter(
-        { program: { programId: TEST_PROGRAM_IDS.igp }, domainId },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId: TEST_PROGRAM_IDS.igp },
+          domainId,
+          salt: deriveIgpSalt(saltContext),
+        },
         rpc,
-        deriveIgpSalt(saltContext),
         signer,
       );
       await writer.create({
@@ -411,9 +432,13 @@ describe('SVM Hook E2E Tests', function () {
 
       // Same on-chain IGP, different writer-configured domain.
       const writer2 = new SvmIgpHookWriter(
-        { program: { programId: TEST_PROGRAM_IDS.igp }, domainId: 2 },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId: TEST_PROGRAM_IDS.igp },
+          domainId: 2,
+          salt: deriveIgpSalt(salt),
+        },
         rpc,
-        deriveIgpSalt(salt),
         signer,
       );
       const drifted = await writer2.read(TEST_PROGRAM_IDS.igp);

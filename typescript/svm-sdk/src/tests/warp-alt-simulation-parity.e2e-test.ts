@@ -34,7 +34,10 @@ import { SvmMailboxWriter } from '../core/mailbox.js';
 import { SvmCrossCollateralRoutingFeeWriter } from '../fee/cross-collateral-routing-fee.js';
 import { SvmLinearFeeWriter } from '../fee/linear-fee.js';
 import { SvmRoutingFeeWriter } from '../fee/routing-fee.js';
-import { DEFAULT_FEE_SALT } from '../fee/types.js';
+import {
+  DEFAULT_FEE_SALT,
+  type SvmFeeWriterChainConfig,
+} from '../fee/types.js';
 import { DEFAULT_IGP_SALT, SvmIgpHookWriter } from '../hook/igp-hook.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
 import { simulateFeeQuoteAccountMetas } from '../instructions/fee.js';
@@ -202,6 +205,7 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
     // ---- Mailbox (outbox PDA must exist for warp dispatch) ----
     await new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programId: mailboxAddress },
         domainId: DOMAIN_LOCAL,
       },
@@ -245,9 +249,13 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
       quoteSigners: [quoteSignerHex],
     };
     await new SvmIgpHookWriter(
-      { program: { programId: igpProgramId }, domainId: DOMAIN_LOCAL },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: igpProgramId },
+        domainId: DOMAIN_LOCAL,
+        salt: DEFAULT_IGP_SALT,
+      },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     ).create({
       artifactState: ArtifactState.NEW,
@@ -305,6 +313,7 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
     //      per test case; the on-chain warp itself doesn't care) ----
     const ccWarpWriter = new SvmCrossCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: {
           programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCrossCollateral,
         },
@@ -350,8 +359,11 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
     // Sharing the chain's resolveFeeSalt across multiple fee accounts on
     // the same program would collide on the (programId, salt) PDA, so we
     // give each fee type its own program. ----
-    const feeProgramTarget = {
+    const feeWriterConfig: SvmFeeWriterChainConfig = {
+      chainName: TEST_SVM_CHAIN_METADATA.name,
       program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+      domainId: DOMAIN_LOCAL,
+      salt: DEFAULT_FEE_SALT,
     };
     const linearParams = {
       type: FeeParamsType.raw,
@@ -366,11 +378,9 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
     };
 
     const [linearDeployed] = await new SvmLinearFeeWriter(
-      feeProgramTarget,
+      feeWriterConfig,
       rpc,
-      DOMAIN_LOCAL,
       signer,
-      DEFAULT_FEE_SALT,
     ).create({
       artifactState: ArtifactState.NEW,
       config: {
@@ -387,12 +397,10 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
     };
 
     const [routingDeployed] = await new SvmRoutingFeeWriter(
-      feeProgramTarget,
+      feeWriterConfig,
       rpc,
-      DOMAIN_LOCAL,
       signer,
       feeReadContext,
-      DEFAULT_FEE_SALT,
     ).create({
       artifactState: ArtifactState.NEW,
       config: {
@@ -414,12 +422,10 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
     };
 
     const [ccRoutingDeployed] = await new SvmCrossCollateralRoutingFeeWriter(
-      feeProgramTarget,
+      feeWriterConfig,
       rpc,
-      DOMAIN_LOCAL,
       signer,
       feeReadContext,
-      DEFAULT_FEE_SALT,
     ).create({
       artifactState: ArtifactState.NEW,
       config: {
@@ -640,7 +646,11 @@ describe('SVM warp ALT simulation parity — cross-collateral', function () {
       },
     };
     const [compositeIsm] = await new SvmCompositeIsmWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+        knownDomainIds: [],
+      },
       rpc,
       signer,
     ).create({

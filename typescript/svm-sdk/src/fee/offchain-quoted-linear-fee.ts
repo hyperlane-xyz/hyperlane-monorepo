@@ -42,7 +42,7 @@ import {
   FeeDataKind,
   FeeStrategyKind,
   type SvmDeployedFee,
-  type SvmFeeWriterConfig,
+  type SvmFeeWriterChainConfig,
 } from './types.js';
 
 export class SvmOffchainQuotedLinearFeeReader implements ArtifactReader<
@@ -107,13 +107,11 @@ export class SvmOffchainQuotedLinearFeeWriter
   implements ArtifactWriter<OffchainQuotedLinearFeeConfig, SvmDeployedFee>
 {
   constructor(
-    private readonly writerConfig: SvmFeeWriterConfig,
+    private readonly chainConfig: SvmFeeWriterChainConfig,
     rpc: SvmRpc,
-    private readonly domainId: number,
     private readonly svmSigner: SvmSigner,
-    salt: Uint8Array,
   ) {
-    super(rpc, salt);
+    super(rpc, chainConfig.salt);
   }
 
   async create(
@@ -126,7 +124,7 @@ export class SvmOffchainQuotedLinearFeeWriter
   > {
     const feeConfig = artifact.config;
     const { programAddress: programId, receipts } = await resolveProgram(
-      this.writerConfig.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
       true,
@@ -146,7 +144,7 @@ export class SvmOffchainQuotedLinearFeeWriter
             signers: feeConfig.quoteSigners,
           },
         },
-        domainId: this.domainId,
+        domainId: this.chainConfig.domainId,
       },
     );
 

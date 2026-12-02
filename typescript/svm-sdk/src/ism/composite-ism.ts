@@ -53,7 +53,7 @@ import type { SvmSigner } from '../clients/signer.js';
 import type {
   AnnotatedSvmTransaction,
   SvmDeployedIsm,
-  SvmProgramTarget,
+  SvmIsmWriterChainConfig,
   SvmReceipt,
   SvmRpc,
 } from '../types.js';
@@ -65,14 +65,6 @@ const DOMAIN_ID_REGEX = /^(0|[1-9]\d*)$/;
 const ZERO_HEX_REGEX = /^0x0+$/i;
 
 const logger = rootLogger.child({ module: 'composite-ism' });
-
-/**
- * Deployment-time configuration for the SVM composite ISM writer.
- * Passed to the writer constructor; separate from the on-chain artifact config.
- */
-export type SvmCompositeIsmWriterConfig = Readonly<{
-  program: SvmProgramTarget;
-}>;
 
 function bytesToH256Hex(bytes: Uint8Array): string {
   return '0x' + Buffer.from(bytes).toString('hex');
@@ -594,7 +586,7 @@ export class SvmCompositeIsmWriter
   implements ArtifactWriter<CompositeIsmArtifactConfig, SvmDeployedIsm>
 {
   constructor(
-    private readonly writerConfig: SvmCompositeIsmWriterConfig,
+    private readonly chainConfig: SvmIsmWriterChainConfig,
     rpc: SvmRpc,
     private readonly svmSigner: SvmSigner,
   ) {
@@ -612,8 +604,8 @@ export class SvmCompositeIsmWriter
     // checked here when targeting an already-existing program.
     assertValidCompositeIsmArtifact(
       config,
-      'programId' in this.writerConfig.program
-        ? this.writerConfig.program.programId
+      'programId' in this.chainConfig.program
+        ? this.chainConfig.program.programId
         : undefined,
     );
     // A placeholder distinct from every account these instructions reference
@@ -632,7 +624,7 @@ export class SvmCompositeIsmWriter
       this.svmSigner.signer,
     );
     const { programAddress, receipts } = await resolveProgram(
-      this.writerConfig.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
     );

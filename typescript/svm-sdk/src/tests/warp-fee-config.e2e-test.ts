@@ -52,6 +52,7 @@ describe('SVM Warp Fee Config E2E Tests', function () {
   function makeWriter(feeSalt: Uint8Array = DEFAULT_FEE_SALT) {
     return new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
         feeSalt,
@@ -63,11 +64,14 @@ describe('SVM Warp Fee Config E2E Tests', function () {
 
   async function deployFee(salt: Uint8Array): Promise<Address> {
     const feeWriter = new SvmLinearFeeWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+        domainId: TEST_SVM_CHAIN_METADATA.domainId,
+        salt,
+      },
       rpc,
-      TEST_SVM_CHAIN_METADATA.domainId,
       signer,
-      salt,
     );
     const [deployed] = await feeWriter.create({
       config: {
@@ -91,9 +95,13 @@ describe('SVM Warp Fee Config E2E Tests', function () {
     collateralMint = await createSplMint(rpc, signer, 9);
 
     const igpWriter = new SvmIgpHookWriter(
-      { program: { programId: TEST_PROGRAM_IDS.igp }, domainId: 1 },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: TEST_PROGRAM_IDS.igp },
+        domainId: 1,
+        salt: DEFAULT_IGP_SALT,
+      },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
     await igpWriter.create({
@@ -124,6 +132,7 @@ describe('SVM Warp Fee Config E2E Tests', function () {
     // Initialize mailbox — SetFeeConfig reads localDomain from the outbox PDA
     const mailboxWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programId: mailboxAddress },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -153,11 +162,14 @@ describe('SVM Warp Fee Config E2E Tests', function () {
 
     // Init another fee account on feeProgramA with alternate salt for salt-change test
     const altFeeWriter = new SvmLinearFeeWriter(
-      { program: { programId: feeProgramA } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: feeProgramA },
+        domainId: TEST_SVM_CHAIN_METADATA.domainId,
+        salt: ALTERNATE_SALT,
+      },
       rpc,
-      TEST_SVM_CHAIN_METADATA.domainId,
       signer,
-      ALTERNATE_SALT,
     );
     await altFeeWriter.create({
       config: {

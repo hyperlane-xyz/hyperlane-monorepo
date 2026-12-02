@@ -16,7 +16,7 @@ import { assert } from '@hyperlane-xyz/utils';
 
 import type { SvmSigner } from '../clients/signer.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
-import type { SvmRpc } from '../types.js';
+import type { SvmChainConfig, SvmRpc } from '../types.js';
 
 import {
   SvmCrossCollateralRoutingFeeReader,
@@ -37,13 +37,20 @@ import {
   SvmRegressiveFeeWriter,
 } from './regressive-fee.js';
 import { SvmRoutingFeeReader, SvmRoutingFeeWriter } from './routing-fee.js';
+import type { SvmFeeWriterChainConfig } from './types.js';
+
+export type SvmFeeArtifactManagerChainConfig = SvmChainConfig &
+  Readonly<{
+    domainId: number;
+    /** Salt for the fee account PDA derivation. */
+    salt: Uint8Array;
+  }>;
 
 export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
   constructor(
+    private readonly chainConfig: SvmFeeArtifactManagerChainConfig,
     private readonly rpc: SvmRpc,
     private readonly context: FeeReadContext,
-    private readonly chainConfig: { domainId: number; chainName: string },
-    private readonly salt: Uint8Array,
   ) {}
 
   async readFee(
@@ -51,7 +58,11 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
     context: FeeReadContext,
   ): Promise<DeployedFeeArtifact> {
     const programId = parseAddress(address);
-    const account = await fetchFeeAccount(this.rpc, programId, this.salt);
+    const account = await fetchFeeAccount(
+      this.rpc,
+      programId,
+      this.chainConfig.salt,
+    );
     assert(account, `Fee account not found for program: ${address}`);
 
     const feeType = detectSvmFeeType(account.feeData);
@@ -68,8 +79,12 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
     type: T,
     signer: SvmSigner,
   ): ArtifactWriter<FeeArtifactConfigs[T], DeployedFeeAddress> {
-    const program = { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee };
-    const { domainId } = this.chainConfig;
+    const writerConfig: SvmFeeWriterChainConfig = {
+      chainName: this.chainConfig.chainName,
+      program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+      domainId: this.chainConfig.domainId,
+      salt: this.chainConfig.salt,
+    };
 
     const writers: {
       [K in FeeType]: () => ArtifactWriter<
@@ -78,54 +93,21 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
       >;
     } = {
       [FeeType.linear]: () =>
-        new SvmLinearFeeWriter(
-          { program },
-          this.rpc,
-          domainId,
-          signer,
-          this.salt,
-        ),
+        new SvmLinearFeeWriter(writerConfig, this.rpc, signer),
       [FeeType.regressive]: () =>
-        new SvmRegressiveFeeWriter(
-          { program },
-          this.rpc,
-          domainId,
-          signer,
-          this.salt,
-        ),
+        new SvmRegressiveFeeWriter(writerConfig, this.rpc, signer),
       [FeeType.progressive]: () =>
-        new SvmProgressiveFeeWriter(
-          { program },
-          this.rpc,
-          domainId,
-          signer,
-          this.salt,
-        ),
+        new SvmProgressiveFeeWriter(writerConfig, this.rpc, signer),
       [FeeType.offchainQuotedLinear]: () =>
-        new SvmOffchainQuotedLinearFeeWriter(
-          { program },
-          this.rpc,
-          domainId,
-          signer,
-          this.salt,
-        ),
+        new SvmOffchainQuotedLinearFeeWriter(writerConfig, this.rpc, signer),
       [FeeType.routing]: () =>
-        new SvmRoutingFeeWriter(
-          { program },
-          this.rpc,
-          domainId,
-          signer,
-          this.context,
-          this.salt,
-        ),
+        new SvmRoutingFeeWriter(writerConfig, this.rpc, signer, this.context),
       [FeeType.crossCollateralRouting]: () =>
         new SvmCrossCollateralRoutingFeeWriter(
-          { program },
+          writerConfig,
           this.rpc,
-          domainId,
           signer,
           this.context,
-          this.salt,
         ),
     };
 
@@ -142,17 +124,22 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
         DeployedFeeAddress
       >;
     } = {
-      [FeeType.linear]: () => new SvmLinearFeeReader(this.rpc, this.salt),
+      [FeeType.linear]: () =>
+        new SvmLinearFeeReader(this.rpc, this.chainConfig.salt),
       [FeeType.regressive]: () =>
-        new SvmRegressiveFeeReader(this.rpc, this.salt),
+        new SvmRegressiveFeeReader(this.rpc, this.chainConfig.salt),
       [FeeType.progressive]: () =>
-        new SvmProgressiveFeeReader(this.rpc, this.salt),
+        new SvmProgressiveFeeReader(this.rpc, this.chainConfig.salt),
       [FeeType.offchainQuotedLinear]: () =>
-        new SvmOffchainQuotedLinearFeeReader(this.rpc, this.salt),
+        new SvmOffchainQuotedLinearFeeReader(this.rpc, this.chainConfig.salt),
       [FeeType.routing]: () =>
-        new SvmRoutingFeeReader(this.rpc, context, this.salt),
+        new SvmRoutingFeeReader(this.rpc, context, this.chainConfig.salt),
       [FeeType.crossCollateralRouting]: () =>
-        new SvmCrossCollateralRoutingFeeReader(this.rpc, context, this.salt),
+        new SvmCrossCollateralRoutingFeeReader(
+          this.rpc,
+          context,
+          this.chainConfig.salt,
+        ),
     };
 
     return readers[type]();

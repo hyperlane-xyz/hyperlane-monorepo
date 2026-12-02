@@ -49,6 +49,7 @@ describe('SVM Validator Announce E2E Tests', function () {
     // Deploy Mailbox — required as the mailbox reference for validator announce.
     const mailboxWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programId: TEST_PROGRAM_IDS.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },

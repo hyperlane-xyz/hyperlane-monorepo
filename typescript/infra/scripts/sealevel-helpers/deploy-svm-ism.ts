@@ -199,10 +199,13 @@ async function processChain(
   } else {
     // Use the Writer to deploy + init + configure in one shot
     const writer = new SealevelRoutingMessageIdMultisigIsmWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.multisigIsm } },
+      {
+        chainName: chain,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.multisigIsm },
+        knownDomainIds: nonEmptyArray(Object.keys(domains).map(Number)),
+      },
       rpc,
       signer,
-      nonEmptyArray(Object.keys(domains).map(Number)),
     );
     const ismConfig: RoutingMessageIdMultisigIsmArtifactConfig = {
       type: 'routingMessageIdMultisigIsm',
