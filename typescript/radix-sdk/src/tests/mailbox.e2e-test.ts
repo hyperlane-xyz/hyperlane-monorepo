@@ -46,9 +46,12 @@ describe('Radix Mailbox (e2e)', function () {
     const gateway = radixSigner.getGatewayClient();
     const base = radixSigner.getBaseClient();
     artifactManager = new RadixMailboxArtifactManager(
+      {
+        chainName: DEPLOYED_TEST_CHAIN_METADATA.name,
+        domainId: TEST_DOMAIN_ID,
+      },
       gateway,
       base,
-      TEST_DOMAIN_ID,
     );
 
     otherRadixSigner = await RadixSigner.connectWithSigner(
@@ -308,10 +311,13 @@ describe('Radix Mailbox (e2e)', function () {
       // Built directly rather than via the artifact manager so update() returns
       // the concrete Radix transaction type, whose manifest can be inspected.
       const writer = new RadixMailboxWriter(
+        {
+          chainName: DEPLOYED_TEST_CHAIN_METADATA.name,
+          domainId: TEST_DOMAIN_ID,
+        },
         radixSigner.getGatewayClient(),
         radixSigner.getBaseSigner(),
         radixSigner.getBaseClient(),
-        TEST_DOMAIN_ID,
       );
       const [deployedMailbox] = await writer.create({
         config: buildConfig(TEST_RADIX_DEPLOYER_ADDRESS, ZERO_ADDRESS_HEX_32),

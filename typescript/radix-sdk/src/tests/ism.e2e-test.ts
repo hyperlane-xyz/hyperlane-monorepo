@@ -45,7 +45,11 @@ describe('Radix ISMs (e2e)', function () {
 
     const gateway = (radixSigner as any).gateway;
     const base = (radixSigner as any).base;
-    artifactManager = new RadixIsmArtifactManager(gateway, base);
+    artifactManager = new RadixIsmArtifactManager(
+      { chainName: DEPLOYED_TEST_CHAIN_METADATA.name },
+      gateway,
+      base,
+    );
   });
 
   describe('Non composite ISMs', () => {
