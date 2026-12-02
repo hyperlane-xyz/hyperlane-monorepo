@@ -41,6 +41,7 @@ import type { SvmSigner } from '../clients/signer.js';
 import {
   hasProgramBytes,
   type AnnotatedSvmTransaction,
+  type SvmChainConfig,
   type SvmDeployedIgpHook,
   type SvmProgramTarget,
   type SvmReceipt,
@@ -59,17 +60,20 @@ import {
  * Deployment-time configuration for the SVM IGP hook writer.
  * Passed to the writer constructor; separate from the on-chain artifact config.
  */
-export type SvmIgpHookWriterConfig = Readonly<{
-  /** How to obtain the deployed program: fresh bytes or pre-existing ID. */
-  program: SvmProgramTarget;
-  /**
-   * Local Hyperlane domain this IGP serves (the origin chain for outbound
-   * messages). Written into IgpFeeConfig.domain_id at init and matched
-   * against it on every fee-config update. Not a remote-fee or
-   * destination domain.
-   */
-  domainId: number;
-}>;
+export type SvmHookWriterChainConfig = SvmChainConfig &
+  Readonly<{
+    /** How to obtain the deployed program: fresh bytes or pre-existing ID. */
+    program: SvmProgramTarget;
+    /**
+     * Local Hyperlane domain this IGP serves (the origin chain for outbound
+     * messages). Written into IgpFeeConfig.domain_id at init and matched
+     * against it on every fee-config update. Not a remote-fee or
+     * destination domain.
+     */
+    domainId: number;
+    /** Salt for the IGP account PDA derivation. */
+    salt: Uint8Array;
+  }>;
 
 export function deriveIgpSalt(context: string): Uint8Array {
   return keccak_256(new TextEncoder().encode(context));
@@ -162,12 +166,11 @@ export class SvmIgpHookWriter
   implements ArtifactWriter<IgpHookConfig, SvmDeployedIgpHook>
 {
   constructor(
-    private readonly config: SvmIgpHookWriterConfig,
+    private readonly chainConfig: SvmHookWriterChainConfig,
     rpc: SvmRpc,
-    salt: Uint8Array,
     private readonly svmSigner: SvmSigner,
   ) {
-    super(rpc, salt);
+    super(rpc, chainConfig.salt);
   }
 
   async create(
@@ -177,7 +180,7 @@ export class SvmIgpHookWriter
   > {
     const config = artifact.config;
     const { programAddress: programId, receipts } = await resolveProgram(
-      this.config.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
     );
@@ -331,7 +334,7 @@ export class SvmIgpHookWriter
         programId,
         igpPda,
         ownerAddress,
-        domainId: this.config.domainId,
+        domainId: this.chainConfig.domainId,
         expectedQuoteSigners: config.quoteSigners,
         currentFeeConfig: undefined,
         effectiveContractVersion: contractVersion ?? undefined,
@@ -374,12 +377,12 @@ export class SvmIgpHookWriter
     const igpPda = current.deployed.igpPda;
 
     let upgradingToVersion: string | undefined;
-    if (hasProgramBytes(this.config.program)) {
+    if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
         programId,
         current.config.contractVersion,
         config.contractVersion,
-        this.config.program.programBytes,
+        this.chainConfig.program.programBytes,
         this.svmSigner,
         this.rpc,
         `igp ${programId}`,
@@ -418,7 +421,7 @@ export class SvmIgpHookWriter
         programId,
         igpPda,
         ownerAddress,
-        domainId: this.config.domainId,
+        domainId: this.chainConfig.domainId,
         expectedQuoteSigners: config.quoteSigners,
         currentFeeConfig: current.deployed.feeConfig,
         effectiveContractVersion,

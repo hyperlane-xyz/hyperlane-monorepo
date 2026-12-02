@@ -31,6 +31,7 @@ import {
 } from '@hyperlane-xyz/utils';
 
 import { SYSTEM_PROGRAM_ADDRESS } from '../constants.js';
+import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
 
 import type { SvmSigner } from '../clients/signer.js';
 import { concatBytes, u8, u32le } from '../codecs/binary.js';
@@ -293,10 +294,13 @@ async function makeWriter(
   // CAST: test double exposing only the members the writer uses.
   const svmSigner = signer as unknown as SvmSigner;
   const writer = new SvmRoutingMessageIdMultisigIsmWriter(
-    { program: { programId: PROGRAM_ID } },
+    {
+      chainName: TEST_SVM_CHAIN_METADATA.name,
+      program: { programId: PROGRAM_ID },
+      knownDomainIds,
+    },
     chain.rpc,
     svmSigner,
-    knownDomainIds,
   );
   return { writer, signer };
 }

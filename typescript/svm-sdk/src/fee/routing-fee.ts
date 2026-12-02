@@ -49,7 +49,7 @@ import {
   type WithWildcardSigners,
   parseDomainId,
   type SvmDeployedFee,
-  type SvmFeeWriterConfig,
+  type SvmFeeWriterChainConfig,
 } from './types.js';
 
 /**
@@ -127,14 +127,12 @@ export class SvmRoutingFeeWriter
   implements ArtifactWriter<RoutingFeeArtifactConfig, SvmDeployedFee>
 {
   constructor(
-    private readonly writerConfig: SvmFeeWriterConfig,
+    private readonly chainConfig: SvmFeeWriterChainConfig,
     rpc: SvmRpc,
-    private readonly domainId: number,
     private readonly svmSigner: SvmSigner,
     context: FeeReadContext,
-    salt: Uint8Array,
   ) {
-    super(rpc, context, salt);
+    super(rpc, context, chainConfig.salt);
   }
 
   async create(
@@ -144,7 +142,7 @@ export class SvmRoutingFeeWriter
   > {
     const feeConfig = artifact.config;
     const { programAddress: programId, receipts } = await resolveProgram(
-      this.writerConfig.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
       true,
@@ -164,7 +162,7 @@ export class SvmRoutingFeeWriter
           kind: FeeDataKind.Routing,
           config: { wildcardSigners },
         },
-        domainId: this.domainId,
+        domainId: this.chainConfig.domainId,
       },
     );
 

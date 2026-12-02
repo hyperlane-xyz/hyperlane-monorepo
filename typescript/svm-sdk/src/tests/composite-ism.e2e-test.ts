@@ -94,7 +94,11 @@ describe('SVM Composite ISM E2E Tests', function () {
     // pubkey)" authority, which no real keypair can ever satisfy, so
     // Initialize's upgrade-authority gate would always fail against it.
     const writer = new SvmCompositeIsmWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+        knownDomainIds: [],
+      },
       rpc,
       signer,
     );
@@ -124,13 +128,19 @@ describe('SVM Composite ISM E2E Tests', function () {
 
   describe('ISM Artifact Manager', () => {
     it('detects compositeIsm type from address', async () => {
-      const manager = new SvmIsmArtifactManager(rpc);
+      const manager = new SvmIsmArtifactManager(
+        { chainName: TEST_SVM_CHAIN_METADATA.name },
+        rpc,
+      );
       const artifact = await manager.readIsm(programId);
       expect(artifact.config.type).to.equal(IsmType.COMPOSITE);
     });
 
     it('creates a composite ISM reader/writer via the manager', () => {
-      const manager = new SvmIsmArtifactManager(rpc);
+      const manager = new SvmIsmArtifactManager(
+        { chainName: TEST_SVM_CHAIN_METADATA.name },
+        rpc,
+      );
       const reader = manager.createReader('compositeIsm');
       expect(reader).to.be.instanceOf(SvmCompositeIsmReader);
       const writer = manager.createWriter('compositeIsm', signer);
@@ -141,7 +151,11 @@ describe('SVM Composite ISM E2E Tests', function () {
   describe('update — root diff', () => {
     it('flips pausable.paused via UpdateConfig', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programId } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -176,7 +190,11 @@ describe('SVM Composite ISM E2E Tests', function () {
 
     it('is idempotent — returns no transactions when config is unchanged', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programId } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -196,7 +214,11 @@ describe('SVM Composite ISM E2E Tests', function () {
       // spurious UpdateConfig — which would reset a rateLimited node's
       // on-chain filledLevel to full capacity on every apply.
       const writer = new SvmCompositeIsmWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -252,7 +274,11 @@ describe('SVM Composite ISM E2E Tests', function () {
   describe('pause / unpause', () => {
     it('pauses and unpauses every Pausable node in the tree', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programId } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -277,7 +303,11 @@ describe('SVM Composite ISM E2E Tests', function () {
 
     it('builds pause and unpause for the on-chain owner when it is not the signer', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programId } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -350,7 +380,11 @@ describe('SVM Composite ISM E2E Tests', function () {
   describe('update — ownership transfer', () => {
     it('transfers ownership when config.owner differs from on-chain owner', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programId } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -409,7 +443,11 @@ describe('SVM Composite ISM E2E Tests', function () {
       // change) to confirm the domain edit isn't sent after the transfer,
       // which would fail since `signer` would no longer be the owner.
       const writer = new SvmCompositeIsmWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -513,7 +551,11 @@ describe('SVM Composite ISM E2E Tests', function () {
   describe('routing domains', () => {
     it('creates a routing root with domain overrides and diffs them on update', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programId } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -591,7 +633,11 @@ describe('SVM Composite ISM E2E Tests', function () {
       // reconcile domains for any tree where routing isn't the root (a
       // realistic config shape), with no other test catching it.
       const writer = new SvmCompositeIsmWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -658,7 +704,11 @@ describe('SVM Composite ISM E2E Tests', function () {
   describe('domain PDA staleness across partial multi-tx updates', () => {
     it('does not resurrect a stale domain PDA after a partially-applied root change', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -735,7 +785,11 @@ describe('SVM Composite ISM E2E Tests', function () {
 
     it('reconciles domains before activating routing, so a stale domain is never briefly live', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -827,7 +881,11 @@ describe('SVM Composite ISM E2E Tests', function () {
 
     it('reconciles domains before activating a routing node nested inside an aggregation', async () => {
       const writer = new SvmCompositeIsmWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -954,7 +1012,11 @@ describe('SVM Composite ISM E2E Tests', function () {
       };
 
       const writer = new SvmCompositeIsmWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm },
+          knownDomainIds: [],
+        },
         rpc,
         signer,
       );
@@ -1033,9 +1095,11 @@ describe('SVM Composite ISM E2E Tests', function () {
 
       const writer = new SvmCompositeIsmWriter(
         {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
           program: {
             programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm,
           },
+          knownDomainIds: [],
         },
         rpc,
         signer,
@@ -1066,9 +1130,11 @@ describe('SVM Composite ISM E2E Tests', function () {
       // `signer`) would be rejected on-chain.
       const writer = new SvmCompositeIsmWriter(
         {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
           program: {
             programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm,
           },
+          knownDomainIds: [],
         },
         rpc,
         signer,

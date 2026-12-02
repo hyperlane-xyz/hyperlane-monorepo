@@ -124,10 +124,13 @@ describe('SVM ISM E2E Tests', function () {
   describe('Multisig ISM', () => {
     it('should create and read Multisig ISM with domain configs', async function () {
       const writer = new SvmRoutingMessageIdMultisigIsmWriter(
-        { program: { programId: TEST_PROGRAM_IDS.multisigIsm } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId: TEST_PROGRAM_IDS.multisigIsm },
+          knownDomainIds: [1, 137],
+        },
         rpc,
         signer,
-        [1, 137],
       );
 
       const config: RoutingMessageIdMultisigIsmArtifactConfig = {
@@ -202,11 +205,12 @@ describe('SVM ISM E2E Tests', function () {
     ): SvmRoutingMessageIdMultisigIsmWriter =>
       new SvmRoutingMessageIdMultisigIsmWriter(
         {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
           program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.multisigIsm },
+          knownDomainIds,
         },
         rpc,
         s,
-        knownDomainIds,
       );
 
     const readerFor = (knownDomainIds: NonEmptyArray<number>) =>
@@ -230,10 +234,13 @@ describe('SVM ISM E2E Tests', function () {
       knownDomainIds: NonEmptyArray<number>,
     ) =>
       new SvmRoutingMessageIdMultisigIsmWriter(
-        { program: { programId: address(programId) } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programId: address(programId) },
+          knownDomainIds,
+        },
         rpc,
         signer,
-        knownDomainIds,
       );
 
     const sendAll = async (s: SvmSigner, txs: AnnotatedSvmTransaction[]) => {
@@ -374,7 +381,10 @@ describe('SVM ISM E2E Tests', function () {
         2: domain2Config,
       });
 
-      const manager = new SvmIsmArtifactManager(rpc, [1, 2, 3]);
+      const manager = new SvmIsmArtifactManager(
+        { chainName: TEST_SVM_CHAIN_METADATA.name, knownDomainIds: [1, 2, 3] },
+        rpc,
+      );
       const [fresh] = await manager
         .createWriter(IsmType.ROUTING_MESSAGE_ID_MULTISIG, signer)
         .create({ artifactState: ArtifactState.NEW, config: expected });
@@ -557,7 +567,10 @@ describe('SVM ISM E2E Tests', function () {
         routingConfig(signer.getSignerAddress(), baseDomains),
         [1, 2, 3],
       );
-      const manager = new SvmIsmArtifactManager(rpc, [1, 2, 3]);
+      const manager = new SvmIsmArtifactManager(
+        { chainName: TEST_SVM_CHAIN_METADATA.name, knownDomainIds: [1, 2, 3] },
+        rpc,
+      );
       const artifact = await manager.readIsm(programId);
       expect(artifact.config).to.deep.equal(
         routingConfig(signer.getSignerAddress(), baseDomains),
@@ -576,7 +589,10 @@ describe('SVM ISM E2E Tests', function () {
       });
 
       const mgrErr = await rejection(
-        new SvmIsmArtifactManager(rpc).readIsm(programId),
+        new SvmIsmArtifactManager(
+          { chainName: TEST_SVM_CHAIN_METADATA.name },
+          rpc,
+        ).readIsm(programId),
       );
       expect(mgrErr.message).to.contain(
         'routingMessageIdMultisigIsm requires known domain ids',
@@ -586,7 +602,10 @@ describe('SVM ISM E2E Tests', function () {
 
   describe('ISM Artifact Manager', () => {
     it('should detect ISM type from address', async function () {
-      const manager = new SvmIsmArtifactManager(rpc, [1, 137]);
+      const manager = new SvmIsmArtifactManager(
+        { chainName: TEST_SVM_CHAIN_METADATA.name, knownDomainIds: [1, 137] },
+        rpc,
+      );
 
       try {
         const testIsmArtifact = await manager.readIsm(TEST_PROGRAM_IDS.testIsm);

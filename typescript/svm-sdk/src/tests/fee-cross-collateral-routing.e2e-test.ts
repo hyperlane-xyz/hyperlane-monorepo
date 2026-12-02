@@ -57,12 +57,15 @@ describe('SVM Cross-Collateral Routing Fee E2E Tests', function () {
     await airdropSol(rpc, address(signer.getSignerAddress()), 100_000_000_000n);
 
     writer = new SvmCrossCollateralRoutingFeeWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+        domainId: 1,
+        salt: DEFAULT_FEE_SALT,
+      },
       rpc,
-      1,
       signer,
       ALL_CONTEXT,
-      DEFAULT_FEE_SALT,
     );
   });
 

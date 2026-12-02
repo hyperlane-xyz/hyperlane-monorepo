@@ -117,7 +117,11 @@ export function createWarpAltManager(
   const [rpcUrl] = chainMetadata.rpcUrls ?? [];
   assert(rpcUrl, 'At least one RPC URL is required');
   const rpc = createRpc(rpcUrl.http);
-  const altWriter = new SvmAddressLookupTableWriter(rpc, signer);
+  const altWriter = new SvmAddressLookupTableWriter(
+    { chainName: chainMetadata.name },
+    rpc,
+    signer,
+  );
   return new SvmWarpAltManager(chainMetadata.name, rpc, altWriter);
 }
 

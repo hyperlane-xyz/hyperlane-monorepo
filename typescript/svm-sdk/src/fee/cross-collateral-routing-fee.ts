@@ -51,7 +51,7 @@ import {
   parseDomainId,
   type WithWildcardSigners,
   type SvmDeployedFee,
-  type SvmFeeWriterConfig,
+  type SvmFeeWriterChainConfig,
 } from './types.js';
 
 function routerToBytes(router: string): Uint8Array {
@@ -153,14 +153,12 @@ export class SvmCrossCollateralRoutingFeeWriter
     ArtifactWriter<CrossCollateralRoutingFeeArtifactConfig, SvmDeployedFee>
 {
   constructor(
-    private readonly writerConfig: SvmFeeWriterConfig,
+    private readonly chainConfig: SvmFeeWriterChainConfig,
     rpc: SvmRpc,
-    private readonly domainId: number,
     private readonly svmSigner: SvmSigner,
     context: FeeReadContext,
-    salt: Uint8Array,
   ) {
-    super(rpc, context, salt);
+    super(rpc, context, chainConfig.salt);
   }
 
   async create(
@@ -173,7 +171,7 @@ export class SvmCrossCollateralRoutingFeeWriter
   > {
     const feeConfig = artifact.config;
     const { programAddress: programId, receipts } = await resolveProgram(
-      this.writerConfig.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
       true,
@@ -193,7 +191,7 @@ export class SvmCrossCollateralRoutingFeeWriter
           kind: FeeDataKind.CrossCollateralRouting,
           config: { wildcardSigners },
         },
-        domainId: this.domainId,
+        domainId: this.chainConfig.domainId,
       },
     );
 

@@ -12,7 +12,10 @@ import {
   SvmProgressiveFeeReader,
   SvmProgressiveFeeWriter,
 } from '../fee/progressive-fee.js';
-import { DEFAULT_FEE_SALT, type SvmFeeWriterConfig } from '../fee/types.js';
+import {
+  DEFAULT_FEE_SALT,
+  type SvmFeeWriterChainConfig,
+} from '../fee/types.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
 import { createRpc } from '../rpc.js';
 import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
@@ -38,24 +41,20 @@ describe('SVM Progressive Fee E2E Tests', function () {
     );
     await airdropSol(rpc, address(signer.getSignerAddress()), 100_000_000_000n);
 
-    const writerConfig: SvmFeeWriterConfig = {
+    const writerConfig: SvmFeeWriterChainConfig = {
+      chainName: TEST_SVM_CHAIN_METADATA.name,
       program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+      domainId: 1,
+      salt: DEFAULT_FEE_SALT,
     };
 
     ctx = {
-      writer: new SvmProgressiveFeeWriter(
-        writerConfig,
-        rpc,
-        1,
-        signer,
-        DEFAULT_FEE_SALT,
-      ),
+      writer: new SvmProgressiveFeeWriter(writerConfig, rpc, signer),
       reader: new SvmProgressiveFeeReader(rpc, DEFAULT_FEE_SALT),
       signer,
       rpc,
       rpcUrl: TEST_SVM_CHAIN_METADATA.rpcUrl,
-      makeWriter: (s) =>
-        new SvmProgressiveFeeWriter(writerConfig, rpc, 1, s, DEFAULT_FEE_SALT),
+      makeWriter: (s) => new SvmProgressiveFeeWriter(writerConfig, rpc, s),
       makeConfig: (overrides) => ({
         type: FeeType.progressive,
         owner: signer.getSignerAddress(),
