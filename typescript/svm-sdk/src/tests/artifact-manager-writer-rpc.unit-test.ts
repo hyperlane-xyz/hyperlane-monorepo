@@ -16,6 +16,7 @@ import {
 import type { ArtifactReader } from '@hyperlane-xyz/provider-sdk/artifact';
 import { FeeType } from '@hyperlane-xyz/provider-sdk/fee';
 import { IsmType } from '@hyperlane-xyz/provider-sdk/ism';
+import type { WarpType } from '@hyperlane-xyz/provider-sdk/warp';
 import { assert } from '@hyperlane-xyz/utils';
 
 import { SvmSigner } from '../clients/signer.js';
@@ -66,14 +67,22 @@ interface Case {
   ) => ArtifactReader<unknown, unknown>;
 }
 
+// Mapped over WarpType so a new warp token type fails to compile here.
+const WARP_TYPES: { readonly [K in WarpType]: K } = {
+  native: 'native',
+  synthetic: 'synthetic',
+  collateral: 'collateral',
+  crossCollateral: 'crossCollateral',
+};
+
 const cases: Case[] = [
-  {
-    name: 'warp',
+  ...Object.values(WARP_TYPES).map((warpType): Case => ({
+    name: `warp ${warpType}`,
     createWriter: (rpc, signer) =>
       new SvmWarpArtifactManager(rpc, {
         chainName: METADATA.name,
-      }).createWriter('native', signer),
-  },
+      }).createWriter(warpType, signer),
+  })),
   {
     name: 'ism',
     createWriter: (rpc, signer) =>
