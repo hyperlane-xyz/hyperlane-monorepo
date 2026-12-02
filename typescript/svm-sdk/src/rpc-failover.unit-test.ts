@@ -1867,6 +1867,74 @@ describe('createResilientRpc', () => {
     expect(fetchStub.callCount).to.equal(1);
   });
 
+  it('times out a hung attempt after 20s and fails over on the real transport', async () => {
+    const urlA = 'https://rpc-a.example/hang';
+    const urlB = 'https://rpc-b.example/ok';
+    const clock = sinon.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'],
+    });
+    const fetchCalls = createCounter();
+    const signals: AbortSignal[] = [];
+    const fetchStub = sinon
+      .stub(globalThis, 'fetch')
+      .callsFake(async (input, init) => {
+        fetchCalls.increment();
+        const signal = init?.signal;
+        assert(signal, 'Expected fetch to receive an abort signal');
+        signals.push(signal);
+        if (input === urlB) {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: '0', result: 42 }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        // Real fetch rejects with the signal's reason once it aborts.
+        signal.throwIfAborted();
+        throw new Error('fetch signal did not abort');
+      });
+    const logger = rootLogger.child({ module: 'resilient-rpc-test' });
+    const warn = sinon.stub(logger, 'warn');
+    const rpc = createResilientRpc(
+      [urlA, urlB],
+      new RpcEndpointCooldowns(),
+      logger,
+    );
+
+    const pending = rpc.getSlot().send();
+    await fetchCalls.reached(1);
+    const [firstSignal] = signals;
+    assert(firstSignal, 'Expected the first fetch to receive a signal');
+    await clock.tickAsync(19_999);
+    expect(firstSignal.aborted).to.equal(false);
+    await clock.tickAsync(1);
+    expect(firstSignal.aborted).to.equal(true);
+
+    expect(await pending).to.equal(42n);
+    expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
+    expect(warn.callCount).to.equal(1);
+    // A timeout has no wait header: the default 15s wait, stored unchanged as
+    // the cooldown; url B is free, so the retry goes out without sleeping.
+    expect(warn.firstCall.args).to.deep.equal([
+      {
+        method: 'getSlot',
+        urlIndex: 0,
+        host: 'rpc-a.example',
+        nextUrlIndex: 1,
+        nextHost: 'rpc-b.example',
+        attempt: 1,
+        waitMs: 15_000,
+        cooldownMs: 15_000,
+        waitSource: 'default',
+        sleepMs: 0,
+        failure: { errorName: 'AttemptTimeout', timeoutMs: 20_000 },
+      },
+      'RPC request failed; retrying',
+    ]);
+  });
+
   it('fails over to the next url on an HTTP 429 from the real transport, logging only hosts', async () => {
     const urlA = 'https://rpc-a.example/v2/KEY_IN_PATH?api-key=KEY_IN_QUERY';
     const urlB = 'https://rpc-b.example:8443/KEY_B_IN_PATH';

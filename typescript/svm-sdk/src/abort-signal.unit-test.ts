@@ -72,4 +72,16 @@ describe('createTimeoutSignal timeout', () => {
     dispose();
     expect(clock.countTimers()).to.equal(0);
   });
+
+  it('never aborts once disposed before the timeout', async () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout'],
+    });
+    const { signal, dispose } = createTimeoutSignal(20_000);
+
+    dispose();
+    expect(clock.countTimers()).to.equal(0);
+    await clock.tickAsync(20_001);
+    expect(signal.aborted).to.equal(false);
+  });
 });
