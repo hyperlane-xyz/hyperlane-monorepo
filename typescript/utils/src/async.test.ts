@@ -56,17 +56,24 @@ describe('Async Utilities', () => {
         controller.signal,
         'removeEventListener',
       );
-      let resolved = false;
-      const pending = sleepWithSignal(1_000, controller.signal).then(() => {
-        resolved = true;
-      });
+      // Both handlers are attached up front, so a rejection during the ticks
+      // fails the assertions below instead of going unhandled.
+      let outcome: { resolved: true } | { error: unknown } | undefined;
+      const pending = sleepWithSignal(1_000, controller.signal).then(
+        () => {
+          outcome = { resolved: true };
+        },
+        (error: unknown) => {
+          outcome = { error };
+        },
+      );
 
       await clock.tickAsync(999);
-      expect(resolved).to.equal(false);
+      expect(outcome).to.equal(undefined);
       await clock.tickAsync(1);
       await pending;
 
-      expect(resolved).to.equal(true);
+      expect(outcome).to.deep.equal({ resolved: true });
       expect(removeListener.calledOnceWith('abort')).to.equal(true);
       expect(clock.countTimers()).to.equal(0);
     });

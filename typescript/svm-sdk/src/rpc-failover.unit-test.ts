@@ -239,6 +239,20 @@ function createHarness(
   };
 }
 
+type Outcome<T> = { value: T } | { error: unknown };
+
+/**
+ * Handles `promise` at once, so a rejection that lands while the test awaits
+ * something else (ticks, other requests) is an assertion failure, not an
+ * unhandled rejection.
+ */
+function captureOutcome<T>(promise: Promise<T>): Promise<Outcome<T>> {
+  return promise.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  );
+}
+
 async function expectRejection(
   promise: Promise<unknown>,
   expected: unknown,
@@ -1178,13 +1192,13 @@ describe('createResilientRpcTransport', () => {
       [{ result: 'a', gate }, { result: 'b' }],
     ]);
 
-    const first = h.transport<string>({ payload: PAYLOAD });
+    const first = captureOutcome(h.transport<string>({ payload: PAYLOAD }));
     await h.callsReached(2);
     const second = await h.transport<string>({ payload: PAYLOAD });
     release();
 
     expect(second).to.equal('b');
-    expect(await first).to.equal('a');
+    expect(await first).to.deep.equal({ value: 'a' });
     expect(h.calls).to.deep.equal([0, 1, 1]);
   });
 
@@ -1215,8 +1229,8 @@ describe('createResilientRpcTransport', () => {
     };
     h.cooldowns.block(endpointKey(0), 5_000);
 
-    const first = h.transport<string>({ payload: PAYLOAD });
-    const second = h.transport<string>({ payload: PAYLOAD });
+    const first = captureOutcome(h.transport<string>({ payload: PAYLOAD }));
+    const second = captureOutcome(h.transport<string>({ payload: PAYLOAD }));
     await settle(2);
 
     // The first waker hits url0 and refreshes its cooldown to 15s.
@@ -1235,8 +1249,8 @@ describe('createResilientRpcTransport', () => {
     h.clock.ms = 15_000;
     wake(2);
     wake(3);
-    expect(await first).to.equal('ok');
-    expect(await second).to.equal('ok');
+    expect(await first).to.deep.equal({ value: 'ok' });
+    expect(await second).to.deep.equal({ value: 'ok' });
     expect(h.calls).to.deep.equal([0, 0, 0]);
   });
 
@@ -1857,13 +1871,17 @@ describe('createResilientRpc', () => {
     const controller = new AbortController();
     const reason = new Error('caller aborted');
 
-    const pending = rpc
-      .getBalance(address('4QwSwNriKPrz8DLW4ju5uxC2TN5cksJx6tPUPj7DGLAW'))
-      .send({ abortSignal: controller.signal });
+    const outcome = captureOutcome(
+      rpc
+        .getBalance(address('4QwSwNriKPrz8DLW4ju5uxC2TN5cksJx6tPUPj7DGLAW'))
+        .send({ abortSignal: controller.signal }),
+    );
     await fetchCalls.reached(1);
     controller.abort(reason);
 
-    await expectRejection(pending, reason);
+    const result = await outcome;
+    assert('error' in result, 'Expected the request to reject');
+    expect(result.error).to.equal(reason);
     expect(fetchStub.callCount).to.equal(1);
   });
 
@@ -1903,7 +1921,7 @@ describe('createResilientRpc', () => {
       logger,
     );
 
-    const pending = rpc.getSlot().send();
+    const outcome = captureOutcome(rpc.getSlot().send());
     await fetchCalls.reached(1);
     const [firstSignal] = signals;
     assert(firstSignal, 'Expected the first fetch to receive a signal');
@@ -1912,7 +1930,7 @@ describe('createResilientRpc', () => {
     await clock.tickAsync(1);
     expect(firstSignal.aborted).to.equal(true);
 
-    expect(await pending).to.equal(42n);
+    expect(await outcome).to.deep.equal({ value: 42n });
     expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
     expect(warn.callCount).to.equal(1);
     // A timeout has no wait header: the default 15s wait, stored unchanged as

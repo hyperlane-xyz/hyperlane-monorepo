@@ -1,5 +1,7 @@
 import { expect } from 'chai';
 
+import { assert } from '@hyperlane-xyz/utils';
+
 import { allocateSequentialPorts, waitUntilReady } from './helpers.js';
 
 describe('allocateSequentialPorts', () => {
@@ -99,22 +101,22 @@ describe('waitUntilReady', () => {
 
   it('wraps a non-Error abort reason during the retry wait in an Error', async () => {
     const controller = new AbortController();
-    const pending = waitUntilReady(
+    // Handled at once, so a rejection during the wait below is not unhandled.
+    const outcome = waitUntilReady(
       () => Promise.reject(new Error('not ready')),
       { attempts: 60, baseRetryMs: 1000, signal: controller.signal },
+    ).then(
+      () => ({ resolved: true }),
+      (error: unknown) => ({ error }),
     );
 
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
     controller.abort('stop requested');
 
-    let caught: unknown;
-    try {
-      await pending;
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).to.be.instanceOf(Error);
-    expect(caught).to.have.property('message', 'stop requested');
+    const result = await outcome;
+    assert('error' in result, 'Expected waitUntilReady to reject');
+    expect(result.error).to.be.instanceOf(Error);
+    expect(result.error).to.have.property('message', 'stop requested');
   });
 
   it('rejects immediately when handed an already-aborted signal', async () => {
