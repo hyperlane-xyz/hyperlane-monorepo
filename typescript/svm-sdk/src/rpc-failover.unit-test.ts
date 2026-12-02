@@ -1745,8 +1745,10 @@ describe('createResilientRpcTransport', () => {
             'ratelimit-reset': '1',
             'x-ratelimit-rps-remaining': '10',
             'x-ratelimit-method-limit': '100',
+            'x-ratelimit-conn-limit': '50',
             'ratelimit-used': '7',
             'x-ratelimit-tenant-123': '5',
+            'x-ratelimit-acmecorp-remaining': '5',
             'x-ratelimit-1234567890-remaining': '5',
             'x-ratelimit-key-abc-remaining': '5',
             'ratelimit-policy': '100',
@@ -1763,6 +1765,7 @@ describe('createResilientRpcTransport', () => {
       rateLimit: {
         'ratelimit-reset': '1',
         'ratelimit-used': '7',
+        'x-ratelimit-conn-limit': '50',
         'x-ratelimit-method-limit': '100',
         'x-ratelimit-rps-remaining': '10',
       },

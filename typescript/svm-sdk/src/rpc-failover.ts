@@ -100,12 +100,14 @@ const MONTH_ABBREVIATIONS = [
 ] as const;
 const RESET_HEADERS = ['ratelimit-reset', 'x-ratelimit-reset'] as const;
 /**
- * Rate-limit headers are logged only under well-known short names, e.g.
- * `ratelimit-reset`, `x-ratelimit-remaining` or `x-ratelimit-rps-remaining`,
- * so a header name that embeds an identifier (tenant, key) never reaches logs.
+ * Rate-limit headers are logged only under well-known names: an optional
+ * `x-` prefix, then `ratelimit-`, an optional known dimension (`rps`,
+ * `method`, `conn`) and `limit` / `remaining` / `reset` / `used`, e.g.
+ * `ratelimit-reset` or `x-ratelimit-rps-remaining`. Any other name may embed
+ * an identifier (tenant, key) and never reaches logs.
  */
 const LOGGABLE_RATE_LIMIT_HEADER_PATTERN =
-  /^(x-)?ratelimit-([a-z]+-)?(limit|remaining|reset|used)$/;
+  /^(x-)?ratelimit-(?:(?:rps|method|conn)-)?(limit|remaining|reset|used)$/;
 /**
  * Rate-limit header values are logged only when they are numbers or
  * `unlimited` (e.g. `250`, `-8626`, `0.5`, `unlimited`), so upstream values
