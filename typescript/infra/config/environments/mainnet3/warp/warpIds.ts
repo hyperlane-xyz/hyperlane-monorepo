@@ -157,4 +157,10 @@ export enum WarpRouteIds {
 
   // Kiichain routes
   KiichainKII = 'KII/kiichain',
+
+  // Aevo routes
+  USDCAevo = 'USDC/aevo',
+  WETHAevo = 'WETH/aevo',
+  USDCAevoSTAGING = 'USDC/aevo-staging',
+  WETHAevoSTAGING = 'WETH/aevo-staging',
 }
