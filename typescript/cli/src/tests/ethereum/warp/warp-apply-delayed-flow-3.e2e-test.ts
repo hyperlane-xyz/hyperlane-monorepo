@@ -252,7 +252,9 @@ describe('hyperlane warp apply with DelayedFlowRouterHookIsm e2e tests', async f
 
     // Hybrid enrollment uses the same ordered per-chain FILE batch as every
     // other non-fee mutation.
-    const batch: CallData[] = readYamlOrJson(FILE_SUBMITTER_OUTPUT_PATH);
+    const batch = readYamlOrJson<Array<{ transaction: CallData }>>(
+      FILE_SUBMITTER_OUTPUT_PATH,
+    ).map(({ transaction }) => transaction);
     const enrollSelector =
       DelayedFlowRouterHookIsm__factory.createInterface().getSighash(
         'enrollRemoteRouters',

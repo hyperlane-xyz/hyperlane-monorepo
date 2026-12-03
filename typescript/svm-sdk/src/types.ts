@@ -9,6 +9,7 @@ import type {
 
 import type { DeployedHookAddress } from '@hyperlane-xyz/provider-sdk/hook';
 import type { DeployedIsmAddress } from '@hyperlane-xyz/provider-sdk/ism';
+import type { TransactionWithMetadata } from '@hyperlane-xyz/provider-sdk/module';
 import { isNullish } from '@hyperlane-xyz/utils';
 
 import type { IgpFeeConfig } from './codecs/igp.js';
@@ -82,6 +83,9 @@ export type WithExtraSigners<T> = T & {
 export type AnnotatedSvmTransaction = SvmTransaction & {
   annotation?: string;
 };
+
+export type SvmTransactionWithMetadata =
+  TransactionWithMetadata<SvmTransaction>;
 
 /** Transaction input for the submission pipeline — feePayer is provided by the signer. */
 export type SendableSvmTransaction = Omit<SvmTransaction, 'feePayer'>;

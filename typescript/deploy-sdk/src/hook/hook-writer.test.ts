@@ -8,7 +8,11 @@ import {
   DeployedHookArtifact,
   IRawHookArtifactManager,
 } from '@hyperlane-xyz/provider-sdk/hook';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 
 import { HookWriter } from './hook-writer.js';
 
@@ -24,9 +28,14 @@ const chainLookup: ChainLookup = {
 
 describe('HookWriter', () => {
   it('delegates protocolFee updates to the protocol writer', async () => {
-    const expectedTxs = [
-      { annotation: 'protocol fee update' },
-    ] as AnnotatedTx[];
+    const expectedTxs: TransactionWithMetadata[] = [
+      {
+        chain: 'test',
+        sender: '0xowner',
+        annotation: 'protocol fee update',
+        transaction: {},
+      },
+    ];
     const update = sinon.stub().resolves(expectedTxs);
     const createWriter = sinon.stub().returns({
       create: sinon.stub(),

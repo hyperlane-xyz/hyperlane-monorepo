@@ -106,6 +106,19 @@ const QueueProposalSchema = z.strictObject({
   nonce: z.union([z.number(), z.string()]),
 });
 
+interface FileSubmitterEntry<TTransaction> {
+  chain: string;
+  sender?: string;
+  annotation?: string;
+  transaction: TTransaction;
+}
+
+function readFileSubmitterEntries<TTransaction>(
+  filepath: string,
+): FileSubmitterEntry<TTransaction>[] {
+  return readYamlOrJson<FileSubmitterEntry<TTransaction>[]>(filepath);
+}
+
 describe('hyperlane warp apply with submitters', async function () {
   this.timeout(2 * DEFAULT_E2E_TEST_TIMEOUT);
 
@@ -583,9 +596,9 @@ describe('hyperlane warp apply with submitters', async function () {
       );
 
       // The propose tx must have been written to the file by the file submitter.
-      const proposeTxs: CallData[] = readYamlOrJson(
+      const proposeTxs = readFileSubmitterEntries<CallData>(
         TIMELOCK_FILE_SUBMITTER_OUTPUT_PATH,
-      );
+      ).map(({ transaction }) => transaction);
       expect(proposeTxs).to.be.an('array').with.lengthOf(1);
       const [proposeTx] = proposeTxs;
       // scheduleBatch is called on the timelock contract itself.
@@ -660,11 +673,17 @@ describe('hyperlane warp apply with submitters', async function () {
 
       // The depth-2 file submitter must have written the ICA callRemote that
       // wraps the timelock scheduleBatch.
-      const callRemoteTxs: Array<CallData & { from: string }> = readYamlOrJson(
-        TIMELOCK_ICA_FILE_SUBMITTER_OUTPUT_PATH,
+      const callRemoteEntries = readFileSubmitterEntries<
+        CallData & { from: string }
+      >(TIMELOCK_ICA_FILE_SUBMITTER_OUTPUT_PATH);
+      expect(callRemoteEntries).to.be.an('array').with.lengthOf(1);
+      const [{ chain, sender, transaction: callRemoteTx }] = callRemoteEntries;
+      expect(chain).to.equal(
+        TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2,
       );
-      expect(callRemoteTxs).to.be.an('array').with.lengthOf(1);
-      const [callRemoteTx] = callRemoteTxs;
+      assert(sender, 'expected the ICA owner as the callRemote sender');
+      expect(eqAddress(sender, HYP_DEPLOYER_ADDRESS_BY_PROTOCOL.ethereum)).to.be
+        .true;
       // callRemote is sent to the origin-chain InterchainAccountRouter and the
       // self-describing `from` is the ICA owner (the deployer).
       expect(
@@ -786,11 +805,17 @@ describe('hyperlane warp apply with submitters', async function () {
 
       // The ICA collapses the warp update into a single callRemote, which the
       // file submitter must write to the output file.
-      const callRemoteTxs: Array<CallData & { from: string }> = readYamlOrJson(
-        ICA_FILE_SUBMITTER_OUTPUT_PATH,
+      const callRemoteEntries = readFileSubmitterEntries<
+        CallData & { from: string }
+      >(ICA_FILE_SUBMITTER_OUTPUT_PATH);
+      expect(callRemoteEntries).to.be.an('array').with.lengthOf(1);
+      const [{ chain, sender, transaction: callRemoteTx }] = callRemoteEntries;
+      expect(chain).to.equal(
+        TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2,
       );
-      expect(callRemoteTxs).to.be.an('array').with.lengthOf(1);
-      const [callRemoteTx] = callRemoteTxs;
+      assert(sender, 'expected the ICA owner as the callRemote sender');
+      expect(eqAddress(sender, HYP_DEPLOYER_ADDRESS_BY_PROTOCOL.ethereum)).to.be
+        .true;
       // callRemote is sent to the origin-chain InterchainAccountRouter.
       expect(
         eqAddress(callRemoteTx.to, chain2Addresses.interchainAccountRouter),
@@ -868,11 +893,13 @@ describe('hyperlane warp apply with submitters', async function () {
         'Error in submitWarpApplyTransactions Error:',
       );
 
-      const callRemoteTxs: Array<CallData & { from: string }> = readYamlOrJson(
-        ICA_SAFE_FILE_SUBMITTER_OUTPUT_PATH,
-      );
-      expect(callRemoteTxs).to.be.an('array').with.lengthOf(1);
-      const [callRemoteTx] = callRemoteTxs;
+      const callRemoteEntries = readFileSubmitterEntries<
+        CallData & { from: string }
+      >(ICA_SAFE_FILE_SUBMITTER_OUTPUT_PATH);
+      expect(callRemoteEntries).to.be.an('array').with.lengthOf(1);
+      const [{ sender, transaction: callRemoteTx }] = callRemoteEntries;
+      assert(sender, 'expected the ICA owner as the callRemote sender');
+      expect(eqAddress(sender, safeAddress)).to.be.true;
       // The self-describing `from` must be the Safe, not the deployer signer.
       expect(eqAddress(callRemoteTx.from, safeAddress)).to.be.true;
       expect(
@@ -1179,9 +1206,9 @@ describe('hyperlane warp apply with submitters', async function () {
       const res = await applyWithAccessManagerStrategy();
 
       expect(res.exitCode).to.equal(0);
-      const scheduleTxs: CallData[] = readYamlOrJson(
+      const scheduleTxs = readFileSubmitterEntries<CallData>(
         ACCESS_MANAGER_FILE_SUBMITTER_OUTPUT_PATH,
-      );
+      ).map(({ transaction }) => transaction);
       expect(scheduleTxs).to.be.an('array').with.lengthOf(1);
       const [scheduleTx] = scheduleTxs;
       expect(eqAddress(scheduleTx.to, accessManager.address)).to.be.true;
@@ -1562,8 +1589,9 @@ describe('hyperlane warp apply with submitters', async function () {
     function readSingleCallRemoteInnerCalls(
       outputPath: string,
     ): Array<{ to: string; data: string }> {
-      const callRemoteTxs: Array<CallData & { from: string }> =
-        readYamlOrJson(outputPath);
+      const callRemoteTxs = readFileSubmitterEntries<
+        CallData & { from: string }
+      >(outputPath).map(({ transaction }) => transaction);
       expect(callRemoteTxs).to.be.an('array').with.lengthOf(1);
       const [callRemoteTx] = callRemoteTxs;
       expect(
@@ -1691,9 +1719,9 @@ describe('hyperlane warp apply with submitters', async function () {
       // A separate fee submission would write its own fee receipts file
       expect(res.text()).not.to.include('Fee transaction receipts');
 
-      const scheduledCalls = readYamlOrJson<CallData[]>(
+      const scheduledCalls = readFileSubmitterEntries<CallData>(
         FEE_BUCKET_MERGED_OUTPUT_PATH,
-      ).map(({ to, data }) => {
+      ).map(({ transaction: { to, data } }) => {
         expect(eqAddress(to, accessManager.address)).to.be.true;
         const { name, args } = accessManagerInterface.parseTransaction({
           data,

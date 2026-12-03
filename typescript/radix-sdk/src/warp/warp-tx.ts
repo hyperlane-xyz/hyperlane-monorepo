@@ -29,7 +29,7 @@ import {
 } from '../utils/base-query.js';
 import { RadixBase } from '../utils/base.js';
 import {
-  AnnotatedRadixTransaction,
+  RadixTransactionWithMetadata,
   INSTRUCTIONS,
   RADIX_COMPONENT_NAMES,
 } from '../utils/types.js';
@@ -202,6 +202,7 @@ export async function getUnenrollRemoteRouterTx(
  * with desired configuration. Returns transactions for ISM updates, router enrollment/unenrollment,
  * and ownership transfer (always last).
  *
+ * @param chain Name of the chain the transactions are sent on
  * @param expectedArtifactState The desired warp token configuration with deployment address
  * @param reader Reader instance to fetch current on-chain state
  * @param base RadixBase instance for transaction building
@@ -212,15 +213,16 @@ export async function getUnenrollRemoteRouterTx(
 export async function getWarpTokenUpdateTxs<
   TConfig extends RawWarpArtifactConfig,
 >(
+  chain: string,
   expectedArtifactState: ArtifactDeployed<TConfig, DeployedWarpAddress>,
   currentArtifactState: ArtifactDeployed<TConfig, DeployedWarpAddress>,
   base: Readonly<RadixBase>,
   gateway: Readonly<GatewayApiClient>,
   signerAddress: string,
-): Promise<AnnotatedRadixTransaction[]> {
+): Promise<RadixTransactionWithMetadata[]> {
   const { config: expectedConfig, deployed } = expectedArtifactState;
   const { config: currentConfig } = currentArtifactState;
-  const updateTxs: AnnotatedRadixTransaction[] = [];
+  const updateTxs: RadixTransactionWithMetadata[] = [];
 
   // Update ISM if changed
   const currentIsm = currentConfig.interchainSecurityModule?.deployed.address;
@@ -232,9 +234,13 @@ export async function getWarpTokenUpdateTxs<
       ismAddress: newIsm,
     });
     updateTxs.push({
+      chain,
+      sender: signerAddress,
       annotation: 'Updating token ISM',
-      networkId: base.getNetworkId(),
-      manifest: setIsmTx,
+      transaction: {
+        networkId: base.getNetworkId(),
+        manifest: setIsmTx,
+      },
     });
   }
 
@@ -252,9 +258,13 @@ export async function getWarpTokenUpdateTxs<
       remoteDomainId: domainId,
     });
     updateTxs.push({
+      chain,
+      sender: signerAddress,
       annotation: `Unenrolling router for domain ${domainId}`,
-      networkId: base.getNetworkId(),
-      manifest: unenrollTx,
+      transaction: {
+        networkId: base.getNetworkId(),
+        manifest: unenrollTx,
+      },
     });
   }
 
@@ -267,9 +277,13 @@ export async function getWarpTokenUpdateTxs<
       destinationGas: gas,
     });
     updateTxs.push({
+      chain,
+      sender: signerAddress,
       annotation: `Enrolling/updating router for domain ${domainId}`,
-      networkId: base.getNetworkId(),
-      manifest: enrollTx,
+      transaction: {
+        networkId: base.getNetworkId(),
+        manifest: enrollTx,
+      },
     });
   }
 
@@ -280,9 +294,13 @@ export async function getWarpTokenUpdateTxs<
       newOwner: expectedConfig.owner,
     });
     updateTxs.push({
+      chain,
+      sender: signerAddress,
       annotation: 'Setting new token owner',
-      networkId: base.getNetworkId(),
-      manifest: setOwnerTx,
+      transaction: {
+        networkId: base.getNetworkId(),
+        manifest: setOwnerTx,
+      },
     });
   }
 

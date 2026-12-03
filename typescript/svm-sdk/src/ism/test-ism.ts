@@ -14,11 +14,11 @@ import { resolveProgram } from '../deploy/resolve-program.js';
 import { getInitTestIsmInstruction } from '../instructions/test-ism.js';
 import type { SvmSigner } from '../clients/signer.js';
 import type {
-  AnnotatedSvmTransaction,
   SvmDeployedIsm,
   SvmProgramTarget,
   SvmReceipt,
   SvmRpc,
+  SvmTransactionWithMetadata,
 } from '../types.js';
 
 import { fetchTestIsmStorageAccount } from './ism-query.js';
@@ -101,7 +101,7 @@ export class SvmTestIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<TestIsmConfig, SvmDeployedIsm>,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     return [];
   }
 }

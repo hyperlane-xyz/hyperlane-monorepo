@@ -34,7 +34,7 @@ import {
   buildDelayedFlowEnrollmentTxs,
 } from '../deploy/warp.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { EvmEventLogsReader } from '../rpc/evm/EvmEventLogsReader.js';
 import {
   randomAddress,
@@ -162,8 +162,8 @@ describe('EvmIsmModule', async () => {
     const txs = await ism.update(config);
     expect(txs.length).to.equal(n);
 
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(chain, tx);
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(chain, transaction);
     }
   }
 
@@ -540,14 +540,14 @@ describe('EvmIsmModule', async () => {
       const txs = await ism.update(target);
 
       expect(txs).to.have.length(1);
-      expect(txs[0].to).to.equal(initialIsmAddress);
-      expect(txs[0].data).to.equal(
+      expect(txs[0].transaction.to).to.equal(initialIsmAddress);
+      expect(txs[0].transaction.data).to.equal(
         PausableIsm__factory.createInterface().encodeFunctionData('pause'),
       );
       expect(await pausable.paused()).to.be.false;
 
       const ownerMultiProvider = await impersonateAccount(owner);
-      await ownerMultiProvider.sendTransaction(chain, txs[0]);
+      await ownerMultiProvider.sendTransaction(chain, txs[0].transaction);
       testConfig = target;
       expect(await pausable.paused()).to.be.true;
     });
@@ -1534,8 +1534,8 @@ describe('EvmIsmModule', async () => {
       });
       const txs = await leafModule.updateDeployedInstance(delayedConfig);
       expect(txs).to.have.length(1);
-      for (const tx of txs) {
-        await multiProvider.sendTransaction(chain, tx);
+      for (const { transaction } of txs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
       expect(await delayedIsm.domains()).to.deep.equal([]);
     });
@@ -1578,8 +1578,8 @@ describe('EvmIsmModule', async () => {
       };
       const txs = await leafModule.updateDeployedInstance(delayedConfig);
       expect(txs.length).to.equal(1);
-      for (const tx of txs) {
-        await multiProvider.sendTransaction(chain, tx);
+      for (const { transaction } of txs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
     });
 
@@ -1655,6 +1655,77 @@ describe('EvmIsmModule', async () => {
     });
   });
 
+  describe('update senders', async () => {
+    const ROUTING_OWNER = '0x1000000000000000000000000000000000000001';
+    const FALLBACK_OWNER = '0x2000000000000000000000000000000000000002';
+    const NEW_OWNER = '0x3000000000000000000000000000000000000003';
+
+    const aggregationOf = (
+      routingOwner: Address,
+      fallbackOwner: Address,
+    ): AggregationIsmConfig => ({
+      type: IsmType.AGGREGATION,
+      threshold: 1,
+      modules: [
+        { type: IsmType.ROUTING, owner: routingOwner, domains: {} },
+        {
+          type: IsmType.FALLBACK_ROUTING,
+          owner: fallbackOwner,
+          domains: {},
+        },
+      ],
+    });
+
+    async function memberAddress(
+      aggregation: Address,
+      type: IsmType,
+    ): Promise<Address> {
+      const derived = await new EvmIsmReader(
+        multiProvider,
+        chain,
+      ).deriveIsmConfig(aggregation);
+      assert(
+        typeof derived === 'object' && derived.type === IsmType.AGGREGATION,
+        'Expected an aggregation ISM',
+      );
+      const member = derived.modules.find(
+        (module) => typeof module === 'object' && module.type === type,
+      );
+      assert(
+        typeof member === 'object' &&
+          'address' in member &&
+          typeof member.address === 'string',
+        `Expected a deployed ${type} member`,
+      );
+      return member.address;
+    }
+
+    it('sends each in-place aggregation member update from that member current owner', async () => {
+      const { ism, initialIsmAddress } = await createIsm(
+        aggregationOf(ROUTING_OWNER, FALLBACK_OWNER),
+      );
+
+      const txs = await ism.update(aggregationOf(NEW_OWNER, NEW_OWNER));
+
+      expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+      const routing = await memberAddress(initialIsmAddress, IsmType.ROUTING);
+      const fallback = await memberAddress(
+        initialIsmAddress,
+        IsmType.FALLBACK_ROUTING,
+      );
+      expect(
+        txs.map(({ chain: txChain, sender, transaction }) => ({
+          chain: txChain,
+          sender: sender?.toLowerCase(),
+          to: transaction.to?.toLowerCase(),
+        })),
+      ).to.have.deep.members([
+        { chain, sender: ROUTING_OWNER, to: routing.toLowerCase() },
+        { chain, sender: FALLBACK_OWNER, to: fallback.toLowerCase() },
+      ]);
+    });
+  });
+
   describe('delayed flow router cross-chain enrollment', async () => {
     const remoteChain = TestChainName.test2;
     const manualChain = TestChainName.test3;
@@ -1676,11 +1747,39 @@ describe('EvmIsmModule', async () => {
       });
     }
 
-    async function applyTxs(txs: AnnotatedEV5Transaction[]) {
-      for (const tx of txs) {
-        await multiProvider.sendTransaction(chain, tx);
+    async function applyTxs(txs: EV5TransactionWithMetadata[]) {
+      for (const { transaction } of txs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
     }
+
+    it('sends enrollment transactions from the current owner of the delayed-flow ISM', async () => {
+      const ismOwner = '0x4000000000000000000000000000000000000004';
+      const delayedConfig: DelayedFlowRouterHookIsmConfig = {
+        type: IsmType.DELAYED_FLOW_ROUTER,
+        warpRouter: warpRouterAddress,
+        thresholdBps: 10000,
+        maxDelay: 3600,
+        duration: 86400n,
+        owner: ismOwner,
+        remoteIsms: {},
+      };
+      const { ism } = await createIsm(hybridAgg(delayedConfig));
+      const leaf = await hybridLeaf(ism);
+
+      const txs = await enrollmentTxs({
+        [chain]: { ismAddress: leaf, userNode: delayedConfig },
+        [remoteChain]: { ismAddress: randomAddress(), userNode: delayedConfig },
+      });
+
+      expect(
+        txs.map(({ chain: txChain, sender, transaction }) => ({
+          chain: txChain,
+          sender: sender?.toLowerCase(),
+          to: transaction.to?.toLowerCase(),
+        })),
+      ).to.deep.equal([{ chain, sender: ismOwner, to: leaf.toLowerCase() }]);
+    });
 
     it('enrolls the pairing derived from the route and converges on re-run', async () => {
       const signerAddress = await multiProvider.getSignerAddress(chain);

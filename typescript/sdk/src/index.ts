@@ -767,7 +767,9 @@ export {
 } from './metadata/chainMetadataConversion.js';
 export {
   AnnotatedEV5Transaction,
+  EV5TransactionWithMetadata,
   PROTOCOL_TO_DEFAULT_PROVIDER_TYPE,
+  ProtocolTransactionWithMetadata,
 } from './providers/ProviderType.js';
 export {
   EvmGasRouterAdapter,

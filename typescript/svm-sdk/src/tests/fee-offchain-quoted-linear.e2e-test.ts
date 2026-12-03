@@ -2,6 +2,7 @@ import { address } from '@solana/kit';
 import { expect } from 'chai';
 import { before, describe, it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import {
   FeeParamsType,
   FeeType,
@@ -117,7 +118,11 @@ describe('SVM OffchainQuotedLinear Fee E2E Tests', function () {
 
     expect(updateTxs).to.have.length(1);
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const readResult = await reader.read(deployed.deployed.programId);
@@ -144,7 +149,11 @@ describe('SVM OffchainQuotedLinear Fee E2E Tests', function () {
 
     expect(updateTxs).to.have.length(1);
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const readResult = await reader.read(deployed.deployed.programId);
@@ -171,7 +180,11 @@ describe('SVM OffchainQuotedLinear Fee E2E Tests', function () {
 
     expect(updateTxs).to.have.length(1);
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const readResult = await reader.read(deployed.deployed.programId);

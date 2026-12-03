@@ -36,7 +36,7 @@ import {
 import { ProxyFactoryFactories } from '../deploy/contracts.js';
 import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainName, ChainNameOrId } from '../types.js';
 import { throwIfNotMissingSelector } from '../utils/contract.js';
 import {
@@ -163,7 +163,7 @@ export class EvmIsmModule extends HyperlaneModule<
   public async update(
     targetConfig: IsmConfig,
     opaqueCombinedHookIsmAddresses: Address[] = [],
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     const parsedTargetConfig = IsmConfigSchema.parse(targetConfig);
     return this.updateInternal(
       parsedTargetConfig,
@@ -191,7 +191,7 @@ export class EvmIsmModule extends HyperlaneModule<
    */
   public async updateDeployedInstance(
     targetConfig: IsmConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     assert(
       typeof targetConfig !== 'string',
       `updateDeployedInstance on ${this.chain} reconciles a single deployed instance and needs its config, not a bare address — use update() for an address target`,
@@ -206,7 +206,7 @@ export class EvmIsmModule extends HyperlaneModule<
   private async updateInternal(
     targetConfig: IsmConfig,
     opaqueCombinedHookIsmAddresses: Address[] = [],
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     const parsedTargetConfig = BaseIsmConfigSchema.parse(targetConfig);
 
     // Children are deployed one at a time below, so the whole target tree must
@@ -442,8 +442,8 @@ export class EvmIsmModule extends HyperlaneModule<
   }: {
     current: Exclude<IsmConfig, string>;
     target: Exclude<IsmConfig, string>;
-  }): Promise<AnnotatedEV5Transaction[]> {
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+  }): Promise<EV5TransactionWithMetadata[]> {
+    const updateTxs: EV5TransactionWithMetadata[] = [];
 
     assert(
       MUTABLE_ISM_TYPE.includes(current.type),
@@ -523,7 +523,9 @@ export class EvmIsmModule extends HyperlaneModule<
       current.type === IsmType.DELAYED_FLOW_ROUTER &&
       target.type === IsmType.DELAYED_FLOW_ROUTER
     ) {
-      updateTxs.push(...(await this.updateDelayedFlowRouterIsm({ target })));
+      updateTxs.push(
+        ...(await this.updateDelayedFlowRouterIsm({ current, target })),
+      );
     } else {
       throw new Error(
         `Unsupported update to mutable ISM of type ${target.type}`,
@@ -532,12 +534,13 @@ export class EvmIsmModule extends HyperlaneModule<
 
     // Lastly, check if the resolved owner is different from the current owner
     updateTxs.push(
-      ...transferOwnershipTransactions(
-        this.chainId,
-        this.args.addresses.deployedIsm,
-        current,
-        target,
-      ),
+      ...transferOwnershipTransactions({
+        chain: this.chain,
+        chainId: this.chainId,
+        contract: this.args.addresses.deployedIsm,
+        actual: current,
+        expected: target,
+      }),
     );
 
     return updateTxs;
@@ -592,13 +595,13 @@ export class EvmIsmModule extends HyperlaneModule<
     current: DomainRoutingIsmConfig;
     target: DomainRoutingIsmConfig;
     logger: Logger;
-  }): Promise<AnnotatedEV5Transaction[]> {
+  }): Promise<EV5TransactionWithMetadata[]> {
     const contract = DomainRoutingIsm__factory.connect(
       this.args.addresses.deployedIsm,
       this.multiProvider.getProvider(this.chain),
     );
 
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+    const updateTxs: EV5TransactionWithMetadata[] = [];
 
     const knownChains = new Set(this.multiProvider.getKnownChainNames());
 
@@ -621,9 +624,13 @@ export class EvmIsmModule extends HyperlaneModule<
       const domainId = this.multiProvider.getDomainId(origin);
       const tx = await contract.populateTransaction.set(domainId, ism.address);
       updateTxs.push({
-        chainId: this.chainId,
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Setting new ISM for origin ${origin}...`,
-        ...tx,
+        transaction: {
+          chainId: this.chainId,
+          ...tx,
+        },
       });
     }
 
@@ -637,9 +644,13 @@ export class EvmIsmModule extends HyperlaneModule<
       const domainId = this.multiProvider.getDomainId(origin);
       const tx = await contract.populateTransaction.remove(domainId);
       updateTxs.push({
-        chainId: this.chainId,
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Unenrolling originDomain ${domainId} from preexisting routing ISM at ${this.args.addresses.deployedIsm}...`,
-        ...tx,
+        transaction: {
+          chainId: this.chainId,
+          ...tx,
+        },
       });
     }
 
@@ -652,7 +663,7 @@ export class EvmIsmModule extends HyperlaneModule<
   }: {
     current: PausableIsmConfig;
     target: PausableIsmConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
+  }): Promise<EV5TransactionWithMetadata[]> {
     if (current.paused === target.paused) {
       return [];
     }
@@ -662,16 +673,20 @@ export class EvmIsmModule extends HyperlaneModule<
       ? ismInterface.encodeFunctionData('pause')
       : ismInterface.encodeFunctionData('unpause');
 
-    const tx: AnnotatedEV5Transaction = {
+    const tx: EV5TransactionWithMetadata = {
+      chain: this.chain,
+      sender: current.owner,
       annotation: `${target.paused ? 'Pausing' : 'Unpausing'} Pausable ISM on chain "${this.chain}" and address "${this.args.addresses.deployedIsm}"`,
-      chainId: this.multiProvider.getEvmChainId(this.chain),
-      to: this.args.addresses.deployedIsm,
-      data,
+      transaction: {
+        chainId: this.multiProvider.getEvmChainId(this.chain),
+        to: this.args.addresses.deployedIsm,
+        data,
+      },
     };
 
     const signerAddress = await this.multiProvider.getSignerAddress(this.chain);
     if (eqAddress(signerAddress, current.owner)) {
-      await this.multiProvider.sendTransaction(this.chain, tx);
+      await this.multiProvider.sendTransaction(this.chain, tx.transaction);
       return [];
     }
 
@@ -684,21 +699,25 @@ export class EvmIsmModule extends HyperlaneModule<
   }: {
     current: OffchainLookupIsmConfig;
     target: OffchainLookupIsmConfig;
-  }): AnnotatedEV5Transaction[] {
+  }): EV5TransactionWithMetadata[] {
     if (arrayEqual(target.urls, current.urls)) {
       return [];
     }
 
     return [
       {
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Setting urls to ${target.type} ISM on chain "${this.chain}" and address "${this.args.addresses.deployedIsm}"`,
-        chainId: this.multiProvider.getEvmChainId(this.chain),
-        to: this.args.addresses.deployedIsm,
-        // The contract code just replaces the existing array with the new one
-        data: AbstractCcipReadIsm__factory.createInterface().encodeFunctionData(
-          'setUrls(string[])',
-          [target.urls],
-        ),
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(this.chain),
+          to: this.args.addresses.deployedIsm,
+          // The contract code just replaces the existing array with the new one
+          data: AbstractCcipReadIsm__factory.createInterface().encodeFunctionData(
+            'setUrls(string[])',
+            [target.urls],
+          ),
+        },
       },
     ];
   }
@@ -709,20 +728,24 @@ export class EvmIsmModule extends HyperlaneModule<
   }: {
     current: RateLimitedIsmConfig;
     target: RateLimitedIsmConfig;
-  }): AnnotatedEV5Transaction[] {
-    const txs: AnnotatedEV5Transaction[] = [];
+  }): EV5TransactionWithMetadata[] {
+    const txs: EV5TransactionWithMetadata[] = [];
 
     // Duration changes are handled upstream in `update()` by redeploying a
     // fresh ISM (duration is immutable), so it never differs here.
     if (current.maxCapacity !== target.maxCapacity) {
       txs.push({
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Setting maxCapacity on RateLimitedIsm on chain "${this.chain}" and address "${this.args.addresses.deployedIsm}"`,
-        chainId: this.multiProvider.getEvmChainId(this.chain),
-        to: this.args.addresses.deployedIsm,
-        data: RateLimitedIsm__factory.createInterface().encodeFunctionData(
-          'setRefillRate',
-          [target.maxCapacity],
-        ),
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(this.chain),
+          to: this.args.addresses.deployedIsm,
+          data: RateLimitedIsm__factory.createInterface().encodeFunctionData(
+            'setRefillRate',
+            [target.maxCapacity],
+          ),
+        },
       });
     }
 
@@ -732,12 +755,13 @@ export class EvmIsmModule extends HyperlaneModule<
       );
     } else if (current.owner != null && target.owner != null) {
       txs.push(
-        ...transferOwnershipTransactions(
-          this.chainId,
-          this.args.addresses.deployedIsm,
-          { owner: current.owner },
-          { owner: target.owner },
-        ),
+        ...transferOwnershipTransactions({
+          chain: this.chain,
+          chainId: this.chainId,
+          contract: this.args.addresses.deployedIsm,
+          actual: { owner: current.owner },
+          expected: { owner: target.owner },
+        }),
       );
     }
 
@@ -783,7 +807,7 @@ export class EvmIsmModule extends HyperlaneModule<
   }: {
     current: BlacklistIsmConfig;
     target: BlacklistIsmConfig;
-  }): AnnotatedEV5Transaction[] {
+  }): EV5TransactionWithMetadata[] {
     // `extras` are handled upstream in `update()` by redeploying a fresh ISM
     // (entries are append-only), so only additions remain here.
     const { toAdd } = calculateBlacklistDelta(
@@ -796,13 +820,17 @@ export class EvmIsmModule extends HyperlaneModule<
 
     return [
       {
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Blacklisting ${toAdd.length} message ID(s) on Blacklist ISM on chain "${this.chain}" and address "${this.args.addresses.deployedIsm}"`,
-        chainId: this.multiProvider.getEvmChainId(this.chain),
-        to: this.args.addresses.deployedIsm,
-        data: BlacklistIsm__factory.createInterface().encodeFunctionData(
-          'blacklist',
-          [toAdd],
-        ),
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(this.chain),
+          to: this.args.addresses.deployedIsm,
+          data: BlacklistIsm__factory.createInterface().encodeFunctionData(
+            'blacklist',
+            [toAdd],
+          ),
+        },
       },
     ];
   }
@@ -813,7 +841,7 @@ export class EvmIsmModule extends HyperlaneModule<
   }: {
     current: NetFlowRateLimitedHookIsmConfig;
     target: NetFlowRateLimitedHookIsmConfig;
-  }): AnnotatedEV5Transaction[] {
+  }): EV5TransactionWithMetadata[] {
     // Rate params (warpRouter/thresholdBps/duration) are immutable and handled
     // upstream in update() by redeploying, so owner is the only field that can
     // differ here.
@@ -825,22 +853,25 @@ export class EvmIsmModule extends HyperlaneModule<
     }
 
     if (current.owner != null && target.owner != null) {
-      return transferOwnershipTransactions(
-        this.chainId,
-        this.args.addresses.deployedIsm,
-        { owner: current.owner },
-        { owner: target.owner },
-      );
+      return transferOwnershipTransactions({
+        chain: this.chain,
+        chainId: this.chainId,
+        contract: this.args.addresses.deployedIsm,
+        actual: { owner: current.owner },
+        expected: { owner: target.owner },
+      });
     }
 
     return [];
   }
 
   protected async updateDelayedFlowRouterIsm({
+    current,
     target,
   }: {
+    current: DelayedFlowRouterHookIsmConfig;
     target: DelayedFlowRouterHookIsmConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
+  }): Promise<EV5TransactionWithMetadata[]> {
     // Rate params (warpRouter/thresholdBps/maxDelay/duration) are immutable
     // and handled upstream in update() by redeploying; ownership transfer is
     // handled by the generic tail in updateMutableIsm (after these txs, so the
@@ -904,26 +935,34 @@ export class EvmIsmModule extends HyperlaneModule<
     }
 
     const ismInterface = DelayedFlowRouterHookIsm__factory.createInterface();
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+    const updateTxs: EV5TransactionWithMetadata[] = [];
     if (toEnrollDomains.length > 0) {
       updateTxs.push({
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Enrolling ${toEnrollDomains.length} remote router(s) on DelayedFlowRouterHookIsm on chain "${this.chain}" and address "${this.args.addresses.deployedIsm}"`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedIsm,
-        data: ismInterface.encodeFunctionData('enrollRemoteRouters', [
-          toEnrollDomains,
-          toEnrollRouters,
-        ]),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedIsm,
+          data: ismInterface.encodeFunctionData('enrollRemoteRouters', [
+            toEnrollDomains,
+            toEnrollRouters,
+          ]),
+        },
       });
     }
     if (toUnenrollDomains.length > 0) {
       updateTxs.push({
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Unenrolling ${toUnenrollDomains.length} remote router(s) on DelayedFlowRouterHookIsm on chain "${this.chain}" and address "${this.args.addresses.deployedIsm}"`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedIsm,
-        data: ismInterface.encodeFunctionData('unenrollRemoteRouters', [
-          toUnenrollDomains,
-        ]),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedIsm,
+          data: ismInterface.encodeFunctionData('unenrollRemoteRouters', [
+            toUnenrollDomains,
+          ]),
+        },
       });
     }
 
@@ -950,7 +989,7 @@ export class EvmIsmModule extends HyperlaneModule<
   private async tryUpdateContainerIsm(
     current: Exclude<IsmConfig, string>,
     target: IsmConfig,
-  ): Promise<AnnotatedEV5Transaction[] | null> {
+  ): Promise<EV5TransactionWithMetadata[] | null> {
     const subModules = await this.containerSubModules(
       this.args.addresses.deployedIsm,
       current,
@@ -964,7 +1003,7 @@ export class EvmIsmModule extends HyperlaneModule<
       }
     }
 
-    const allUpdateTxs: AnnotatedEV5Transaction[] = [];
+    const allUpdateTxs: EV5TransactionWithMetadata[] = [];
     for (const { address: origAddress, targetConfig } of subModules) {
       const subModule = new EvmIsmModule(
         this.multiProvider,

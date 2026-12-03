@@ -21,7 +21,10 @@ import {
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
+import {
+  RadixChainConfig,
+  RadixTransactionWithMetadata,
+} from '../utils/types.js';
 
 import { getMailboxConfig } from './mailbox-query.js';
 import {
@@ -184,9 +187,9 @@ export class RadixMailboxWriter
 
   async update(
     artifact: ArtifactDeployed<MailboxOnChain, DeployedMailboxAddress>,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
-    const updateTxs: AnnotatedRadixTransaction[] = [];
+    const updateTxs: RadixTransactionWithMetadata[] = [];
 
     // Read current state
     const currentState = await this.read(deployed.address);
@@ -224,9 +227,13 @@ export class RadixMailboxWriter
         },
       );
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Update mailbox default ISM to ${expectedDefaultIsmAddress}`,
-        networkId: this.base.getNetworkId(),
-        manifest: setIsmTx,
+        transaction: {
+          networkId: this.base.getNetworkId(),
+          manifest: setIsmTx,
+        },
       });
     }
 
@@ -247,9 +254,13 @@ export class RadixMailboxWriter
         },
       );
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Update mailbox default hook to ${expectedDefaultHookAddress}`,
-        networkId: this.base.getNetworkId(),
-        manifest: setDefaultHookTx,
+        transaction: {
+          networkId: this.base.getNetworkId(),
+          manifest: setDefaultHookTx,
+        },
       });
     }
 
@@ -270,9 +281,13 @@ export class RadixMailboxWriter
         },
       );
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Update mailbox required hook to ${expectedRequiredHookAddress}`,
-        networkId: this.base.getNetworkId(),
-        manifest: setRequiredHookTx,
+        transaction: {
+          networkId: this.base.getNetworkId(),
+          manifest: setRequiredHookTx,
+        },
       });
     }
 
@@ -288,9 +303,13 @@ export class RadixMailboxWriter
         },
       );
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Transfer mailbox ownership to ${config.owner}`,
-        networkId: this.base.getNetworkId(),
-        manifest: setOwnerTx,
+        transaction: {
+          networkId: this.base.getNetworkId(),
+          manifest: setOwnerTx,
+        },
       });
     }
 

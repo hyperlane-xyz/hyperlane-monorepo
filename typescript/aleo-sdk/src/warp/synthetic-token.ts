@@ -19,7 +19,7 @@ import { fromAleoAddress, getProgramSuffix } from '../utils/helper.js';
 import {
   type AleoReceipt,
   type AleoWarpChainConfig,
-  type AnnotatedAleoTransaction,
+  type AleoTransactionWithMetadata,
   type OnChainArtifactManagers,
   aleoWarpFieldsToArtifactApi,
 } from '../utils/types.js';
@@ -194,11 +194,15 @@ export class AleoSyntheticTokenWriter
       RawSyntheticWarpArtifactConfig,
       DeployedWarpAddress
     >,
-  ): Promise<AnnotatedAleoTransaction[]> {
+  ): Promise<AleoTransactionWithMetadata[]> {
     // Read current state from chain
     const currentArtifact = await this.read(artifact.deployed.address);
 
     // Generate update transactions
-    return getWarpTokenUpdateTxs(artifact, currentArtifact);
+    return getWarpTokenUpdateTxs(
+      this.chainConfig.chainName,
+      artifact,
+      currentArtifact,
+    );
   }
 }

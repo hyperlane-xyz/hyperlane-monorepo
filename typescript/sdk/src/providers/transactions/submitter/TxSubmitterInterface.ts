@@ -1,9 +1,9 @@
-import { Annotated, ProtocolType } from '@hyperlane-xyz/utils';
+import { ProtocolType } from '@hyperlane-xyz/utils';
 
 import {
+  ProtocolTransactionWithMetadata,
   ProtocolTypedProvider,
   ProtocolTypedReceipt,
-  ProtocolTypedTransaction,
 } from '../../ProviderType.js';
 
 import { TxSubmitterType } from './TxSubmitterTypes.js';
@@ -25,7 +25,7 @@ export interface TxSubmitterInterface<
    * @param txs The array of transactions to execute
    */
   submit(
-    ...txs: Annotated<ProtocolTypedTransaction<TProtocol>['transaction']>[]
+    ...txs: ProtocolTransactionWithMetadata<TProtocol>[]
   ): Promise<
     | ProtocolTypedReceipt<TProtocol>['receipt']
     | ProtocolTypedReceipt<TProtocol>['receipt'][]

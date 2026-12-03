@@ -7,10 +7,7 @@ import {
   addressToUnderivedArtifact,
   artifactOnChainToAddress,
 } from '@hyperlane-xyz/provider-sdk/artifact';
-import {
-  type AnnotatedTx,
-  type TxReceipt,
-} from '@hyperlane-xyz/provider-sdk/module';
+import { type TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 import {
   TokenType,
   computeRemoteRoutersUpdates,
@@ -32,6 +29,7 @@ import { normalizeStarknetAddressSafe } from '../contracts.js';
 import {
   type StarknetAnnotatedTx,
   type StarknetChainConfig,
+  type StarknetTransactionWithMetadata,
   type StarknetTxReceipt,
 } from '../types.js';
 import {
@@ -195,7 +193,7 @@ export abstract class StarknetWarpTokenWriterBase<
 
   async update(
     artifact: ArtifactDeployed<C, DeployedWarpAddress>,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     const current = await this.read(artifact.deployed.address);
     const expectedConfig = this.preserveUnsetHookAndIsm(
       current.config,
@@ -204,18 +202,20 @@ export abstract class StarknetWarpTokenWriterBase<
     this.validateUpdateConfig(current.config, expectedConfig);
     this.assertNoOrphanDestinationGas(expectedConfig);
 
-    const txs: AnnotatedTx[] = [];
+    const txs: StarknetTransactionWithMetadata[] = [];
     const tokenAddress = artifact.deployed.address;
-    let ownerTx: StarknetAnnotatedTx | undefined;
+    let ownerTx: StarknetTransactionWithMetadata | undefined;
 
     const currentOwner = current.config.owner;
     if (!eqAddressStarknet(currentOwner, expectedConfig.owner)) {
       ownerTx = {
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: 'Setting warp token owner',
-        ...(await getSetTokenOwnerTx(this.provider.getRawProvider(), {
+        transaction: await getSetTokenOwnerTx(this.provider.getRawProvider(), {
           tokenAddress,
           newOwner: expectedConfig.owner,
-        })),
+        }),
       };
     }
 
@@ -234,11 +234,13 @@ export abstract class StarknetWarpTokenWriterBase<
       )
     ) {
       txs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: 'Setting warp token ISM',
-        ...(await getSetTokenIsmTx(this.provider.getRawProvider(), {
+        transaction: await getSetTokenIsmTx(this.provider.getRawProvider(), {
           tokenAddress,
           ismAddress: expectedIsm,
-        })),
+        }),
       });
     }
 
@@ -257,11 +259,13 @@ export abstract class StarknetWarpTokenWriterBase<
       )
     ) {
       txs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: 'Setting warp token hook',
-        ...(await getSetTokenHookTx(this.provider.getRawProvider(), {
+        transaction: await getSetTokenHookTx(this.provider.getRawProvider(), {
           tokenAddress,
           hookAddress: expectedHook,
-        })),
+        }),
       });
     }
 
@@ -279,11 +283,16 @@ export abstract class StarknetWarpTokenWriterBase<
 
     for (const domain of routerUpdates.toUnenroll.sort((a, b) => a - b)) {
       txs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Unenrolling remote router for domain ${domain}`,
-        ...(await getUnenrollRemoteRouterTx(this.provider.getRawProvider(), {
-          tokenAddress,
-          receiverDomainId: domain,
-        })),
+        transaction: await getUnenrollRemoteRouterTx(
+          this.provider.getRawProvider(),
+          {
+            tokenAddress,
+            receiverDomainId: domain,
+          },
+        ),
       });
     }
 
@@ -291,15 +300,20 @@ export abstract class StarknetWarpTokenWriterBase<
       (a, b) => a.domainId - b.domainId,
     )) {
       txs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Enrolling remote router for domain ${route.domainId}`,
-        ...(await getEnrollRemoteRouterTx(this.provider.getRawProvider(), {
-          tokenAddress,
-          remoteRouter: {
-            receiverDomainId: route.domainId,
-            receiverAddress: route.routerAddress,
-            gas: normalizeGas(route.gas),
+        transaction: await getEnrollRemoteRouterTx(
+          this.provider.getRawProvider(),
+          {
+            tokenAddress,
+            remoteRouter: {
+              receiverDomainId: route.domainId,
+              receiverAddress: route.routerAddress,
+              gas: normalizeGas(route.gas),
+            },
           },
-        })),
+        ),
       });
     }
 

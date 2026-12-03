@@ -3,6 +3,7 @@ import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import { describe, it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import {
   ArtifactState,
   type ArtifactDeployed,
@@ -23,6 +24,7 @@ chai.use(chaiAsPromised);
 
 const SIGNER = parseAddress('11111111111111111111111111111112');
 const ALT_ADDRESS = parseAddress('11111111111111111111111111111113');
+const AUTHORITY = parseAddress('11111111111111111111111111111114');
 
 function stubRpc(): SvmRpc {
   return new Proxy(
@@ -180,20 +182,35 @@ describe('SvmAddressLookupTableWriter — 256-address cap', () => {
     it('accepts current + new addresses exactly at 256', async () => {
       const current = makeAddresses(200);
       const expected = makeAddresses(256);
-      const writer = new StubWriter(
-        deployedAlt({ frozen: false, addresses: current }),
-      );
+      const writer = new StubWriter({
+        artifactState: ArtifactState.DEPLOYED,
+        config: { frozen: false, addresses: current },
+        deployed: {
+          address: ALT_ADDRESS,
+          lastExtendedSlot: 0n,
+          authority: AUTHORITY,
+        },
+      });
       const txs = await writer.update({
         artifactState: ArtifactState.DEPLOYED,
         config: { frozen: false, addresses: expected },
         deployed: {
           address: ALT_ADDRESS,
           lastExtendedSlot: 0n,
-          authority: SIGNER,
+          authority: AUTHORITY,
         },
       });
       // 56 new addresses → ceil(56 / EXTEND_CHUNK_SIZE=20) = 3 extend txs.
       expect(txs.length).to.equal(3);
+      for (const tx of txs) {
+        assertTransactionMetadata(tx, {
+          chain: TEST_SVM_CHAIN_METADATA.name,
+          sender: AUTHORITY,
+        });
+        expect(tx.sender).to.not.equal(SIGNER);
+        expect(tx.transaction.feePayer).to.equal(AUTHORITY);
+        expect(tx.annotation).to.be.a('string');
+      }
     });
   });
 });

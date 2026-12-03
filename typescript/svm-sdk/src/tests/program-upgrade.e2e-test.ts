@@ -5,6 +5,7 @@ import { before, describe, it } from 'mocha';
 
 chai.use(chaiAsPromised);
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import { FeeParamsType, FeeType } from '@hyperlane-xyz/provider-sdk/fee';
 import type { IgpHookConfig } from '@hyperlane-xyz/provider-sdk/hook';
@@ -197,8 +198,8 @@ describe('SVM Program Upgrade E2E Tests', function () {
     expect(updateTxs.length).to.be.greaterThan(0);
     for (const tx of updateTxs) {
       await signer.send({
-        instructions: tx.instructions,
-        additionalSigners: tx.additionalSigners,
+        instructions: tx.transaction.instructions,
+        additionalSigners: tx.transaction.additionalSigners,
         skipPreflight: true,
       });
     }
@@ -355,8 +356,8 @@ describe('SVM Program Upgrade E2E Tests', function () {
 
     for (const tx of allTxs) {
       await signer.send({
-        instructions: tx.instructions,
-        additionalSigners: tx.additionalSigners,
+        instructions: tx.transaction.instructions,
+        additionalSigners: tx.transaction.additionalSigners,
         skipPreflight: true,
       });
     }
@@ -425,8 +426,8 @@ describe('SVM Program Upgrade E2E Tests', function () {
 
     for (const tx of transferTxs) {
       await signer.send({
-        instructions: tx.instructions,
-        additionalSigners: tx.additionalSigners,
+        instructions: tx.transaction.instructions,
+        additionalSigners: tx.transaction.additionalSigners,
         skipPreflight: true,
       });
     }
@@ -454,10 +455,17 @@ describe('SVM Program Upgrade E2E Tests', function () {
     });
 
     // Returned txs (extend + upgrade) require newOwner to sign as the upgrade authority.
+    expect(upgradeTxs).to.have.length.greaterThan(0);
     for (const tx of upgradeTxs) {
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: newOwner.getSignerAddress(),
+      });
+      expect(tx.sender).to.not.equal(signer.getSignerAddress());
+      expect(tx.transaction.feePayer).to.equal(newOwner.getSignerAddress());
       await newOwner.send({
-        instructions: tx.instructions,
-        additionalSigners: tx.additionalSigners,
+        instructions: tx.transaction.instructions,
+        additionalSigners: tx.transaction.additionalSigners,
         skipPreflight: true,
       });
     }

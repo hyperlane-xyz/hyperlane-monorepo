@@ -10,14 +10,12 @@ import {
   type DeployedHookAddress,
   type RawHookArtifactConfigs,
 } from '@hyperlane-xyz/provider-sdk/hook';
-import {
-  type AnnotatedTx,
-  type TxReceipt,
-} from '@hyperlane-xyz/provider-sdk/module';
+import { type TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 import { assert } from '@hyperlane-xyz/utils';
 
 import { StarknetSigner } from '../clients/signer.js';
 import { normalizeStarknetAddressSafe } from '../contracts.js';
+import { type StarknetTransactionWithMetadata } from '../types.js';
 import { getCreateMerkleTreeHookTx } from './hook-tx.js';
 
 export class StarknetMerkleTreeHookReader implements ArtifactReader<
@@ -89,7 +87,7 @@ export class StarknetMerkleTreeHookWriter
       RawHookArtifactConfigs['merkleTreeHook'],
       DeployedHookAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     return [];
   }
 }

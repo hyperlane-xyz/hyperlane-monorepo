@@ -14,6 +14,7 @@ import {
   ProtocolType,
   addressToBytes32,
   assert,
+  normalizeAddressEvm,
 } from '@hyperlane-xyz/utils';
 
 import {
@@ -28,7 +29,7 @@ import { ProxyFactoryFactories } from '../deploy/contracts.js';
 import { HookType } from '../hook/types.js';
 import { IsmConfig, IsmType } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { randomAddress } from '../test/testUtils.js';
 import { EvmWarpModule } from '../token/EvmWarpModule.js';
 import { TokenType } from '../token/config.js';
@@ -201,15 +202,18 @@ describe('EvmLayerZeroV2HookIsmModule', () => {
 
   async function sendTxs(
     chain: string,
-    txs: AnnotatedEV5Transaction[],
+    txs: EV5TransactionWithMetadata[],
   ): Promise<void> {
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(chain, tx);
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(chain, transaction);
     }
   }
 
-  function decodeEnrollments(tx: AnnotatedEV5Transaction) {
-    assert(tx.data, `Missing enrollment calldata for ${tx.annotation}`);
+  function decodeEnrollments({
+    annotation,
+    transaction: tx,
+  }: EV5TransactionWithMetadata) {
+    assert(tx.data, `Missing enrollment calldata for ${annotation}`);
     const parsed =
       LayerZeroV2HookIsm__factory.createInterface().parseTransaction({
         data: tx.data,
@@ -325,6 +329,14 @@ describe('EvmLayerZeroV2HookIsmModule', () => {
     ).to.deep.equal([
       `Atomically enrolling ${chainB} on LayerZero hook/ISM ${chainA}`,
     ]);
+    expect(
+      update.transactions[chainA].map(({ chain, sender }) => ({
+        chain,
+        sender: sender && normalizeAddressEvm(sender),
+      })),
+    ).to.deep.equal([
+      { chain: chainA, sender: normalizeAddressEvm(signerAddress) },
+    ]);
     const [enrollment] = decodeEnrollments(update.transactions[chainA][0]);
     expect(enrollment.domainId).to.equal(11_002);
     expect(enrollment.endpointId).to.equal(30_102);
@@ -384,7 +396,7 @@ describe('EvmLayerZeroV2HookIsmModule', () => {
     expect(result.transactions[chainA]).to.equal(undefined);
     expect(result.transactions[chainB]).to.have.length(1);
     const [transaction] = result.transactions[chainB];
-    expect(transaction.to).to.equal(addresses[chainB]);
+    expect(transaction.transaction.to).to.equal(addresses[chainB]);
     const [enrollment, ...extra] = decodeEnrollments(transaction);
     expect(extra).to.deep.equal([]);
     expect(enrollment.domainId).to.equal(11_001);
@@ -513,10 +525,10 @@ describe('EvmLayerZeroV2HookIsmModule', () => {
 
     expect(transactions).to.have.length(1);
     const [unenroll] = transactions;
-    assert(unenroll.data, 'Missing unenroll calldata');
+    assert(unenroll.transaction.data, 'Missing unenroll calldata');
     const [domainId] = router.interface.decodeFunctionData(
       'unenrollRemoteRouter',
-      unenroll.data,
+      unenroll.transaction.data,
     );
     expect(domainId).to.equal(10_003);
 

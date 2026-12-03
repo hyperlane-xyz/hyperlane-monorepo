@@ -71,7 +71,7 @@ import { EvmIsmModule } from '../ism/EvmIsmModule.js';
 import { HyperlaneIsmFactory } from '../ism/HyperlaneIsmFactory.js';
 import { ArbL2ToL1IsmConfig, IsmType, OpStackIsmConfig } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainName, ChainNameOrId } from '../types.js';
 import { normalizeConfig } from '../utils/ism.js';
 import { fetchPackageVersion } from '../utils/contract.js';
@@ -259,7 +259,7 @@ export class EvmHookModule extends HyperlaneModule<
   public async update(
     targetConfig: HookConfig,
     opaqueCombinedHookIsmAddresses: Address[] = [],
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     // Nothing to do if its the default hook
     if (typeof targetConfig === 'string' && isZeroishAddress(targetConfig)) {
       return [];
@@ -366,7 +366,7 @@ export class EvmHookModule extends HyperlaneModule<
   // is known to be updatable in place.
   protected async tryUpdateContainerHook(
     target: AggregationHookConfig,
-  ): Promise<AnnotatedEV5Transaction[] | null> {
+  ): Promise<EV5TransactionWithMetadata[] | null> {
     const subHooks = await this.containerSubHooks(
       this.args.addresses.deployedHook,
       target,
@@ -379,7 +379,7 @@ export class EvmHookModule extends HyperlaneModule<
       }
     }
 
-    const allUpdateTxs: AnnotatedEV5Transaction[] = [];
+    const allUpdateTxs: EV5TransactionWithMetadata[] = [];
     for (const { address, targetConfig } of subHooks) {
       const subModule = new EvmHookModule(
         this.multiProvider,
@@ -718,9 +718,9 @@ export class EvmHookModule extends HyperlaneModule<
   protected async updateMutableHook(configs: {
     current: Exclude<HookConfig, string>;
     target: Exclude<HookConfig, string>;
-  }): Promise<AnnotatedEV5Transaction[]> {
+  }): Promise<EV5TransactionWithMetadata[]> {
     const { current, target } = configs;
-    let updateTxs: AnnotatedEV5Transaction[];
+    let updateTxs: EV5TransactionWithMetadata[];
 
     assert(
       current.type === target.type,
@@ -785,13 +785,17 @@ export class EvmHookModule extends HyperlaneModule<
     // Return an ownership transfer transaction if required
     if (!eqAddress(target.owner, owner)) {
       updateTxs.push({
+        chain: this.chain,
+        sender: owner,
         annotation: 'Transferring ownership of ownable Hook...',
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: Ownable__factory.createInterface().encodeFunctionData(
-          'transferOwnership(address)',
-          [target.owner],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: Ownable__factory.createInterface().encodeFunctionData(
+            'transferOwnership(address)',
+            [target.owner],
+          ),
+        },
       });
     }
 
@@ -804,8 +808,8 @@ export class EvmHookModule extends HyperlaneModule<
   }: {
     currentConfig: PausableHookConfig;
     targetConfig: PausableHookConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+  }): Promise<EV5TransactionWithMetadata[]> {
+    const updateTxs: EV5TransactionWithMetadata[] = [];
 
     if (currentConfig.paused !== targetConfig.paused) {
       // Have to encode separately otherwise tsc will complain
@@ -816,10 +820,14 @@ export class EvmHookModule extends HyperlaneModule<
         : pausableInterface.encodeFunctionData('unpause');
 
       updateTxs.push({
+        chain: this.chain,
+        sender: currentConfig.owner,
         annotation: `Updating paused state to ${targetConfig.paused}`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data,
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data,
+        },
       });
     }
 
@@ -832,20 +840,24 @@ export class EvmHookModule extends HyperlaneModule<
   }: {
     currentConfig: RateLimitedHookConfig;
     targetConfig: RateLimitedHookConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+  }): Promise<EV5TransactionWithMetadata[]> {
+    const updateTxs: EV5TransactionWithMetadata[] = [];
 
     // Duration changes are handled upstream in `update()` by redeploying a
     // fresh hook (duration is immutable), so it never differs here.
     if (currentConfig.maxCapacity !== targetConfig.maxCapacity) {
       updateTxs.push({
+        chain: this.chain,
+        sender: currentConfig.owner,
         annotation: `Setting refill rate on RateLimitedHook on chain "${this.chain}" and address "${this.args.addresses.deployedHook}"`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: RateLimitedHook__factory.createInterface().encodeFunctionData(
-          'setRefillRate',
-          [targetConfig.maxCapacity],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: RateLimitedHook__factory.createInterface().encodeFunctionData(
+            'setRefillRate',
+            [targetConfig.maxCapacity],
+          ),
+        },
       });
     }
 
@@ -858,8 +870,8 @@ export class EvmHookModule extends HyperlaneModule<
   }: {
     currentConfig: IgpHookConfig;
     targetConfig: IgpHookConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+  }): Promise<EV5TransactionWithMetadata[]> {
+    const updateTxs: EV5TransactionWithMetadata[] = [];
     const igpAddress = this.args.addresses.deployedHook;
     const igpInterface = InterchainGasPaymaster__factory.createInterface();
     const provider = this.multiProvider.getProvider(this.domainId);
@@ -888,13 +900,17 @@ export class EvmHookModule extends HyperlaneModule<
         );
         const igpProxyAdmin = await proxyAdmin(provider, igpAddress);
         updateTxs.push({
+          chain: this.chain,
+          sender: undefined,
           annotation: `Upgrade IGP proxy implementation to ${targetConfig.contractVersion}`,
-          chainId: this.chainId,
-          to: igpProxyAdmin,
-          data: ProxyAdmin__factory.createInterface().encodeFunctionData(
-            'upgrade',
-            [igpAddress, newImpl.address],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: igpProxyAdmin,
+            data: ProxyAdmin__factory.createInterface().encodeFunctionData(
+              'upgrade',
+              [igpAddress, newImpl.address],
+            ),
+          },
         });
       }
     }
@@ -902,12 +918,16 @@ export class EvmHookModule extends HyperlaneModule<
     // Update beneficiary if changed
     if (!eqAddress(currentConfig.beneficiary, targetConfig.beneficiary)) {
       updateTxs.push({
+        chain: this.chain,
+        sender: currentConfig.owner,
         annotation: `Updating beneficiary from ${currentConfig.beneficiary} to ${targetConfig.beneficiary}`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: igpInterface.encodeFunctionData('setBeneficiary(address)', [
-          targetConfig.beneficiary,
-        ]),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: igpInterface.encodeFunctionData('setBeneficiary(address)', [
+            targetConfig.beneficiary,
+          ]),
+        },
       });
     }
 
@@ -952,6 +972,7 @@ export class EvmHookModule extends HyperlaneModule<
     updateTxs.push(
       ...(await this.updateIgpRemoteGasParams({
         interchainGasPaymaster: this.args.addresses.deployedHook,
+        igpOwner: currentConfig.owner,
         gasOracle,
         currentOverheads: currentConfig.overhead,
         targetOverheads: targetConfig.overhead,
@@ -974,6 +995,7 @@ export class EvmHookModule extends HyperlaneModule<
       );
       updateTxs.push(
         ...this.updateIgpQuoteSigners({
+          igpOwner: currentConfig.owner,
           currentSigners: currentConfig.quoteSigners ?? [],
           targetSigners: targetConfig.quoteSigners ?? [],
         }),
@@ -995,6 +1017,7 @@ export class EvmHookModule extends HyperlaneModule<
       updateTxs.push(
         ...(await this.updateIgpTokenGasOracles({
           interchainGasPaymaster: this.args.addresses.deployedHook,
+          igpOwner: currentConfig.owner,
           targetTokenOracleConfig,
           config: targetConfig,
         })),
@@ -1020,14 +1043,16 @@ export class EvmHookModule extends HyperlaneModule<
    */
   protected async updateIgpTokenGasOracles({
     interchainGasPaymaster,
+    igpOwner,
     targetTokenOracleConfig,
     config,
   }: {
     interchainGasPaymaster: Address;
+    igpOwner: Address;
     targetTokenOracleConfig: NonNullable<IgpConfig['tokenOracleConfig']>;
     config: IgpConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+  }): Promise<EV5TransactionWithMetadata[]> {
+    const updateTxs: EV5TransactionWithMetadata[] = [];
     const igpInterface = InterchainGasPaymaster__factory.createInterface();
     const igp = InterchainGasPaymaster__factory.connect(
       interchainGasPaymaster,
@@ -1119,14 +1144,18 @@ export class EvmHookModule extends HyperlaneModule<
 
       if (tokenOracleParams.length > 0) {
         updateTxs.push({
+          chain: this.chain,
+          sender: igpOwner,
           annotation: `Setting token gas oracles for ${feeToken} on ${this.chain} (domains ${tokenOracleParams
             .map((p) => p.remoteDomain)
             .join(', ')})`,
-          chainId: this.chainId,
-          to: interchainGasPaymaster,
-          data: igpInterface.encodeFunctionData('setTokenGasOracles', [
-            tokenOracleParams,
-          ]),
+          transaction: {
+            chainId: this.chainId,
+            to: interchainGasPaymaster,
+            data: igpInterface.encodeFunctionData('setTokenGasOracles', [
+              tokenOracleParams,
+            ]),
+          },
         });
       }
     }
@@ -1135,13 +1164,15 @@ export class EvmHookModule extends HyperlaneModule<
   }
 
   protected updateIgpQuoteSigners({
+    igpOwner,
     currentSigners,
     targetSigners,
   }: {
+    igpOwner: Address;
     currentSigners: string[];
     targetSigners: string[];
-  }): AnnotatedEV5Transaction[] {
-    const txs: AnnotatedEV5Transaction[] = [];
+  }): EV5TransactionWithMetadata[] {
+    const txs: EV5TransactionWithMetadata[] = [];
     const igpInterface = InterchainGasPaymaster__factory.createInterface();
 
     const currentSet = new Set(currentSigners.map((s) => s.toLowerCase()));
@@ -1149,19 +1180,27 @@ export class EvmHookModule extends HyperlaneModule<
 
     for (const signer of difference(targetSet, currentSet)) {
       txs.push({
+        chain: this.chain,
+        sender: igpOwner,
         annotation: `Add IGP quote signer ${signer}`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: igpInterface.encodeFunctionData('addQuoteSigner', [signer]),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: igpInterface.encodeFunctionData('addQuoteSigner', [signer]),
+        },
       });
     }
 
     for (const signer of difference(currentSet, targetSet)) {
       txs.push({
+        chain: this.chain,
+        sender: igpOwner,
         annotation: `Remove IGP quote signer ${signer}`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: igpInterface.encodeFunctionData('removeQuoteSigner', [signer]),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: igpInterface.encodeFunctionData('removeQuoteSigner', [signer]),
+        },
       });
     }
 
@@ -1170,15 +1209,17 @@ export class EvmHookModule extends HyperlaneModule<
 
   protected async updateIgpRemoteGasParams({
     interchainGasPaymaster,
+    igpOwner,
     gasOracle,
     currentOverheads,
     targetOverheads,
   }: {
     interchainGasPaymaster: Address;
+    igpOwner: Address;
     gasOracle: Address;
     currentOverheads?: IgpConfig['overhead'];
     targetOverheads: IgpConfig['overhead'];
-  }): Promise<AnnotatedEV5Transaction[]> {
+  }): Promise<EV5TransactionWithMetadata[]> {
     const gasParamsToSet: InterchainGasPaymaster.GasParamStruct[] = [];
     for (const [remote, gasOverhead] of Object.entries(targetOverheads)) {
       // Note: non-EVM remotes actually *are* supported, provided that the remote domain is in the MultiProvider.
@@ -1213,15 +1254,19 @@ export class EvmHookModule extends HyperlaneModule<
 
     return [
       {
+        chain: this.chain,
+        sender: igpOwner,
         annotation: `Updating overhead for domains ${Object.keys(
           targetOverheads,
         ).join(', ')}...`,
-        chainId: this.chainId,
-        to: interchainGasPaymaster,
-        data: InterchainGasPaymaster__factory.createInterface().encodeFunctionData(
-          'setDestinationGasConfigs((uint32,(address,uint96))[])',
-          [gasParamsToSet],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: interchainGasPaymaster,
+          data: InterchainGasPaymaster__factory.createInterface().encodeFunctionData(
+            'setDestinationGasConfigs((uint32,(address,uint96))[])',
+            [gasParamsToSet],
+          ),
+        },
       },
     ];
   }
@@ -1236,7 +1281,7 @@ export class EvmHookModule extends HyperlaneModule<
     currentOracleConfig?: IgpConfig['oracleConfig'];
     targetOracleConfig: IgpConfig['oracleConfig'];
     targetOverhead: IgpConfig['overhead'];
-  }): Promise<AnnotatedEV5Transaction[]> {
+  }): Promise<EV5TransactionWithMetadata[]> {
     this.logger.info(`Updating gas oracle configuration from ${this.chain}...`);
     const configsToSet: Array<StorageGasOracle.RemoteGasDataConfigStruct> = [];
 
@@ -1284,15 +1329,19 @@ export class EvmHookModule extends HyperlaneModule<
 
     return [
       {
+        chain: this.chain,
+        sender: undefined,
         annotation: `Updating gas oracle config for domains ${Object.keys(
           targetOracleConfig,
         ).join(', ')}...`,
-        chainId: this.chainId,
-        to: gasOracle,
-        data: StorageGasOracle__factory.createInterface().encodeFunctionData(
-          'setRemoteGasDataConfigs((uint32,uint128,uint128)[])',
-          [configsToSet],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: gasOracle,
+          data: StorageGasOracle__factory.createInterface().encodeFunctionData(
+            'setRemoteGasDataConfigs((uint32,uint128,uint128)[])',
+            [configsToSet],
+          ),
+        },
       },
     ];
   }
@@ -1303,8 +1352,8 @@ export class EvmHookModule extends HyperlaneModule<
   }: {
     currentConfig: ProtocolFeeHookConfig;
     targetConfig: ProtocolFeeHookConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
-    const updateTxs: AnnotatedEV5Transaction[] = [];
+  }): Promise<EV5TransactionWithMetadata[]> {
+    const updateTxs: EV5TransactionWithMetadata[] = [];
     const protocolFeeInterface = ProtocolFee__factory.createInterface();
 
     // if maxProtocolFee has changed, deploy a new hook
@@ -1317,26 +1366,34 @@ export class EvmHookModule extends HyperlaneModule<
     // Update protocol fee if changed
     if (currentConfig.protocolFee !== targetConfig.protocolFee) {
       updateTxs.push({
+        chain: this.chain,
+        sender: currentConfig.owner,
         annotation: `Updating protocol fee from ${currentConfig.protocolFee} to ${targetConfig.protocolFee}`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: protocolFeeInterface.encodeFunctionData(
-          'setProtocolFee(uint256)',
-          [targetConfig.protocolFee],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: protocolFeeInterface.encodeFunctionData(
+            'setProtocolFee(uint256)',
+            [targetConfig.protocolFee],
+          ),
+        },
       });
     }
 
     // Update beneficiary if changed
     if (currentConfig.beneficiary !== targetConfig.beneficiary) {
       updateTxs.push({
+        chain: this.chain,
+        sender: currentConfig.owner,
         annotation: `Updating beneficiary from ${currentConfig.beneficiary} to ${targetConfig.beneficiary}`,
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: protocolFeeInterface.encodeFunctionData(
-          'setBeneficiary(address)',
-          [targetConfig.beneficiary],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: protocolFeeInterface.encodeFunctionData(
+            'setBeneficiary(address)',
+            [targetConfig.beneficiary],
+          ),
+        },
       });
     }
 
@@ -1351,7 +1408,7 @@ export class EvmHookModule extends HyperlaneModule<
   }: {
     currentConfig: DomainRoutingHookConfig | FallbackRoutingHookConfig;
     targetConfig: DomainRoutingHookConfig | FallbackRoutingHookConfig;
-  }): Promise<AnnotatedEV5Transaction[]> {
+  }): Promise<EV5TransactionWithMetadata[]> {
     // Deploy a new fallback hook if the fallback config has changed
     if (
       targetConfig.type === HookType.FALLBACK_ROUTING &&
@@ -1378,13 +1435,17 @@ export class EvmHookModule extends HyperlaneModule<
     // Create tx for setting hooks
     return [
       {
+        chain: this.chain,
+        sender: currentConfig.owner,
         annotation: 'Updating routing hooks...',
-        chainId: this.chainId,
-        to: this.args.addresses.deployedHook,
-        data: DomainRoutingHook__factory.createInterface().encodeFunctionData(
-          'setHooks((uint32,address)[])',
-          [routingUpdates],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedHook,
+          data: DomainRoutingHook__factory.createInterface().encodeFunctionData(
+            'setHooks((uint32,address)[])',
+            [routingUpdates],
+          ),
+        },
       },
     ];
   }
@@ -1874,13 +1935,14 @@ export class EvmHookModule extends HyperlaneModule<
     // Obtain the transactions to set the gas params for each remote
     const configureTxs = await this.updateIgpRemoteGasParams({
       interchainGasPaymaster: igp.address,
+      igpOwner: deployerAddress,
       gasOracle: storageGasOracle.address,
       targetOverheads: config.overhead,
     });
 
     // Set the gas params for each remote
-    for (const tx of configureTxs) {
-      await this.multiProvider.sendTransaction(this.chain, tx);
+    for (const { transaction } of configureTxs) {
+      await this.multiProvider.sendTransaction(this.chain, transaction);
     }
 
     // Add quote signers if configured
@@ -1900,11 +1962,12 @@ export class EvmHookModule extends HyperlaneModule<
     if (config.tokenOracleConfig !== undefined) {
       const tokenOracleTxs = await this.updateIgpTokenGasOracles({
         interchainGasPaymaster: igp.address,
+        igpOwner: deployerAddress,
         targetTokenOracleConfig: config.tokenOracleConfig,
         config,
       });
-      for (const tx of tokenOracleTxs) {
-        await this.multiProvider.sendTransaction(this.chain, tx);
+      for (const { transaction } of tokenOracleTxs) {
+        await this.multiProvider.sendTransaction(this.chain, transaction);
       }
     }
 
@@ -1965,8 +2028,8 @@ export class EvmHookModule extends HyperlaneModule<
     });
 
     // Set the gas params for each remote
-    for (const tx of configureTxs) {
-      await this.multiProvider.sendTransaction(this.chain, tx);
+    for (const { transaction } of configureTxs) {
+      await this.multiProvider.sendTransaction(this.chain, transaction);
     }
 
     // Transfer gas oracle to the configured owner

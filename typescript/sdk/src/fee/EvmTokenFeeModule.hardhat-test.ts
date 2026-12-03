@@ -77,8 +77,8 @@ describe('EvmTokenFeeModule', () => {
     const txs = await feeModule.update(config, params);
     expect(txs.length).to.equal(n);
 
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(test4Chain, tx);
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(test4Chain, transaction);
     }
   }
 
@@ -330,6 +330,83 @@ describe('EvmTokenFeeModule', () => {
       ).to.equal(newOwner);
     });
 
+    it('sends routing fee and sub-fee transactions from their own current owners', async () => {
+      const routingOwner = '0x1000000000000000000000000000000000000001';
+      const subFeeOwner = '0x2000000000000000000000000000000000000002';
+      const newOwner = '0x3000000000000000000000000000000000000003';
+      const test3Chain = TestChainName.test3;
+      const routingDestinations = [
+        multiProvider.getDomainId(test3Chain),
+        multiProvider.getDomainId(test4Chain),
+      ];
+      const routingFeeConfig = (
+        owner: string,
+        subOwner: string,
+        destinations: string[],
+      ): TokenFeeConfig => ({
+        type: TokenFeeType.RoutingFee,
+        owner,
+        token: token.address,
+        feeContracts: Object.fromEntries(
+          destinations.map((destination): [string, LinearFeeConfig] => [
+            destination,
+            {
+              type: config.type,
+              owner: subOwner,
+              token: config.token,
+              maxFee: config.maxFee,
+              halfAmount: config.halfAmount,
+              bps: config.bps,
+            },
+          ]),
+        ),
+      });
+      const module = await EvmTokenFeeModule.create({
+        multiProvider,
+        chain: test4Chain,
+        config: routingFeeConfig(signer.address, signer.address, [
+          test3Chain,
+          test4Chain,
+        ]),
+      });
+      // Hand the routing fee and its sub-fees to distinct non-deployer owners.
+      await expectTxsAndUpdate(
+        module,
+        routingFeeConfig(routingOwner, subFeeOwner, [test3Chain, test4Chain]),
+        3,
+        { routingDestinations },
+      );
+      const current = await module.read({ routingDestinations });
+      assert(
+        current.type === TokenFeeType.RoutingFee,
+        `Must be ${TokenFeeType.RoutingFee}`,
+      );
+      const routingFee = module.serialize().deployedFee.toLowerCase();
+      const test4SubFee = current.feeContracts[test4Chain]?.address;
+      assert(test4SubFee, 'Expected a test4 sub-fee');
+
+      const txs = await module.update(
+        routingFeeConfig(newOwner, newOwner, [test4Chain]),
+        { routingDestinations },
+      );
+
+      expect(
+        txs.map(({ chain, sender, transaction }) => ({
+          chain,
+          sender: sender?.toLowerCase(),
+          to: transaction.to?.toLowerCase(),
+        })),
+      ).to.deep.equal([
+        {
+          chain: test4Chain,
+          sender: subFeeOwner,
+          to: test4SubFee.toLowerCase(),
+        },
+        { chain: test4Chain, sender: routingOwner, to: routingFee },
+        { chain: test4Chain, sender: routingOwner, to: routingFee },
+      ]);
+    });
+
     it('should derive routingDestinations from target config when not provided', async () => {
       const feeContracts = {
         [test4Chain]: config,
@@ -360,8 +437,8 @@ describe('EvmTokenFeeModule', () => {
       // 1 tx: setFeeContract to point to redeployed sub-fee
       const txs = await module.update(updatedConfig);
       expect(txs.length).to.equal(1);
-      for (const tx of txs) {
-        await multiProvider.sendTransaction(test4Chain, tx);
+      for (const { transaction } of txs) {
+        await multiProvider.sendTransaction(test4Chain, transaction);
       }
       const onchainConfig = await module.read({
         routingDestinations: [multiProvider.getDomainId(test4Chain)],
@@ -581,8 +658,8 @@ describe('EvmTokenFeeModule', () => {
         routingDestinations: [test2Domain, test3Domain],
       });
       expect(txs).to.have.lengthOf(1);
-      expect(txs[0].chainId).to.equal(31337);
-      expect(txs[0].chainId).to.not.equal(unequalDomain);
+      expect(txs[0].transaction.chainId).to.equal(31337);
+      expect(txs[0].transaction.chainId).to.not.equal(unequalDomain);
     });
 
     it('should not emit removal txs when no routing destinations are removed', async () => {
@@ -706,7 +783,7 @@ describe('EvmTokenFeeModule', () => {
       );
 
       expect(txs).to.have.lengthOf(1);
-      await multiProvider.sendTransaction(test4Chain, txs[0]);
+      await multiProvider.sendTransaction(test4Chain, txs[0].transaction);
       expect(await ccrf.owner()).to.equal(
         hre.ethers.utils.getAddress(newOwner),
       );
@@ -760,7 +837,7 @@ describe('EvmTokenFeeModule', () => {
 
       expect(txs).to.have.lengthOf(1);
       expect(module.serialize().deployedFee).to.equal(ccrf.address);
-      await multiProvider.sendTransaction(test4Chain, txs[0]);
+      await multiProvider.sendTransaction(test4Chain, txs[0].transaction);
 
       const onchainConfig = await module.read({
         routingDestinations: [routingDestination],
@@ -780,6 +857,74 @@ describe('EvmTokenFeeModule', () => {
       expect(
         onchainConfig.feeContracts[test4Chain]?.[DEFAULT_ROUTER_KEY]?.bps,
       ).to.equal(BPS + 1);
+    });
+
+    it('sends CCRF sub-contract pointer updates from the CCRF owner', async () => {
+      const ccrfOwner = '0x4000000000000000000000000000000000000004';
+      const subFeeOwner = '0x5000000000000000000000000000000000000005';
+      const initialSubFeeModule = await EvmTokenFeeModule.create({
+        multiProvider,
+        chain: test4Chain,
+        config: {
+          type: config.type,
+          owner: subFeeOwner,
+          token: config.token,
+          maxFee: config.maxFee,
+          halfAmount: config.halfAmount,
+          bps: config.bps,
+        },
+      });
+      const ccrf = await deployCrossCollateralRoutingFee(signer.address);
+      const routingDestination = multiProvider.getDomainId(test4Chain);
+      await ccrf.setCrossCollateralRouterFeeContracts(
+        [routingDestination],
+        [await ccrf.DEFAULT_ROUTER()],
+        [initialSubFeeModule.serialize().deployedFee],
+      );
+      await ccrf.transferOwnership(ccrfOwner);
+
+      const routingConfig: RoutingFeeConfig = {
+        type: TokenFeeType.RoutingFee,
+        owner: ccrfOwner,
+        token: token.address,
+        feeContracts: {},
+      };
+      const module = new EvmTokenFeeModule(multiProvider, {
+        chain: test4Chain,
+        config: routingConfig,
+        addresses: { deployedFee: ccrf.address },
+      });
+
+      const txs = await module.update(
+        {
+          type: TokenFeeType.CrossCollateralRoutingFee,
+          owner: ccrfOwner,
+          feeContracts: {
+            [test4Chain]: {
+              [DEFAULT_ROUTER_KEY]: {
+                type: TokenFeeType.LinearFee,
+                owner: subFeeOwner,
+                bps: BPS + 1,
+              },
+            },
+          },
+        },
+        { routingDestinations: [routingDestination] },
+      );
+
+      expect(
+        txs.map(({ chain, sender, transaction }) => ({
+          chain,
+          sender: sender?.toLowerCase(),
+          to: transaction.to?.toLowerCase(),
+        })),
+      ).to.deep.equal([
+        {
+          chain: test4Chain,
+          sender: ccrfOwner,
+          to: ccrf.address.toLowerCase(),
+        },
+      ]);
     });
 
     it('should update an empty CCRF using explicitly resolved child tokens', async () => {
@@ -819,7 +964,7 @@ describe('EvmTokenFeeModule', () => {
 
       expect(txs).to.have.lengthOf(1);
       expect(module.serialize().deployedFee).to.equal(emptyCcrf.address);
-      await multiProvider.sendTransaction(test4Chain, txs[0]);
+      await multiProvider.sendTransaction(test4Chain, txs[0].transaction);
 
       const onchainConfig = await module.read({
         routingDestinations: [routingDestination],
@@ -892,8 +1037,8 @@ describe('EvmTokenFeeModule', () => {
       // 2 txs: one to wire DEFAULT_ROUTER_KEY, one to clear the removed routerKey
       expect(txs).to.have.lengthOf(2);
       expect(module.serialize().deployedFee).to.equal(ccrf.address);
-      await multiProvider.sendTransaction(test4Chain, txs[0]);
-      await multiProvider.sendTransaction(test4Chain, txs[1]);
+      await multiProvider.sendTransaction(test4Chain, txs[0].transaction);
+      await multiProvider.sendTransaction(test4Chain, txs[1].transaction);
 
       const onchainConfig = await module.read({
         crossCollateralRouters: {
@@ -958,7 +1103,7 @@ describe('EvmTokenFeeModule', () => {
       // routerKeyA: config matches, pointer stays → no tx for A
       // routerKeyB: diverges from cached A config → split deploy, pointer updated → 1 tx
       expect(txs).to.have.lengthOf(1);
-      await multiProvider.sendTransaction(test4Chain, txs[0]);
+      await multiProvider.sendTransaction(test4Chain, txs[0].transaction);
 
       const addrA = await ccrf.feeContracts(routingDestination, routerKeyA);
       const addrB = await ccrf.feeContracts(routingDestination, routerKeyB);
@@ -1033,7 +1178,7 @@ describe('EvmTokenFeeModule', () => {
       // B triggers a redeploy (bps changed), A then sees B's cached config ≠ A's config → split.
       // Both pointers change → both packed into 1 setCrossCollateralRouterFeeContracts tx.
       expect(txs).to.have.lengthOf(1);
-      await multiProvider.sendTransaction(test4Chain, txs[0]);
+      await multiProvider.sendTransaction(test4Chain, txs[0].transaction);
 
       const addrA = await ccrf.feeContracts(routingDestination, routerKeyA);
       const addrB = await ccrf.feeContracts(routingDestination, routerKeyB);
@@ -1125,8 +1270,8 @@ describe('EvmTokenFeeModule', () => {
       // 1 tx: setFeeContract for the new destination
       const txs = await module.update(updatedConfig);
       expect(txs.length).to.equal(1);
-      for (const tx of txs) {
-        await multiProvider.sendTransaction(test4Chain, tx);
+      for (const { transaction } of txs) {
+        await multiProvider.sendTransaction(test4Chain, transaction);
       }
 
       const onchainConfig = await module.read({
@@ -1441,6 +1586,48 @@ describe('EvmTokenFeeModule', () => {
       );
       expect(onchainConfig.quoteSigners).to.have.lengthOf(2);
       expect(onchainConfig.quoteSigners).to.include(otherSigner.address);
+    });
+
+    it('sends quote signer updates from the fee owner', async () => {
+      const feeOwner = '0x6000000000000000000000000000000000000006';
+      const ownedConfig: OffchainQuotedLinearFeeConfig = {
+        type: offchainConfig.type,
+        owner: feeOwner,
+        token: offchainConfig.token,
+        maxFee: offchainConfig.maxFee,
+        halfAmount: offchainConfig.halfAmount,
+        bps: offchainConfig.bps,
+        quoteSigners: offchainConfig.quoteSigners,
+      };
+      const module = await EvmTokenFeeModule.create({
+        multiProvider,
+        chain: test4Chain,
+        config: ownedConfig,
+      });
+      const [, otherSigner] = await hre.ethers.getSigners();
+
+      const txs = await module.update({
+        type: ownedConfig.type,
+        owner: ownedConfig.owner,
+        maxFee: ownedConfig.maxFee,
+        halfAmount: ownedConfig.halfAmount,
+        bps: ownedConfig.bps,
+        quoteSigners: [signer.address, otherSigner.address],
+      });
+
+      expect(
+        txs.map(({ chain, sender, transaction }) => ({
+          chain,
+          sender: sender?.toLowerCase(),
+          to: transaction.to?.toLowerCase(),
+        })),
+      ).to.deep.equal([
+        {
+          chain: test4Chain,
+          sender: feeOwner,
+          to: module.serialize().deployedFee.toLowerCase(),
+        },
+      ]);
     });
 
     it('should remove signers without redeploying', async () => {

@@ -18,7 +18,10 @@ import { eqAddressRadix, isNullish } from '@hyperlane-xyz/utils';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
+import {
+  RadixChainConfig,
+  RadixTransactionWithMetadata,
+} from '../utils/types.js';
 
 import { getDomainRoutingIsmConfig } from './ism-query.js';
 import {
@@ -138,11 +141,11 @@ export class RadixRoutingIsmRawWriter
 
   async update(
     artifact: ArtifactDeployed<RawRoutingIsmArtifactConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
     const currentConfig = await this.read(deployed.address);
 
-    const transactions: AnnotatedRadixTransaction[] = [];
+    const transactions: RadixTransactionWithMetadata[] = [];
 
     // This is the address that has to execute the update transactions
     const currentOwner = currentConfig.config.owner;
@@ -170,9 +173,13 @@ export class RadixRoutingIsmRawWriter
         );
 
         transactions.push({
+          chain: this.chainConfig.chainName,
+          sender: currentOwner,
           annotation: `Set ism for domain ${domain} to ISM ${expectedIsmAddress} on ${IsmType.ROUTING}`,
-          networkId: this.base.getNetworkId(),
-          manifest: transactionManifest,
+          transaction: {
+            networkId: this.base.getNetworkId(),
+            manifest: transactionManifest,
+          },
         });
       }
     }
@@ -193,9 +200,13 @@ export class RadixRoutingIsmRawWriter
         );
 
         transactions.push({
+          chain: this.chainConfig.chainName,
+          sender: currentOwner,
           annotation: `Remove ism for domain ${domain} on ${IsmType.ROUTING}`,
-          networkId: this.base.getNetworkId(),
-          manifest: transactionManifest,
+          transaction: {
+            networkId: this.base.getNetworkId(),
+            manifest: transactionManifest,
+          },
         });
       }
     }
@@ -213,9 +224,13 @@ export class RadixRoutingIsmRawWriter
       );
 
       transactions.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Transfer ownership of ${IsmType.ROUTING} from ${currentConfig.config.owner} to ${config.owner}`,
-        networkId: this.base.getNetworkId(),
-        manifest: transactionManifest,
+        transaction: {
+          networkId: this.base.getNetworkId(),
+          manifest: transactionManifest,
+        },
       });
     }
 

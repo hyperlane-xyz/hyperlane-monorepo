@@ -1,4 +1,4 @@
-import { BigNumber, utils } from 'ethers';
+import { BigNumber, PopulatedTransaction, utils } from 'ethers';
 import { Logger } from 'pino';
 
 import { IAccessManager, IAccessManager__factory } from '@hyperlane-xyz/core';
@@ -17,6 +17,7 @@ import { ChainMap } from '../../../../types.js';
 import { MultiProvider } from '../../../MultiProvider.js';
 import {
   AnnotatedEV5Transaction,
+  EV5TransactionWithMetadata,
   ProtocolTypedReceipt,
 } from '../../../ProviderType.js';
 import { TxSubmitterInterface } from '../TxSubmitterInterface.js';
@@ -131,7 +132,7 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
   }
 
   async submit(
-    ...txs: AnnotatedEV5Transaction[]
+    ...txs: EV5TransactionWithMetadata[]
   ): Promise<void | EvmReceipt | EvmReceipt[]> {
     if (txs.length === 0) {
       return [];
@@ -140,7 +141,7 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
     const calls = txs.map((tx) => this.toAccessManagerCall(tx));
     this.assertNoDuplicateCalls(calls);
 
-    const proposerTxs: AnnotatedEV5Transaction[] = [];
+    const proposerTxs: EV5TransactionWithMetadata[] = [];
     const deferredExecuteTxs: AnnotatedEV5Transaction[] = [];
     const scheduledCalls: ScheduledCall[] = [];
     for (const call of calls) {
@@ -158,15 +159,15 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
         this.logger.info(
           `Deferring ${call.label} via AccessManager ${this.config.accessManagerAddress} until after the earlier scheduled calls are executed`,
         );
-        deferredExecuteTxs.push(this.buildExecuteTx(call));
+        deferredExecuteTxs.push(this.toDeferredTx(this.buildExecuteTx(call)));
       } else if (resolution.mode === AccessManagerCallMode.Execute) {
         proposerTxs.push(this.buildExecuteTx(call));
       } else if (resolution.mode === AccessManagerCallMode.Schedule) {
         proposerTxs.push(this.buildScheduleTx(call));
-        deferredExecuteTxs.push(this.buildExecuteTx(call));
+        deferredExecuteTxs.push(this.toDeferredTx(this.buildExecuteTx(call)));
         scheduledCalls.push({ call, resolution });
       } else {
-        deferredExecuteTxs.push(this.buildExecuteTx(call));
+        deferredExecuteTxs.push(this.toDeferredTx(this.buildExecuteTx(call)));
         scheduledCalls.push({ call, resolution });
       }
     }
@@ -194,9 +195,10 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
     return [...proposerOutput, ...(deferredExecuteTxs as EvmReceipt[])];
   }
 
-  protected toAccessManagerCall(
-    tx: AnnotatedEV5Transaction,
-  ): AccessManagerCall {
+  protected toAccessManagerCall({
+    annotation,
+    transaction: tx,
+  }: EV5TransactionWithMetadata): AccessManagerCall {
     const { chain, accessManagerAddress } = this.config;
     const evmChainId = this.multiProvider.getEvmChainId(chain);
     const domainId = this.multiProvider.getDomainId(chain);
@@ -224,7 +226,7 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
       data,
       value: tx.value,
       selector,
-      label: tx.annotation ?? `${selector} on ${to}`,
+      label: annotation ?? `${selector} on ${to}`,
     };
   }
 
@@ -316,7 +318,9 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
     }
   }
 
-  protected buildScheduleTx(call: AccessManagerCall): AnnotatedEV5Transaction {
+  protected buildScheduleTx(
+    call: AccessManagerCall,
+  ): EV5TransactionWithMetadata {
     return this.buildAccessManagerTx(
       this.accessManager.interface.encodeFunctionData('schedule', [
         call.to,
@@ -327,7 +331,9 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
     );
   }
 
-  protected buildExecuteTx(call: AccessManagerCall): AnnotatedEV5Transaction {
+  protected buildExecuteTx(
+    call: AccessManagerCall,
+  ): EV5TransactionWithMetadata {
     const tx = this.buildAccessManagerTx(
       this.accessManager.interface.encodeFunctionData('execute', [
         call.to,
@@ -336,7 +342,7 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
       `Execute ${call.label} via AccessManager ${this.config.accessManagerAddress}`,
     );
     if (!isNullish(call.value)) {
-      tx.value = call.value;
+      tx.transaction.value = call.value;
     }
     return tx;
   }
@@ -344,16 +350,29 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
   protected buildAccessManagerTx(
     data: string,
     annotation: string,
-  ): AnnotatedEV5Transaction {
-    const tx: AnnotatedEV5Transaction = {
+  ): EV5TransactionWithMetadata {
+    const transaction: PopulatedTransaction = {
       to: this.config.accessManagerAddress,
       data,
       chainId: this.multiProvider.getEvmChainId(this.config.chain),
-      annotation,
     };
     if (!isNullish(this.config.caller)) {
-      tx.from = this.config.caller;
+      transaction.from = this.config.caller;
     }
-    return tx;
+    return {
+      chain: this.config.chain,
+      sender: this.config.caller,
+      annotation,
+      transaction,
+    };
+  }
+
+  // Deferred execute txs are returned to the caller alongside the proposer
+  // output, in the annotated shape the caller persists.
+  protected toDeferredTx({
+    annotation,
+    transaction,
+  }: EV5TransactionWithMetadata): AnnotatedEV5Transaction {
+    return { ...transaction, annotation };
   }
 }

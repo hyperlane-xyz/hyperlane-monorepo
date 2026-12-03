@@ -5,6 +5,7 @@ import { step } from 'mocha-steps';
 
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import type { IgpHookConfig } from '@hyperlane-xyz/provider-sdk/hook';
 import { TokenType } from '@hyperlane-xyz/provider-sdk/warp';
@@ -200,7 +201,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
           expect(updateTxs.length).to.be.greaterThan(0);
           for (const tx of updateTxs) {
-            await signer.send({ instructions: tx.instructions });
+            assertTransactionMetadata(tx, {
+              chain: TEST_SVM_CHAIN_METADATA.name,
+              sender: signer.getSignerAddress(),
+            });
+            await signer.send({ instructions: tx.transaction.instructions });
           }
 
           const onChain = await writer.read(deployedProgramId);
@@ -240,7 +245,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
         expect(updateTxs.length).to.be.greaterThan(0);
         for (const tx of updateTxs) {
-          await signer.send({ instructions: tx.instructions });
+          assertTransactionMetadata(tx, {
+            chain: TEST_SVM_CHAIN_METADATA.name,
+            sender: signer.getSignerAddress(),
+          });
+          await signer.send({ instructions: tx.transaction.instructions });
         }
 
         const updated = await writer.read(deployedProgramId);
@@ -275,7 +284,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
         expect(updateTxs.length).to.be.greaterThan(0);
         for (const tx of updateTxs) {
-          await signer.send({ instructions: tx.instructions });
+          assertTransactionMetadata(tx, {
+            chain: TEST_SVM_CHAIN_METADATA.name,
+            sender: signer.getSignerAddress(),
+          });
+          await signer.send({ instructions: tx.transaction.instructions });
         }
 
         const updated = await writer.read(deployedProgramId);
@@ -317,7 +330,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
           expect(enrollTxs.length).to.be.greaterThan(0);
           for (const tx of enrollTxs) {
-            await signer.send({ instructions: tx.instructions });
+            assertTransactionMetadata(tx, {
+              chain: TEST_SVM_CHAIN_METADATA.name,
+              sender: signer.getSignerAddress(),
+            });
+            await signer.send({ instructions: tx.transaction.instructions });
           }
 
           // Read back — all should be canonical lowercase hex32
@@ -356,7 +373,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
             },
           });
           for (const tx of cleanupTxs) {
-            await signer.send({ instructions: tx.instructions });
+            assertTransactionMetadata(tx, {
+              chain: TEST_SVM_CHAIN_METADATA.name,
+              sender: signer.getSignerAddress(),
+            });
+            await signer.send({ instructions: tx.transaction.instructions });
           }
         },
       );
@@ -390,7 +411,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
           expect(enrollTxs.length).to.be.greaterThan(0);
           for (const tx of enrollTxs) {
-            await signer.send({ instructions: tx.instructions });
+            assertTransactionMetadata(tx, {
+              chain: TEST_SVM_CHAIN_METADATA.name,
+              sender: signer.getSignerAddress(),
+            });
+            await signer.send({ instructions: tx.transaction.instructions });
           }
 
           const afterEnroll = await writer.read(deployedProgramId);
@@ -426,7 +451,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
         expect(updateTxs.length).to.be.greaterThan(0);
         for (const tx of updateTxs) {
-          await signer.send({ instructions: tx.instructions });
+          assertTransactionMetadata(tx, {
+            chain: TEST_SVM_CHAIN_METADATA.name,
+            sender: signer.getSignerAddress(),
+          });
+          await signer.send({ instructions: tx.transaction.instructions });
         }
 
         const afterUpdate = await writer.read(deployedProgramId);
@@ -459,7 +488,11 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
           expect(removeTxs.length).to.be.greaterThan(0);
           for (const tx of removeTxs) {
-            await signer.send({ instructions: tx.instructions });
+            assertTransactionMetadata(tx, {
+              chain: TEST_SVM_CHAIN_METADATA.name,
+              sender: signer.getSignerAddress(),
+            });
+            await signer.send({ instructions: tx.transaction.instructions });
           }
 
           const afterRemove = await writer.read(deployedProgramId);

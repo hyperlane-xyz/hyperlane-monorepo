@@ -175,14 +175,16 @@ hyperlane warp fork --id <warp-route-id> --registry <actual-registry-url-from-st
 
 **IMPORTANT**: Before submitting transactions, you MUST analyze the transaction file to detect if it targets multiple owners per chain.
 
+Each entry of the transactions file is either a raw EVM transaction (`{chainId, to, data, …}`) or a transaction with its metadata (`{chain, sender?, annotation?, transaction: {chainId, to, data, …}}`), as written by the `file` submitter; a file may mix both. Read transaction fields from `transaction` when present, otherwise from the entry itself (`(.transaction // .)` in jq).
+
 #### 5a. Identify Chains and Contracts with Transactions
 
 ```bash
 # Get all unique chain IDs
-jq -r '.[].chainId' <transactions-file> | sort -u
+jq -r '.[] | (.transaction // .) | .chainId' <transactions-file> | sort -u
 
 # Get all unique contract addresses per chain
-jq -r '.[] | "\(.chainId)|\(.to)"' <transactions-file> | sort -u
+jq -r '.[] | (.transaction // .) | "\(.chainId)|\(.to)"' <transactions-file> | sort -u
 ```
 
 **Map chain IDs to names** using the fork output (don't assume - verify actual chain names).
@@ -222,6 +224,8 @@ cast call 0xAd435... "owner()(address)" --rpc-url http://localhost:<YOUR-ARB-POR
 
 **Note**: Owners may be contract addresses (multisigs, timelocks) - this is OK, anvil can impersonate them.
 
+**Note**: An entry's `sender`, when present, is the account its producer expected to send it. Treat it as a cross-check only: still query `owner()` for every contract (raw entries carry no `sender`), and flag any entry whose `sender` differs from the queried owner, comparing addresses case-insensitively. For wrapped entries (e.g. an interchain-account `callRemote`, whose `to` is the origin router), `sender` is the account that sends the wrapper call, not the `owner()` of `to`, so skip the comparison for them.
+
 #### 5c. Detect Multiple Owners Per Chain
 
 Group transactions by chain and owner to detect if splitting is needed:
@@ -250,11 +254,17 @@ for each chain:
 4. Each file contains only transactions targeting contracts owned by that owner
 
 ```python
-# Split transactions by owner
-owner_groups = group_by(transactions, lambda tx: owner_map[f"{tx.chainId}_{tx.to}"])
+# Split transactions by owner; entries are written unchanged (submit accepts both shapes)
+def tx_of(entry):
+    return entry["transaction"] if "transaction" in entry else entry
 
-for owner, txs in owner_groups:
-    write_file(f"/tmp/transactions-owner-{owner}.json", txs)
+owner_groups = group_by(
+    transactions,
+    lambda entry: owner_map[f"{tx_of(entry)['chainId']}_{tx_of(entry)['to']}"],
+)
+
+for owner, entries in owner_groups:
+    write_file(f"/tmp/transactions-owner-{owner}.json", entries)
 ```
 
 **Example**: If 171 transactions target 17 different owners across 6 chains, create 17 separate transaction files.
@@ -365,10 +375,13 @@ hyperlane submit \
 **IMPORTANT**: After submission, decode ALL transactions using Heimdall for the final report.
 
 ```python
-# For each transaction in the original combined file:
-for tx in transactions:
-    decoded = run_command(f"heimdall decode {tx.data} --default")
-    store_decoded(tx.chainId, tx.to, tx.annotation, decoded)
+# For each entry in the original combined file:
+for entry in transactions:
+    tx = tx_of(entry)  # tx_of as defined in Step 5d
+    # The annotation lives on the entry; raw transactions may carry their own
+    annotation = entry.get("annotation", tx.get("annotation"))
+    decoded = run_command(f"heimdall decode {tx['data']} --default")
+    store_decoded(tx["chainId"], tx["to"], annotation, decoded)
 ```
 
 **Save decoded output** as JSON for inclusion in final report:

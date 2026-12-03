@@ -1,7 +1,10 @@
 import { expect } from 'chai';
 import { RpcProvider } from 'starknet';
 
-import { ProtocolType } from '@hyperlane-xyz/provider-sdk';
+import {
+  ProtocolType,
+  assertTransactionMetadata,
+} from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import { ChainMetadataForAltVM } from '@hyperlane-xyz/provider-sdk/chain';
 
@@ -189,5 +192,52 @@ describe('StarknetHookArtifactManager', () => {
     expect(String(error)).to.match(
       /Changing maxProtocolFee requires redeploying/i,
     );
+  });
+
+  it('builds every protocolFee update tx for the chain and the current owner, not the signer', async () => {
+    const currentOwner =
+      '0x0222222222222222222222222222222222222222222222222222222222222222';
+    const newOwner =
+      '0x0333333333333333333333333333333333333333333333333333333333333333';
+    const manager = new StarknetHookArtifactManager(chainMetadata);
+    const signer = new MockStarknetSigner();
+    const writer = manager.createWriter('protocolFee', signer);
+    Object.assign(writer, {
+      read: async () => ({
+        artifactState: ArtifactState.DEPLOYED,
+        config: {
+          type: 'protocolFee' as const,
+          owner: currentOwner,
+          beneficiary: '0x2',
+          maxProtocolFee: '20',
+          protocolFee: '10',
+        },
+        deployed: { address: '0xabc' },
+      }),
+    });
+
+    const txs = await writer.update({
+      artifactState: ArtifactState.DEPLOYED,
+      config: {
+        type: 'protocolFee',
+        owner: newOwner,
+        beneficiary: '0x2',
+        maxProtocolFee: '20',
+        protocolFee: '11',
+      },
+      deployed: { address: '0xabc' },
+    });
+
+    expect(
+      txs.map(({ transaction }) => transaction['entrypoint']),
+    ).to.deep.equal(['set_protocol_fee', 'transfer_ownership']);
+    for (const { chain, sender, annotation, transaction } of txs) {
+      assertTransactionMetadata(
+        { chain, sender, transaction },
+        { chain: chainMetadata.name, sender: currentOwner },
+      );
+      expect(sender).to.not.equal(signer.getSignerAddress());
+      expect(annotation).to.be.a('string');
+    }
   });
 });
