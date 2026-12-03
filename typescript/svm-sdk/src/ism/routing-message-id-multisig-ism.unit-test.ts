@@ -15,6 +15,7 @@ import sinon from 'sinon';
 
 chai.use(chaiAsPromised);
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import {
   type ArtifactDeployed,
   ArtifactState,
@@ -53,7 +54,7 @@ import {
   estimateTransactionWireSize,
   SOLANA_MAX_TRANSACTION_SIZE,
 } from '../tx.js';
-import type { AnnotatedSvmTransaction, SvmRpc } from '../types.js';
+import type { SvmRpc, SvmTransactionWithMetadata } from '../types.js';
 
 import {
   SvmRoutingMessageIdMultisigIsmReader,
@@ -344,12 +345,17 @@ function makeDomains(
 // harness checks each instruction's account roles and addresses.
 async function applyUpdateTxs(
   chain: FakeChain,
-  txs: AnnotatedSvmTransaction[],
+  txs: SvmTransactionWithMetadata[],
 ): Promise<void> {
   for (const tx of txs) {
-    assert(tx.feePayer, 'update transaction must set a fee payer');
-    for (const ix of tx.instructions) {
-      await chain.apply(ix, tx.feePayer);
+    const { feePayer, instructions } = tx.transaction;
+    assert(feePayer, 'update transaction must set a fee payer');
+    assertTransactionMetadata(tx, {
+      chain: TEST_SVM_CHAIN_METADATA.name,
+      sender: feePayer,
+    });
+    for (const ix of instructions) {
+      await chain.apply(ix, feePayer);
     }
   }
 }
@@ -818,8 +824,8 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
     await applyUpdateTxs(chain, txs);
     expect(txs).to.have.length(1);
     const [tx] = txs;
-    expect(tx?.feePayer).to.equal(OWNER);
-    const decoded = (tx?.instructions ?? []).map((ix) =>
+    expect(tx?.transaction.feePayer).to.equal(OWNER);
+    const decoded = (tx?.transaction.instructions ?? []).map((ix) =>
       decodeMultisigIsmMessageIdProgramInstruction(
         Uint8Array.from(ix.data ?? []),
       ),
@@ -832,7 +838,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
       d?.kind === 'setValidatorsAndThreshold' ? d.value.domain : null,
     );
     expect(domains).to.have.members([137, 5]);
-    for (const ix of tx?.instructions ?? []) {
+    for (const ix of tx?.transaction.instructions ?? []) {
       expect(ix.accounts?.[0]?.address).to.equal(OWNER);
     }
   });
@@ -877,7 +883,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
       );
 
       expect(txs).to.have.length(1);
-      const domains = (txs[0]?.instructions ?? []).map((ix) => {
+      const domains = (txs[0]?.transaction.instructions ?? []).map((ix) => {
         const d = decodeMultisigIsmMessageIdProgramInstruction(
           Uint8Array.from(ix.data ?? []),
         );
@@ -905,7 +911,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
     const txs = await writer.update(artifact);
 
     expect(txs).to.have.length(1);
-    const decoded = (txs[0]?.instructions ?? []).map((ix) =>
+    const decoded = (txs[0]?.transaction.instructions ?? []).map((ix) =>
       decodeMultisigIsmMessageIdProgramInstruction(
         Uint8Array.from(ix.data ?? []),
       ),
@@ -935,7 +941,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
 
     await applyUpdateTxs(chain, txs);
     const kinds = txs.flatMap((tx) =>
-      tx.instructions.map(
+      tx.transaction.instructions.map(
         (ix) =>
           decodeMultisigIsmMessageIdProgramInstruction(
             Uint8Array.from(ix.data ?? []),
@@ -946,7 +952,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
       'setValidatorsAndThreshold',
       'transferOwnership',
     ]);
-    expect(txs.every((tx) => tx.feePayer === OWNER)).to.equal(true);
+    expect(txs.every((tx) => tx.transaction.feePayer === OWNER)).to.equal(true);
   });
 
   it('renounces ownership when the expected owner is empty', async () => {
@@ -966,7 +972,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
     expect(txs).to.have.length(1);
     expect(
       decodeMultisigIsmMessageIdProgramInstruction(
-        Uint8Array.from(txs[0]?.instructions[0]?.data ?? []),
+        Uint8Array.from(txs[0]?.transaction.instructions[0]?.data ?? []),
       ),
     ).to.deep.equal({ kind: 'transferOwnership', newOwner: null });
   });
@@ -982,9 +988,11 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
 
     await applyUpdateTxs(chain, txs);
     expect(txs.length).to.be.greaterThan(1);
-    expect(txs.flatMap((tx) => tx.instructions)).to.have.length(30);
+    expect(txs.flatMap((tx) => tx.transaction.instructions)).to.have.length(30);
     for (const tx of txs) {
-      expect(estimateTransactionWireSize(OWNER, tx.instructions)).to.be.at.most(
+      expect(
+        estimateTransactionWireSize(OWNER, tx.transaction.instructions),
+      ).to.be.at.most(
         SOLANA_MAX_TRANSACTION_SIZE -
           ROUTING_MESSAGE_ID_MULTISIG_SQUADS_WRAPPING_RESERVED_BYTES,
       );
@@ -1025,12 +1033,12 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
       );
 
       await applyUpdateTxs(chain, txs);
-      expect(txs.flatMap((tx) => tx.instructions)).to.have.length(
+      expect(txs.flatMap((tx) => tx.transaction.instructions)).to.have.length(
         c.domainCount,
       );
       for (const tx of txs) {
         expect(
-          estimateTransactionWireSize(OWNER, tx.instructions),
+          estimateTransactionWireSize(OWNER, tx.transaction.instructions),
         ).to.be.at.most(
           SOLANA_MAX_TRANSACTION_SIZE -
             ROUTING_MESSAGE_ID_MULTISIG_SQUADS_WRAPPING_RESERVED_BYTES,
@@ -1169,7 +1177,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
 
       await applyUpdateTxs(chain, txs);
       expect(txs).to.have.length(1);
-      const [decoded] = (txs[0]?.instructions ?? []).map((ix) =>
+      const [decoded] = (txs[0]?.transaction.instructions ?? []).map((ix) =>
         decodeMultisigIsmMessageIdProgramInstruction(
           Uint8Array.from(ix.data ?? []),
         ),
@@ -1193,7 +1201,7 @@ describe('SvmRoutingMessageIdMultisigIsmWriter.update', () => {
 
       await applyUpdateTxs(chain, txs);
       const domains = txs
-        .flatMap((tx) => tx.instructions)
+        .flatMap((tx) => tx.transaction.instructions)
         .map((ix) =>
           decodeMultisigIsmMessageIdProgramInstruction(
             Uint8Array.from(ix.data ?? []),

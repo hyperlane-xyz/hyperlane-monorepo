@@ -26,10 +26,10 @@ import {
   getFreezeAddressLookupTableInstruction,
 } from '../instructions/address-lookup-table.js';
 import type {
-  AnnotatedSvmTransaction,
   SvmChainConfig,
   SvmReceipt,
   SvmRpc,
+  SvmTransactionWithMetadata,
 } from '../types.js';
 
 /**
@@ -256,7 +256,7 @@ export class SvmAddressLookupTableWriter
    */
   async update(
     artifact: ArtifactDeployed<SvmAltConfig, SvmDeployedAlt>,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     const { address } = artifact.deployed;
     const expected = artifact.config;
 
@@ -312,35 +312,43 @@ export class SvmAddressLookupTableWriter
     // The actual signing happens downstream — same pattern as warp/IGP
     // writers — so the writer's own signer is only used by create().
     const authority = currentDeployed.authority;
-    const txs: AnnotatedSvmTransaction[] = [];
+    const txs: SvmTransactionWithMetadata[] = [];
 
     // Emit extends first; once a freeze lands the ALT is terminal so any
     // remaining extends would fail.
     for (const batch of chunk(toAdd, EXTEND_CHUNK_SIZE)) {
       txs.push({
-        feePayer: authority,
-        instructions: [
-          getExtendAddressLookupTableInstruction({
-            address,
-            authority,
-            payer: authority,
-            addresses: batch,
-          }),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: authority,
         annotation: `Extend ALT ${address} with ${batch.length} addresses`,
+        transaction: {
+          feePayer: authority,
+          instructions: [
+            getExtendAddressLookupTableInstruction({
+              address,
+              authority,
+              payer: authority,
+              addresses: batch,
+            }),
+          ],
+        },
       });
     }
 
     if (expected.frozen) {
       txs.push({
-        feePayer: authority,
-        instructions: [
-          getFreezeAddressLookupTableInstruction({
-            address,
-            authority,
-          }),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: authority,
         annotation: `Freeze ALT ${address}`,
+        transaction: {
+          feePayer: authority,
+          instructions: [
+            getFreezeAddressLookupTableInstruction({
+              address,
+              authority,
+            }),
+          ],
+        },
       });
     }
 

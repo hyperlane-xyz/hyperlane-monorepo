@@ -49,7 +49,11 @@ import {
   deriveMailboxOutboxPda,
 } from '../pda.js';
 import { hasProgramBytes } from '../types.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 import type {
   SvmDeployedWarpAddress,
@@ -191,10 +195,11 @@ export class SvmCrossCollateralTokenReader implements ArtifactReader<
 }
 
 export async function buildCrossCollateralRouterEnrollTxs(
+  chain: string,
   programAddress: Address,
   owner: Address,
   crossCollateralRouters: Record<number, Set<string>>,
-): Promise<AnnotatedSvmTransaction[]> {
+): Promise<SvmTransactionWithMetadata[]> {
   const updates: CrossCollateralRouterUpdate[] = [];
   for (const [domain, routerSet] of Object.entries(crossCollateralRouters)) {
     for (const routerHex of routerSet) {
@@ -205,21 +210,25 @@ export async function buildCrossCollateralRouterEnrollTxs(
     }
   }
 
-  const txs: AnnotatedSvmTransaction[] = [];
+  const txs: SvmTransactionWithMetadata[] = [];
   const totalBatches = Math.ceil(updates.length / MAX_CC_ROUTERS_PER_TX);
   for (let i = 0; i < updates.length; i += MAX_CC_ROUTERS_PER_TX) {
     const batch = updates.slice(i, i + MAX_CC_ROUTERS_PER_TX);
     const batchNum = i / MAX_CC_ROUTERS_PER_TX + 1;
     txs.push({
-      feePayer: owner,
-      instructions: [
-        await getSetCrossCollateralRoutersInstruction(
-          programAddress,
-          owner,
-          batch,
-        ),
-      ],
+      chain,
+      sender: owner,
       annotation: `Enroll CC routers${totalBatches > 1 ? ` (${batchNum}/${totalBatches})` : ''}`,
+      transaction: {
+        feePayer: owner,
+        instructions: [
+          await getSetCrossCollateralRoutersInstruction(
+            programAddress,
+            owner,
+            batch,
+          ),
+        ],
+      },
     });
   }
 
@@ -227,10 +236,11 @@ export async function buildCrossCollateralRouterEnrollTxs(
 }
 
 export async function buildCrossCollateralRouterUnenrollTxs(
+  chain: string,
   programAddress: Address,
   owner: Address,
   crossCollateralRouters: Record<number, Set<string> | null>,
-): Promise<AnnotatedSvmTransaction[]> {
+): Promise<SvmTransactionWithMetadata[]> {
   const updates: CrossCollateralRouterUpdate[] = [];
   for (const [domain, routerSet] of Object.entries(crossCollateralRouters)) {
     if (routerSet === null) {
@@ -251,21 +261,25 @@ export async function buildCrossCollateralRouterUnenrollTxs(
     }
   }
 
-  const txs: AnnotatedSvmTransaction[] = [];
+  const txs: SvmTransactionWithMetadata[] = [];
   const totalBatches = Math.ceil(updates.length / MAX_CC_ROUTERS_PER_TX);
   for (let i = 0; i < updates.length; i += MAX_CC_ROUTERS_PER_TX) {
     const batch = updates.slice(i, i + MAX_CC_ROUTERS_PER_TX);
     const batchNum = i / MAX_CC_ROUTERS_PER_TX + 1;
     txs.push({
-      feePayer: owner,
-      instructions: [
-        await getSetCrossCollateralRoutersInstruction(
-          programAddress,
-          owner,
-          batch,
-        ),
-      ],
+      chain,
+      sender: owner,
       annotation: `Unenroll CC routers${totalBatches > 1 ? ` (${batchNum}/${totalBatches})` : ''}`,
+      transaction: {
+        feePayer: owner,
+        instructions: [
+          await getSetCrossCollateralRoutersInstruction(
+            programAddress,
+            owner,
+            batch,
+          ),
+        ],
+      },
     });
   }
 
@@ -388,12 +402,13 @@ export class SvmCrossCollateralTokenWriter
     // Enroll CC routers
     if (tokenConfig.crossCollateralRouters) {
       const ccRouterTxs = await buildCrossCollateralRouterEnrollTxs(
+        this.chainConfig.chainName,
         programAddress,
         this.svmSigner.signer.address,
         tokenConfig.crossCollateralRouters,
       );
       for (const tx of ccRouterTxs) {
-        receipts.push(await this.svmSigner.send(tx));
+        receipts.push(await this.svmSigner.send(tx.transaction));
       }
     }
 
@@ -412,7 +427,7 @@ export class SvmCrossCollateralTokenWriter
       RawCrossCollateralWarpArtifactConfig,
       SvmDeployedWarpAddress
     >,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     const programId = parseAddress(artifact.deployed.address);
     const current = await this.read(programId);
 
@@ -431,12 +446,13 @@ export class SvmCrossCollateralTokenWriter
       expectedCCRouters,
     );
 
-    const txs: AnnotatedSvmTransaction[] = [];
+    const txs: SvmTransactionWithMetadata[] = [];
 
     // Program upgrade first (before any config changes)
     let upgradingToVersion: string | undefined;
     if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
+        this.chainConfig.chainName,
         programId,
         current.config.contractVersion,
         artifact.config.contractVersion,
@@ -456,6 +472,7 @@ export class SvmCrossCollateralTokenWriter
     if (Object.keys(toUnenroll).length > 0) {
       txs.push(
         ...(await buildCrossCollateralRouterUnenrollTxs(
+          this.chainConfig.chainName,
           programId,
           ownerAddress,
           toUnenroll,
@@ -466,6 +483,7 @@ export class SvmCrossCollateralTokenWriter
     if (Object.keys(toEnroll).length > 0) {
       txs.push(
         ...(await buildCrossCollateralRouterEnrollTxs(
+          this.chainConfig.chainName,
           programId,
           ownerAddress,
           toEnroll,
@@ -484,6 +502,7 @@ export class SvmCrossCollateralTokenWriter
     // Base warp token updates (ownership/upgrade auth always last)
     txs.push(
       ...(await computeWarpTokenUpdateInstructions(
+        this.chainConfig.chainName,
         current.config,
         expectedWithPreservedGas,
         programId,
@@ -510,7 +529,12 @@ export class SvmCrossCollateralTokenWriter
     );
 
     txs.push(
-      ...(await buildCCGasConfigTxs(ccGasDiff, programId, ownerAddress)),
+      ...(await buildCCGasConfigTxs(
+        this.chainConfig.chainName,
+        ccGasDiff,
+        programId,
+        ownerAddress,
+      )),
     );
 
     return txs;
@@ -554,42 +578,51 @@ function preserveGasForCCTransitionDomains(
 }
 
 async function buildCCGasConfigTxs(
+  chain: string,
   diff: {
     toEnroll: Array<{ domain: number; gas: string }>;
     toUnenroll: number[];
   },
   programId: Address,
   ownerAddress: Address,
-): Promise<AnnotatedSvmTransaction[]> {
-  const txs: AnnotatedSvmTransaction[] = [];
+): Promise<SvmTransactionWithMetadata[]> {
+  const txs: SvmTransactionWithMetadata[] = [];
 
   for (let i = 0; i < diff.toUnenroll.length; i += MAX_GAS_CONFIGS_PER_TX) {
     const batch = diff.toUnenroll.slice(i, i + MAX_GAS_CONFIGS_PER_TX);
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenSetDestinationGasConfigsInstruction(
-          programId,
-          ownerAddress,
-          batch.map((domain) => ({ domain, gas: null })),
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Unenroll CC-only gas configs`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getTokenSetDestinationGasConfigsInstruction(
+            programId,
+            ownerAddress,
+            batch.map((domain) => ({ domain, gas: null })),
+          ),
+        ],
+      },
     });
   }
 
   for (let i = 0; i < diff.toEnroll.length; i += MAX_GAS_CONFIGS_PER_TX) {
     const batch = diff.toEnroll.slice(i, i + MAX_GAS_CONFIGS_PER_TX);
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenSetDestinationGasConfigsInstruction(
-          programId,
-          ownerAddress,
-          batch.map((e) => ({ domain: e.domain, gas: BigInt(e.gas) })),
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Enroll CC-only gas configs`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getTokenSetDestinationGasConfigsInstruction(
+            programId,
+            ownerAddress,
+            batch.map((e) => ({ domain: e.domain, gas: BigInt(e.gas) })),
+          ),
+        ],
+      },
     });
   }
 

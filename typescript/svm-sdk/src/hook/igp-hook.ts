@@ -40,12 +40,12 @@ import {
 import type { SvmSigner } from '../clients/signer.js';
 import {
   hasProgramBytes,
-  type AnnotatedSvmTransaction,
   type SvmChainConfig,
   type SvmDeployedIgpHook,
   type SvmProgramTarget,
   type SvmReceipt,
   type SvmRpc,
+  type SvmTransactionWithMetadata,
 } from '../types.js';
 
 import {
@@ -331,6 +331,7 @@ export class SvmIgpHookWriter
       );
 
       const feeConfigTxs = await computeIgpFeeConfigUpdate({
+        chain: this.chainConfig.chainName,
         programId,
         igpPda,
         ownerAddress,
@@ -341,7 +342,9 @@ export class SvmIgpHookWriter
       });
       for (const tx of feeConfigTxs) {
         receipts.push(
-          await this.svmSigner.send({ instructions: tx.instructions }),
+          await this.svmSigner.send({
+            instructions: tx.transaction.instructions,
+          }),
         );
       }
     }
@@ -363,8 +366,8 @@ export class SvmIgpHookWriter
 
   async update(
     artifact: ArtifactDeployed<IgpHookConfig, SvmDeployedIgpHook>,
-  ): Promise<AnnotatedSvmTransaction[]> {
-    const txs: AnnotatedSvmTransaction[] = [];
+  ): Promise<SvmTransactionWithMetadata[]> {
+    const txs: SvmTransactionWithMetadata[] = [];
     const config = artifact.config;
     const programId = artifact.deployed.programId;
 
@@ -379,6 +382,7 @@ export class SvmIgpHookWriter
     let upgradingToVersion: string | undefined;
     if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
+        this.chainConfig.chainName,
         programId,
         current.config.contractVersion,
         config.contractVersion,
@@ -418,6 +422,7 @@ export class SvmIgpHookWriter
 
     txs.push(
       ...(await computeIgpFeeConfigUpdate({
+        chain: this.chainConfig.chainName,
         programId,
         igpPda,
         ownerAddress,
@@ -476,9 +481,13 @@ export class SvmIgpHookWriter
       );
 
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [setOracleIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: `Update gas oracles for ${oracleConfigsToUpdate.length} domains`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [setOracleIx],
+        },
       });
     }
 
@@ -518,9 +527,13 @@ export class SvmIgpHookWriter
       );
 
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [setOverheadIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: `Update gas overheads for ${overheadConfigsToUpdate.length} domains`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [setOverheadIx],
+        },
       });
     }
 
@@ -547,6 +560,7 @@ export class SvmIgpHookWriter
  * domain — these are not allowed to mutate.
  */
 export async function computeIgpFeeConfigUpdate(args: {
+  chain: string;
   programId: Address;
   igpPda: Address;
   ownerAddress: Address;
@@ -554,8 +568,9 @@ export async function computeIgpFeeConfigUpdate(args: {
   expectedQuoteSigners: string[] | undefined;
   currentFeeConfig: IgpFeeConfig | undefined;
   effectiveContractVersion: string | undefined;
-}): Promise<AnnotatedSvmTransaction[]> {
+}): Promise<SvmTransactionWithMetadata[]> {
   const {
+    chain,
     programId,
     igpPda,
     ownerAddress,
@@ -580,38 +595,46 @@ export async function computeIgpFeeConfigUpdate(args: {
 
   // expected set, currently absent → init empty fee_config then Add each.
   if (isNullish(currentFeeConfig)) {
-    const txs: AnnotatedSvmTransaction[] = [
+    const txs: SvmTransactionWithMetadata[] = [
       {
-        feePayer: ownerAddress,
-        instructions: [
-          await getSetIgpQuoteConfigInstruction(
-            programId,
-            ownerAddress,
-            igpPda,
-            {
-              signers: [],
-              domainId,
-              minIssuedAt: 0n,
-            },
-          ),
-        ],
+        chain,
+        sender: ownerAddress,
         annotation: `Init IGP fee config for ${programId}`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            await getSetIgpQuoteConfigInstruction(
+              programId,
+              ownerAddress,
+              igpPda,
+              {
+                signers: [],
+                domainId,
+                minIssuedAt: 0n,
+              },
+            ),
+          ],
+        },
       },
     ];
 
     for (const signer of expectedQuoteSigners) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          await getSetIgpQuoteSignerInstruction(
-            programId,
-            ownerAddress,
-            igpPda,
-            SetQuoteSignerOp.Add,
-            signer,
-          ),
-        ],
+        chain,
+        sender: ownerAddress,
         annotation: `Add IGP quote signer ${signer}`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            await getSetIgpQuoteSignerInstruction(
+              programId,
+              ownerAddress,
+              igpPda,
+              SetQuoteSignerOp.Add,
+              signer,
+            ),
+          ],
+        },
       });
     }
     return txs;
@@ -630,36 +653,44 @@ export async function computeIgpFeeConfigUpdate(args: {
   const toAdd = difference(expectedSet, currentSet);
   const toRemove = difference(currentSet, expectedSet);
 
-  const txs: AnnotatedSvmTransaction[] = [];
+  const txs: SvmTransactionWithMetadata[] = [];
   for (const signer of toRemove) {
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getSetIgpQuoteSignerInstruction(
-          programId,
-          ownerAddress,
-          igpPda,
-          SetQuoteSignerOp.Remove,
-          signer,
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Remove IGP quote signer ${signer}`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getSetIgpQuoteSignerInstruction(
+            programId,
+            ownerAddress,
+            igpPda,
+            SetQuoteSignerOp.Remove,
+            signer,
+          ),
+        ],
+      },
     });
   }
 
   for (const signer of toAdd) {
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getSetIgpQuoteSignerInstruction(
-          programId,
-          ownerAddress,
-          igpPda,
-          SetQuoteSignerOp.Add,
-          signer,
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Add IGP quote signer ${signer}`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getSetIgpQuoteSignerInstruction(
+            programId,
+            ownerAddress,
+            igpPda,
+            SetQuoteSignerOp.Add,
+            signer,
+          ),
+        ],
+      },
     });
   }
   return txs;
