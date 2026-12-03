@@ -25,6 +25,7 @@ import { StarknetProvider } from '../clients/provider.js';
 import { StarknetSigner } from '../clients/signer.js';
 import { normalizeStarknetAddressSafe } from '../contracts.js';
 import { getCreateNoopHookTx } from '../hook/hook-tx.js';
+import { StarknetTransactionWithMetadata } from '../types.js';
 import { getMailboxConfig } from './mailbox-query.js';
 import {
   getCreateMailboxTx,
@@ -185,10 +186,10 @@ class StarknetMailboxWriter
       RawMailboxArtifactConfigs['mailbox'],
       DeployedMailboxAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     const current = await this.read(artifact.deployed.address);
     const mailboxAddress = artifact.deployed.address;
-    const updateTxs: AnnotatedTx[] = [];
+    const updateTxs: StarknetTransactionWithMetadata[] = [];
 
     const expectedDefaultIsm = this.getNestedAddress(
       artifact.config.defaultIsm,
@@ -212,41 +213,49 @@ class StarknetMailboxWriter
 
     if (!eqAddressStarknet(currentDefaultIsm, expectedDefaultIsm)) {
       updateTxs.push({
+        chain: this.chainMetadata.name,
+        sender: current.config.owner,
         annotation: `Setting mailbox default ISM`,
-        ...(await getSetDefaultIsmTx(rawProvider, {
+        transaction: await getSetDefaultIsmTx(rawProvider, {
           mailboxAddress,
           ismAddress: expectedDefaultIsm,
-        })),
+        }),
       });
     }
 
     if (!eqAddressStarknet(currentDefaultHook, expectedDefaultHook)) {
       updateTxs.push({
+        chain: this.chainMetadata.name,
+        sender: current.config.owner,
         annotation: `Setting mailbox default hook`,
-        ...(await getSetDefaultHookTx(rawProvider, {
+        transaction: await getSetDefaultHookTx(rawProvider, {
           mailboxAddress,
           hookAddress: expectedDefaultHook,
-        })),
+        }),
       });
     }
 
     if (!eqAddressStarknet(currentRequiredHook, expectedRequiredHook)) {
       updateTxs.push({
+        chain: this.chainMetadata.name,
+        sender: current.config.owner,
         annotation: `Setting mailbox required hook`,
-        ...(await getSetRequiredHookTx(rawProvider, {
+        transaction: await getSetRequiredHookTx(rawProvider, {
           mailboxAddress,
           hookAddress: expectedRequiredHook,
-        })),
+        }),
       });
     }
 
     if (!eqAddressStarknet(current.config.owner, artifact.config.owner)) {
       updateTxs.push({
+        chain: this.chainMetadata.name,
+        sender: current.config.owner,
         annotation: `Setting mailbox owner`,
-        ...(await getSetMailboxOwnerTx(rawProvider, {
+        transaction: await getSetMailboxOwnerTx(rawProvider, {
           mailboxAddress,
           newOwner: artifact.config.owner,
-        })),
+        }),
       });
     }
 

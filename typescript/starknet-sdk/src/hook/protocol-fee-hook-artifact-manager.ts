@@ -10,10 +10,7 @@ import {
   type DeployedHookAddress,
   type RawHookArtifactConfigs,
 } from '@hyperlane-xyz/provider-sdk/hook';
-import {
-  type AnnotatedTx,
-  type TxReceipt,
-} from '@hyperlane-xyz/provider-sdk/module';
+import { type TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 import {
   assert,
   eqAddressStarknet,
@@ -34,7 +31,10 @@ import {
   shouldFallbackStorageRead,
   toBigInt,
 } from '../contracts.js';
-import { type StarknetDeployTx } from '../types.js';
+import {
+  type StarknetDeployTx,
+  type StarknetTransactionWithMetadata,
+} from '../types.js';
 
 const STARKNET_STORAGE_ADDRESS_BOUND = (1n << 251n) - 256n;
 const logger = rootLogger.child({
@@ -239,7 +239,7 @@ export class StarknetProtocolFeeHookWriter
       RawHookArtifactConfigs['protocolFee'],
       DeployedHookAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     const current = await this.read(artifact.deployed.address);
     const maxProtocolFeeUnknown =
       // CAST: Reflect.get requires an object argument; protocolFee config is always an object here.
@@ -258,7 +258,7 @@ export class StarknetProtocolFeeHookWriter
       contractAddress,
       this.provider.getRawProvider(),
     );
-    const txs: AnnotatedTx[] = [];
+    const txs: StarknetTransactionWithMetadata[] = [];
 
     if (
       !eqAddressStarknet(
@@ -267,28 +267,34 @@ export class StarknetProtocolFeeHookWriter
       )
     ) {
       txs.push({
+        chain: this.chainMetadata.name,
+        sender: current.config.owner,
         annotation: `Updating protocol fee beneficiary for ${contractAddress}`,
-        ...(await populateInvokeTx(contract, 'set_beneficiary', [
+        transaction: await populateInvokeTx(contract, 'set_beneficiary', [
           normalizeStarknetAddressSafe(artifact.config.beneficiary),
-        ])),
+        ]),
       });
     }
 
     if (current.config.protocolFee !== artifact.config.protocolFee) {
       txs.push({
+        chain: this.chainMetadata.name,
+        sender: current.config.owner,
         annotation: `Updating protocol fee amount for ${contractAddress}`,
-        ...(await populateInvokeTx(contract, 'set_protocol_fee', [
+        transaction: await populateInvokeTx(contract, 'set_protocol_fee', [
           artifact.config.protocolFee,
-        ])),
+        ]),
       });
     }
 
     if (!eqAddressStarknet(current.config.owner, artifact.config.owner)) {
       txs.push({
+        chain: this.chainMetadata.name,
+        sender: current.config.owner,
         annotation: `Transferring protocol fee hook ownership for ${contractAddress}`,
-        ...(await populateInvokeTx(contract, 'transfer_ownership', [
+        transaction: await populateInvokeTx(contract, 'transfer_ownership', [
           normalizeStarknetAddressSafe(artifact.config.owner),
-        ])),
+        ]),
       });
     }
 
