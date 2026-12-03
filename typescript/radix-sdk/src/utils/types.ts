@@ -6,6 +6,7 @@ import {
 } from '@radixdlt/radix-engine-toolkit';
 
 import { ChainMetadataForAltVM } from '@hyperlane-xyz/provider-sdk/chain';
+import type { TransactionWithMetadata } from '@hyperlane-xyz/provider-sdk/module';
 import { Annotated } from '@hyperlane-xyz/utils';
 
 export interface RadixSDKTransaction {
@@ -14,6 +15,9 @@ export interface RadixSDKTransaction {
 }
 
 export type AnnotatedRadixTransaction = Annotated<RadixSDKTransaction>;
+
+export type RadixTransactionWithMetadata =
+  TransactionWithMetadata<RadixSDKTransaction>;
 
 /**
  * Chain-scoped data passed as the first constructor parameter of artifact

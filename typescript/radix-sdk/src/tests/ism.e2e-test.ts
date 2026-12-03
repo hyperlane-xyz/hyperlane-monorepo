@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   ArtifactDeployed,
@@ -255,7 +255,11 @@ describe('Radix ISMs (e2e)', function () {
       expect(firstTx.annotation).to.include(`domain ${DOMAIN_3}`);
 
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: radixSigner.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);
@@ -295,7 +299,11 @@ describe('Radix ISMs (e2e)', function () {
       expect(removeTx).to.exist;
 
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: radixSigner.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);
@@ -335,7 +343,11 @@ describe('Radix ISMs (e2e)', function () {
       expect(txs).to.be.an('array').with.length.greaterThan(0);
 
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: radixSigner.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);
@@ -368,7 +380,11 @@ describe('Radix ISMs (e2e)', function () {
       expect(txs).to.be.an('array').with.length.greaterThan(0);
 
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: radixSigner.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);

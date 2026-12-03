@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   ArtifactDeployed,
@@ -289,7 +289,11 @@ describe('Radix Hooks (e2e)', function () {
 
       // Execute the update transactions
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: radixSigner.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify the updates
@@ -354,7 +358,11 @@ describe('Radix Hooks (e2e)', function () {
 
       // Execute the update transactions
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: radixSigner.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify ownership transfer
@@ -457,7 +465,11 @@ describe('Radix Hooks (e2e)', function () {
 
       // Execute all transactions - this will fail if ownership transfer is not last
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: radixSigner.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify both gas config updates AND ownership transfer succeeded

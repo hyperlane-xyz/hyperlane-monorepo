@@ -17,7 +17,10 @@ import { eqAddressRadix } from '@hyperlane-xyz/utils';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
+import {
+  RadixChainConfig,
+  RadixTransactionWithMetadata,
+} from '../utils/types.js';
 
 import { getIgpHookConfig } from './hook-query.js';
 import {
@@ -176,9 +179,9 @@ export class RadixIgpHookWriter
 
   async update(
     artifact: ArtifactDeployed<IgpHookConfig, DeployedHookAddress>,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
-    const updateTxs: AnnotatedRadixTransaction[] = [];
+    const updateTxs: RadixTransactionWithMetadata[] = [];
 
     // Read current state
     const currentState = await this.read(deployed.address);
@@ -215,9 +218,13 @@ export class RadixIgpHookWriter
           },
         );
         updateTxs.push({
+          chain: this.chainConfig.chainName,
+          sender: currentOwnerAddress,
           annotation: `Updating IGP gas config for domain ${domainId}`,
-          networkId: this.base.getNetworkId(),
-          manifest: setConfigTx,
+          transaction: {
+            networkId: this.base.getNetworkId(),
+            manifest: setConfigTx,
+          },
         });
       }
     }
@@ -234,9 +241,13 @@ export class RadixIgpHookWriter
         },
       );
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwnerAddress,
         annotation: 'Setting new IGP owner',
-        networkId: this.base.getNetworkId(),
-        manifest: setOwnerTx,
+        transaction: {
+          networkId: this.base.getNetworkId(),
+          manifest: setOwnerTx,
+        },
       });
     }
 
