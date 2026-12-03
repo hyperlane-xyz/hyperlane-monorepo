@@ -9,7 +9,7 @@ Replay captured Ethereum mainnet blocks offline to inspect a Mailbox delivery or
 
 ## Install and replay
 
-Build the standalone CLI with Rust 1.100.0, a C/C++ toolchain, and CMake. Run the commands from the repository root.
+Build the standalone CLI with Rust 1.100.0, a C/C++ toolchain, CMake, `make`, and `m4`. Run the commands from the repository root.
 
 ```bash
 rustup toolchain install 1.100.0 --profile minimal
@@ -20,20 +20,30 @@ evm2 replay --json-output docs/evm-replay/fixtures/mailbox-26552041.bin.zst
 evm2 replay --json-output docs/evm-replay/fixtures/warp-25345867.bin.zst
 ```
 
-Each replay should report `"pass":true` for one block. To write the opcode trace for every transaction in the Mailbox fixture, run the following command. Full block traces can be large.
+Each replay prints one JSON result with `"pass":true`, followed by a text summary.
+
+To inspect opcode traces, write the JSON records to a temporary file. This traces the full block and can produce hundreds of megabytes of output.
 
 ```bash
-evm2 replay --json-traces docs/evm-replay/fixtures/mailbox-26552041.bin.zst > mailbox-trace.jsonl
+trace_dir=$(mktemp -d "${TMPDIR:-/tmp}/evm2-trace.XXXXXX")
+(
+  set -o pipefail
+  evm2 replay --json-traces docs/evm-replay/fixtures/mailbox-26552041.bin.zst \
+    | sed -n '/^{/p' > "$trace_dir/mailbox-trace.jsonl"
+)
 ```
 
 The fixtures exercise the bytecode deployed at the captured block. Use Forge to test changes to contracts in this checkout and `hyperlane warp fork` to simulate pending governance transactions.
 
 ## Capture another block
 
-Set `ETH_RPC_URL` to an Ethereum mainnet endpoint that serves historical state and supports `debug_traceBlockByNumber` with `prestateTracer` in both normal and diff mode. Set `block` to the mined transaction's block number. Capture also fetches up to 256 preceding headers for `BLOCKHASH`.
+Set `ETH_RPC_URL` to an Ethereum mainnet endpoint that serves historical state and supports `debug_traceBlockByNumber` with `prestateTracer` in both normal and diff mode. Replace the example block number with the mined transaction's block number. Capture also fetches up to 256 preceding headers for `BLOCKHASH`.
 
 ```bash
+block=26552041
+capture_dir=$(mktemp -d "${TMPDIR:-/tmp}/evm2-capture.XXXXXX")
+fixture="$capture_dir/evm2-$block.bin.zst"
 evm2 capture --rpc "$ETH_RPC_URL" --range "$block-$block" \
-  --max-concurrent-requests 2 --output "evm2-$block.bin.zst"
-evm2 replay --json-output "evm2-$block.bin.zst"
+  --max-concurrent-requests 2 --output "$fixture" \
+  && evm2 replay --json-output "$fixture"
 ```
