@@ -1,7 +1,7 @@
 import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { type ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -380,7 +380,11 @@ describe('5. aleo sdk ISM artifacts (readers and writers) e2e tests', async func
 
       // Execute transactions
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_ALEO_CHAIN_METADATA.name,
+          sender: signer.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Read back and verify
@@ -435,7 +439,11 @@ describe('5. aleo sdk ISM artifacts (readers and writers) e2e tests', async func
 
       // Execute transactions
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_ALEO_CHAIN_METADATA.name,
+          sender: signer.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Read back and verify
@@ -491,7 +499,11 @@ describe('5. aleo sdk ISM artifacts (readers and writers) e2e tests', async func
 
       // Execute transactions
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_ALEO_CHAIN_METADATA.name,
+          sender: signer.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Read back and verify
@@ -582,7 +594,11 @@ describe('5. aleo sdk ISM artifacts (readers and writers) e2e tests', async func
 
       // Execute transactions
       for (const tx of txs) {
-        await providerSdkSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_ALEO_CHAIN_METADATA.name,
+          sender: signer.getSignerAddress(),
+        });
+        await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Read back and verify

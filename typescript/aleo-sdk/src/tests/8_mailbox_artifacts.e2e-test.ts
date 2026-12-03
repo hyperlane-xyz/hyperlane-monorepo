@@ -1,7 +1,7 @@
 import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { type ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -153,7 +153,12 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
 
       expect(updateTxs).to.be.an('array').with.length(2); // 2 hooks to set
       for (const tx of updateTxs) {
-        const receipt = await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_ALEO_CHAIN_METADATA.name,
+          sender: aleoSigner.getSignerAddress(),
+        });
+        expect(tx.annotation).to.be.a('string');
+        const receipt = await signer.sendAndConfirmTransaction(tx.transaction);
         expect(receipt['transactionHash']).to.not.be.empty;
       }
 
@@ -421,7 +426,7 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
       });
 
       for (const tx of updateTxs) {
-        await signer.sendAndConfirmTransaction(tx);
+        await signer.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Update deployedMailbox to reflect the new config
@@ -577,12 +582,18 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
           const txs = await writer.update(updatedConfig);
 
           expect(txs).to.be.an('array').with.length(1);
-          expect(txs[0]).to.have.property('annotation');
-          expect(txs[0]).to.have.property('programName');
 
           const [tx] = txs;
           assert(tx, `Expected update transaction for ${name}`);
-          const receipt = await signer.sendAndConfirmTransaction(tx);
+          assertTransactionMetadata(tx, {
+            chain: TEST_ALEO_CHAIN_METADATA.name,
+            sender: aleoSigner.getSignerAddress(),
+          });
+          expect(tx.annotation).to.be.a('string');
+          expect(tx.transaction).to.have.property('programName');
+          const receipt = await signer.sendAndConfirmTransaction(
+            tx.transaction,
+          );
           expect(receipt['transactionHash']).to.not.be.empty;
 
           const reader = mailboxArtifactManager.createReader('mailbox');

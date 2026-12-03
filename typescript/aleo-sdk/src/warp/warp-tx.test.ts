@@ -1,6 +1,21 @@
 import { expect } from 'chai';
 
-import { getCreateSyntheticTokenTx, scaleToRemoteDecimals } from './warp-tx.js';
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
+import {
+  type ArtifactDeployed,
+  ArtifactState,
+} from '@hyperlane-xyz/provider-sdk/artifact';
+import {
+  type DeployedWarpAddress,
+  type RawNativeWarpArtifactConfig,
+  TokenType,
+} from '@hyperlane-xyz/provider-sdk/warp';
+
+import {
+  getCreateSyntheticTokenTx,
+  getWarpTokenUpdateTxs,
+  scaleToRemoteDecimals,
+} from './warp-tx.js';
 
 describe('Aleo synthetic deployment decimals', () => {
   for (const { decimals, scale, remote } of [
@@ -56,4 +71,55 @@ describe('Aleo synthetic deployment decimals', () => {
       expect(() => scaleToRemoteDecimals(decimals, scale)).to.throw();
     });
   }
+});
+
+describe('getWarpTokenUpdateTxs', () => {
+  const chain = 'aleotest';
+  const currentOwner =
+    'aleo1d5hg2z3ma00382pngntdp68e74zv54jdxy249qhaujhks9c72yrs33ddah';
+  const newOwner =
+    'aleo1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqanmpl0';
+  const tokenAddress =
+    'hyp_warp_token_test.aleo/aleo1d5hg2z3ma00382pngntdp68e74zv54jdxy249qhaujhks9c72yrs33ddah';
+  const ismAddress =
+    'hyp_ism_test.aleo/aleo1d5hg2z3ma00382pngntdp68e74zv54jdxy249qhaujhks9c72yrs33ddah';
+
+  function makeArtifact(
+    owner: string,
+    ism: string | undefined,
+  ): ArtifactDeployed<RawNativeWarpArtifactConfig, DeployedWarpAddress> {
+    return {
+      artifactState: ArtifactState.DEPLOYED,
+      config: {
+        type: TokenType.native,
+        owner,
+        mailbox: 'mailbox.aleo',
+        interchainSecurityModule: ism
+          ? {
+              artifactState: ArtifactState.UNDERIVED,
+              deployed: { address: ism },
+            }
+          : undefined,
+        remoteRouters: {},
+        destinationGas: {},
+      },
+      deployed: { address: tokenAddress },
+    };
+  }
+
+  it('builds every update tx for the chain and the current token owner', () => {
+    const txs = getWarpTokenUpdateTxs(
+      chain,
+      makeArtifact(newOwner, ismAddress),
+      makeArtifact(currentOwner, undefined),
+    );
+
+    expect(
+      txs.map(({ transaction }) => transaction.functionName),
+    ).to.deep.equal(['set_custom_ism', 'set_owner']);
+    for (const tx of txs) {
+      assertTransactionMetadata(tx, { chain, sender: currentOwner });
+      expect(tx.annotation).to.be.a('string');
+    }
+  });
 });
