@@ -6,8 +6,11 @@ import { z } from 'zod';
 import {
   type AnnotatedEV5Transaction,
   type ChainName,
+  type ChainNameOrId,
   EV5JsonRpcSubmissionError,
   EV5JsonRpcTxSubmitter,
+  type EV5TransactionWithMetadata,
+  type MultiProvider,
 } from '@hyperlane-xyz/sdk';
 import {
   ProtocolType,
@@ -38,7 +41,7 @@ export async function runSubmit({
 }: {
   context: WriteCommandContext;
   chain: ChainName;
-  transactions: AnnotatedEV5Transaction[];
+  transactions: EV5TransactionWithMetadata[];
   receiptsFilepath: string;
   strategyPath?: string;
 }) {
@@ -71,7 +74,7 @@ export async function runSubmit({
 
 interface ExternalSubmissionPlan {
   chain: ChainName;
-  transactions: AnnotatedEV5Transaction[];
+  transactions: EV5TransactionWithMetadata[];
   signerAddress: string;
   balance: BigNumber;
   requiredBalance: BigNumber;
@@ -178,10 +181,68 @@ const ExternalTransactionSchema = z
     }
   });
 
+type ChainNameResolver = Pick<MultiProvider, 'getChainName'>;
+
+function toTransactionWithMetadata(
+  {
+    chain,
+    sender,
+    annotation,
+    transaction,
+  }: {
+    chain: ChainNameOrId;
+    sender?: string;
+    annotation?: string;
+    transaction: AnnotatedEV5Transaction;
+  },
+  multiProvider: ChainNameResolver,
+): EV5TransactionWithMetadata {
+  const { annotation: transactionAnnotation, ...rawTransaction } = transaction;
+  return {
+    chain: multiProvider.getChainName(chain),
+    sender,
+    annotation: annotation ?? transactionAnnotation,
+    transaction: rawTransaction,
+  };
+}
+
+/**
+ * A transactions file entry is either a raw EVM transaction, whose chain is
+ * resolved from its `chainId`, or a transaction with its metadata.
+ */
+function transactionFileEntrySchema<
+  TTransaction extends AnnotatedEV5Transaction & { chainId: number },
+>(
+  transactionSchema: z.ZodType<TTransaction>,
+  multiProvider: ChainNameResolver,
+) {
+  const transactionWithMetadataSchema = z.strictObject({
+    chain: z.string(),
+    sender: EvmAddressSchema.optional(),
+    annotation: z.string().optional(),
+    transaction: transactionSchema,
+  });
+  return z.union([
+    transactionWithMetadataSchema.transform((entry) =>
+      toTransactionWithMetadata(entry, multiProvider),
+    ),
+    transactionSchema.transform((transaction) =>
+      toTransactionWithMetadata(
+        { chain: transaction.chainId, transaction },
+        multiProvider,
+      ),
+    ),
+  ]);
+}
+
 export function validateExternalTransactions(
   transactions: unknown[],
-): AnnotatedEV5Transaction[] {
-  return z.array(ExternalTransactionSchema).min(1).parse(transactions);
+  multiProvider: ChainNameResolver,
+): EV5TransactionWithMetadata[] {
+  return z
+    .array(transactionFileEntrySchema(ExternalTransactionSchema, multiProvider))
+    .min(1)
+    .parse(transactions);
 }
 
 export async function runExternalSubmit({
@@ -195,7 +256,10 @@ export async function runExternalSubmit({
   transactions: unknown[];
   receiptsFilepath: string;
 }): Promise<void> {
-  const validatedTransactions = validateExternalTransactions(transactions);
+  const validatedTransactions = validateExternalTransactions(
+    transactions,
+    context.multiProvider,
+  );
   const plans = await prepareExternalSubmission({
     context,
     signer,
@@ -205,15 +269,15 @@ export async function runExternalSubmit({
   logGray('External signer submission plan');
   logTable(
     plans.flatMap((plan) =>
-      plan.transactions.map((tx) => ({
+      plan.transactions.map(({ transaction }) => ({
         chain: plan.chain,
         signer: plan.signerAddress,
-        target: tx.to ?? '(contract creation)',
+        target: transaction.to ?? '(contract creation)',
         selector:
-          typeof tx.data === 'string' && tx.data.length >= 10
-            ? tx.data.slice(0, 10)
+          typeof transaction.data === 'string' && transaction.data.length >= 10
+            ? transaction.data.slice(0, 10)
             : '(none)',
-        value: BigNumber.from(tx.value ?? 0).toString(),
+        value: BigNumber.from(transaction.value ?? 0).toString(),
       })),
     ),
   );
@@ -260,27 +324,27 @@ export async function prepareExternalSubmission({
 }: {
   context: Pick<CommandContext, 'multiProvider'>;
   signer: Signer;
-  transactions: AnnotatedEV5Transaction[];
+  transactions: EV5TransactionWithMetadata[];
 }): Promise<ExternalSubmissionPlan[]> {
   assert(transactions.length > 0, 'No transactions found in file');
   const signerAddress = await signer.getAddress();
-  const transactionsByChain = new Map<ChainName, AnnotatedEV5Transaction[]>();
+  const transactionsByChain = new Map<
+    ChainName,
+    EV5TransactionWithMetadata[]
+  >();
 
   // Resolve and validate the complete input before any RPC preflight or send.
   for (const transaction of transactions) {
-    assert(
-      transaction.chainId !== undefined,
-      'Invalid transaction: missing chainId',
-    );
-    const chain = context.multiProvider.getChainName(transaction.chainId);
+    const { chain } = transaction;
     assert(
       context.multiProvider.getProtocol(chain) === ProtocolType.Ethereum,
       `External EVM signers cannot submit transactions on ${chain}`,
     );
-    if (transaction.from) {
+    const { from } = transaction.transaction;
+    if (from) {
       assert(
-        eqAddress(transaction.from, signerAddress),
-        `Transaction sender ${transaction.from} does not match external signer ${signerAddress} on ${chain}`,
+        eqAddress(from, signerAddress),
+        `Transaction sender ${from} does not match external signer ${signerAddress} on ${chain}`,
       );
     }
 
@@ -302,8 +366,7 @@ export async function prepareExternalSubmission({
         transactionIndex,
         transaction,
       ] of chainTransactions.entries()) {
-        const { annotation: _annotation, ...populatedTransaction } =
-          transaction;
+        const populatedTransaction = transaction.transaction;
         const preparedTransaction = await context.multiProvider.prepareTx(
           chain,
           populatedTransaction,
@@ -373,24 +436,31 @@ function writeSubmissionResults(
 
 export function getTransactions(
   transactionsFilepath: string,
-): AnnotatedEV5Transaction[] {
+  multiProvider: ChainNameResolver,
+): EV5TransactionWithMetadata[] {
   const transactions = readYamlOrJson<unknown>(transactionsFilepath.trim());
   assert(
     Array.isArray(transactions),
     'Transactions file must contain an array',
   );
-  assert(
-    transactions.every(isAnnotatedEvmTransaction),
+  const FileTransactionSchema = z.custom<
+    AnnotatedEV5Transaction & { chainId: number }
+  >(
+    isAnnotatedEvmTransaction,
     'Transactions file contains an invalid EVM transaction',
   );
-  return transactions;
+  return z
+    .array(transactionFileEntrySchema(FileTransactionSchema, multiProvider))
+    .parse(transactions);
 }
 
 function isAnnotatedEvmTransaction(
   value: unknown,
-): value is AnnotatedEV5Transaction {
+): value is AnnotatedEV5Transaction & { chainId: number } {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return false;
+  // A raw transaction never nests one; such an entry is a malformed envelope.
+  if ('transaction' in value) return false;
   if (!('chainId' in value) || typeof value.chainId !== 'number') return false;
   if ('from' in value && value.from != null && typeof value.from !== 'string')
     return false;
