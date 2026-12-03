@@ -2,6 +2,7 @@ import { address, generateKeyPairSigner } from '@solana/kit';
 import { expect } from 'chai';
 import { before, describe, it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import {
   FeeParamsType,
   FeeStrategyType,
@@ -201,7 +202,11 @@ describe('SVM Cross-Collateral Routing Fee E2E Tests', function () {
 
     expect(updateTxs.length).to.be.greaterThan(0);
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const reader = new SvmCrossCollateralRoutingFeeReader(
@@ -248,7 +253,11 @@ describe('SVM Cross-Collateral Routing Fee E2E Tests', function () {
     });
 
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const reader = new SvmCrossCollateralRoutingFeeReader(
@@ -295,7 +304,11 @@ describe('SVM Cross-Collateral Routing Fee E2E Tests', function () {
     });
 
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const reader = new SvmCrossCollateralRoutingFeeReader(
@@ -340,12 +353,16 @@ describe('SVM Cross-Collateral Routing Fee E2E Tests', function () {
     expect(updateTxs).to.have.length(1);
     const [updateTx] = updateTxs;
     assert(updateTx, 'expected one update tx');
-    expect(updateTx.instructions).to.have.length(2);
-    expect(updateTx.instructions[0]?.programAddress).to.equal(
+    expect(updateTx.transaction.instructions).to.have.length(2);
+    expect(updateTx.transaction.instructions[0]?.programAddress).to.equal(
       ASSOCIATED_TOKEN_PROGRAM_ADDRESS,
     );
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const reader = new SvmCrossCollateralRoutingFeeReader(
@@ -403,7 +420,11 @@ describe('SVM Cross-Collateral Routing Fee E2E Tests', function () {
     });
 
     for (const tx of updateTxs) {
-      await signer.send(tx);
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send(tx.transaction);
     }
 
     const reader = new SvmCrossCollateralRoutingFeeReader(

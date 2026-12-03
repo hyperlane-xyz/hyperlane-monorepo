@@ -39,7 +39,7 @@ import {
   SOLANA_MAX_TRANSACTION_SIZE,
   estimateTransactionWireSize,
 } from '../tx.js';
-import type { AnnotatedSvmTransaction, SvmDeployedIsm } from '../types.js';
+import type { SvmDeployedIsm, SvmTransactionWithMetadata } from '../types.js';
 import { type Instruction, address, signature } from '@solana/kit';
 
 const TEST_PRIVATE_KEY =
@@ -243,8 +243,8 @@ describe('SVM ISM E2E Tests', function () {
         signer,
       );
 
-    const sendAll = async (s: SvmSigner, txs: AnnotatedSvmTransaction[]) => {
-      for (const tx of txs) await s.send(tx);
+    const sendAll = async (s: SvmSigner, txs: SvmTransactionWithMetadata[]) => {
+      for (const tx of txs) await s.send(tx.transaction);
     };
 
     const landedTxSize = async (sig: string): Promise<number> => {
@@ -360,8 +360,8 @@ describe('SVM ISM E2E Tests', function () {
       expect(txs).to.have.length(1);
       const [tx] = txs;
       assert(tx, 'expected one update tx');
-      expect(tx.instructions).to.have.length(1);
-      expect(tx.feePayer).to.equal(ownerSigner.getSignerAddress());
+      expect(tx.transaction.instructions).to.have.length(1);
+      expect(tx.transaction.feePayer).to.equal(ownerSigner.getSignerAddress());
       await sendAll(ownerSigner, txs);
 
       const after = await readerFor([1, 2, 3]).read(programId);
@@ -432,15 +432,15 @@ describe('SVM ISM E2E Tests', function () {
       expect(txs.length).to.be.greaterThan(1);
       const last = txs[txs.length - 1];
       assert(last, 'expected update txs');
-      expect(last.instructions).to.have.length(1);
-      const [lastIx] = last.instructions;
+      expect(last.transaction.instructions).to.have.length(1);
+      const [lastIx] = last.transaction.instructions;
       assert(lastIx, 'expected transfer instruction');
       expect(decodeIx(lastIx)).to.deep.equal({
         kind: 'transferOwnership',
         newOwner: otherSigner.getSignerAddress(),
       });
       for (const tx of txs.slice(0, -1)) {
-        for (const ix of tx.instructions) {
+        for (const ix of tx.transaction.instructions) {
           expect(decodeIx(ix)?.kind).to.equal('setValidatorsAndThreshold');
         }
       }
@@ -475,8 +475,11 @@ describe('SVM ISM E2E Tests', function () {
         ...current,
         config: { ...current.config, domains: { ...baseDomains, 7: domain7 } },
       });
-      expect(txs.every((t) => t.feePayer === ownerSigner.getSignerAddress())).to
-        .be.true;
+      expect(
+        txs.every(
+          (t) => t.transaction.feePayer === ownerSigner.getSignerAddress(),
+        ),
+      ).to.be.true;
       const before = await lamportsOf(ownerSigner.getSignerAddress());
       await sendAll(ownerSigner, txs);
       const afterBal = await lamportsOf(ownerSigner.getSignerAddress());
@@ -553,7 +556,7 @@ describe('SVM ISM E2E Tests', function () {
         expect(
           estimateTransactionWireSize(
             address(signer.getSignerAddress()),
-            tx.instructions,
+            tx.transaction.instructions,
           ),
         ).to.be.at.most(MAX_TX_SIZE);
       }

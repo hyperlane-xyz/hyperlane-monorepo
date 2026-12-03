@@ -34,7 +34,11 @@ import {
   getUpdateFeeParamsInstruction,
 } from '../instructions/fee.js';
 import { deriveFeeAccountPda } from '../pda.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 import { fetchFeeAccount } from './fee-query.js';
 import { resolveRawFeeParams } from './fee-strategy-utils.js';
@@ -210,8 +214,8 @@ export class SvmOffchainQuotedLinearFeeWriter
 
   async update(
     artifact: ArtifactDeployed<OffchainQuotedLinearFeeConfig, SvmDeployedFee>,
-  ): Promise<AnnotatedSvmTransaction[]> {
-    const txs: AnnotatedSvmTransaction[] = [];
+  ): Promise<SvmTransactionWithMetadata[]> {
+    const txs: SvmTransactionWithMetadata[] = [];
     const expected = artifact.config;
     const { programId, feeAccountPda } = artifact.deployed;
 
@@ -232,16 +236,20 @@ export class SvmOffchainQuotedLinearFeeWriter
       currentResolved.halfAmount !== expectedResolved.halfAmount
     ) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getUpdateFeeParamsInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            expectedResolved,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Update offchainQuotedLinear fee params',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getUpdateFeeParamsInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              expectedResolved,
+            ),
+          ],
+        },
       });
     }
 
@@ -276,17 +284,25 @@ export class SvmOffchainQuotedLinearFeeWriter
         expectedBeneficiary,
       );
       txs.push({
-        feePayer: ownerAddress,
-        instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: ataIx
           ? 'Update fee beneficiary and create ata'
           : 'Update fee beneficiary',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        },
       });
     } else if (ataIx && !ataAlreadyExists) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [ataIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Create beneficiary ata',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [ataIx],
+        },
       });
     }
 
@@ -301,17 +317,21 @@ export class SvmOffchainQuotedLinearFeeWriter
     for (const signer of expectedSigners) {
       if (!currentSigners.has(signer)) {
         txs.push({
-          feePayer: ownerAddress,
-          instructions: [
-            getSetQuoteSignerInstruction(
-              programId,
-              feeAccountPda,
-              ownerAddress,
-              SetQuoteSignerOp.Add,
-              signer,
-            ),
-          ],
+          chain: this.chainConfig.chainName,
+          sender: ownerAddress,
           annotation: `Add quote signer ${signer}`,
+          transaction: {
+            feePayer: ownerAddress,
+            instructions: [
+              getSetQuoteSignerInstruction(
+                programId,
+                feeAccountPda,
+                ownerAddress,
+                SetQuoteSignerOp.Add,
+                signer,
+              ),
+            ],
+          },
         });
       }
     }
@@ -319,17 +339,21 @@ export class SvmOffchainQuotedLinearFeeWriter
     for (const signer of currentSigners) {
       if (!expectedSigners.has(signer)) {
         txs.push({
-          feePayer: ownerAddress,
-          instructions: [
-            getSetQuoteSignerInstruction(
-              programId,
-              feeAccountPda,
-              ownerAddress,
-              SetQuoteSignerOp.Remove,
-              signer,
-            ),
-          ],
+          chain: this.chainConfig.chainName,
+          sender: ownerAddress,
           annotation: `Remove quote signer ${signer}`,
+          transaction: {
+            feePayer: ownerAddress,
+            instructions: [
+              getSetQuoteSignerInstruction(
+                programId,
+                feeAccountPda,
+                ownerAddress,
+                SetQuoteSignerOp.Remove,
+                signer,
+              ),
+            ],
+          },
         });
       }
     }
@@ -341,16 +365,20 @@ export class SvmOffchainQuotedLinearFeeWriter
           ? parseAddress(expected.owner)
           : null;
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getTransferFeeOwnershipInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            newOwner,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Transfer fee ownership',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getTransferFeeOwnershipInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              newOwner,
+            ),
+          ],
+        },
       });
     }
 

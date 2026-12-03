@@ -54,7 +54,7 @@ export function defineWarpTokenTests(
   ): Promise<void> {
     const { signer } = getContext();
     for (const tx of txs) {
-      await signer.send({ instructions: tx['instructions'] });
+      await signer.send({ instructions: tx.transaction['instructions'] });
     }
   }
 
@@ -298,7 +298,9 @@ export function defineWarpTokenTests(
     expect(updateTxs.length).to.be.greaterThan(0);
 
     for (const tx of updateTxs) {
-      await newOwnerSigner.send({ instructions: tx['instructions'] });
+      await newOwnerSigner.send({
+        instructions: tx.transaction['instructions'],
+      });
     }
 
     const updated = await writer.read(deployedWithIgpAndIsmId);

@@ -52,11 +52,11 @@ import {
 } from '../tx.js';
 import type { SvmSigner } from '../clients/signer.js';
 import type {
-  AnnotatedSvmTransaction,
   SvmDeployedIsm,
   SvmIsmWriterChainConfig,
   SvmReceipt,
   SvmRpc,
+  SvmTransactionWithMetadata,
 } from '../types.js';
 
 import {
@@ -464,7 +464,7 @@ export class SvmRoutingMessageIdMultisigIsmWriter
       RoutingMessageIdMultisigIsmArtifactConfig,
       DeployedIsmAddress
     >,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     const programId = parseAddress(artifact.deployed.address);
     const expected = artifact.config;
     assertValidRoutingMessageIdMultisigIsmStructure(expected);
@@ -524,33 +524,41 @@ export class SvmRoutingMessageIdMultisigIsmWriter
     }
 
     const ownerAddress = parseAddress(current.config.owner);
-    const transactions: AnnotatedSvmTransaction[] = [];
+    const transactions: SvmTransactionWithMetadata[] = [];
     const chunks = chunkSetDomainItems(
       await buildSetDomainItems(programId, ownerAddress, changedEntries),
       ownerAddress,
     );
     for (const chunk of chunks) {
       transactions.push({
-        feePayer: ownerAddress,
-        instructions: chunk.map((item) => item.instruction),
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: `Set multisig ISM validators for domains ${chunk
           .map((item) => item.domain)
           .join(', ')}`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: chunk.map((item) => item.instruction),
+        },
       });
     }
 
     // Last: the instructions above require the current owner as signer.
     if (ownerChanged) {
       transactions.push({
-        feePayer: ownerAddress,
-        instructions: [
-          await getTransferOwnershipInstruction(
-            programId,
-            ownerAddress,
-            expectedOwner,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Transfer multisig ISM ownership',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            await getTransferOwnershipInstruction(
+              programId,
+              ownerAddress,
+              expectedOwner,
+            ),
+          ],
+        },
       });
     }
 

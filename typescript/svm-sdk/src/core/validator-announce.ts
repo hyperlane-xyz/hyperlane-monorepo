@@ -15,7 +15,11 @@ import { assert, eqAddressSol, isNullish } from '@hyperlane-xyz/utils';
 
 import type { SvmSigner } from '../clients/signer.js';
 import { resolveProgram } from '../deploy/resolve-program.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 import { fetchValidatorAnnounceAccount } from './validator-announce-query.js';
 import { buildInitValidatorAnnounceInstruction } from './validator-announce-tx.js';
@@ -140,7 +144,7 @@ export class SvmValidatorAnnounceWriter
       RawValidatorAnnounceConfig,
       DeployedValidatorAnnounceAddress
     >,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     // Validator announce has no mutable config fields after init.
     return [];
   }

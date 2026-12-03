@@ -102,8 +102,8 @@ describe('SVM IGP Program Upgrade E2E Tests', function () {
     expect(updateTxs.length).to.be.greaterThan(0);
     for (const tx of updateTxs) {
       await signer.send({
-        instructions: tx.instructions,
-        additionalSigners: tx.additionalSigners,
+        instructions: tx.transaction.instructions,
+        additionalSigners: tx.transaction.additionalSigners,
         skipPreflight: true,
       });
     }

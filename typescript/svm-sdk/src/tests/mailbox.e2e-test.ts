@@ -2,6 +2,7 @@ import { address, type Address } from '@solana/kit';
 import { expect } from 'chai';
 import { before, describe, it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import type { MailboxOnChain } from '@hyperlane-xyz/provider-sdk/mailbox';
 import { assert, ZERO_ADDRESS_HEX_32 } from '@hyperlane-xyz/utils';
@@ -58,7 +59,7 @@ describe('SVM Mailbox E2E Tests', function () {
     txs: Awaited<ReturnType<SvmMailboxWriter['update']>>,
   ): Promise<void> {
     for (const tx of txs) {
-      await signer.send({ instructions: tx.instructions });
+      await signer.send({ instructions: tx.transaction.instructions });
     }
   }
 
@@ -229,8 +230,18 @@ describe('SVM Mailbox E2E Tests', function () {
           owner: signer.getSignerAddress(),
         }),
       });
+      expect(transferBackTxs).to.have.length(2);
       for (const tx of transferBackTxs) {
-        await newOwnerSigner.send({ instructions: tx.instructions });
+        assertTransactionMetadata(tx, {
+          chain: TEST_SVM_CHAIN_METADATA.name,
+          sender: newOwnerSigner.getSignerAddress(),
+        });
+        expect(tx.transaction.feePayer).to.equal(
+          newOwnerSigner.getSignerAddress(),
+        );
+        await newOwnerSigner.send({
+          instructions: tx.transaction.instructions,
+        });
       }
 
       const restored = await mailboxWriter.read(mailboxAddress);
@@ -275,7 +286,9 @@ describe('SVM Mailbox E2E Tests', function () {
       });
       expect(renounceTxs.length).to.be.greaterThan(0);
       for (const tx of renounceTxs) {
-        await throwawayOwner.send({ instructions: tx.instructions });
+        await throwawayOwner.send({
+          instructions: tx.transaction.instructions,
+        });
       }
 
       const renounced = await mailboxWriter.read(mailboxAddress);
