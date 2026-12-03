@@ -1,20 +1,44 @@
 import { type Logger } from 'pino';
 
 import {
-  type ProtocolTypedTransaction,
+  type EV5TransactionWithMetadata,
   type TxSubmitterInterface,
   type TxSubmitterType,
 } from '@hyperlane-xyz/sdk';
 import {
-  type Annotated,
   type ProtocolType,
   assert,
+  isNullish,
   rootLogger,
 } from '@hyperlane-xyz/utils';
 
 import { readYamlOrJson, writeYamlOrJson } from '../utils/files.js';
 
 import { CustomTxSubmitterType, type FileTxSubmitterProps } from './types.js';
+
+/** A transaction with its metadata as written to file: `sender` is omitted when unknown. */
+interface FileTransactionWithMetadata {
+  chain: string;
+  sender?: string;
+  annotation?: string;
+  transaction: EV5TransactionWithMetadata['transaction'];
+}
+
+function toFileTransactionWithMetadata(
+  tx: EV5TransactionWithMetadata,
+): FileTransactionWithMetadata {
+  const entry: FileTransactionWithMetadata = {
+    chain: tx.chain,
+    transaction: tx.transaction,
+  };
+  if (!isNullish(tx.sender)) {
+    entry.sender = tx.sender;
+  }
+  if (!isNullish(tx.annotation)) {
+    entry.annotation = tx.annotation;
+  }
+  return entry;
+}
 
 const fileWriteQueue = new Map<string, Promise<void>>();
 
@@ -48,14 +72,10 @@ export class EV5FileSubmitter implements TxSubmitterInterface<ProtocolType.Ether
   });
   constructor(public readonly props: FileTxSubmitterProps) {}
 
-  async submit(
-    ...txs: Annotated<
-      ProtocolTypedTransaction<ProtocolType.Ethereum>['transaction']
-    >[]
-  ): Promise<[]> {
+  async submit(...txs: EV5TransactionWithMetadata[]): Promise<[]> {
     const filepath = this.props.filepath.trim();
     await withFileLock(filepath, async () => {
-      const allTxs = [...txs];
+      const allTxs: unknown[] = txs.map(toFileTransactionWithMetadata);
 
       // Attempt to append transactions to existing filepath.
       try {

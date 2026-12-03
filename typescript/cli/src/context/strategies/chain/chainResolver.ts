@@ -592,14 +592,9 @@ async function resolveSubmitChains(
       'Expected transactions file path to be provided for submit command',
     );
 
-    const transactions = getTransactions(transactionFilePath);
+    const transactions = getTransactions(transactionFilePath, multiProvider);
 
-    const chainIds = new Set(transactions.map((tx) => tx.chainId));
-    const chains = new Set(
-      Array.from(chainIds).map((chainId) =>
-        multiProvider.getChainName(chainId),
-      ),
-    );
+    const chains = new Set(transactions.map((tx) => tx.chain));
 
     if (argv.strategy) {
       const strategy = readChainSubmissionStrategy(argv.strategy);
