@@ -1,5 +1,7 @@
 # @hyperlane-xyz/utils
 
+## 46.0.1
+
 ## 46.0.0
 
 ### Minor Changes

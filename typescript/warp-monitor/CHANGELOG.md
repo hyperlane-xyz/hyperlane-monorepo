@@ -1,5 +1,14 @@
 # @hyperlane-xyz/warp-monitor
 
+## 0.3.46
+
+### Patch Changes
+
+- @hyperlane-xyz/sdk@46.0.1
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/metrics@1.0.8
+- @hyperlane-xyz/core@12.4.0
+
 ## 0.3.45
 
 ### Patch Changes

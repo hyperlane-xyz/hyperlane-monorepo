@@ -1,5 +1,23 @@
 # @hyperlane-xyz/infra
 
+## 46.0.1
+
+### Patch Changes
+
+- Updated dependencies [a25567b]
+  - @hyperlane-xyz/rebalancer@29.2.1
+  - @hyperlane-xyz/http-registry-server@46.0.1
+  - @hyperlane-xyz/sealevel-sdk@46.0.1
+  - @hyperlane-xyz/sdk@46.0.1
+  - @hyperlane-xyz/utils@46.0.1
+  - @hyperlane-xyz/deploy-sdk@11.0.5
+  - @hyperlane-xyz/keyfunder@0.1.56
+  - @hyperlane-xyz/metrics@1.0.8
+  - @hyperlane-xyz/relayer@4.1.2
+  - @hyperlane-xyz/core@12.4.0
+  - @hyperlane-xyz/provider-sdk@11.0.5
+  - @hyperlane-xyz/tron-sdk@26.1.1
+
 ## 46.0.0
 
 ### Patch Changes

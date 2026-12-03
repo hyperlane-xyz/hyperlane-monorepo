@@ -1,5 +1,7 @@
 # @hyperlane-xyz/starknet-core
 
+## 46.0.1
+
 ## 46.0.0
 
 ## 45.2.0

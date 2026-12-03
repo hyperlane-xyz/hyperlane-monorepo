@@ -1,5 +1,17 @@
 # @hyperlane-xyz/widgets
 
+## 46.0.1
+
+### Patch Changes
+
+- @hyperlane-xyz/aleo-sdk@46.0.1
+- @hyperlane-xyz/cosmos-sdk@46.0.1
+- @hyperlane-xyz/radix-sdk@46.0.1
+- @hyperlane-xyz/sdk@46.0.1
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/provider-sdk@11.0.5
+- @hyperlane-xyz/tron-sdk@26.1.1
+
 ## 46.0.0
 
 ### Patch Changes

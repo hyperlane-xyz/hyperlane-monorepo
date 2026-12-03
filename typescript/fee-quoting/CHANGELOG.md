@@ -1,5 +1,14 @@
 # @hyperlane-xyz/fee-quoting
 
+## 27.3.20
+
+### Patch Changes
+
+- @hyperlane-xyz/sealevel-sdk@46.0.1
+- @hyperlane-xyz/sdk@46.0.1
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/provider-sdk@11.0.5
+
 ## 27.3.19
 
 ### Patch Changes

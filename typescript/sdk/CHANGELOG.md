@@ -1,5 +1,19 @@
 # @hyperlane-xyz/sdk
 
+## 46.0.1
+
+### Patch Changes
+
+- @hyperlane-xyz/aleo-sdk@46.0.1
+- @hyperlane-xyz/starknet-core@46.0.1
+- @hyperlane-xyz/cosmos-sdk@46.0.1
+- @hyperlane-xyz/radix-sdk@46.0.1
+- @hyperlane-xyz/utils@46.0.1
+- @hyperlane-xyz/deploy-sdk@11.0.5
+- @hyperlane-xyz/core@12.4.0
+- @hyperlane-xyz/provider-sdk@11.0.5
+- @hyperlane-xyz/tron-sdk@26.1.1
+
 ## 46.0.0
 
 ### Major Changes
