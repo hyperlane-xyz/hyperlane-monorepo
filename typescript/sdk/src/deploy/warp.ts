@@ -74,8 +74,8 @@ import {
 import { altVmChainLookup } from '../metadata/ChainMetadataManager.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import {
-  AnnotatedEV5Transaction,
-  TypedAnnotatedTransaction,
+  EV5TransactionWithMetadata,
+  ProtocolTransactionWithMetadata,
 } from '../providers/ProviderType.js';
 import {
   DestinationGas,
@@ -1788,8 +1788,9 @@ export async function deriveDelayedFlowEnrollmentTargets(
  * state already matches.
  *
  * Shared by the deploy flow (deployer-owned instances) and `warp apply`
- * (instances that may be owned by a Safe/ICA — the returned transactions carry
- * no signing assumptions and ride whichever submitter the caller uses).
+ * (instances that may be owned by a Safe/ICA — each returned transaction names
+ * the instance's current owner as its sender and rides whichever submitter the
+ * caller uses).
  */
 export async function buildDelayedFlowEnrollmentTxs({
   chain,
@@ -1808,7 +1809,7 @@ export async function buildDelayedFlowEnrollmentTxs({
   allTargets: ChainMap<DelayedFlowEnrollmentTarget>;
   /** Preserve the current owner when ownership is handled by another phase. */
   reconcileOwnership?: boolean;
-}): Promise<AnnotatedEV5Transaction[]> {
+}): Promise<EV5TransactionWithMetadata[]> {
   const { ismAddress, userNode } = target;
   const derivedRemoteIsms = Object.fromEntries(
     Object.entries(allTargets)
@@ -1870,7 +1871,7 @@ export async function enrollCrossChainRouters(
     warpDeployConfig: WarpRouteDeployConfigMailboxRequired;
   },
   deployedContracts: ChainMap<Address>,
-): Promise<ChainMap<TypedAnnotatedTransaction[]>> {
+): Promise<ChainMap<ProtocolTransactionWithMetadata<ProtocolType>[]>> {
   rootLogger.info(`Start enrolling cross chain routers`);
   assertWarpConfigTimelocksSupportedByProtocols({
     multiProvider,
@@ -1987,7 +1988,7 @@ export async function enrollCrossChainRouters(
         );
       }
 
-      let transactions: TypedAnnotatedTransaction[] = [];
+      let transactions: ProtocolTransactionWithMetadata<ProtocolType>[] = [];
 
       switch (protocol) {
         case ProtocolType.Tron:
@@ -2156,7 +2157,9 @@ export async function enrollCrossChainRouters(
   );
 
   // Process settled results and collect transactions
-  const updateTransactions = {} as ChainMap<TypedAnnotatedTransaction[]>;
+  const updateTransactions: ChainMap<
+    ProtocolTransactionWithMetadata<ProtocolType>[]
+  > = {};
   const errors: string[] = [];
 
   for (const [, result] of fulfilled) {

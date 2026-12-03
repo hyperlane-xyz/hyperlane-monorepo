@@ -172,8 +172,8 @@ describe('EvmHookModule', async () => {
     const txs = await hook.update(config);
     expect(txs.length).to.equal(n);
 
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(chain, tx);
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(chain, transaction);
     }
   }
 
@@ -732,6 +732,44 @@ describe('EvmHookModule', async () => {
       await expectTxsAndUpdate(hook, config, 1);
     });
 
+    it('sends IGP calls from the IGP owner and gas oracle calls from an unknown sender', async () => {
+      const igpOwner = '0x1000000000000000000000000000000000000001';
+      const config = await createDeployerOwnedIgpHookConfig();
+      config.owner = igpOwner;
+      const { hook, initialHookAddress } = await createHook(config);
+      const igp = initialHookAddress.toLowerCase();
+
+      const target = deepCopy(config);
+      target.beneficiary = randomAddress();
+      target.oracleConfig = Object.fromEntries(
+        testChains.map((c) => [
+          c,
+          {
+            tokenExchangeRate: randomInt(987654321).toString(),
+            gasPrice: randomInt(987654321).toString(),
+            tokenDecimals: DEFAULT_TOKEN_DECIMALS,
+          },
+        ]),
+      );
+      target.owner = randomAddress();
+      const txs = await hook.update(target);
+
+      for (const { transaction } of txs) {
+        expect(transaction).to.not.have.property('annotation');
+      }
+      expect(
+        txs.map(({ chain: txChain, sender, transaction }) => ({
+          chain: txChain,
+          sender: sender?.toLowerCase(),
+          callsIgp: transaction.to?.toLowerCase() === igp,
+        })),
+      ).to.deep.equal([
+        { chain, sender: igpOwner, callsIgp: true },
+        { chain, sender: undefined, callsIgp: false },
+        { chain, sender: igpOwner, callsIgp: true },
+      ]);
+    });
+
     it('should not update IGP only because igpVersion is legacy', async () => {
       const config = await createDeployerOwnedIgpHookConfig();
       const { hook } = await createHook(config);
@@ -917,6 +955,38 @@ describe('EvmHookModule', async () => {
       await expectTxsAndUpdate(hook, config, 0);
     });
 
+    it('sends setTokenGasOracles from the IGP owner', async () => {
+      const igpOwner = '0x5000000000000000000000000000000000000005';
+      const config = await createDeployerOwnedIgpHookConfig();
+      config.owner = igpOwner;
+      config.contractVersion = CONTRACTS_PACKAGE_VERSION;
+      const { hook, initialHookAddress } = await createHook(config);
+
+      config.tokenOracleConfig = {
+        [randomAddress()]: randomTokenOracleConfig(true),
+      };
+      const txs = await hook.update(config);
+
+      expect(
+        txs.map(({ chain: txChain, sender, transaction }) => ({
+          chain: txChain,
+          sender: sender?.toLowerCase(),
+          to: transaction.to?.toLowerCase(),
+          selector: transaction.data?.slice(0, 10),
+        })),
+      ).to.deep.equal([
+        {
+          chain,
+          sender: igpOwner,
+          to: initialHookAddress.toLowerCase(),
+          selector:
+            InterchainGasPaymaster__factory.createInterface().getSighash(
+              'setTokenGasOracles',
+            ),
+        },
+      ]);
+    });
+
     it('should reject token gas oracle remotes without native gas config', async () => {
       const config = await createDeployerOwnedIgpHookConfig();
       config.contractVersion = CONTRACTS_PACKAGE_VERSION;
@@ -1018,6 +1088,66 @@ describe('EvmHookModule', async () => {
       await expectTxsAndUpdate(hook, config, 0);
 
       // expect the hook address to be different
+      expect(eqAddress(initialHookAddress, hook.serialize().deployedHook)).to.be
+        .false;
+    });
+
+    it('sends protocol fee and ownership updates from the current hook owner', async () => {
+      const currentOwner = '0x6000000000000000000000000000000000000006';
+      const config: ProtocolFeeHookConfig = {
+        owner: currentOwner,
+        type: HookType.PROTOCOL_FEE,
+        maxProtocolFee: '1000',
+        protocolFee: '100',
+        beneficiary: randomAddress(),
+      };
+      const { hook, initialHookAddress } = await createHook(config);
+
+      const target = deepCopy(config);
+      target.protocolFee = '200';
+      target.owner = randomAddress();
+      const txs = await hook.update(target);
+
+      const protocolFeeInterface = ProtocolFee__factory.createInterface();
+      expect(
+        txs.map(({ chain: txChain, sender, transaction }) => ({
+          chain: txChain,
+          sender: sender?.toLowerCase(),
+          to: transaction.to?.toLowerCase(),
+          selector: transaction.data?.slice(0, 10),
+        })),
+      ).to.deep.equal([
+        {
+          chain,
+          sender: currentOwner,
+          to: initialHookAddress.toLowerCase(),
+          selector: protocolFeeInterface.getSighash('setProtocolFee(uint256)'),
+        },
+        {
+          chain,
+          sender: currentOwner,
+          to: initialHookAddress.toLowerCase(),
+          selector: protocolFeeInterface.getSighash(
+            'transferOwnership(address)',
+          ),
+        },
+      ]);
+    });
+
+    it('emits no ownership transfer when a max fee change redeploys a protocol fee hook to a new owner', async () => {
+      const config: ProtocolFeeHookConfig = {
+        owner: '0x7000000000000000000000000000000000000007',
+        type: HookType.PROTOCOL_FEE,
+        maxProtocolFee: '1000',
+        protocolFee: '100',
+        beneficiary: randomAddress(),
+      };
+      const { hook, initialHookAddress } = await createHook(config);
+
+      config.maxProtocolFee = '2000';
+      config.owner = randomAddress();
+
+      await expectTxsAndUpdate(hook, config, 0);
       expect(eqAddress(initialHookAddress, hook.serialize().deployedHook)).to.be
         .false;
     });
@@ -1214,6 +1344,29 @@ describe('EvmHookModule', async () => {
         .false;
     });
 
+    it(`emits no ownership transfer when a fallback change redeploys a fallback routing hook to a new owner`, async () => {
+      const config: FallbackRoutingHookConfig = {
+        owner: '0x8000000000000000000000000000000000000008',
+        type: HookType.FALLBACK_ROUTING,
+        domains: { [TestChainName.test1]: { type: HookType.MERKLE_TREE } },
+        fallback: { type: HookType.MERKLE_TREE },
+      };
+      const { hook, initialHookAddress } = await createHook(config);
+
+      config.fallback = {
+        type: HookType.PROTOCOL_FEE,
+        owner: randomAddress(),
+        maxProtocolFee: '9000',
+        protocolFee: '350',
+        beneficiary: randomAddress(),
+      };
+      config.owner = randomAddress();
+
+      await expectTxsAndUpdate(hook, config, 0);
+      expect(eqAddress(initialHookAddress, hook.serialize().deployedHook)).to.be
+        .false;
+    });
+
     it(`update fallback in an existing fallback routing hook with no change`, async () => {
       // create a new hook
       const config = exampleRoutingConfig as FallbackRoutingHookConfig;
@@ -1400,8 +1553,8 @@ describe('EvmHookModule', async () => {
       async function sendTxs(
         txs: Awaited<ReturnType<EvmHookModule['update']>>,
       ) {
-        for (const tx of txs) {
-          await multiProvider.sendTransaction(chain, tx);
+        for (const { transaction } of txs) {
+          await multiProvider.sendTransaction(chain, transaction);
         }
       }
 
@@ -1451,8 +1604,8 @@ describe('EvmHookModule', async () => {
         const txs = await hook.update(target);
 
         expect(txs).to.have.length(1);
-        expect(txs[0].to).to.equal(rateLimited);
-        expect(txs[0].data).to.equal(
+        expect(txs[0].transaction.to).to.equal(rateLimited);
+        expect(txs[0].transaction.data).to.equal(
           ownableInterface.encodeFunctionData('transferOwnership(address)', [
             newOwner,
           ]),
@@ -1486,6 +1639,43 @@ describe('EvmHookModule', async () => {
         expect(await freshModule(hook, target).update(target)).to.have.length(
           0,
         );
+      });
+
+      it('sends each in-place member update from that member current owner', async () => {
+        const pausableOwner = '0x2000000000000000000000000000000000000002';
+        const rateLimitedOwner = '0x3000000000000000000000000000000000000003';
+        const newOwner = '0x4000000000000000000000000000000000000004';
+        const { hook, initialHookAddress } = await createHook(
+          aggregationOf(
+            pausableMember(pausableOwner),
+            rateLimitedMember(rateLimitedOwner),
+          ),
+        );
+        const members = await membersOf(initialHookAddress);
+
+        const txs = await hook.update(
+          aggregationOf(pausableMember(newOwner), rateLimitedMember(newOwner)),
+        );
+
+        expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
+        expect(
+          txs.map(({ chain: txChain, sender, transaction }) => ({
+            chain: txChain,
+            sender: sender?.toLowerCase(),
+            to: transaction.to?.toLowerCase(),
+          })),
+        ).to.have.deep.members([
+          {
+            chain,
+            sender: pausableOwner,
+            to: memberOfType(members, HookType.PAUSABLE).toLowerCase(),
+          },
+          {
+            chain,
+            sender: rateLimitedOwner,
+            to: memberOfType(members, HookType.RATE_LIMITED).toLowerCase(),
+          },
+        ]);
       });
 
       it('updates the paused state and owner of a pausable member in place', async () => {
@@ -1586,7 +1776,7 @@ describe('EvmHookModule', async () => {
           aggregationOf({ type: HookType.MERKLE_TREE }, igp),
         );
         expect(txs).to.have.length(1);
-        expect(txs[0].to).to.equal(
+        expect(txs[0].transaction.to).to.equal(
           memberOfType(membersBefore, HookType.INTERCHAIN_GAS_PAYMASTER),
         );
         await sendTxs(txs);
@@ -1856,7 +2046,7 @@ describe('EvmHookModule', async () => {
           ),
         );
         expect(txs).to.have.length(1);
-        expect(txs[0].to).to.equal(
+        expect(txs[0].transaction.to).to.equal(
           memberOfType(membersBefore, HookType.RATE_LIMITED),
         );
         await sendTxs(txs);
@@ -2076,7 +2266,7 @@ describe('EvmHookModule', async () => {
             aggregationOf(c.asMember(referenced), pausableMember(newOwner)),
           );
           expect(txs).to.have.length(1);
-          expect(txs[0].to).to.equal(pausable);
+          expect(txs[0].transaction.to).to.equal(pausable);
           await sendTxs(txs);
 
           expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
@@ -2345,7 +2535,7 @@ describe('EvmHookModule', async () => {
 
           const txs = await hook.update(target);
           expect(txs).to.have.length(1);
-          expect(txs[0].to).to.equal(
+          expect(txs[0].transaction.to).to.equal(
             memberOfType(
               membersBefore,
               c.changesRouting ? HookType.FALLBACK_ROUTING : HookType.PAUSABLE,
@@ -2689,7 +2879,7 @@ describe('EvmHookModule', async () => {
 
               const txs = await hook.update(outerTarget(bound.member));
               expect(txs).to.have.length(1);
-              expect(txs[0].to).to.equal(
+              expect(txs[0].transaction.to).to.equal(
                 memberOfType(membersBefore, HookType.PAUSABLE),
               );
               await sendTxs(txs);
@@ -2761,7 +2951,7 @@ describe('EvmHookModule', async () => {
 
               const txs = await hook.update(outerTarget(given));
               expect(txs).to.have.length(1);
-              expect(txs[0].to).to.equal(
+              expect(txs[0].transaction.to).to.equal(
                 memberOfType(membersBefore, HookType.PAUSABLE),
               );
               await sendTxs(txs);
@@ -2930,7 +3120,7 @@ describe('EvmHookModule', async () => {
           ),
         );
         expect(txs).to.have.length(1);
-        expect(txs[0].to).to.equal(
+        expect(txs[0].transaction.to).to.equal(
           memberOfType(membersBefore, HookType.PAUSABLE),
         );
         await sendTxs(txs);
@@ -3011,7 +3201,7 @@ describe('EvmHookModule', async () => {
             ),
           );
           expect(txs).to.have.length(1);
-          expect(txs[0].to).to.equal(
+          expect(txs[0].transaction.to).to.equal(
             memberOfType(nestedMembers, HookType.RATE_LIMITED),
           );
           await sendTxs(txs);
@@ -3134,7 +3324,7 @@ describe('EvmHookModule', async () => {
               ),
             );
             expect(txs).to.have.length(1);
-            expect(txs[0].to).to.equal(
+            expect(txs[0].transaction.to).to.equal(
               memberOfType(membersBefore, HookType.PAUSABLE),
             );
             await sendTxs(txs);
@@ -3175,7 +3365,7 @@ describe('EvmHookModule', async () => {
             ),
           );
           expect(txs).to.have.length(1);
-          expect(txs[0].to).to.equal(
+          expect(txs[0].transaction.to).to.equal(
             memberOfType(membersBefore, HookType.PAUSABLE),
           );
           await sendTxs(txs);

@@ -49,7 +49,7 @@ import { DerivedIsmConfig, IsmConfig, IsmType } from '../ism/types.js';
 import { isStaticDeploymentSupported } from '../ism/utils.js';
 import { ChainTechnicalStack } from '../metadata/chainMetadataTypes.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainName, ChainNameOrId } from '../types.js';
 import { extractIsmAndHookFactoryAddresses } from '../utils/ism.js';
 
@@ -116,7 +116,7 @@ export class EvmCoreModule extends HyperlaneModule<
    */
   public async update(
     expectedConfig: CoreConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     CoreConfigSchema.parse(expectedConfig);
 
     // Deploy QuotedCalls if not yet present and enabled for this chain.
@@ -148,7 +148,7 @@ export class EvmCoreModule extends HyperlaneModule<
 
     const actualConfig = await this.read();
 
-    const transactions: AnnotatedEV5Transaction[] = [
+    const transactions: EV5TransactionWithMetadata[] = [
       ...(await this.createDefaultIsmUpdateTxs(actualConfig, expectedConfig)),
     ];
 
@@ -164,6 +164,7 @@ export class EvmCoreModule extends HyperlaneModule<
           'requiredHook',
           actualConfig.requiredHook,
           expectedConfig.requiredHook,
+          actualConfig.owner,
         )),
       );
     }
@@ -175,6 +176,7 @@ export class EvmCoreModule extends HyperlaneModule<
           'defaultHook',
           actualConfig.defaultHook,
           expectedConfig.defaultHook,
+          actualConfig.owner,
         )),
       );
     }
@@ -190,6 +192,7 @@ export class EvmCoreModule extends HyperlaneModule<
     transactions.push(
       ...this.createMailboxOwnerUpdateTxs(actualConfig, expectedConfig),
       ...proxyAdminUpdateTxs(
+        this.chainName,
         this.chainId,
         this.args.addresses.mailbox,
         actualConfig,
@@ -205,7 +208,8 @@ export class EvmCoreModule extends HyperlaneModule<
     setHookFunctionName: CoreConfigHookFieldKey,
     actualConfig: DerivedHookConfig,
     expectedConfig: HookConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+    mailboxOwner: Address,
+  ): Promise<EV5TransactionWithMetadata[]> {
     const { transactions } = await getEvmHookUpdateTransactions(
       this.args.addresses.mailbox,
       {
@@ -228,6 +232,7 @@ export class EvmCoreModule extends HyperlaneModule<
             [newHookAddress],
           );
         },
+        clientContractOwner: mailboxOwner,
         logger: this.logger,
         mailbox: this.args.addresses.mailbox,
         multiProvider: this.multiProvider,
@@ -247,8 +252,8 @@ export class EvmCoreModule extends HyperlaneModule<
   async createDefaultIsmUpdateTxs(
     actualConfig: DerivedCoreConfig,
     expectedConfig: CoreConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+  ): Promise<EV5TransactionWithMetadata[]> {
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
 
     const actualDefaultIsmConfig = actualConfig.defaultIsm as DerivedIsmConfig;
 
@@ -273,12 +278,16 @@ export class EvmCoreModule extends HyperlaneModule<
         this.multiProvider.getProvider(this.domainId),
       );
       updateTransactions.push({
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Setting default ISM for Mailbox ${mailbox} to ${deployedIsm}`,
-        chainId: this.chainId,
-        to: contractToUpdate.address,
-        data: contractToUpdate.interface.encodeFunctionData('setDefaultIsm', [
-          deployedIsm,
-        ]),
+        transaction: {
+          chainId: this.chainId,
+          to: contractToUpdate.address,
+          data: contractToUpdate.interface.encodeFunctionData('setDefaultIsm', [
+            deployedIsm,
+          ]),
+        },
       });
     }
 
@@ -295,7 +304,7 @@ export class EvmCoreModule extends HyperlaneModule<
     expectDefaultIsmConfig: IsmConfig,
   ): Promise<{
     deployedIsm: Address;
-    ismUpdateTxs: AnnotatedEV5Transaction[];
+    ismUpdateTxs: EV5TransactionWithMetadata[];
   }> {
     const { mailbox } = this.serialize();
 
@@ -327,14 +336,15 @@ export class EvmCoreModule extends HyperlaneModule<
   createMailboxOwnerUpdateTxs(
     actualConfig: DerivedCoreConfig,
     expectedConfig: CoreConfig,
-  ): AnnotatedEV5Transaction[] {
-    return transferOwnershipTransactions(
-      this.chainId,
-      this.args.addresses.mailbox,
-      actualConfig,
-      expectedConfig,
-      'Mailbox',
-    );
+  ): EV5TransactionWithMetadata[] {
+    return transferOwnershipTransactions({
+      chain: this.chainName,
+      chainId: this.chainId,
+      contract: this.args.addresses.mailbox,
+      actual: actualConfig,
+      expected: expectedConfig,
+      label: 'Mailbox',
+    });
   }
 
   /**

@@ -87,7 +87,7 @@ import { HyperlaneIsmFactory } from '../ism/HyperlaneIsmFactory.js';
 import { moduleMatchesConfig } from '../ism/utils.js';
 import { PredicateWrapperDeployer } from '../predicate/PredicateDeployer.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { RemoteRouters, resolveRouterMapConfig } from '../router/types.js';
 import {
   CANCELLER_ROLE,
@@ -193,9 +193,9 @@ const getAllowedRebalancingBridgesByDomain = (
   );
 };
 export type WarpUpdateResult = {
-  txs: AnnotatedEV5Transaction[];
-  feeTxs: AnnotatedEV5Transaction[];
-  ownershipTxs: AnnotatedEV5Transaction[];
+  txs: EV5TransactionWithMetadata[];
+  feeTxs: EV5TransactionWithMetadata[];
+  ownershipTxs: EV5TransactionWithMetadata[];
 };
 
 const getRebalanceTargetsByDomain = (
@@ -223,17 +223,17 @@ const getRebalanceRecipientsByDomain = (
 /** Per-chain transaction groups used by warp apply. */
 export type WarpUpdatePhases = {
   /** Proxy implementation upgrades. Must precede everything else. */
-  upgradeTxs: AnnotatedEV5Transaction[];
+  upgradeTxs: EV5TransactionWithMetadata[];
   /** Shared hybrid instance mutations. Must precede its router installation. */
-  instanceTxs: AnnotatedEV5Transaction[];
+  instanceTxs: EV5TransactionWithMetadata[];
   /** Installs the router's hook (and any predicate wrapper). */
-  hookTxs: AnnotatedEV5Transaction[];
+  hookTxs: EV5TransactionWithMetadata[];
   /** Installs the router's ISM; runs first only when removing delayed flow. */
-  ismTxs: AnnotatedEV5Transaction[];
+  ismTxs: EV5TransactionWithMetadata[];
   /** Everything else the router owner signs: enrollment, gas, rebalancers, … */
-  txs: AnnotatedEV5Transaction[];
-  feeTxs: AnnotatedEV5Transaction[];
-  ownershipTxs: AnnotatedEV5Transaction[];
+  txs: EV5TransactionWithMetadata[];
+  feeTxs: EV5TransactionWithMetadata[];
+  ownershipTxs: EV5TransactionWithMetadata[];
   /**
    * The shared hybrid hook/ISM instance this update installs on both surfaces,
    * when the config declares one. Callers use it for cross-chain counterpart
@@ -535,7 +535,7 @@ export class EvmWarpModule extends HyperlaneModule<
     );
     const transactions = [];
 
-    let xerc20Txs: AnnotatedEV5Transaction[] = [];
+    let xerc20Txs: EV5TransactionWithMetadata[] = [];
     if (isXERC20TokenConfig(expectedConfig)) {
       const { module, config } = await EvmXERC20Module.fromWarpRouteConfig(
         this.multiProvider,
@@ -560,10 +560,10 @@ export class EvmWarpModule extends HyperlaneModule<
     // only fee-contract-owner txs are returned as feeTxs for the feeSubmitter.
     const routerAddress = this.args.addresses.deployedTokenRoute.toLowerCase();
     const routerOwnerFeeTxs = allFeeTxs.filter(
-      (tx) => tx.to?.toLowerCase() === routerAddress,
+      ({ transaction }) => transaction.to?.toLowerCase() === routerAddress,
     );
     const feeTxs = allFeeTxs.filter(
-      (tx) => tx.to?.toLowerCase() !== routerAddress,
+      ({ transaction }) => transaction.to?.toLowerCase() !== routerAddress,
     );
 
     /**
@@ -682,7 +682,11 @@ export class EvmWarpModule extends HyperlaneModule<
 
       ...this.createUpdateEverclearFeeParamsTxs(actualConfig, expectedConfig),
       ...this.createRemoveEverclearFeeParamsTxs(actualConfig, expectedConfig),
-      ...(await this.createAddCctpDomainsTxs(expectedConfig, cctpDomains)),
+      ...(await this.createAddCctpDomainsTxs(
+        expectedConfig,
+        cctpDomains,
+        actualConfig.owner,
+      )),
       ...this.createSetMaxFeePpmTxs(actualConfig, expectedConfig),
       ...xerc20Txs,
       // Router-owner fee txs (setFeeRecipient) belong in the main batch so they
@@ -697,6 +701,7 @@ export class EvmWarpModule extends HyperlaneModule<
       ...(hybrid?.ownershipTxs ?? []),
       ...this.createOwnershipUpdateTxs(actualConfig, expectedConfig),
       ...proxyAdminUpdateTxs(
+        this.chainName,
         this.chainId,
         this.args.addresses.deployedTokenRoute,
         actualConfig,
@@ -749,7 +754,7 @@ export class EvmWarpModule extends HyperlaneModule<
     expectedConfig: HypTokenRouterConfig,
     tokenReaderParams?: Partial<TokenFeeReaderParams>,
     cctpDomains: CctpDomain[] = [],
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     const { txs, feeTxs, ownershipTxs } = await this.updateSplit(
       expectedConfig,
       tokenReaderParams,
@@ -836,8 +841,8 @@ export class EvmWarpModule extends HyperlaneModule<
         address: Address;
         ismTree: IsmConfig;
         hookTree: HookConfig;
-        instanceTxs: AnnotatedEV5Transaction[];
-        ownershipTxs: AnnotatedEV5Transaction[];
+        instanceTxs: EV5TransactionWithMetadata[];
+        ownershipTxs: EV5TransactionWithMetadata[];
       }
     | undefined
   > {
@@ -953,13 +958,14 @@ export class EvmWarpModule extends HyperlaneModule<
         deployedIsm,
         `Failed to resolve hybrid hook/ISM on ${this.chainName}`,
       );
-      const ownershipTxs = transferOwnershipTransactions(
-        this.chainId,
-        deployedIsm,
-        { owner: actualConfig.owner },
-        { owner: expectedConfig.owner },
-        `hybrid hook/ISM on ${this.chainName}`,
-      );
+      const ownershipTxs = transferOwnershipTransactions({
+        chain: this.chainName,
+        chainId: this.chainId,
+        contract: deployedIsm,
+        actual: { owner: actualConfig.owner },
+        expected: { owner: expectedConfig.owner },
+        label: `hybrid hook/ISM on ${this.chainName}`,
+      });
       return {
         address: deployedIsm,
         ismTree: plan.ismTree,
@@ -980,13 +986,14 @@ export class EvmWarpModule extends HyperlaneModule<
       config: desired,
       mailbox: actualConfig.mailbox,
     });
-    const ownershipTxs = transferOwnershipTransactions(
-      this.chainId,
-      deployed.address,
-      { owner: actualConfig.owner },
-      { owner: expectedConfig.owner },
-      `hybrid hook/ISM on ${this.chainName}`,
-    );
+    const ownershipTxs = transferOwnershipTransactions({
+      chain: this.chainName,
+      chainId: this.chainId,
+      contract: deployed.address,
+      actual: { owner: actualConfig.owner },
+      expected: { owner: expectedConfig.owner },
+      label: `hybrid hook/ISM on ${this.chainName}`,
+    });
     return {
       address: deployed.address,
       ismTree: plan.ismTree,
@@ -1006,12 +1013,12 @@ export class EvmWarpModule extends HyperlaneModule<
   createEnrollRemoteRoutersUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     // OFT contracts don't have Router interface — no remote router enrollment
     if (isOftTokenConfig(expectedConfig)) {
       return [];
     }
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
     if (!expectedConfig.remoteRouters) {
       return [];
     }
@@ -1044,18 +1051,22 @@ export class EvmWarpModule extends HyperlaneModule<
     );
 
     updateTransactions.push({
-      chainId: this.chainId,
+      chain: this.chainName,
+      sender: actualConfig.owner,
       annotation: `Enrolling Router ${this.args.addresses.deployedTokenRoute} on ${this.args.chain}`,
-      to: contractToUpdate.address,
-      data: contractToUpdate.interface.encodeFunctionData(
-        'enrollRemoteRouters',
-        [
-          routesToEnroll.map((k) => Number(k)),
-          routesToEnroll.map((a) =>
-            addressToBytes32(expectedRemoteRouters[a].address),
-          ),
-        ],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: contractToUpdate.address,
+        data: contractToUpdate.interface.encodeFunctionData(
+          'enrollRemoteRouters',
+          [
+            routesToEnroll.map((k) => Number(k)),
+            routesToEnroll.map((a) =>
+              addressToBytes32(expectedRemoteRouters[a].address),
+            ),
+          ],
+        ),
+      },
     });
 
     return updateTransactions;
@@ -1064,12 +1075,12 @@ export class EvmWarpModule extends HyperlaneModule<
   createUnenrollRemoteRoutersUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     // OFT contracts don't have Router interface — no remote router unenrollment
     if (isOftTokenConfig(expectedConfig)) {
       return [];
     }
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
     if (!expectedConfig.remoteRouters) {
       return [];
     }
@@ -1097,13 +1108,17 @@ export class EvmWarpModule extends HyperlaneModule<
     );
 
     updateTransactions.push({
+      chain: this.chainName,
+      sender: actualConfig.owner,
       annotation: `Unenrolling Router ${this.args.addresses.deployedTokenRoute} on ${this.args.chain}`,
-      chainId: this.chainId,
-      to: contractToUpdate.address,
-      data: contractToUpdate.interface.encodeFunctionData(
-        'unenrollRemoteRouters(uint32[])',
-        [routesToUnenroll.map((k) => Number(k))],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: contractToUpdate.address,
+        data: contractToUpdate.interface.encodeFunctionData(
+          'unenrollRemoteRouters(uint32[])',
+          [routesToUnenroll.map((k) => Number(k))],
+        ),
+      },
     });
 
     return updateTransactions;
@@ -1112,7 +1127,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createAddRebalancersUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isMovableCollateralTokenConfig(expectedConfig) ||
       !isMovableCollateralTokenConfig(actualConfig)
@@ -1140,20 +1155,24 @@ export class EvmWarpModule extends HyperlaneModule<
     }
 
     return rebalancersToAdd.map((rebalancerToAdd) => ({
-      chainId: this.chainId,
+      chain: this.chainName,
+      sender: actualConfig.owner,
       annotation: `Adding rebalancer role to "${rebalancerToAdd}" on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-      to: this.args.addresses.deployedTokenRoute,
-      data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
-        'addRebalancer(address)',
-        [rebalancerToAdd],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: this.args.addresses.deployedTokenRoute,
+        data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
+          'addRebalancer(address)',
+          [rebalancerToAdd],
+        ),
+      },
     }));
   }
 
   createRemoveRebalancersUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isMovableCollateralTokenConfig(expectedConfig) ||
       !isMovableCollateralTokenConfig(actualConfig)
@@ -1181,13 +1200,17 @@ export class EvmWarpModule extends HyperlaneModule<
     }
 
     return rebalancersToRemove.map((rebalancerToRemove) => ({
-      chainId: this.chainId,
+      chain: this.chainName,
+      sender: actualConfig.owner,
       annotation: `Removing rebalancer role from "${rebalancerToRemove}" on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-      to: this.args.addresses.deployedTokenRoute,
-      data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
-        'removeRebalancer(address)',
-        [rebalancerToRemove],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: this.args.addresses.deployedTokenRoute,
+        data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
+          'removeRebalancer(address)',
+          [rebalancerToRemove],
+        ),
+      },
     }));
   }
 
@@ -1197,7 +1220,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createEnrollCrossCollateralRoutersTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isCrossCollateralTokenConfig(expectedConfig) ||
       !isCrossCollateralTokenConfig(actualConfig)
@@ -1243,13 +1266,17 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return [
       {
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Enrolling ${domainsToEnroll.length} CrossCollateralRouter routers on ${this.args.addresses.deployedTokenRoute} on ${this.chainName}`,
-        to: this.args.addresses.deployedTokenRoute,
-        data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
-          'enrollCrossCollateralRouters',
-          [domainsToEnroll, routersToEnroll],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
+            'enrollCrossCollateralRouters',
+            [domainsToEnroll, routersToEnroll],
+          ),
+        },
       },
     ];
   }
@@ -1260,7 +1287,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createUnenrollCrossCollateralRoutersTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isCrossCollateralTokenConfig(expectedConfig) ||
       !isCrossCollateralTokenConfig(actualConfig)
@@ -1304,13 +1331,17 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return [
       {
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Unenrolling ${domainsToUnenroll.length} CrossCollateralRouter routers on ${this.args.addresses.deployedTokenRoute} on ${this.chainName}`,
-        to: this.args.addresses.deployedTokenRoute,
-        data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
-          'unenrollCrossCollateralRouters',
-          [domainsToUnenroll, routersToUnenroll],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
+            'unenrollCrossCollateralRouters',
+            [domainsToUnenroll, routersToUnenroll],
+          ),
+        },
       },
     ];
   }
@@ -1335,7 +1366,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async getAllowedBridgesApprovalTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (
       !isMovableCollateralTokenConfig(expectedConfig) ||
       !isMovableCollateralTokenConfig(actualConfig)
@@ -1397,13 +1428,17 @@ export class EvmWarpModule extends HyperlaneModule<
     return Object.entries(filteredTokensToApproveByAllowedBridge).flatMap(
       ([bridge, tokensToApprove]) =>
         tokensToApprove.map((tokenToApprove) => ({
-          chainId: this.chainId,
+          chain: this.chainName,
+          sender: actualConfig.owner,
           annotation: `Approving allowed bridge "${bridge}" to spend token "${tokenToApprove}" on behalf of "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-          to: this.args.addresses.deployedTokenRoute,
-          data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
-            'approveTokenForBridge(address,address)',
-            [tokenToApprove, bridge],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: this.args.addresses.deployedTokenRoute,
+            data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
+              'approveTokenForBridge(address,address)',
+              [tokenToApprove, bridge],
+            ),
+          },
         })),
     );
   }
@@ -1411,7 +1446,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async createAddAllowedBridgesUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (
       !isMovableCollateralTokenConfig(expectedConfig) ||
       !isMovableCollateralTokenConfig(actualConfig)
@@ -1450,13 +1485,17 @@ export class EvmWarpModule extends HyperlaneModule<
     ).flatMap(([domain, allowedBridgesToAdd]) => {
       return allowedBridgesToAdd.map((bridgeToAdd) => {
         return {
-          chainId: this.chainId,
+          chain: this.chainName,
+          sender: actualConfig.owner,
           annotation: `Adding allowed bridge "${bridgeToAdd}" on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-          to: this.args.addresses.deployedTokenRoute,
-          data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
-            'addBridge(uint32,address)',
-            [domain, bridgeToAdd],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: this.args.addresses.deployedTokenRoute,
+            data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
+              'addBridge(uint32,address)',
+              [domain, bridgeToAdd],
+            ),
+          },
         };
       });
     });
@@ -1471,7 +1510,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createRemoveBridgesTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isMovableCollateralTokenConfig(expectedConfig) ||
       !isMovableCollateralTokenConfig(actualConfig)
@@ -1508,13 +1547,17 @@ export class EvmWarpModule extends HyperlaneModule<
       ([domain, allowedBridgesToAdd]) => {
         return allowedBridgesToAdd.map((bridgeToAdd) => {
           return {
-            chainId: this.chainId,
+            chain: this.chainName,
+            sender: actualConfig.owner,
             annotation: `Removing allowed bridge "${bridgeToAdd}" on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-            to: this.args.addresses.deployedTokenRoute,
-            data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
-              'removeBridge(uint32,address)',
-              [domain, bridgeToAdd],
-            ),
+            transaction: {
+              chainId: this.chainId,
+              to: this.args.addresses.deployedTokenRoute,
+              data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
+                'removeBridge(uint32,address)',
+                [domain, bridgeToAdd],
+              ),
+            },
           };
         });
       },
@@ -1524,7 +1567,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createAddRebalanceTargetsUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isCrossCollateralTokenConfig(expectedConfig) ||
       !isCrossCollateralTokenConfig(actualConfig)
@@ -1556,13 +1599,17 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return Object.entries(targetsToAddByDomain).flatMap(([domain, toAdd]) =>
       toAdd.map((target) => ({
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Adding rebalance target "${target}" for domain ${domain} on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-        to: this.args.addresses.deployedTokenRoute,
-        data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
-          'addRebalanceTarget(uint32,bytes32)',
-          [domain, target],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
+            'addRebalanceTarget(uint32,bytes32)',
+            [domain, target],
+          ),
+        },
       })),
     );
   }
@@ -1570,7 +1617,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createRemoveRebalanceTargetsTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isCrossCollateralTokenConfig(expectedConfig) ||
       !isCrossCollateralTokenConfig(actualConfig)
@@ -1599,13 +1646,17 @@ export class EvmWarpModule extends HyperlaneModule<
     return Object.entries(targetsToRemoveByDomain).flatMap(
       ([domain, toRemove]) =>
         toRemove.map((target) => ({
-          chainId: this.chainId,
+          chain: this.chainName,
+          sender: actualConfig.owner,
           annotation: `Removing rebalance target "${target}" for domain ${domain} on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-          to: this.args.addresses.deployedTokenRoute,
-          data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
-            'removeRebalanceTarget(uint32,bytes32)',
-            [domain, target],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: this.args.addresses.deployedTokenRoute,
+            data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
+              'removeRebalanceTarget(uint32,bytes32)',
+              [domain, target],
+            ),
+          },
         })),
     );
   }
@@ -1613,7 +1664,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createSetRecipientsUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isCrossCollateralTokenConfig(expectedConfig) ||
       !isCrossCollateralTokenConfig(actualConfig)
@@ -1646,13 +1697,17 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return Object.entries(recipientsToSetByDomain).map(
       ([domain, recipient]) => ({
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Setting rebalance recipient "${recipient}" for domain ${domain} on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-        to: this.args.addresses.deployedTokenRoute,
-        data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
-          'setRecipient(uint32,bytes32)',
-          [domain, recipient],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
+            'setRecipient(uint32,bytes32)',
+            [domain, recipient],
+          ),
+        },
       }),
     );
   }
@@ -1660,7 +1715,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createRemoveRecipientsTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isCrossCollateralTokenConfig(expectedConfig) ||
       !isCrossCollateralTokenConfig(actualConfig)
@@ -1690,13 +1745,17 @@ export class EvmWarpModule extends HyperlaneModule<
     );
 
     return recipientDomainsToRemove.map((domain) => ({
-      chainId: this.chainId,
+      chain: this.chainName,
+      sender: actualConfig.owner,
       annotation: `Removing rebalance recipient for domain ${domain} on token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-      to: this.args.addresses.deployedTokenRoute,
-      data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
-        'removeRecipient(uint32)',
-        [domain],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: this.args.addresses.deployedTokenRoute,
+        data: CrossCollateralRouter__factory.createInterface().encodeFunctionData(
+          'removeRecipient(uint32)',
+          [domain],
+        ),
+      },
     }));
   }
 
@@ -1725,7 +1784,7 @@ export class EvmWarpModule extends HyperlaneModule<
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
     upgradeScheduled: boolean,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (
       !isMovableCollateralTokenConfig(expectedConfig) ||
       !isMovableCollateralTokenConfig(actualConfig)
@@ -1811,7 +1870,7 @@ export class EvmWarpModule extends HyperlaneModule<
       }
     }
 
-    const revokeTxs: AnnotatedEV5Transaction[] = [];
+    const revokeTxs: EV5TransactionWithMetadata[] = [];
     for (const [bridge, tokensToRevoke] of tokensByBridge) {
       for (const token of tokensToRevoke) {
         const allowance = await IERC20__factory.connect(
@@ -1824,13 +1883,17 @@ export class EvmWarpModule extends HyperlaneModule<
         }
 
         revokeTxs.push({
-          chainId: this.chainId,
+          chain: this.chainName,
+          sender: actualConfig.owner,
           annotation: `Revoking legacy bridge allowance for token "${token}" and bridge "${bridge}" on "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-          to: this.args.addresses.deployedTokenRoute,
-          data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
-            'approveTokenForBridge(address,address)',
-            [token, bridge],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: this.args.addresses.deployedTokenRoute,
+            data: MovableCollateralRouter__factory.createInterface().encodeFunctionData(
+              'approveTokenForBridge(address,address)',
+              [token, bridge],
+            ),
+          },
         });
       }
     }
@@ -1841,7 +1904,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createAddRemoteOutputAssetsTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isEverclearTokenBridgeConfig(expectedConfig) ||
       !isEverclearTokenBridgeConfig(actualConfig)
@@ -1880,13 +1943,17 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return [
       {
-        chainId: this.multiProvider.getEvmChainId(this.chainId),
-        to: this.args.addresses.deployedTokenRoute,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Adding "${Object.keys(assets)}" output assets for token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-        data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
-          'setOutputAssetsBatch((uint32,bytes32)[])',
-          [assets],
-        ),
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(this.chainId),
+          to: this.args.addresses.deployedTokenRoute,
+          data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
+            'setOutputAssetsBatch((uint32,bytes32)[])',
+            [assets],
+          ),
+        },
       },
     ];
   }
@@ -1894,7 +1961,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createRemoveRemoteOutputAssetsTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isEverclearTokenBridgeConfig(expectedConfig) ||
       !isEverclearTokenBridgeConfig(actualConfig)
@@ -1936,13 +2003,17 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return [
       {
-        chainId: this.multiProvider.getEvmChainId(this.chainId),
-        to: this.args.addresses.deployedTokenRoute,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Removing "${outputAssetsToRemove}" output assets from token "${this.args.addresses.deployedTokenRoute}" on chain "${this.chainName}"`,
-        data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
-          'setOutputAssetsBatch((uint32,bytes32)[])',
-          [assets],
-        ),
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(this.chainId),
+          to: this.args.addresses.deployedTokenRoute,
+          data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
+            'setOutputAssetsBatch((uint32,bytes32)[])',
+            [assets],
+          ),
+        },
       },
     ];
   }
@@ -1950,7 +2021,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createUpdateEverclearFeeParamsTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isEverclearTokenBridgeConfig(expectedConfig) ||
       !isEverclearTokenBridgeConfig(actualConfig)
@@ -1998,13 +2069,17 @@ export class EvmWarpModule extends HyperlaneModule<
       // Deadline is in seconds
       const humanReadableDeadline = new Date(deadline * 1000).toISOString();
       return {
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Setting Everclear fee params with deadline "${humanReadableDeadline}" for domain "${domainId}" on token "${this.args.addresses.deployedTokenRoute}" and chain "${this.chainName}"`,
-        chainId: this.multiProvider.getEvmChainId(this.chainName),
-        to: this.args.addresses.deployedTokenRoute,
-        data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
-          'setFeeParams',
-          [domainId, fee, deadline, signature],
-        ),
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(this.chainName),
+          to: this.args.addresses.deployedTokenRoute,
+          data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
+            'setFeeParams',
+            [domainId, fee, deadline, signature],
+          ),
+        },
       };
     });
   }
@@ -2012,7 +2087,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createRemoveEverclearFeeParamsTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isEverclearTokenBridgeConfig(expectedConfig) ||
       !isEverclearTokenBridgeConfig(actualConfig)
@@ -2042,14 +2117,18 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return outputAssetsToRemove.map((domainId) => {
       return {
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Removing Everclear fee params for domain "${domainId}" on token "${this.args.addresses.deployedTokenRoute}" and chain "${this.chainName}"`,
-        chainId: this.multiProvider.getEvmChainId(this.chainName),
-        to: this.args.addresses.deployedTokenRoute,
-        data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
-          'setFeeParams',
-          // Setting default values to reset the config for the provided domain
-          [domainId, 0, 0, '0x'],
-        ),
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(this.chainName),
+          to: this.args.addresses.deployedTokenRoute,
+          data: EverclearTokenBridge__factory.createInterface().encodeFunctionData(
+            'setFeeParams',
+            // Setting default values to reset the config for the provided domain
+            [domainId, 0, 0, '0x'],
+          ),
+        },
       };
     });
   }
@@ -2064,12 +2143,12 @@ export class EvmWarpModule extends HyperlaneModule<
   createSetDestinationGasUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     // OFT contracts don't have GasRouter interface — no destination gas config
     if (isOftTokenConfig(expectedConfig)) {
       return [];
     }
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
     if (!expectedConfig.destinationGas) {
       return [];
     }
@@ -2158,13 +2237,17 @@ export class EvmWarpModule extends HyperlaneModule<
       );
 
       updateTransactions.push({
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Setting destination gas for ${this.args.addresses.deployedTokenRoute} on ${this.args.chain}`,
-        to: contractToUpdate.address,
-        data: contractToUpdate.interface.encodeFunctionData(
-          'setDestinationGas((uint32,uint256)[])',
-          [gasRouterConfigs],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: contractToUpdate.address,
+          data: contractToUpdate.interface.encodeFunctionData(
+            'setDestinationGas((uint32,uint256)[])',
+            [gasRouterConfigs],
+          ),
+        },
       });
     }
     return updateTransactions;
@@ -2181,8 +2264,8 @@ export class EvmWarpModule extends HyperlaneModule<
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
     opaqueCombinedHookIsmAddress?: Address,
-  ): Promise<AnnotatedEV5Transaction[]> {
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+  ): Promise<EV5TransactionWithMetadata[]> {
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
     if (!expectedConfig.interchainSecurityModule) {
       return [];
     }
@@ -2210,13 +2293,17 @@ export class EvmWarpModule extends HyperlaneModule<
       );
 
       updateTransactions.push({
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Setting ISM for Warp Route to ${expectedDeployedIsm}`,
-        to: contractToUpdate.address,
-        data: contractToUpdate.interface.encodeFunctionData(
-          'setInterchainSecurityModule',
-          [expectedDeployedIsm],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: contractToUpdate.address,
+          data: contractToUpdate.interface.encodeFunctionData(
+            'setInterchainSecurityModule',
+            [expectedDeployedIsm],
+          ),
+        },
       });
     }
 
@@ -2226,7 +2313,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async createHookUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     return this.createHookAndPredicateUpdateTxs(actualConfig, expectedConfig);
   }
 
@@ -2238,8 +2325,8 @@ export class EvmWarpModule extends HyperlaneModule<
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
     opaqueCombinedHookIsmAddress?: Address,
-  ): Promise<AnnotatedEV5Transaction[]> {
-    let hookTransactions: AnnotatedEV5Transaction[] = [];
+  ): Promise<EV5TransactionWithMetadata[]> {
+    let hookTransactions: EV5TransactionWithMetadata[] = [];
     let newHookAddress: Address | undefined;
 
     // Explicit type annotation narrows away the undefined that TypeScript infers
@@ -2322,6 +2409,7 @@ export class EvmWarpModule extends HyperlaneModule<
               'setHook',
               [addr],
             ),
+          clientContractOwner: actualConfig.owner,
           logger: this.logger,
           mailbox: actualConfig.mailbox,
           multiProvider: this.multiProvider,
@@ -2347,15 +2435,19 @@ export class EvmWarpModule extends HyperlaneModule<
           'Removing custom hook: generating setHook(zero)',
         );
         hookTransactions.push({
+          chain: this.chainName,
+          sender: actualConfig.owner,
           annotation: needsDelayedFlowRemoval
             ? 'Remove delayed-flow hook (router will use mailbox default)'
             : 'Remove predicate wrapper: clear custom hook (router will use mailbox default)',
-          chainId: this.chainId,
-          to: this.args.addresses.deployedTokenRoute,
-          data: MailboxClient__factory.createInterface().encodeFunctionData(
-            'setHook',
-            [constants.AddressZero],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: this.args.addresses.deployedTokenRoute,
+            data: MailboxClient__factory.createInterface().encodeFunctionData(
+              'setHook',
+              [constants.AddressZero],
+            ),
+          },
         });
       }
     }
@@ -2378,7 +2470,7 @@ export class EvmWarpModule extends HyperlaneModule<
     const effectiveHookTransactions =
       hookTransactions.length > 0 && deploysNewWrapper
         ? hookTransactions.filter(
-            (tx) =>
+            ({ transaction: tx }) =>
               !(
                 tx.to &&
                 eqAddress(tx.to, this.args.addresses.deployedTokenRoute) &&
@@ -2554,7 +2646,7 @@ export class EvmWarpModule extends HyperlaneModule<
     expectedConfig: HypTokenRouterConfig,
     pendingHookAddress?: Address,
   ): Promise<{
-    transactions: AnnotatedEV5Transaction[];
+    transactions: EV5TransactionWithMetadata[];
     deploysNewWrapper: boolean;
   }> {
     // Only proceed if expectedConfig has predicateWrapper
@@ -2598,9 +2690,13 @@ export class EvmWarpModule extends HyperlaneModule<
       return {
         transactions: [
           {
-            ...transferOwnershipTx,
-            chainId: this.chainId,
+            chain: this.chainName,
+            sender: existingWrapper.onchainOwner,
             annotation: `Transferring predicate wrapper ownership to ${predicateWrapperConfig.owner}`,
+            transaction: {
+              ...transferOwnershipTx,
+              chainId: this.chainId,
+            },
           },
         ],
         deploysNewWrapper: false,
@@ -2652,10 +2748,14 @@ export class EvmWarpModule extends HyperlaneModule<
     return {
       transactions: [
         {
+          chain: this.chainName,
+          sender: actualConfig.owner,
           annotation:
             'Set aggregation hook wrapping PredicateRouterWrapper on warp route',
-          chainId: this.chainId,
-          ...result.setHookTx,
+          transaction: {
+            chainId: this.chainId,
+            ...result.setHookTx,
+          },
         },
       ],
       deploysNewWrapper: true,
@@ -2665,7 +2765,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createFeeHookUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     // Keep the public helper safe when called outside updatePhases.
     assertFeeHookSupported(
       expectedConfig,
@@ -2692,13 +2792,17 @@ export class EvmWarpModule extends HyperlaneModule<
     const newFeeHook = expectedFeeHook ?? constants.AddressZero;
     return [
       {
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Setting feeHook to ${newFeeHook}`,
-        to: this.args.addresses.deployedTokenRoute,
-        data: TokenRouter__factory.createInterface().encodeFunctionData(
-          'setFeeHook',
-          [newFeeHook],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: TokenRouter__factory.createInterface().encodeFunctionData(
+            'setFeeHook',
+            [newFeeHook],
+          ),
+        },
       },
     ];
   }
@@ -2720,18 +2824,22 @@ export class EvmWarpModule extends HyperlaneModule<
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
     tokenReaderParams?: Partial<TokenFeeReaderParams>,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (!expectedConfig.tokenFee) {
       if (actualConfig.tokenFee) {
         return [
           {
+            chain: this.chainName,
+            sender: actualConfig.owner,
             annotation: 'Removing fee recipient...',
-            chainId: this.chainId,
-            to: this.args.addresses.deployedTokenRoute,
-            data: TokenRouter__factory.createInterface().encodeFunctionData(
-              'setFeeRecipient(address)',
-              [constants.AddressZero],
-            ),
+            transaction: {
+              chainId: this.chainId,
+              to: this.args.addresses.deployedTokenRoute,
+              data: TokenRouter__factory.createInterface().encodeFunctionData(
+                'setFeeRecipient(address)',
+                [constants.AddressZero],
+              ),
+            },
           },
         ];
       }
@@ -2789,13 +2897,17 @@ export class EvmWarpModule extends HyperlaneModule<
 
       return [
         {
+          chain: this.chainName,
+          sender: actualConfig.owner,
           annotation: 'Setting new routing fee...',
-          chainId: this.chainId,
-          to: this.args.addresses.deployedTokenRoute,
-          data: TokenRouter__factory.createInterface().encodeFunctionData(
-            'setFeeRecipient(address)',
-            [deployedFee],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: this.args.addresses.deployedTokenRoute,
+            data: TokenRouter__factory.createInterface().encodeFunctionData(
+              'setFeeRecipient(address)',
+              [deployedFee],
+            ),
+          },
         },
       ];
     }
@@ -2875,13 +2987,17 @@ export class EvmWarpModule extends HyperlaneModule<
     // Only call setFeeRecipient if the fee recipient address has changed
     if (!eqAddress(currentTokenFee.address, deployedFee)) {
       updateTransactions.push({
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: 'Updating routing fee...',
-        chainId: this.chainId,
-        to: this.args.addresses.deployedTokenRoute,
-        data: TokenRouter__factory.createInterface().encodeFunctionData(
-          'setFeeRecipient(address)',
-          [deployedFee],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: TokenRouter__factory.createInterface().encodeFunctionData(
+            'setFeeRecipient(address)',
+            [deployedFee],
+          ),
+        },
       });
     }
     return updateTransactions;
@@ -2897,14 +3013,15 @@ export class EvmWarpModule extends HyperlaneModule<
   createOwnershipUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
-    return transferOwnershipTransactions(
-      this.multiProvider.getEvmChainId(this.args.chain),
-      this.args.addresses.deployedTokenRoute,
-      actualConfig,
-      expectedConfig,
-      `${expectedConfig.type} Warp Route`,
-    );
+  ): EV5TransactionWithMetadata[] {
+    return transferOwnershipTransactions({
+      chain: this.chainName,
+      chainId: this.multiProvider.getEvmChainId(this.args.chain),
+      contract: this.args.addresses.deployedTokenRoute,
+      actual: actualConfig,
+      expected: expectedConfig,
+      label: `${expectedConfig.type} Warp Route`,
+    });
   }
 
   /**
@@ -2918,7 +3035,7 @@ export class EvmWarpModule extends HyperlaneModule<
     opaqueCombinedHookIsmAddress?: Address,
   ): Promise<{
     deployedIsm: Address;
-    updateTransactions: AnnotatedEV5Transaction[];
+    updateTransactions: EV5TransactionWithMetadata[];
   }> {
     assert(expectedConfig.interchainSecurityModule, 'Ism derived incorrectly');
 
@@ -3015,8 +3132,8 @@ export class EvmWarpModule extends HyperlaneModule<
   async upgradeWarpRouteImplementationTx(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+  ): Promise<EV5TransactionWithMetadata[]> {
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
 
     assert(
       expectedConfig.type !== TokenType.unknown,
@@ -3099,13 +3216,17 @@ export class EvmWarpModule extends HyperlaneModule<
     );
 
     updateTransactions.push({
-      chainId: this.chainId,
+      chain: this.chainName,
+      sender: actualConfig.proxyAdmin?.owner,
       annotation: `Upgrading Warp Route implementation on ${this.args.chain}`,
-      to: proxyAdminAddress,
-      data: ProxyAdmin__factory.createInterface().encodeFunctionData(
-        'upgrade',
-        [proxyAddress, implementation.address],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: proxyAdminAddress,
+        data: ProxyAdmin__factory.createInterface().encodeFunctionData(
+          'upgrade',
+          [proxyAddress, implementation.address],
+        ),
+      },
     });
 
     return updateTransactions;
@@ -3114,7 +3235,8 @@ export class EvmWarpModule extends HyperlaneModule<
   async createAddCctpDomainsTxs(
     expectedConfig: HypTokenRouterConfig,
     domains: CctpDomain[],
-  ): Promise<AnnotatedEV5Transaction[]> {
+    routerOwner: Address,
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (
       !isCctpTokenConfig(expectedConfig) ||
       expectedConfig.cctpVersion !== 'V2'
@@ -3189,12 +3311,16 @@ export class EvmWarpModule extends HyperlaneModule<
 
     return [
       {
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: routerOwner,
         annotation: `Adding ${missingDomains.length} CCTP domain mapping(s) on ${this.args.chain}`,
-        to: this.args.addresses.deployedTokenRoute,
-        data: tokenBridge.interface.encodeFunctionData('addDomains', [
-          missingDomains,
-        ]),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: tokenBridge.interface.encodeFunctionData('addDomains', [
+            missingDomains,
+          ]),
+        },
       },
     ];
   }
@@ -3202,7 +3328,7 @@ export class EvmWarpModule extends HyperlaneModule<
   createSetMaxFeePpmTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (
       !isCctpTokenConfig(expectedConfig) ||
       expectedConfig.cctpVersion !== 'V2' ||
@@ -3237,13 +3363,17 @@ export class EvmWarpModule extends HyperlaneModule<
     const maxFeePpm = Math.round(expectedConfig.maxFeeBps * 100);
     return [
       {
-        chainId: this.chainId,
+        chain: this.chainName,
+        sender: actualConfig.owner,
         annotation: `Setting maxFeePpm to ${maxFeePpm} on ${this.args.chain}`,
-        to: this.args.addresses.deployedTokenRoute,
-        data: TokenBridgeCctpV2__factory.createInterface().encodeFunctionData(
-          'setMaxFeePpm',
-          [maxFeePpm],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedTokenRoute,
+          data: TokenBridgeCctpV2__factory.createInterface().encodeFunctionData(
+            'setMaxFeePpm',
+            [maxFeePpm],
+          ),
+        },
       },
     ];
   }
@@ -3298,7 +3428,10 @@ export class EvmWarpModule extends HyperlaneModule<
           config,
         ); // @TODO Remove when EvmWarpModule.create can be used
       const onlyTxIndex = 0;
-      await multiProvider.sendTransaction(chain, enrollRemoteTxs[onlyTxIndex]);
+      await multiProvider.sendTransaction(
+        chain,
+        enrollRemoteTxs[onlyTxIndex].transaction,
+      );
     }
 
     if (
@@ -3311,8 +3444,8 @@ export class EvmWarpModule extends HyperlaneModule<
         config,
       ); // @TODO Remove when EvmWarpModule.create can be used
 
-      for (const tx of addRebalancerTxs) {
-        await multiProvider.sendTransaction(chain, tx);
+      for (const { transaction } of addRebalancerTxs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
     }
 
@@ -3326,8 +3459,8 @@ export class EvmWarpModule extends HyperlaneModule<
         config,
       ); // @TODO Remove when EvmWarpModule.create can be used
 
-      for (const tx of addBridgesTxs) {
-        await multiProvider.sendTransaction(chain, tx);
+      for (const { transaction } of addBridgesTxs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
     }
 
@@ -3345,8 +3478,8 @@ export class EvmWarpModule extends HyperlaneModule<
         ...updateEverclearFeeParamsTxs,
       ];
 
-      for (const tx of everclearTxs) {
-        await multiProvider.sendTransaction(chain, tx);
+      for (const { transaction } of everclearTxs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
     }
 
@@ -3360,8 +3493,8 @@ export class EvmWarpModule extends HyperlaneModule<
         config,
       );
 
-      for (const tx of enrollTxs) {
-        await multiProvider.sendTransaction(chain, tx);
+      for (const { transaction } of enrollTxs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
     }
 

@@ -22,7 +22,7 @@ import {
 } from '../core/AbstractHyperlaneModule.js';
 import { MultiProtocolProvider } from '../providers/MultiProtocolProvider.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainName, DeployedOwnableConfig, OwnableConfig } from '../types.js';
 
 import {
@@ -140,13 +140,21 @@ const AEVO_INTERFACE = new utils.Interface(XERC20_AEVO_ABI);
  * ownership cannot be renounced either, and an expected owner of the zero
  * address is refused instead of emitting a transaction that fails.
  */
-export function transferAevoOwnershipTransactions(
-  chainId: EvmChainId,
-  token: Address,
-  actual: OwnableConfig,
-  expected: OwnableConfig,
-  label?: string,
-): AnnotatedEV5Transaction[] {
+export function transferAevoOwnershipTransactions({
+  chain,
+  chainId,
+  contract,
+  actual,
+  expected,
+  label,
+}: {
+  chain: ChainName;
+  chainId: EvmChainId;
+  contract: Address;
+  actual: OwnableConfig;
+  expected: OwnableConfig;
+  label?: string;
+}): EV5TransactionWithMetadata[] {
   if (
     eqAddress(actual.owner, expected.owner) ||
     (isZeroishAddressEvm(actual.owner) && isZeroishAddressEvm(expected.owner))
@@ -156,17 +164,21 @@ export function transferAevoOwnershipTransactions(
 
   assert(
     !isZeroishAddressEvm(expected.owner),
-    `${label ?? token} is an ${XERC20Type.Aevo} token, whose ownership cannot be renounced: its setOwner reverts on the zero address`,
+    `${label ?? contract} is an ${XERC20Type.Aevo} token, whose ownership cannot be renounced: its setOwner reverts on the zero address`,
   );
 
   return [
     {
-      chainId,
-      annotation: `Transferring ownership of ${label ?? token} from ${
+      chain,
+      sender: actual.owner,
+      annotation: `Transferring ownership of ${label ?? contract} from ${
         actual.owner
       } to ${expected.owner} through setOwner, which takes effect at once`,
-      to: token,
-      data: AEVO_INTERFACE.encodeFunctionData('setOwner', [expected.owner]),
+      transaction: {
+        chainId,
+        to: contract,
+        data: AEVO_INTERFACE.encodeFunctionData('setOwner', [expected.owner]),
+      },
     },
   ];
 }
@@ -268,7 +280,7 @@ export class EvmXERC20Module extends HyperlaneModule<
   async update(
     config: XERC20ModuleConfig,
     { includeOwnership = false }: { includeOwnership?: boolean } = {},
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     // A config handed in directly is not necessarily one `fromWarpRouteConfig`
     // normalized.
     const expectedConfig: XERC20ModuleConfig = {
@@ -284,7 +296,7 @@ export class EvmXERC20Module extends HyperlaneModule<
       `XERC20 type mismatch: expected ${expectedConfig.type} but on-chain is ${actualConfig.type}`,
     );
 
-    const transactions: AnnotatedEV5Transaction[] = [];
+    const transactions: EV5TransactionWithMetadata[] = [];
 
     const { missingBridges, extraBridges, limitMismatches } =
       this.detectDriftFromConfigs(expectedConfig, actualConfig);
@@ -292,19 +304,31 @@ export class EvmXERC20Module extends HyperlaneModule<
     for (const bridge of missingBridges) {
       const limits = expectedConfig.limits[bridge];
       if (limits) {
-        const txs = await this.generateAddBridgeTxs(bridge, limits);
+        const txs = await this.generateAddBridgeTxs(
+          bridge,
+          limits,
+          actualConfig.owner,
+        );
         transactions.push(...txs);
       }
     }
 
     for (const { bridge, expected, actual } of limitMismatches) {
-      const txs = await this.generateSetLimitsTxs(bridge, expected, actual);
+      const txs = await this.generateSetLimitsTxs(
+        bridge,
+        expected,
+        actual,
+        actualConfig.owner,
+      );
       transactions.push(...txs);
     }
 
     if (expectedConfig.type === XERC20Type.Velo) {
       for (const bridge of extraBridges) {
-        const txs = await this.generateRemoveBridgeTxs(bridge);
+        const txs = await this.generateRemoveBridgeTxs(
+          bridge,
+          actualConfig.owner,
+        );
         transactions.push(...txs);
       }
     }
@@ -335,10 +359,10 @@ export class EvmXERC20Module extends HyperlaneModule<
   protected generateOwnershipTransferTxs(
     expectedConfig: XERC20ModuleConfig,
     actualConfig: XERC20ModuleConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     const chainId = this.multiProvider.getEvmChainId(this.chainName);
     const xERC20Address = this.args.addresses.xERC20;
-    const transactions: AnnotatedEV5Transaction[] = [];
+    const transactions: EV5TransactionWithMetadata[] = [];
 
     // An Aevo token has an owner(), so an owner that reads as none cannot be
     // handed over from, where another type may be a token without one.
@@ -355,25 +379,27 @@ export class EvmXERC20Module extends HyperlaneModule<
           ? transferAevoOwnershipTransactions
           : transferOwnershipTransactions;
       transactions.push(
-        ...transferTokenOwnership(
+        ...transferTokenOwnership({
+          chain: this.chainName,
           chainId,
-          xERC20Address,
-          { owner: actualConfig.owner },
-          { owner: expectedConfig.owner },
-          `XERC20 ${xERC20Address}`,
-        ),
+          contract: xERC20Address,
+          actual: { owner: actualConfig.owner },
+          expected: { owner: expectedConfig.owner },
+          label: `XERC20 ${xERC20Address}`,
+        }),
       );
     }
 
     if (expectedConfig.proxyAdmin?.owner && actualConfig.proxyAdmin?.address) {
       transactions.push(
-        ...transferOwnershipTransactions(
+        ...transferOwnershipTransactions({
+          chain: this.chainName,
           chainId,
-          actualConfig.proxyAdmin.address,
-          { owner: actualConfig.proxyAdmin.owner },
-          { owner: expectedConfig.proxyAdmin.owner },
-          `XERC20 ProxyAdmin ${actualConfig.proxyAdmin.address}`,
-        ),
+          contract: actualConfig.proxyAdmin.address,
+          actual: { owner: actualConfig.proxyAdmin.owner },
+          expected: { owner: expectedConfig.proxyAdmin.owner },
+          label: `XERC20 ProxyAdmin ${actualConfig.proxyAdmin.address}`,
+        }),
       );
     }
 
@@ -458,15 +484,19 @@ export class EvmXERC20Module extends HyperlaneModule<
    * lets an Aevo minter that is already authorized be changed by its cap alone.
    * Without it, an authorized minter gets the cap and then the authority, and
    * one that is revoked gets the authority alone.
+   *
+   * `owner` is the token's current owner, the sender of every returned
+   * transaction, or `undefined` for a token that exposes no owner.
    */
   async generateSetLimitsTxs(
     bridge: Address,
     limits: XERC20Limits,
-    actual?: XERC20Limits,
-  ): Promise<AnnotatedEV5Transaction[]> {
+    actual: XERC20Limits | undefined,
+    owner: Address | undefined,
+  ): Promise<EV5TransactionWithMetadata[]> {
     const xERC20Address = this.args.addresses.xERC20;
     const chainId = this.multiProvider.getEvmChainId(this.chainName);
-    const transactions: AnnotatedEV5Transaction[] = [];
+    const transactions: EV5TransactionWithMetadata[] = [];
 
     switch (limits.type) {
       case XERC20Type.Standard: {
@@ -481,7 +511,9 @@ export class EvmXERC20Module extends HyperlaneModule<
           BigInt(limits.mint),
           BigInt(limits.burn),
         );
-        transactions.push(this.annotateTransaction(tx, chainId, xERC20Address));
+        transactions.push(
+          this.annotateTransaction(tx, chainId, xERC20Address, owner),
+        );
         break;
       }
       case XERC20Type.Velo: {
@@ -496,7 +528,7 @@ export class EvmXERC20Module extends HyperlaneModule<
           BigInt(limits.bufferCap),
         );
         transactions.push(
-          this.annotateTransaction(bufferCapTx, chainId, xERC20Address),
+          this.annotateTransaction(bufferCapTx, chainId, xERC20Address, owner),
         );
 
         const rateLimitTx = await adapter.populateSetRateLimitPerSecondTx(
@@ -504,7 +536,7 @@ export class EvmXERC20Module extends HyperlaneModule<
           BigInt(limits.rateLimitPerSecond),
         );
         transactions.push(
-          this.annotateTransaction(rateLimitTx, chainId, xERC20Address),
+          this.annotateTransaction(rateLimitTx, chainId, xERC20Address, owner),
         );
         break;
       }
@@ -524,6 +556,7 @@ export class EvmXERC20Module extends HyperlaneModule<
               await adapter.populateUpdateAuthorityTx(bridge, false),
               chainId,
               xERC20Address,
+              owner,
             ),
           );
           break;
@@ -542,6 +575,7 @@ export class EvmXERC20Module extends HyperlaneModule<
             ),
             chainId,
             xERC20Address,
+            owner,
           ),
         );
         if (!(actual?.type === XERC20Type.Aevo && actual.authorized)) {
@@ -550,6 +584,7 @@ export class EvmXERC20Module extends HyperlaneModule<
               await adapter.populateUpdateAuthorityTx(bridge, true),
               chainId,
               xERC20Address,
+              owner,
             ),
           );
         }
@@ -574,13 +609,14 @@ export class EvmXERC20Module extends HyperlaneModule<
   async generateAddBridgeTxs(
     bridge: Address,
     limits: XERC20Limits,
-  ): Promise<AnnotatedEV5Transaction[]> {
+    owner: Address | undefined,
+  ): Promise<EV5TransactionWithMetadata[]> {
     switch (limits.type) {
       case XERC20Type.Standard:
       case XERC20Type.Aevo:
-        return this.generateSetLimitsTxs(bridge, limits);
+        return this.generateSetLimitsTxs(bridge, limits, undefined, owner);
       case XERC20Type.Velo:
-        return this.generateAddVeloBridgeTxs(bridge, limits);
+        return this.generateAddVeloBridgeTxs(bridge, limits, owner);
       default: {
         const exhaustiveCheck: never = limits;
         throw new Error(
@@ -593,7 +629,8 @@ export class EvmXERC20Module extends HyperlaneModule<
   protected async generateAddVeloBridgeTxs(
     bridge: Address,
     limits: VeloXERC20Limits,
-  ): Promise<AnnotatedEV5Transaction[]> {
+    owner: Address | undefined,
+  ): Promise<EV5TransactionWithMetadata[]> {
     const xERC20Address = this.args.addresses.xERC20;
     const chainId = this.multiProvider.getEvmChainId(this.chainName);
 
@@ -609,7 +646,7 @@ export class EvmXERC20Module extends HyperlaneModule<
       bridge,
     );
 
-    return [this.annotateTransaction(tx, chainId, xERC20Address)];
+    return [this.annotateTransaction(tx, chainId, xERC20Address, owner)];
   }
 
   /**
@@ -617,7 +654,8 @@ export class EvmXERC20Module extends HyperlaneModule<
    */
   async generateRemoveBridgeTxs(
     bridge: Address,
-  ): Promise<AnnotatedEV5Transaction[]> {
+    owner: Address | undefined,
+  ): Promise<EV5TransactionWithMetadata[]> {
     const xERC20Address = this.args.addresses.xERC20;
     const chainId = this.multiProvider.getEvmChainId(this.chainName);
 
@@ -628,19 +666,24 @@ export class EvmXERC20Module extends HyperlaneModule<
     );
 
     const tx = await adapter.populateRemoveBridgeTx(bridge);
-    return [this.annotateTransaction(tx, chainId, xERC20Address)];
+    return [this.annotateTransaction(tx, chainId, xERC20Address, owner)];
   }
 
   protected annotateTransaction(
     tx: PopulatedTransaction,
     chainId: number,
     to: Address,
-  ): AnnotatedEV5Transaction {
+    owner: Address | undefined,
+  ): EV5TransactionWithMetadata {
     return {
-      ...tx,
-      chainId,
-      to,
+      chain: this.chainName,
+      sender: owner,
       annotation: `XERC20 limit update for ${to}`,
+      transaction: {
+        ...tx,
+        chainId,
+        to,
+      },
     };
   }
 
