@@ -54,14 +54,13 @@ const dailyCapacity = (tokens: number): string => {
   return (windows * RATE_LIMIT_DURATION_SECONDS).toString();
 };
 
-// n-of-n: mailbox default ISM verification, plus blacklist, pause and an
-// inbound daily cap owned by the Turnkey pauser.
+// n-of-n: mailbox default ISM verification, plus pause and an inbound daily
+// cap owned by the Turnkey pauser.
 const getSecuredIsm = (inboundTokensPerDay: number): IsmConfig => ({
   type: IsmType.AGGREGATION,
-  threshold: 4,
+  threshold: 3,
   modules: [
     { type: IsmType.MAILBOX_DEFAULT },
-    { type: IsmType.BLACKLIST, owner: PAUSER, blacklistedIds: [] },
     { type: IsmType.PAUSABLE, owner: PAUSER, paused: false },
     {
       type: IsmType.RATE_LIMITED,
