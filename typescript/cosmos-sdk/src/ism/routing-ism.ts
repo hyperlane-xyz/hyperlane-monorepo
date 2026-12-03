@@ -18,8 +18,8 @@ import { eqAddressCosmos, isNullish } from '@hyperlane-xyz/utils';
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
 import {
-  type AnnotatedEncodeObject,
   type CosmosChainConfig,
+  type CosmosTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { type CosmosIsmQueryClient, getRoutingIsmConfig } from './ism-query.js';
@@ -147,11 +147,11 @@ export class CosmosRoutingIsmRawWriter
 
   async update(
     artifact: ArtifactDeployed<RawRoutingIsmArtifactConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
     const currentConfig = await this.read(deployed.address);
 
-    const transactions: AnnotatedEncodeObject[] = [];
+    const transactions: CosmosTransactionWithMetadata[] = [];
 
     // This is the address that has to execute the update transactions
     const currentOwnerAddress = currentConfig.config.owner;
@@ -181,7 +181,11 @@ export class CosmosRoutingIsmRawWriter
               domainId: domain,
             },
           );
-          transactions.push(removeTx);
+          transactions.push({
+            chain: this.chainConfig.chainName,
+            sender: currentOwnerAddress,
+            transaction: removeTx,
+          });
         }
 
         const transaction = await getSetRoutingIsmRouteTx(currentOwnerAddress, {
@@ -189,7 +193,11 @@ export class CosmosRoutingIsmRawWriter
           domainIsm: { domainId: domain, ismAddress: expectedIsmAddress },
         });
 
-        transactions.push(transaction);
+        transactions.push({
+          chain: this.chainConfig.chainName,
+          sender: currentOwnerAddress,
+          transaction,
+        });
       }
     }
 
@@ -207,7 +215,11 @@ export class CosmosRoutingIsmRawWriter
           },
         );
 
-        transactions.push(transaction);
+        transactions.push({
+          chain: this.chainConfig.chainName,
+          sender: currentOwnerAddress,
+          transaction,
+        });
       }
     }
 
@@ -218,7 +230,11 @@ export class CosmosRoutingIsmRawWriter
         newOwner: config.owner,
       });
 
-      transactions.push(transaction);
+      transactions.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwnerAddress,
+        transaction,
+      });
     }
 
     return transactions;

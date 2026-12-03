@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { type ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -239,7 +239,11 @@ describe('Cosmos ISM Artifact API (e2e)', function () {
       expect(txs).to.be.an('array').with.length.greaterThan(0);
 
       for (const tx of txs) {
-        await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_COSMOS_CHAIN_METADATA.name,
+          sender: cosmosSigner.getSignerAddress(),
+        });
+        await signer.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);
@@ -272,7 +276,11 @@ describe('Cosmos ISM Artifact API (e2e)', function () {
       expect(txs).to.be.an('array').with.length.greaterThan(0);
 
       for (const tx of txs) {
-        await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_COSMOS_CHAIN_METADATA.name,
+          sender: cosmosSigner.getSignerAddress(),
+        });
+        await signer.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);
@@ -315,7 +323,11 @@ describe('Cosmos ISM Artifact API (e2e)', function () {
       expect(txs).to.be.an('array').with.length.greaterThan(0);
 
       for (const tx of txs) {
-        await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_COSMOS_CHAIN_METADATA.name,
+          sender: cosmosSigner.getSignerAddress(),
+        });
+        await signer.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);
@@ -345,7 +357,11 @@ describe('Cosmos ISM Artifact API (e2e)', function () {
       expect(txs).to.be.an('array').with.length.greaterThan(0);
 
       for (const tx of txs) {
-        await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_COSMOS_CHAIN_METADATA.name,
+          sender: cosmosSigner.getSignerAddress(),
+        });
+        await signer.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader(AltVM.IsmType.ROUTING);
