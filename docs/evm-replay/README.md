@@ -1,11 +1,18 @@
 # Replay Hyperlane transactions with evm2
 
-Replay captured Ethereum mainnet blocks offline to inspect a Mailbox delivery or Warp transfer. Each fixture includes the full block and the pre-state touched by its transactions. Replay checks block gas and the canonical receipt root. The fixture contains sparse state, so replay skips comparison against the canonical state root.
+Replay captured Ethereum mainnet blocks offline to inspect a Mailbox delivery or Warp transfer. Each fixture includes the full block and the pre-state touched by its transactions. Replay checks block gas and the canonical receipt root. The displayed state root is computed from the sparse fixture state.
 
 | Call                                 |                                  Ethereum block | Transaction index (zero-based) | Fixture                                              |
 | ------------------------------------ | ----------------------------------------------: | -----------------------------: | ---------------------------------------------------- |
 | `Mailbox.process`                    | [26552041](https://etherscan.io/block/26552041) |                            107 | [Mailbox fixture](fixtures/mailbox-26552041.bin.zst) |
 | HYPER `transferRemote` via a wrapper | [25345867](https://etherscan.io/block/25345867) |                              2 | [Warp fixture](fixtures/warp-25345867.bin.zst)       |
+
+Use the block link and transaction index to find each call in the explorer. Both blocks were captured on 2026-12-03 from `https://ethereum.reth.rs/rpc` with the pinned CLI below.
+
+The fixture SHA-256 digests are base64-encoded. Verify a file with `openssl dgst -sha256 -binary <file> | openssl base64 -A`.
+
+- `mailbox-26552041.bin.zst` `CEv4uwGVRFxjKnLWOfd34cJNSDl5dA5d79ks6klfSi0=`
+- `warp-25345867.bin.zst` `/HVRSEZqwpOUd8XbbJSRR5hYRMKdT4cLF2KnEBR4IG8=`
 
 ## Install and replay
 
@@ -20,9 +27,9 @@ evm2 replay --json-output docs/evm-replay/fixtures/mailbox-26552041.bin.zst
 evm2 replay --json-output docs/evm-replay/fixtures/warp-25345867.bin.zst
 ```
 
-Each replay prints one JSON result with `"pass":true`, followed by a text summary.
+A passing replay prints one JSON case result with `"pass":true`, followed by a text summary.
 
-To inspect opcode traces, write the JSON records to a temporary file. This traces the full block and can produce hundreds of megabytes of output.
+To inspect opcode traces, write the JSON records to a temporary file. The trace is a single stream for the full block with one block summary. It can produce hundreds of megabytes of output.
 
 ```bash
 trace_dir=$(mktemp -d "${TMPDIR:-/tmp}/evm2-trace.XXXXXX")
@@ -37,7 +44,7 @@ The fixtures exercise the bytecode deployed at the captured block. Use Forge to 
 
 ## Capture another block
 
-Set `ETH_RPC_URL` to an Ethereum mainnet endpoint that serves historical state and supports `debug_traceBlockByNumber` with `prestateTracer` in both normal and diff mode. Replace the example block number with the mined transaction's block number. Capture also fetches up to 256 preceding headers for `BLOCKHASH`.
+Set `ETH_RPC_URL` to an Ethereum mainnet HTTP endpoint that serves historical state and supports `debug_traceBlockByNumber` with `prestateTracer` in both normal and diff mode. Replace the example block number with the mined transaction's block number. Capture also fetches up to 256 preceding headers for `BLOCKHASH`.
 
 ```bash
 block=26552041
