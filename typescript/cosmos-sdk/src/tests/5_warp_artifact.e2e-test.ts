@@ -232,7 +232,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
         expect(txs).to.be.an('array').with.length.greaterThan(0);
 
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify
@@ -296,7 +296,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
         expect(txs).to.be.an('array').with.length.greaterThan(0);
 
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify DOMAIN_2 was unenrolled
@@ -349,7 +349,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
         // Execute update
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify gas changed
@@ -407,7 +407,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
         // Execute all transactions
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify router enrollment, ISM, AND ownership transfer succeeded
@@ -482,7 +482,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
           // Execute update
           for (const tx of txs) {
-            await providerSdkSigner.sendAndConfirmTransaction(tx);
+            await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
           }
 
           // Verify ISM is now set
@@ -549,7 +549,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
           // Execute update
           for (const tx of txs) {
-            await providerSdkSigner.sendAndConfirmTransaction(tx);
+            await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
           }
 
           // Verify ISM changed to second address
@@ -674,7 +674,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
         const ownershipTxs = await writer.update(ownershipTransferConfig);
         for (const tx of ownershipTxs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Read token to verify ownership transfer
@@ -718,8 +718,11 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
         // Validate ALL update transactions are encoded for the CURRENT owner (not signer)
         for (const tx of updateTxs) {
+          expect(tx.sender).to.equal(newOwnerAddress);
+          expect(tx.transaction).not.to.have.property('annotation');
+
           // Cosmos transactions have the owner in the value field
-          const txValue = (tx as any).value;
+          const txValue = tx.transaction['value'];
           expect(txValue).to.have.property('owner');
 
           // Transaction must be encoded for current owner (newOwnerAddress), not signer
@@ -727,7 +730,9 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
           expect(eqAddressCosmos(txValue.owner, signerAddress)).to.be.false;
 
           // Execute transaction
-          await otherProviderSdkSigner.sendAndConfirmTransaction(tx);
+          await otherProviderSdkSigner.sendAndConfirmTransaction(
+            tx.transaction,
+          );
         }
 
         // Verify all updates succeeded

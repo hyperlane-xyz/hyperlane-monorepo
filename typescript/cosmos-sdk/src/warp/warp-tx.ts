@@ -19,7 +19,7 @@ import {
   type MsgUnrollRemoteRouterEncodeObject,
 } from '../hyperlane/warp/messages.js';
 import { COSMOS_MODULE_MESSAGE_REGISTRY as MessageRegistry } from '../registry.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import { type CosmosTransactionWithMetadata } from '../utils/types.js';
 
 export function getCreateCollateralTokenTx(
   fromAddress: string,
@@ -135,13 +135,14 @@ export function getUnenrollRemoteRouterTx(
 }
 
 export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
+  chain: string,
   expectedArtifactState: ArtifactDeployed<TConfig, DeployedWarpAddress>,
   currentArtifactState: ArtifactDeployed<TConfig, DeployedWarpAddress>,
   signerAddress: string,
-): AnnotatedEncodeObject[] {
+): CosmosTransactionWithMetadata[] {
   const { config: expectedConfig, deployed } = expectedArtifactState;
   const { config: currentConfig } = currentArtifactState;
-  const updateTxs: AnnotatedEncodeObject[] = [];
+  const updateTxs: CosmosTransactionWithMetadata[] = [];
 
   // Update ISM if changed
   const currentIsm = currentConfig.interchainSecurityModule?.deployed.address;
@@ -159,8 +160,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
     });
 
     updateTxs.push({
-      ...setIsmTx,
+      chain,
+      sender: signerAddress,
       annotation: 'Updating token ISM',
+      transaction: setIsmTx,
     });
   }
 
@@ -179,8 +182,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
     });
 
     updateTxs.push({
-      ...unenrollTx,
+      chain,
+      sender: signerAddress,
       annotation: `Unenrolling router for domain ${domainId}`,
+      transaction: unenrollTx,
     });
   }
 
@@ -194,8 +199,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
     });
 
     updateTxs.push({
-      ...enrollTx,
+      chain,
+      sender: signerAddress,
       annotation: `Enrolling/updating router for domain ${domainId}`,
+      transaction: enrollTx,
     });
   }
 
@@ -206,8 +213,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
       newOwner: expectedConfig.owner,
     });
     updateTxs.push({
-      ...setOwnerTx,
+      chain,
+      sender: signerAddress,
       annotation: 'Transferring token ownership',
+      transaction: setOwnerTx,
     });
   }
 

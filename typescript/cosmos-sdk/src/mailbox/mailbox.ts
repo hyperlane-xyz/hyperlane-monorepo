@@ -20,8 +20,8 @@ import {
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
 import {
-  type AnnotatedEncodeObject,
   type CosmosChainConfig,
+  type CosmosTransactionWithMetadata,
 } from '../utils/types.js';
 
 import {
@@ -187,9 +187,9 @@ export class CosmosMailboxWriter
 
   async update(
     artifact: ArtifactDeployed<MailboxOnChain, DeployedMailboxAddress>,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
-    const updateTxs: AnnotatedEncodeObject[] = [];
+    const updateTxs: CosmosTransactionWithMetadata[] = [];
 
     // Read current state
     const currentState = await this.read(deployed.address);
@@ -220,8 +220,10 @@ export class CosmosMailboxWriter
         ismAddress: expectedDefaultIsmAddress,
       });
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Update mailbox default ISM to ${expectedDefaultIsmAddress}`,
-        ...setIsmTx,
+        transaction: setIsmTx,
       });
     }
 
@@ -238,8 +240,10 @@ export class CosmosMailboxWriter
         hookAddress: expectedDefaultHookAddress,
       });
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Update mailbox default hook to ${expectedDefaultHookAddress}`,
-        ...setDefaultHookTx,
+        transaction: setDefaultHookTx,
       });
     }
 
@@ -256,8 +260,10 @@ export class CosmosMailboxWriter
         hookAddress: expectedRequiredHookAddress,
       });
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Update mailbox required hook to ${expectedRequiredHookAddress}`,
-        ...setRequiredHookTx,
+        transaction: setRequiredHookTx,
       });
     }
 
@@ -268,8 +274,10 @@ export class CosmosMailboxWriter
         newOwner: config.owner,
       });
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: `Transfer mailbox ownership to ${config.owner}`,
-        ...setOwnerTx,
+        transaction: setOwnerTx,
       });
     }
 
