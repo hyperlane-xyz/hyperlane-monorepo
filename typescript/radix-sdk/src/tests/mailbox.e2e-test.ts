@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import { MailboxOnChain } from '@hyperlane-xyz/provider-sdk/mailbox';
 import {
@@ -333,7 +334,14 @@ describe('Radix Mailbox (e2e)', function () {
       });
       expect(ownershipTxs).to.have.length(1);
       for (const tx of ownershipTxs) {
-        await radixSigner.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: TEST_RADIX_DEPLOYER_ADDRESS,
+        });
+        expect(tx.annotation).to.be.a('string');
+      }
+      for (const tx of ownershipTxs) {
+        await radixSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       const reader = artifactManager.createReader('mailbox');
@@ -352,21 +360,28 @@ describe('Radix Mailbox (e2e)', function () {
         deployed: deployedMailbox.deployed,
       });
       expect(updateTxs).to.have.length(4);
+      for (const tx of updateTxs) {
+        assertTransactionMetadata(tx, {
+          chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+          sender: OTHER_TEST_RADIX_DEPLOYER_ADDRESS,
+        });
+        expect(tx.annotation).to.be.a('string');
+      }
 
       const networkId = radixSigner.getBaseClient().getNetworkId();
       for (const tx of updateTxs) {
         assert(
-          typeof tx.manifest !== 'string',
+          typeof tx.transaction.manifest !== 'string',
           'Expected a TransactionManifest object',
         );
         const manifestString = await transactionManifestToString(
-          tx.manifest,
+          tx.transaction.manifest,
           networkId,
         );
         expect(manifestString).to.include(OTHER_TEST_RADIX_DEPLOYER_ADDRESS);
         expect(manifestString).not.to.include(TEST_RADIX_DEPLOYER_ADDRESS);
 
-        await otherRadixSigner.sendAndConfirmTransaction(tx);
+        await otherRadixSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       const updated = await reader.read(mailboxAddress);

@@ -18,7 +18,10 @@ import { eqAddressRadix } from '@hyperlane-xyz/utils';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
+import {
+  RadixChainConfig,
+  RadixTransactionWithMetadata,
+} from '../utils/types.js';
 
 import { getCollateralWarpTokenConfig } from './warp-query.js';
 import {
@@ -231,11 +234,12 @@ export class RadixCollateralTokenWriter
       RawCollateralWarpArtifactConfig,
       DeployedWarpAddress
     >,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     // Read current state
     const currentArtifactState = await this.read(artifact.deployed.address);
 
     return getWarpTokenUpdateTxs(
+      this.chainConfig.chainName,
       artifact,
       currentArtifactState,
       this.base,
