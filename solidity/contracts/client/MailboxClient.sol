@@ -100,7 +100,7 @@ abstract contract MailboxClient is OwnableUpgradeable, PackageVersioned {
      */
     function setInterchainSecurityModule(
         address _module
-    ) public onlyContractOrNull(_module) onlyOwner {
+    ) public virtual onlyContractOrNull(_module) onlyOwner {
         _interchainSecurityModule = IInterchainSecurityModule(_module);
         emit IsmSet(_module);
     }
