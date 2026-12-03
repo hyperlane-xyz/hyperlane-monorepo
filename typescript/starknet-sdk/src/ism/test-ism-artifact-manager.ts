@@ -10,14 +10,12 @@ import {
   type DeployedIsmAddress,
   type RawIsmArtifactConfigs,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import {
-  type AnnotatedTx,
-  type TxReceipt,
-} from '@hyperlane-xyz/provider-sdk/module';
+import { type TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 import { assert } from '@hyperlane-xyz/utils';
 
 import { StarknetProvider } from '../clients/provider.js';
 import { StarknetSigner } from '../clients/signer.js';
+import { type StarknetTransactionWithMetadata } from '../types.js';
 import { getIsmType, getNoopIsmConfig } from './ism-query.js';
 import { getCreateNoopIsmTx } from './ism-tx.js';
 
@@ -85,7 +83,7 @@ export class StarknetTestIsmWriter
       RawIsmArtifactConfigs['testIsm'],
       DeployedIsmAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     return [];
   }
 }

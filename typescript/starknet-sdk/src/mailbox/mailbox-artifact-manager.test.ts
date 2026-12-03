@@ -1,7 +1,10 @@
 import { expect } from 'chai';
 import { RpcProvider } from 'starknet';
 
-import { ProtocolType } from '@hyperlane-xyz/provider-sdk';
+import {
+  ProtocolType,
+  assertTransactionMetadata,
+} from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import { ChainMetadataForAltVM } from '@hyperlane-xyz/provider-sdk/chain';
 
@@ -127,5 +130,59 @@ describe('StarknetMailboxArtifactManager', () => {
     expect(artifact.deployed.address).to.equal(
       normalizeStarknetAddressSafe('0xabc'),
     );
+  });
+
+  it('builds every update tx for the chain and the current mailbox owner, not the signer', async () => {
+    const currentOwner =
+      '0x0222222222222222222222222222222222222222222222222222222222222222';
+    const newOwner =
+      '0x0333333333333333333333333333333333333333333333333333333333333333';
+    const manager = new StarknetMailboxArtifactManager(chainMetadata);
+    const signer = new MockStarknetSigner();
+    const writer = manager.createWriter('mailbox', signer);
+    const unchangedHook = {
+      artifactState: ArtifactState.UNDERIVED,
+      deployed: { address: '0x222' },
+    } as const;
+    writer.read = async (address) => ({
+      artifactState: ArtifactState.DEPLOYED,
+      deployed: { address, domainId: chainMetadata.domainId },
+      config: {
+        owner: currentOwner,
+        defaultIsm: {
+          artifactState: ArtifactState.UNDERIVED,
+          deployed: { address: '0x111' },
+        },
+        defaultHook: unchangedHook,
+        requiredHook: unchangedHook,
+      },
+    });
+
+    const txs = await writer.update({
+      artifactState: ArtifactState.DEPLOYED,
+      deployed: { address: '0xabc', domainId: chainMetadata.domainId },
+      config: {
+        owner: newOwner,
+        defaultIsm: {
+          artifactState: ArtifactState.UNDERIVED,
+          deployed: { address: '0x444' },
+        },
+        defaultHook: unchangedHook,
+        requiredHook: unchangedHook,
+      },
+    });
+
+    expect(
+      txs.map(({ transaction }) => transaction['entrypoint']),
+    ).to.deep.equal(['set_default_ism', 'transfer_ownership']);
+    for (const { chain, sender, annotation, transaction } of txs) {
+      expect(annotation).to.be.a('string');
+      assertTransactionMetadata(
+        { chain, sender, transaction },
+        { chain: chainMetadata.name, sender: currentOwner },
+      );
+      expect(sender).to.not.equal(signer.getSignerAddress());
+    }
+    expect(signer.sentTxs).to.be.empty;
   });
 });
