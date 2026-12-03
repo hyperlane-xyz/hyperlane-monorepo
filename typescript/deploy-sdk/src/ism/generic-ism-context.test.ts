@@ -14,7 +14,11 @@ import {
   DeployedIsmArtifact,
   IRawIsmArtifactManager,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import { ProtocolProvider } from '@hyperlane-xyz/provider-sdk/protocol';
 
 import { createIsmReader } from './generic-ism.js';
@@ -120,7 +124,14 @@ describe('ISM artifact manager context without known domains', () => {
 
 describe('IsmWriter.update routingMessageIdMultisigIsm', () => {
   it('delegates to the typed writer rather than treating the ISM as immutable', async () => {
-    const txs: AnnotatedTx[] = [{ annotation: 'set validators' }];
+    const txs: TransactionWithMetadata[] = [
+      {
+        chain: 'test',
+        sender: 'owner',
+        annotation: 'set validators',
+        transaction: {},
+      },
+    ];
     const update = sinon.stub().resolves(txs);
     const createWriter = sinon.stub().returns({ update });
     // CAST: test doubles exposing only the members IsmWriter.update uses.

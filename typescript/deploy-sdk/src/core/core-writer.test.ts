@@ -35,7 +35,11 @@ import {
   MailboxArtifactConfig,
   MailboxOnChain,
 } from '@hyperlane-xyz/provider-sdk/mailbox';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import { ProtocolProvider } from '@hyperlane-xyz/provider-sdk/protocol';
 import {
   DeployedValidatorAnnounceArtifact,
@@ -203,7 +207,7 @@ describe('CoreWriter', () => {
       ]);
 
     const mailboxUpdateStub = sinon
-      .stub<[DeployedMailboxArtifact], Promise<AnnotatedTx[]>>()
+      .stub<[DeployedMailboxArtifact], Promise<TransactionWithMetadata[]>>()
       .resolves([]);
 
     const mockMailboxWriter = {
@@ -743,10 +747,11 @@ describe('CoreWriter', () => {
 
     it('should execute update transactions via signer', async () => {
       // ARRANGE
-      const mockUpdateTx: AnnotatedTx = {
-        to: mockMailboxAddress,
-        data: '0xUPDATE',
+      const mockUpdateTx: TransactionWithMetadata = {
+        chain: chainName,
+        sender: mockSignerAddress,
         annotation: 'Update hooks',
+        transaction: { to: mockMailboxAddress, data: '0xUPDATE' },
       };
 
       const mailboxCreateStub = sinon.stub().resolves([
@@ -810,7 +815,7 @@ describe('CoreWriter', () => {
       await coreWriter.create(artifact);
 
       // ASSERT
-      sinon.assert.calledWith(sendAndConfirmTxStub, mockUpdateTx);
+      sinon.assert.calledWith(sendAndConfirmTxStub, mockUpdateTx.transaction);
     });
 
     it('should collect receipts from all steps', async () => {

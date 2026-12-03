@@ -19,7 +19,11 @@ import {
   hookConfigToArtifact,
   shouldDeployNewHook,
 } from '@hyperlane-xyz/provider-sdk/hook';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import { Address, isEmptyAddress } from '@hyperlane-xyz/utils';
 
 import { HookReader } from './hook-reader.js';
@@ -123,7 +127,9 @@ export class HookWriter
    * @param artifact The desired hook state (must include deployed address)
    * @returns Array of transactions needed to perform the update
    */
-  async update(artifact: DeployedHookArtifact): Promise<AnnotatedTx[]> {
+  async update(
+    artifact: DeployedHookArtifact,
+  ): Promise<TransactionWithMetadata[]> {
     const { artifactState, config, deployed } = artifact;
 
     if (!MUTABLE_HOOK_TYPE.includes(config.type)) {
@@ -152,7 +158,7 @@ export class HookWriter
     expectedConfig: HookConfig;
   }): Promise<{
     address: Address;
-    transactions: AnnotatedTx[];
+    transactions: TransactionWithMetadata[];
   }> {
     const { actualAddress, expectedConfig } = params;
 

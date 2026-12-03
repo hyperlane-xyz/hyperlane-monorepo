@@ -14,7 +14,11 @@ import {
   FeeReadContext,
   IRawFeeArtifactManager,
 } from '@hyperlane-xyz/provider-sdk/fee';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 
 import { FeeReader } from './fee-reader.js';
 
@@ -71,7 +75,9 @@ export class FeeWriter
     return writer.create(artifact);
   }
 
-  async update(artifact: DeployedFeeArtifact): Promise<AnnotatedTx[]> {
+  async update(
+    artifact: DeployedFeeArtifact,
+  ): Promise<TransactionWithMetadata[]> {
     const { config } = artifact;
     const writer = this.artifactManager.createWriter(config.type, this.signer);
     return writer.update(artifact);

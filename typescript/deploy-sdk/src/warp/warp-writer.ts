@@ -34,7 +34,11 @@ import {
   mergeIsmArtifacts,
   resolveIsmArtifact,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import {
   DeployedWarpAddress,
   DeployedWarpArtifact,
@@ -287,7 +291,9 @@ export class WarpTokenWriter
         deployed: deployed.deployed,
       });
       for (const tx of attachTxs) {
-        const receipt = await this.signer.sendAndConfirmTransaction(tx);
+        const receipt = await this.signer.sendAndConfirmTransaction(
+          tx.transaction,
+        );
         allReceipts.push(receipt);
       }
     }
@@ -320,7 +326,9 @@ export class WarpTokenWriter
    * @returns Array of transactions needed to perform the update
    * @throws Error if the token type cannot be changed (e.g., collateral -> synthetic)
    */
-  async update(artifact: DeployedWarpArtifact): Promise<AnnotatedTx[]> {
+  async update(
+    artifact: DeployedWarpArtifact,
+  ): Promise<TransactionWithMetadata[]> {
     const { config, deployed } = artifact;
     const expectedHook = config.hook;
     if (expectedHook && !isArtifactUnderived(expectedHook)) {
@@ -356,7 +364,7 @@ export class WarpTokenWriter
       `Expected Warp Reader to expand the Fee config`,
     );
 
-    const updateTxs: AnnotatedTx[] = [];
+    const updateTxs: TransactionWithMetadata[] = [];
 
     // Resolve ISM updates
     const expectedIsm = config.interchainSecurityModule;

@@ -27,6 +27,7 @@ import type {
 import { CompositeIsmNodeType, IsmType } from '@hyperlane-xyz/provider-sdk/ism';
 import type {
   AnnotatedTx,
+  TransactionWithMetadata,
   TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
 import {
@@ -91,7 +92,10 @@ interface MockIsmWriter {
     [ArtifactNew<IsmArtifactConfig>],
     Promise<[DeployedIsmArtifact, TxReceipt[]]>
   >;
-  update: Sinon.SinonStub<[DeployedIsmArtifact], Promise<AnnotatedTx[]>>;
+  update: Sinon.SinonStub<
+    [DeployedIsmArtifact],
+    Promise<TransactionWithMetadata[]>
+  >;
   read: Sinon.SinonStub;
 }
 
@@ -100,7 +104,10 @@ interface MockHookWriter {
     [ArtifactNew<HookArtifactConfig>],
     Promise<[DeployedHookArtifact, TxReceipt[]]>
   >;
-  update: Sinon.SinonStub<[DeployedHookArtifact], Promise<AnnotatedTx[]>>;
+  update: Sinon.SinonStub<
+    [DeployedHookArtifact],
+    Promise<TransactionWithMetadata[]>
+  >;
   read: Sinon.SinonStub;
 }
 
@@ -181,7 +188,10 @@ describe('WarpTokenWriter', () => {
         [ArtifactNew<IsmArtifactConfig>],
         Promise<[DeployedIsmArtifact, TxReceipt[]]>
       >(),
-      update: Sinon.stub<[DeployedIsmArtifact], Promise<AnnotatedTx[]>>(),
+      update: Sinon.stub<
+        [DeployedIsmArtifact],
+        Promise<TransactionWithMetadata[]>
+      >(),
       read: Sinon.stub(),
     };
 
@@ -190,7 +200,10 @@ describe('WarpTokenWriter', () => {
         [ArtifactNew<HookArtifactConfig>],
         Promise<[DeployedHookArtifact, TxReceipt[]]>
       >(),
-      update: Sinon.stub<[DeployedHookArtifact], Promise<AnnotatedTx[]>>(),
+      update: Sinon.stub<
+        [DeployedHookArtifact],
+        Promise<TransactionWithMetadata[]>
+      >(),
       read: Sinon.stub(),
     };
 
@@ -218,13 +231,14 @@ describe('WarpTokenWriter', () => {
       name: string;
       configOverrides: Partial<CollateralWarpArtifactConfig>;
       expectedTxCount: number;
-      assertion?: (txs: AnnotatedTx[]) => void;
+      assertion?: (txs: TransactionWithMetadata[]) => void;
     }
 
-    const createMockTx = (annotation: string): AnnotatedTx => ({
+    const createMockTx = (annotation: string): TransactionWithMetadata => ({
+      chain: TEST_CHAIN,
+      sender: undefined,
       annotation,
-      to: TOKEN_ADDRESS,
-      data: '0x',
+      transaction: { to: TOKEN_ADDRESS, data: '0x' },
     });
 
     const routerTestCases: RouterUpdateTestCase[] = [
@@ -1462,10 +1476,11 @@ describe('WarpTokenWriter', () => {
     it('transfers ownership after create when no artifacts are deferred', async () => {
       const signerAddress = '0x1111111111111111111111111111111111111111';
       const finalOwner = '0x2222222222222222222222222222222222222222';
-      const transferOwnerTx = {
+      const transferOwnerTx: TransactionWithMetadata = {
+        chain: TEST_CHAIN,
+        sender: signerAddress,
         annotation: 'Transfer ownership',
-        to: TOKEN_ADDRESS,
-        data: '0x02',
+        transaction: { to: TOKEN_ADDRESS, data: '0x02' },
       };
       const sendAndConfirmTransaction = Sinon.stub().resolves({});
       Object.assign(mockSigner, {
@@ -1502,7 +1517,7 @@ describe('WarpTokenWriter', () => {
         finalOwner,
       );
       expect(sendAndConfirmTransaction.firstCall.args[0]).to.equal(
-        transferOwnerTx,
+        transferOwnerTx.transaction,
       );
       expect(deployed.config.owner).to.equal(finalOwner);
     });
@@ -1510,15 +1525,17 @@ describe('WarpTokenWriter', () => {
     it('keeps signer ownership through ISM attachment and transfers it last', async () => {
       const signerAddress = '0x1111111111111111111111111111111111111111';
       const finalOwner = '0x2222222222222222222222222222222222222222';
-      const setIsmTx = {
+      const setIsmTx: TransactionWithMetadata = {
+        chain: TEST_CHAIN,
+        sender: signerAddress,
         annotation: 'Set ISM',
-        to: TOKEN_ADDRESS,
-        data: '0x01',
+        transaction: { to: TOKEN_ADDRESS, data: '0x01' },
       };
-      const transferOwnerTx = {
+      const transferOwnerTx: TransactionWithMetadata = {
+        chain: TEST_CHAIN,
+        sender: signerAddress,
         annotation: 'Transfer ownership',
-        to: TOKEN_ADDRESS,
-        data: '0x02',
+        transaction: { to: TOKEN_ADDRESS, data: '0x02' },
       };
       const sendAndConfirmTransaction = Sinon.stub().resolves({});
       Object.assign(mockSigner, {
@@ -1567,9 +1584,11 @@ describe('WarpTokenWriter', () => {
         artifactState: ArtifactState.UNDERIVED,
         deployed: { address: ISM_ADDRESS },
       });
-      expect(sendAndConfirmTransaction.firstCall.args[0]).to.equal(setIsmTx);
+      expect(sendAndConfirmTransaction.firstCall.args[0]).to.equal(
+        setIsmTx.transaction,
+      );
       expect(sendAndConfirmTransaction.secondCall.args[0]).to.equal(
-        transferOwnerTx,
+        transferOwnerTx.transaction,
       );
       expect(deployed.config.owner).to.equal(finalOwner);
     });
@@ -2152,10 +2171,11 @@ describe('WarpTokenWriter', () => {
     });
 
     it('should update existing routing fee in-place when DEPLOYED', async () => {
-      const feeTx: AnnotatedTx = {
+      const feeTx: TransactionWithMetadata = {
+        chain: TEST_CHAIN,
+        sender: '0xowner',
         annotation: 'Update fee routes',
-        to: FEE_ADDRESS,
-        data: '0x',
+        transaction: { to: FEE_ADDRESS, data: '0x' },
       };
 
       mockFeeUpdateStub.resolves([feeTx]);
