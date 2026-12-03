@@ -20,7 +20,11 @@ import {
   RawRoutingIsmArtifactConfig,
   RoutingIsmArtifactConfig,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import { Logger, assert, rootLogger } from '@hyperlane-xyz/utils';
 
 import { IsmReader } from './generic-ism.js';
@@ -123,10 +127,12 @@ export class RoutingIsmWriter implements ArtifactWriter<
     return [deployedRoutingIsmConfig, allReceipts];
   }
 
-  async update(artifact: DeployedRoutingIsmArtifact): Promise<AnnotatedTx[]> {
+  async update(
+    artifact: DeployedRoutingIsmArtifact,
+  ): Promise<TransactionWithMetadata[]> {
     const { config, deployed } = artifact;
 
-    const updateTxs: AnnotatedTx[] = [];
+    const updateTxs: TransactionWithMetadata[] = [];
 
     const deployedDomains: Record<
       number,
@@ -157,7 +163,7 @@ export class RoutingIsmWriter implements ArtifactWriter<
           this.signer,
         );
 
-        let domainIsmUpdateTxs: AnnotatedTx[];
+        let domainIsmUpdateTxs: TransactionWithMetadata[];
         if (config.type === AltVM.IsmType.ROUTING) {
           domainIsmUpdateTxs = await this.update({
             artifactState,
