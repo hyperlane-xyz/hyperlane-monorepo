@@ -1,7 +1,7 @@
 import { Logger, rootLogger } from '@hyperlane-xyz/utils';
 
 import { IImpersonatingSigner, ISigner } from './altvm.js';
-import { AnnotatedTx, TxReceipt } from './module.js';
+import { AnnotatedTx, TransactionWithMetadata, TxReceipt } from './module.js';
 
 export const SubmitterType = {
   JsonRpc: 'jsonRpc',
@@ -51,7 +51,7 @@ export interface FileSubmitterConfig extends BaseSubmitterConfig<
 }
 
 export interface ITransactionSubmitter {
-  submit(...transactions: AnnotatedTx[]): Promise<TxReceipt[]>;
+  submit(...transactions: TransactionWithMetadata[]): Promise<TxReceipt[]>;
 }
 
 abstract class BaseAltVMJsonRpcSubmitter implements ITransactionSubmitter {
@@ -73,7 +73,7 @@ abstract class BaseAltVMJsonRpcSubmitter implements ITransactionSubmitter {
     });
   }
 
-  public async submit(...txs: AnnotatedTx[]): Promise<TxReceipt[]> {
+  public async submit(...txs: TransactionWithMetadata[]): Promise<TxReceipt[]> {
     if (txs.length === 0) {
       return [];
     }
@@ -84,7 +84,9 @@ abstract class BaseAltVMJsonRpcSubmitter implements ITransactionSubmitter {
           this.logger.info(tx.annotation);
         }
       }
-      const receipt = await this.signer.sendAndConfirmBatchTransactions(txs);
+      const receipt = await this.signer.sendAndConfirmBatchTransactions(
+        txs.map((tx) => tx.transaction),
+      );
       return [receipt];
     }
 
@@ -95,7 +97,9 @@ abstract class BaseAltVMJsonRpcSubmitter implements ITransactionSubmitter {
         this.logger.info(tx.annotation);
       }
 
-      const receipt = await this.signer.sendAndConfirmTransaction(tx);
+      const receipt = await this.signer.sendAndConfirmTransaction(
+        tx.transaction,
+      );
       receipts.push(receipt);
     }
 
