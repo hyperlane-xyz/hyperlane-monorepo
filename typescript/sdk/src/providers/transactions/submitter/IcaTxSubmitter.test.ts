@@ -3,6 +3,7 @@ import chaiAsPromised from 'chai-as-promised';
 import { BigNumber } from 'ethers';
 import sinon from 'sinon';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import {
   Address,
   ProtocolType,
@@ -12,6 +13,7 @@ import {
 
 import { TestChainName } from '../../../consts/testChains.js';
 import { MultiProvider } from '../../MultiProvider.js';
+import { EV5TransactionWithMetadata } from '../../ProviderType.js';
 import { randomAddress } from '../../../test/testUtils.js';
 
 import {
@@ -77,12 +79,15 @@ describe('EvmIcaTxSubmitter.submit', () => {
       value: undefined,
     });
 
-    const { chainId: destChainId } =
-      multiProvider.getChainMetadata(destination);
-    const tx = {
-      to: randomAddress(),
-      data: '0x1234',
-      chainId: destChainId,
+    const destChainId = multiProvider.getEvmChainId(destination);
+    const tx: EV5TransactionWithMetadata = {
+      chain: destination,
+      sender: undefined,
+      transaction: {
+        to: randomAddress(),
+        data: '0x1234',
+        chainId: destChainId,
+      },
     };
 
     const submitter = makeSubmitter();
@@ -127,12 +132,15 @@ describe('EvmIcaTxSubmitter.submit', () => {
     });
     const refundAddress = '0x00000000000000000000000000000000000000AA';
 
-    const { chainId: destChainId } =
-      multiProvider.getChainMetadata(destination);
+    const destChainId = multiProvider.getEvmChainId(destination);
     await makeSubmitter({ refundAddress }).submit({
-      to: randomAddress(),
-      data: '0x1234',
-      chainId: destChainId,
+      chain: destination,
+      sender: undefined,
+      transaction: {
+        to: randomAddress(),
+        data: '0x1234',
+        chainId: destChainId,
+      },
     });
 
     expect(mockApp.getCallRemote.firstCall.args[0].hookMetadata).to.equal(
@@ -142,7 +150,7 @@ describe('EvmIcaTxSubmitter.submit', () => {
       }),
     );
     // callRemote must still be sent by the owner
-    expect(mockSubmitter.submit.firstCall.args[0].from).to.equal(
+    expect(mockSubmitter.submit.firstCall.args[0].transaction.from).to.equal(
       bytes32ToAddress(owner),
     );
   });
@@ -159,12 +167,15 @@ describe('EvmIcaTxSubmitter.submit', () => {
       from: deployer,
     });
 
-    const { chainId: destChainId } =
-      multiProvider.getChainMetadata(destination);
-    const tx = {
-      to: randomAddress(),
-      data: '0x1234',
-      chainId: destChainId,
+    const destChainId = multiProvider.getEvmChainId(destination);
+    const tx: EV5TransactionWithMetadata = {
+      chain: destination,
+      sender: undefined,
+      transaction: {
+        to: randomAddress(),
+        data: '0x1234',
+        chainId: destChainId,
+      },
     };
 
     const submitter = makeSubmitter();
@@ -172,8 +183,12 @@ describe('EvmIcaTxSubmitter.submit', () => {
 
     expect(mockSubmitter.submit.calledOnce).to.be.true;
     const forwarded = mockSubmitter.submit.firstCall.args[0];
-    expect(forwarded.from).to.equal(bytes32ToAddress(owner));
-    expect(forwarded.from).to.not.equal(deployer);
+    assertTransactionMetadata(forwarded, {
+      chain: origin,
+      sender: bytes32ToAddress(owner),
+    });
+    expect(forwarded.transaction.from).to.equal(bytes32ToAddress(owner));
+    expect(forwarded.transaction.from).to.not.equal(deployer);
   });
 
   it('buffers the IGP quote `value` on the forwarded callRemote tx', async () => {
@@ -186,24 +201,27 @@ describe('EvmIcaTxSubmitter.submit', () => {
       value: quote,
     });
 
-    const { chainId: destChainId } =
-      multiProvider.getChainMetadata(destination);
-    const tx = {
-      to: randomAddress(),
-      data: '0x1234',
-      chainId: destChainId,
+    const destChainId = multiProvider.getEvmChainId(destination);
+    const tx: EV5TransactionWithMetadata = {
+      chain: destination,
+      sender: undefined,
+      transaction: {
+        to: randomAddress(),
+        data: '0x1234',
+        chainId: destChainId,
+      },
     };
 
     await makeSubmitter().submit(tx);
 
     const forwarded = mockSubmitter.submit.firstCall.args[0];
     expect(
-      BigNumber.from(forwarded.value).eq(
+      BigNumber.from(forwarded.transaction.value).eq(
         quote.mul(ICA_QUOTE_BUFFER_MULTIPLIER),
       ),
     ).to.be.true;
     // The `from` override must not clobber other populated fields.
-    expect(forwarded.from).to.equal(bytes32ToAddress(owner));
+    expect(forwarded.transaction.from).to.equal(bytes32ToAddress(owner));
   });
 });
 

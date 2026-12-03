@@ -8,7 +8,7 @@ import {
   stopImpersonatingAccount,
 } from '../../../../utils/fork.js';
 import { MultiProvider } from '../../../MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../../../ProviderType.js';
+import { EV5TransactionWithMetadata } from '../../../ProviderType.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
 
 import { EV5JsonRpcTxSubmitter } from './EV5JsonRpcTxSubmitter.js';
@@ -30,7 +30,7 @@ export class EV5ImpersonatedAccountTxSubmitter extends EV5JsonRpcTxSubmitter {
   }
 
   public async submit(
-    ...txs: AnnotatedEV5Transaction[]
+    ...txs: EV5TransactionWithMetadata[]
   ): Promise<TransactionReceipt[]> {
     // It is assumed that this Submitter will be used by setting the registry url to the anvil endpoint
     const anvilEndpoint = this.multiProvider.getChainMetadata(this.props.chain)

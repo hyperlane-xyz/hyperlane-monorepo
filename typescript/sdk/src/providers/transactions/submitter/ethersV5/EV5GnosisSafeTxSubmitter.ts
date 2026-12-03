@@ -1,7 +1,7 @@
 import SafeApiKit from '@safe-global/api-kit';
 import Safe, { generateTypedData } from '@safe-global/protocol-kit';
 import { MetaTransactionData, SafeTransaction } from '@safe-global/types-kit';
-import { Signer } from 'ethers';
+import { PopulatedTransaction, Signer } from 'ethers';
 import { Logger } from 'pino';
 
 import { Address, assert, retryAsync, rootLogger } from '@hyperlane-xyz/utils';
@@ -16,7 +16,7 @@ import {
 } from '../../../../utils/gnosisSafe.js';
 import { SafeQueueService } from '../../../../utils/safeQueueService.js';
 import { MultiProvider } from '../../../MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../../../ProviderType.js';
+import { EV5TransactionWithMetadata } from '../../../ProviderType.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
 
 import { EV5TxSubmitterInterface } from './EV5TxSubmitterInterface.js';
@@ -112,7 +112,7 @@ export class EV5GnosisSafeTxSubmitter implements EV5TxSubmitterInterface {
   }
 
   public async createSafeTransaction(
-    ...transactions: AnnotatedEV5Transaction[]
+    ...transactions: PopulatedTransaction[]
   ): Promise<SafeTransaction> {
     const nextNonce = await this.getNextNonce();
     const submitterChainId = this.multiProvider.getChainId(this.props.chain);
@@ -148,8 +148,10 @@ export class EV5GnosisSafeTxSubmitter implements EV5TxSubmitterInterface {
     return safeTransaction;
   }
 
-  public async submit(...txs: AnnotatedEV5Transaction[]): Promise<void> {
-    const safeTransaction = await this.createSafeTransaction(...txs);
+  public async submit(...txs: EV5TransactionWithMetadata[]): Promise<void> {
+    const safeTransaction = await this.createSafeTransaction(
+      ...txs.map(({ transaction }) => transaction),
+    );
     return this.proposeSafeTransaction(safeTransaction);
   }
 

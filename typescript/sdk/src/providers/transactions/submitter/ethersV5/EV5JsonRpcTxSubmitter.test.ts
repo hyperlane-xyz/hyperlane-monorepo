@@ -10,6 +10,7 @@ import sinon from 'sinon';
 import { TestChainName } from '../../../../consts/testChains.js';
 import { randomAddress } from '../../../../test/testUtils.js';
 import { MultiProvider } from '../../../MultiProvider.js';
+import { EV5TransactionWithMetadata } from '../../../ProviderType.js';
 
 import {
   EV5JsonRpcSubmissionError,
@@ -20,7 +21,11 @@ describe('EV5JsonRpcTxSubmitter', () => {
   const chain = TestChainName.test1;
   const chainId = 9913371;
   const props = { type: 'jsonRpc' as const, chain };
-  const tx = { chainId, to: randomAddress() };
+  const tx: EV5TransactionWithMetadata = {
+    chain,
+    sender: undefined,
+    transaction: { chainId, to: randomAddress() },
+  };
 
   let multiProvider: MultiProvider;
   let mainSigner: Wallet;
@@ -69,6 +74,38 @@ describe('EV5JsonRpcTxSubmitter', () => {
     ).to.equal(true);
   });
 
+  it('sends the raw transaction, not the metadata envelope', async () => {
+    const response = transactionResponse('0x06');
+    const receipt = transactionReceipt('0x06', 1);
+    const explicitSend = sinon
+      .stub(connectedExplicitSigner, 'sendTransaction')
+      .resolves(response);
+    sinon.stub(multiProvider, 'handleTx').resolves(receipt);
+    const annotatedTx: EV5TransactionWithMetadata = {
+      chain,
+      sender: explicitSigner.address,
+      annotation: 'Annotated transfer',
+      transaction: { chainId, to: tx.transaction.to, data: '0x1234' },
+    };
+
+    await new EV5JsonRpcTxSubmitter(
+      multiProvider,
+      props,
+      explicitSigner,
+    ).submit(annotatedTx);
+
+    expect(prepareTx.firstCall.args[1]).to.deep.equal({
+      chainId,
+      to: tx.transaction.to,
+      data: '0x1234',
+    });
+    expect(explicitSend.firstCall.args[0]).to.deep.equal({
+      chainId,
+      to: tx.transaction.to,
+      data: '0x1234',
+    });
+  });
+
   it('uses the MultiProvider signer when no explicit signer is supplied', async () => {
     const response = transactionResponse('0x02');
     const receipt = transactionReceipt('0x02', 1);
@@ -96,7 +133,11 @@ describe('EV5JsonRpcTxSubmitter', () => {
 
     let error: Error | undefined;
     try {
-      await submitter.submit(tx, { ...tx, chainId: chainId + 1 });
+      await submitter.submit(tx, {
+        chain,
+        sender: undefined,
+        transaction: { chainId: chainId + 1, to: tx.transaction.to },
+      });
     } catch (caught) {
       error = caught instanceof Error ? caught : new Error(String(caught));
     }

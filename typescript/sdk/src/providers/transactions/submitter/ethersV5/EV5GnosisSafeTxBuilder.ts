@@ -3,7 +3,7 @@ import Safe from '@safe-global/protocol-kit';
 import { SafeTransactionData } from '@safe-global/types-kit';
 
 import { MultiProvider } from '../../../MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../../../ProviderType.js';
+import { EV5TransactionWithMetadata } from '../../../ProviderType.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
 
 import { EV5GnosisSafeTxSubmitter } from './EV5GnosisSafeTxSubmitter.js';
@@ -60,12 +60,12 @@ export class EV5GnosisSafeTxBuilder extends EV5GnosisSafeTxSubmitter {
    *
    * @param txs - An array of populated transactions
    */
-  public async submit(...txs: AnnotatedEV5Transaction[]): Promise<any> {
+  public async submit(...txs: EV5TransactionWithMetadata[]): Promise<any> {
     const chainId = this.multiProvider.getChainId(this.props.chain);
     const transactions: SafeTransactionData[] = await Promise.all(
       txs.map(
-        async (tx: AnnotatedEV5Transaction) =>
-          (await this.createSafeTransaction(tx)).data,
+        async ({ transaction }) =>
+          (await this.createSafeTransaction(transaction)).data,
       ),
     );
     return {
