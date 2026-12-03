@@ -14,8 +14,8 @@ import {
 
 import { transferOwnershipTransactions } from '../contracts/contracts.js';
 import { ZNzUint } from '../metadata/customZodTypes.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
-import { DeployedOwnableConfig } from '../types.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
+import { ChainName, DeployedOwnableConfig } from '../types.js';
 
 export type EthersLikeProvider = ethers.providers.Provider | ZKSyncProvider;
 
@@ -172,6 +172,7 @@ export async function isProxy(
 }
 
 export function proxyAdminUpdateTxs(
+  chainName: ChainName,
   chainId: ChainId,
   proxyAddress: Address,
   actualConfig: Readonly<{
@@ -184,8 +185,8 @@ export function proxyAdminUpdateTxs(
     ownerOverrides?: Record<string, string>;
     proxyAdmin?: DeployedOwnableConfig;
   }>,
-): AnnotatedEV5Transaction[] {
-  const transactions: AnnotatedEV5Transaction[] = [];
+): EV5TransactionWithMetadata[] {
+  const transactions: EV5TransactionWithMetadata[] = [];
 
   const parsedChainId =
     typeof chainId === 'string' ? parseInt(chainId) : chainId;
@@ -196,13 +197,17 @@ export function proxyAdminUpdateTxs(
     actualConfig.proxyAdmin.address !== expectedConfig.proxyAdmin.address
   ) {
     transactions.push({
-      chainId: parsedChainId,
+      chain: chainName,
+      sender: actualConfig.proxyAdmin.owner,
       annotation: `Updating ProxyAdmin for proxy at "${proxyAddress}" from "${actualConfig.proxyAdmin.address}" to "${expectedConfig.proxyAdmin.address}"`,
-      to: actualConfig.proxyAdmin.address,
-      data: ProxyAdmin__factory.createInterface().encodeFunctionData(
-        'changeProxyAdmin(address,address)',
-        [proxyAddress, expectedConfig.proxyAdmin.address],
-      ),
+      transaction: {
+        chainId: parsedChainId,
+        to: actualConfig.proxyAdmin.address,
+        data: ProxyAdmin__factory.createInterface().encodeFunctionData(
+          'changeProxyAdmin(address,address)',
+          [proxyAddress, expectedConfig.proxyAdmin.address],
+        ),
+      },
     });
   } else {
     const actualOwnershipConfig = {
@@ -223,12 +228,14 @@ export function proxyAdminUpdateTxs(
     transactions.push(
       // Internally the createTransferOwnershipTx method already checks if the
       // two owner values are the same and produces an empty tx batch if they are
-      ...transferOwnershipTransactions(
-        parsedChainId,
-        actualOwnershipConfig.address!,
-        actualOwnershipConfig,
-        expectedOwnershipConfig,
-      ),
+      ...transferOwnershipTransactions({
+        chain: chainName,
+        chainId: parsedChainId,
+        // An unset actual ProxyAdmin address is not handled on this path.
+        contract: actualOwnershipConfig.address!,
+        actual: actualOwnershipConfig,
+        expected: expectedOwnershipConfig,
+      }),
     );
   }
 

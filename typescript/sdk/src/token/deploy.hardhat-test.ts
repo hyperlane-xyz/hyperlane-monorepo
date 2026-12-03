@@ -57,8 +57,8 @@ import {
 } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import {
-  AnnotatedEV5Transaction,
-  TypedAnnotatedTransaction,
+  EV5TransactionWithMetadata,
+  ProtocolTransactionWithMetadata,
 } from '../providers/ProviderType.js';
 import { randomAddress } from '../test/testUtils.js';
 import { ChainMap } from '../types.js';
@@ -101,9 +101,10 @@ function addOverridesToConfig(
 }
 
 function assertEvmTransaction(
-  transaction: TypedAnnotatedTransaction,
+  tx: ProtocolTransactionWithMetadata<ProtocolType>,
   chain: string,
-): asserts transaction is AnnotatedEV5Transaction {
+): asserts tx is EV5TransactionWithMetadata {
+  const { transaction } = tx;
   assert(
     'to' in transaction &&
       typeof transaction.to === 'string' &&
@@ -1565,9 +1566,9 @@ describe('TokenDeployer', async () => {
       for (const rawTx of enrollmentTxs[chain] ?? []) {
         assertEvmTransaction(rawTx, chain);
         await multiProvider.sendTransaction(chain, {
-          to: rawTx.to,
-          data: rawTx.data,
-          value: rawTx.value,
+          to: rawTx.transaction.to,
+          data: rawTx.transaction.data,
+          value: rawTx.transaction.value,
         });
       }
 
@@ -1659,9 +1660,9 @@ describe('TokenDeployer', async () => {
       for (const rawTx of enrollmentTxs[chain] ?? []) {
         assertEvmTransaction(rawTx, chain);
         await multiProvider.sendTransaction(chain, {
-          to: rawTx.to,
-          data: rawTx.data,
-          value: rawTx.value,
+          to: rawTx.transaction.to,
+          data: rawTx.transaction.data,
+          value: rawTx.transaction.value,
         });
       }
 
@@ -1722,9 +1723,9 @@ describe('TokenDeployer', async () => {
           // drop the annotated chainId: every hardhat test chain shares one
           // node (chainId 31337) while test-chain metadata carries fake ids
           await multiProvider.sendTransaction(txChain, {
-            to: rawTx.to,
-            data: rawTx.data,
-            value: rawTx.value,
+            to: rawTx.transaction.to,
+            data: rawTx.transaction.data,
+            value: rawTx.transaction.value,
           });
         }
       }
@@ -1812,14 +1813,16 @@ describe('TokenDeployer', async () => {
         (_, c) => c.synthetic.address,
       );
 
-      const submit = async (txs: ChainMap<TypedAnnotatedTransaction[]>) => {
+      const submit = async (
+        txs: ChainMap<ProtocolTransactionWithMetadata<ProtocolType>[]>,
+      ) => {
         for (const [txChain, chainTxs] of Object.entries(txs)) {
           for (const rawTx of chainTxs) {
             assertEvmTransaction(rawTx, txChain);
             await multiProvider.sendTransaction(txChain, {
-              to: rawTx.to,
-              data: rawTx.data,
-              value: rawTx.value,
+              to: rawTx.transaction.to,
+              data: rawTx.transaction.data,
+              value: rawTx.transaction.value,
             });
           }
         }

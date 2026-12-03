@@ -22,9 +22,10 @@ import {
 import type { EthersLikeProvider } from '../deploy/proxy.js';
 import { ChainMetadataManager } from '../metadata/ChainMetadataManager.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import {
   ChainMap,
+  ChainName,
   ChainNameOrId,
   Connection,
   OwnableConfig,
@@ -303,13 +304,21 @@ export function appFromAddressesMapHelper<F extends HyperlaneFactories>(
   };
 }
 
-export function transferOwnershipTransactions(
-  chainId: EvmChainId,
-  contract: Address,
-  actual: OwnableConfig,
-  expected: OwnableConfig,
-  label?: string,
-): AnnotatedEV5Transaction[] {
+export function transferOwnershipTransactions({
+  chain,
+  chainId,
+  contract,
+  actual,
+  expected,
+  label,
+}: {
+  chain: ChainName;
+  chainId: EvmChainId;
+  contract: Address;
+  actual: OwnableConfig;
+  expected: OwnableConfig;
+  label?: string;
+}): EV5TransactionWithMetadata[] {
   if (
     eqAddress(actual.owner, expected.owner) ||
     (isZeroishAddressEvm(actual.owner) && isZeroishAddressEvm(expected.owner))
@@ -320,29 +329,37 @@ export function transferOwnershipTransactions(
   if (isZeroishAddressEvm(expected.owner)) {
     return [
       {
-        chainId,
+        chain,
+        sender: actual.owner,
         annotation: `Renouncing ownership of ${label ?? contract} from ${
           actual.owner
         }`,
-        to: contract,
-        data: Ownable__factory.createInterface().encodeFunctionData(
-          'renounceOwnership',
-        ),
+        transaction: {
+          chainId,
+          to: contract,
+          data: Ownable__factory.createInterface().encodeFunctionData(
+            'renounceOwnership',
+          ),
+        },
       },
     ];
   }
 
   return [
     {
-      chainId,
+      chain,
+      sender: actual.owner,
       annotation: `Transferring ownership of ${label ?? contract} from ${
         actual.owner
       } to ${expected.owner}`,
-      to: contract,
-      data: Ownable__factory.createInterface().encodeFunctionData(
-        'transferOwnership',
-        [expected.owner],
-      ),
+      transaction: {
+        chainId,
+        to: contract,
+        data: Ownable__factory.createInterface().encodeFunctionData(
+          'transferOwnership',
+          [expected.owner],
+        ),
+      },
     },
   ];
 }

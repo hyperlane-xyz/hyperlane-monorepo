@@ -5,7 +5,7 @@ import { Address, deepCopy, eqAddress } from '@hyperlane-xyz/utils';
 import { CCIPContractCache } from '../ccip/utils.js';
 import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { HypTokenRouterConfig } from '../token/types.js';
 import { ChainName } from '../types.js';
 import { extractIsmAndHookFactoryAddresses } from '../utils/ism.js';
@@ -26,6 +26,7 @@ type UpdateHookParams = {
   hookAndIsmFactories: ReturnType<typeof extractIsmAndHookFactoryAddresses>;
   multiProvider: MultiProvider;
   setHookFunctionCallEncoder: (newHookAddress: Address) => string;
+  clientContractOwner: Address;
   ccipContractCache?: CCIPContractCache;
   contractVerifier?: ContractVerifier;
   rateLimitedSender?: Address;
@@ -36,7 +37,7 @@ export async function getEvmHookUpdateTransactions(
   clientContractAddress: string,
   updateHookParams: Readonly<UpdateHookParams>,
 ): Promise<{
-  transactions: AnnotatedEV5Transaction[];
+  transactions: EV5TransactionWithMetadata[];
   newHookAddress: Address;
 }> {
   const {
@@ -52,6 +53,7 @@ export async function getEvmHookUpdateTransactions(
     contractVerifier,
     rateLimitedSender,
     opaqueCombinedHookIsmAddresses,
+    clientContractOwner,
   } = updateHookParams;
 
   const hookModule = new EvmHookModule(
@@ -90,12 +92,16 @@ export async function getEvmHookUpdateTransactions(
   // If a new Hook is deployed, push the tx to set the hook on the client contract
   if (!eqAddress(currentHookAddress, newHookAddress)) {
     updateTransactions.push({
-      chainId: updateHookParams.multiProvider.getEvmChainId(
-        updateHookParams.evmChainName,
-      ),
+      chain: evmChainName,
+      sender: clientContractOwner,
       annotation: `Setting Hook ${newHookAddress} for contract at ${clientContractAddress} on chain ${evmChainName}`,
-      to: clientContractAddress,
-      data: updateHookParams.setHookFunctionCallEncoder(newHookAddress),
+      transaction: {
+        chainId: updateHookParams.multiProvider.getEvmChainId(
+          updateHookParams.evmChainName,
+        ),
+        to: clientContractAddress,
+        data: updateHookParams.setHookFunctionCallEncoder(newHookAddress),
+      },
     });
   }
 

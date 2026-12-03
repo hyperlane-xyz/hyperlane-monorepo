@@ -4,6 +4,7 @@ import { constants, utils } from 'ethers';
 import sinon from 'sinon';
 
 import { IXERC20Lockbox__factory, Ownable__factory } from '@hyperlane-xyz/core';
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { Address, eqAddress } from '@hyperlane-xyz/utils';
 
 import { TestChainName } from '../consts/testChains.js';
@@ -43,6 +44,7 @@ const XERC20_FROM_LOCKBOX = '0x7777777777777777777777777777777777777777';
 const OWNER_ADDRESS = '0x8888888888888888888888888888888888888888';
 const NEW_OWNER_ADDRESS = '0x9999999999999999999999999999999999999999';
 const PROXY_ADMIN_ADDRESS = '0xaaaaAAaaaaaAAAAaAaaaAaAaAAAaaAAaaaAAAAAa';
+const PROXY_ADMIN_OWNER_ADDRESS = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
 const ownableInterface = Ownable__factory.createInterface();
 
@@ -112,29 +114,39 @@ describe('transferAevoOwnershipTransactions', () => {
   for (const c of noOpCases) {
     it(`emits nothing when ${c.name}`, () => {
       expect(
-        transferAevoOwnershipTransactions(
-          CHAIN_ID,
-          XERC20_ADDRESS,
-          { owner: c.actual },
-          { owner: c.expected },
-        ),
+        transferAevoOwnershipTransactions({
+          chain: TestChainName.test1,
+          chainId: CHAIN_ID,
+          contract: XERC20_ADDRESS,
+          actual: { owner: c.actual },
+          expected: { owner: c.expected },
+        }),
       ).to.deep.equal([]);
     });
   }
 
   it('hands the token to the expected owner with setOwner', () => {
-    const txs = transferAevoOwnershipTransactions(
-      CHAIN_ID,
-      XERC20_ADDRESS,
-      { owner: OWNER_ADDRESS },
-      { owner: NEW_OWNER_ADDRESS },
-      'XERC20 token',
-    );
+    const txs = transferAevoOwnershipTransactions({
+      chain: TestChainName.test1,
+      chainId: CHAIN_ID,
+      contract: XERC20_ADDRESS,
+      actual: { owner: OWNER_ADDRESS },
+      expected: { owner: NEW_OWNER_ADDRESS },
+      label: 'XERC20 token',
+    });
 
     expect(
-      txs.map(({ chainId, to, data }) => ({ chainId, to, data })),
+      txs.map(({ chain, sender, transaction: { chainId, to, data } }) => ({
+        chain,
+        sender,
+        chainId,
+        to,
+        data,
+      })),
     ).to.deep.equal([
       {
+        chain: TestChainName.test1,
+        sender: OWNER_ADDRESS,
         chainId: CHAIN_ID,
         to: XERC20_ADDRESS,
         data: `${SET_OWNER_SELECTOR}${word(NEW_OWNER_ADDRESS)}`,
@@ -147,12 +159,13 @@ describe('transferAevoOwnershipTransactions', () => {
 
   it('refuses to renounce the ownership of the token, whose setOwner reverts on the zero address', () => {
     expect(() =>
-      transferAevoOwnershipTransactions(
-        CHAIN_ID,
-        XERC20_ADDRESS,
-        { owner: OWNER_ADDRESS },
-        { owner: constants.AddressZero },
-      ),
+      transferAevoOwnershipTransactions({
+        chain: TestChainName.test1,
+        chainId: CHAIN_ID,
+        contract: XERC20_ADDRESS,
+        actual: { owner: OWNER_ADDRESS },
+        expected: { owner: constants.AddressZero },
+      }),
     ).to.throw(
       `${XERC20_ADDRESS} is an aevo token, whose ownership cannot be renounced`,
     );
@@ -263,13 +276,22 @@ describe('EvmXERC20Module', () => {
         burn: '500000000000000000',
       };
 
-      const txs = await module.generateSetLimitsTxs(BRIDGE_ADDRESS_1, limits);
+      const txs = await module.generateSetLimitsTxs(
+        BRIDGE_ADDRESS_1,
+        limits,
+        undefined,
+        OWNER_ADDRESS,
+      );
 
       expect(txs).to.have.lengthOf(1);
       expect(txs[0].annotation).to.include('XERC20 limit update');
-      expect(txs[0].chainId).to.equal(
+      expect(txs[0].transaction.chainId).to.equal(
         multiProvider.getEvmChainId(TestChainName.test1),
       );
+      assertTransactionMetadata(txs[0], {
+        chain: TestChainName.test1,
+        sender: OWNER_ADDRESS,
+      });
     });
 
     it('generates bufferCap and rateLimitPerSecond txs for Velodrome XERC20', async () => {
@@ -282,7 +304,12 @@ describe('EvmXERC20Module', () => {
         rateLimitPerSecond: '100000000000000000',
       };
 
-      const txs = await module.generateSetLimitsTxs(BRIDGE_ADDRESS_1, limits);
+      const txs = await module.generateSetLimitsTxs(
+        BRIDGE_ADDRESS_1,
+        limits,
+        undefined,
+        OWNER_ADDRESS,
+      );
 
       expect(txs).to.have.lengthOf(2);
       expect(txs[0].annotation).to.include('XERC20 limit update');
@@ -301,7 +328,11 @@ describe('EvmXERC20Module', () => {
         burn: '500000000000000000',
       };
 
-      const txs = await module.generateAddBridgeTxs(BRIDGE_ADDRESS_1, limits);
+      const txs = await module.generateAddBridgeTxs(
+        BRIDGE_ADDRESS_1,
+        limits,
+        OWNER_ADDRESS,
+      );
 
       expect(txs).to.have.lengthOf(1);
     });
@@ -316,7 +347,11 @@ describe('EvmXERC20Module', () => {
         rateLimitPerSecond: '100000000000000000',
       };
 
-      const txs = await module.generateAddBridgeTxs(BRIDGE_ADDRESS_1, limits);
+      const txs = await module.generateAddBridgeTxs(
+        BRIDGE_ADDRESS_1,
+        limits,
+        OWNER_ADDRESS,
+      );
 
       expect(txs).to.have.lengthOf(1);
       expect(txs[0].annotation).to.include('XERC20 limit update');
@@ -328,7 +363,10 @@ describe('EvmXERC20Module', () => {
       const config = createVeloConfig();
       const module = createModule(config);
 
-      const txs = await module.generateRemoveBridgeTxs(BRIDGE_ADDRESS_1);
+      const txs = await module.generateRemoveBridgeTxs(
+        BRIDGE_ADDRESS_1,
+        OWNER_ADDRESS,
+      );
 
       expect(txs).to.have.lengthOf(1);
       expect(txs[0].annotation).to.include('XERC20 limit update');
@@ -442,11 +480,11 @@ describe('EvmXERC20Module', () => {
       const txs = await module.update(config, { includeOwnership: true });
 
       expect(txs).to.have.lengthOf(1);
-      expect(txs[0].to).to.equal(XERC20_ADDRESS);
+      expect(txs[0].transaction.to).to.equal(XERC20_ADDRESS);
       expect(txs[0].annotation).to.include('Transferring ownership');
       expect(
         eqAddress(
-          decodeTransferOwnershipTarget(txs[0].data),
+          decodeTransferOwnershipTarget(txs[0].transaction.data),
           NEW_OWNER_ADDRESS,
         ),
       ).to.equal(true);
@@ -472,11 +510,11 @@ describe('EvmXERC20Module', () => {
       const txs = await module.update(config, { includeOwnership: true });
 
       expect(txs).to.have.lengthOf(1);
-      expect(txs[0].to).to.equal(PROXY_ADMIN_ADDRESS);
+      expect(txs[0].transaction.to).to.equal(PROXY_ADMIN_ADDRESS);
       expect(txs[0].annotation).to.include('Transferring ownership');
       expect(
         eqAddress(
-          decodeTransferOwnershipTarget(txs[0].data),
+          decodeTransferOwnershipTarget(txs[0].transaction.data),
           NEW_OWNER_ADDRESS,
         ),
       ).to.equal(true);
@@ -554,14 +592,99 @@ describe('EvmXERC20Module', () => {
 
       // Limit update tx(s) come first; the ownership transfer is last.
       const lastTx = txs[txs.length - 1];
-      expect(lastTx.to).to.equal(XERC20_ADDRESS);
+      expect(lastTx.transaction.to).to.equal(XERC20_ADDRESS);
       expect(
         eqAddress(
-          decodeTransferOwnershipTarget(lastTx.data),
+          decodeTransferOwnershipTarget(lastTx.transaction.data),
           NEW_OWNER_ADDRESS,
         ),
       ).to.equal(true);
       expect(txs.length).to.be.greaterThan(1);
+    });
+  });
+
+  describe('update senders', () => {
+    const MISMATCHED_LIMITS: XERC20ModuleConfig['limits'] = {
+      [WARP_ROUTE_ADDRESS]: {
+        type: XERC20Type.Standard,
+        mint: '999999999999999999',
+        burn: '500000000000000000',
+      },
+      [EXTRA_BRIDGE_ADDRESS]: {
+        type: XERC20Type.Standard,
+        mint: '2000000000000000000',
+        burn: '1000000000000000000',
+      },
+    };
+
+    const stubStandardToken = (
+      module: EvmXERC20Module,
+      tokenOwner: Address | undefined,
+    ) => {
+      sandbox
+        .stub(module.reader, 'deriveXERC20TokenType')
+        .resolves(XERC20Type.Standard);
+      sandbox.stub(module.reader, 'readLimits').resolves(MISMATCHED_LIMITS);
+      sandbox.stub(module.reader, 'readOwner').resolves(tokenOwner);
+      sandbox.stub(module.reader, 'readProxyAdmin').resolves({
+        address: PROXY_ADMIN_ADDRESS,
+        owner: PROXY_ADMIN_OWNER_ADDRESS,
+      });
+    };
+
+    it('sends token calls from the token owner and ProxyAdmin calls from the ProxyAdmin owner', async () => {
+      const { type, limits } = createStandardConfig();
+      const config: XERC20ModuleConfig = {
+        type,
+        limits,
+        owner: NEW_OWNER_ADDRESS,
+        proxyAdmin: { owner: NEW_OWNER_ADDRESS },
+      };
+      const module = createModule(config);
+      stubStandardToken(module, OWNER_ADDRESS);
+
+      const txs = await module.update(config, { includeOwnership: true });
+
+      expect(
+        txs.map(({ chain, sender, transaction }) => ({
+          chain,
+          sender,
+          to: transaction.to,
+          selector: transaction.data?.slice(0, 10),
+        })),
+      ).to.deep.equal([
+        {
+          chain: TestChainName.test1,
+          sender: OWNER_ADDRESS,
+          to: XERC20_ADDRESS,
+          selector: SET_LIMITS_SELECTOR,
+        },
+        {
+          chain: TestChainName.test1,
+          sender: OWNER_ADDRESS,
+          to: XERC20_ADDRESS,
+          selector: TRANSFER_OWNERSHIP_SELECTOR,
+        },
+        {
+          chain: TestChainName.test1,
+          sender: PROXY_ADMIN_OWNER_ADDRESS,
+          to: PROXY_ADMIN_ADDRESS,
+          selector: TRANSFER_OWNERSHIP_SELECTOR,
+        },
+      ]);
+    });
+
+    it('leaves the sender undefined for a token without an owner', async () => {
+      const config = createStandardConfig();
+      const module = createModule(config);
+      stubStandardToken(module, undefined);
+
+      const txs = await module.update(config);
+
+      expect(txs.map(({ sender }) => sender)).to.deep.equal([undefined]);
+      expect(txs.map(({ transaction }) => transaction.to)).to.deep.equal([
+        XERC20_ADDRESS,
+      ]);
     });
   });
 
@@ -581,27 +704,38 @@ describe('EvmXERC20Module', () => {
       const limits = aevoRaw('1000');
       const module = createModule(createAevoConfig(limits));
 
-      const txs = await module.generateSetLimitsTxs(WARP_ROUTE_ADDRESS, limits);
+      const txs = await module.generateSetLimitsTxs(
+        WARP_ROUTE_ADDRESS,
+        limits,
+        undefined,
+        OWNER_ADDRESS,
+      );
 
-      expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
-        setCap(1000n),
-        updateAuthority(true),
-      ]);
-      expect(txs[0].chainId).to.equal(
+      expect(
+        txs.map(({ transaction: { to, data } }) => ({ to, data })),
+      ).to.deep.equal([setCap(1000n), updateAuthority(true)]);
+      expect(txs[0].transaction.chainId).to.equal(
         multiProvider.getEvmChainId(TestChainName.test1),
       );
+      assertTransactionMetadata(txs[0], {
+        chain: TestChainName.test1,
+        sender: OWNER_ADDRESS,
+      });
     });
 
     it('adds a bridge the same way it sets its limits', async () => {
       const limits = aevoRaw('1000');
       const module = createModule(createAevoConfig(limits));
 
-      const txs = await module.generateAddBridgeTxs(WARP_ROUTE_ADDRESS, limits);
+      const txs = await module.generateAddBridgeTxs(
+        WARP_ROUTE_ADDRESS,
+        limits,
+        OWNER_ADDRESS,
+      );
 
-      expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
-        setCap(1000n),
-        updateAuthority(true),
-      ]);
+      expect(
+        txs.map(({ transaction: { to, data } }) => ({ to, data })),
+      ).to.deep.equal([setCap(1000n), updateAuthority(true)]);
     });
 
     interface UpdateCase {
@@ -716,7 +850,9 @@ describe('EvmXERC20Module', () => {
 
         const txs = await module.update(config);
 
-        expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal(c.txs);
+        expect(
+          txs.map(({ transaction: { to, data } }) => ({ to, data })),
+        ).to.deep.equal(c.txs);
       });
     }
 
@@ -813,7 +949,7 @@ describe('EvmXERC20Module', () => {
         const module = createModule(config);
         stubChain(module, t.config.limits, t.type, actualOwner);
         const txs = await module.update(config, options);
-        return txs.map(({ to, data }) => ({ to, data }));
+        return txs.map(({ transaction: { to, data } }) => ({ to, data }));
       };
 
       it(`hands ${t.name} to the expected owner when it differs`, async () => {
@@ -912,7 +1048,9 @@ describe('EvmXERC20Module', () => {
 
       const txs = await module.update(config, { includeOwnership: true });
 
-      expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
+      expect(
+        txs.map(({ transaction: { to, data } }) => ({ to, data })),
+      ).to.deep.equal([
         {
           to: XERC20_ADDRESS,
           data: `${SET_CAP_SELECTOR}${word(WARP_ROUTE_ADDRESS)}${word(1000n)}`,
@@ -934,7 +1072,9 @@ describe('EvmXERC20Module', () => {
 
       const txs = await module.update(config, { includeOwnership: true });
 
-      expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
+      expect(
+        txs.map(({ transaction: { to, data } }) => ({ to, data })),
+      ).to.deep.equal([
         { to: XERC20_ADDRESS, data: RENOUNCE_OWNERSHIP_SELECTOR },
       ]);
     });
@@ -1059,7 +1199,9 @@ describe('EvmXERC20Module', () => {
 
         const txs = await module.update(config);
 
-        expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal(c.txs);
+        expect(
+          txs.map(({ transaction: { to, data } }) => ({ to, data })),
+        ).to.deep.equal(c.txs);
       });
     }
   });

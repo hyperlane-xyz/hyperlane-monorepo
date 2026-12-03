@@ -34,7 +34,7 @@ import { ProxyFactoryFactories } from '../deploy/contracts.js';
 import { HyperlaneIsmFactory } from '../ism/HyperlaneIsmFactory.js';
 import { MultiProtocolProvider } from '../providers/MultiProtocolProvider.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import {
   AEVO_ACCOUNTS,
   AEVO_ACCOUNTS_STAND_IN_CODE,
@@ -112,9 +112,9 @@ describe('Aevo xERC20 token', async () => {
     if (!isNullish(cap)) await (await aevoToken.setCap(minter, cap)).wait();
   }
 
-  async function sendTxs(txs: AnnotatedEV5Transaction[]) {
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(chain, tx);
+  async function sendTxs(txs: EV5TransactionWithMetadata[]) {
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(chain, transaction);
     }
   }
 
@@ -780,7 +780,10 @@ describe('Aevo xERC20 token', async () => {
 
       for (const tx of txs) {
         await expect(
-          stranger.sendTransaction({ to: tx.to, data: tx.data }),
+          stranger.sendTransaction({
+            to: tx.transaction.to,
+            data: tx.transaction.data,
+          }),
         ).to.be.rejectedWith(UNAUTHORIZED_SELECTOR);
       }
       expect(await mintAuthority(router)).to.deep.equal({
@@ -825,7 +828,9 @@ describe('Aevo xERC20 token', async () => {
 
         const txs = await module.update(config, { includeOwnership: true });
 
-        expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
+        expect(
+          txs.map(({ transaction: { to, data } }) => ({ to, data })),
+        ).to.deep.equal([
           { to: AEVO_USDC_PROXY, data: setOwnerData(newOwner) },
         ]);
         await sendTxs(txs);
@@ -846,7 +851,10 @@ describe('Aevo xERC20 token', async () => {
         expect(txs).to.have.lengthOf(1);
 
         await expect(
-          stranger.sendTransaction({ to: txs[0].to, data: txs[0].data }),
+          stranger.sendTransaction({
+            to: txs[0].transaction.to,
+            data: txs[0].transaction.data,
+          }),
         ).to.be.rejectedWith(UNAUTHORIZED_SELECTOR);
         expect(await aevoToken.owner()).to.equal(signer.address);
       });
@@ -878,7 +886,10 @@ describe('Aevo xERC20 token', async () => {
         const txs = await module.update(config, { includeOwnership: true });
 
         expect(
-          txs.map(({ to, data }) => ({ to, data: data?.slice(0, 10) })),
+          txs.map(({ transaction: { to, data } }) => ({
+            to,
+            data: data?.slice(0, 10),
+          })),
         ).to.deep.equal([
           { to: AEVO_USDC_PROXY, data: AEVO_SELECTORS.setCap },
           { to: AEVO_USDC_PROXY, data: AEVO_OWNER_SELECTORS.setOwner },
@@ -953,9 +964,10 @@ describe('Aevo xERC20 token', async () => {
         warpDeployConfig: { [chain]: warpDeployConfig },
       });
 
-    const tokenTxs = (txs: AnnotatedEV5Transaction[]) =>
+    const tokenTxs = (txs: EV5TransactionWithMetadata[]) =>
       txs.filter(
-        (tx) => !isNullish(tx.to) && eqAddress(tx.to, AEVO_USDC_PROXY),
+        ({ transaction: tx }) =>
+          !isNullish(tx.to) && eqAddress(tx.to, AEVO_USDC_PROXY),
       );
 
     before(async () => {
@@ -1107,9 +1119,12 @@ describe('Aevo xERC20 token', async () => {
         const txs = tokenTxs(await module.update(config));
         expect(
           txs.map((tx) => {
-            assert(tx.data, `Expected data of a transaction: ${step.name}`);
+            assert(
+              tx.transaction.data,
+              `Expected data of a transaction: ${step.name}`,
+            );
             const call = aevoToken.interface.parseTransaction({
-              data: tx.data,
+              data: tx.transaction.data,
             });
             return [call.name, call.args[0]];
           }),
@@ -1173,7 +1188,7 @@ describe('Aevo xERC20 token', async () => {
       const txs = tokenTxs(await module.update(config));
 
       // The one tx for the token is the cap, which differs: not an owner tx.
-      expect(txs.map((tx) => tx.data)).to.deep.equal([
+      expect(txs.map((tx) => tx.transaction.data)).to.deep.equal([
         `${AEVO_SELECTORS.setCap}${abiWord(routerAddress)}${abiWord(0)}`,
       ]);
       await sendTxs(txs);

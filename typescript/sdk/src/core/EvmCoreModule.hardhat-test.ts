@@ -11,14 +11,14 @@ import {
   TimelockController__factory,
   ValidatorAnnounce__factory,
 } from '@hyperlane-xyz/core';
-import { eqAddress, objMap } from '@hyperlane-xyz/utils';
+import { eqAddress, normalizeAddressEvm, objMap } from '@hyperlane-xyz/utils';
 
 import { TestChainName } from '../consts/testChains.js';
 import { HookConfig, HookType } from '../hook/types.js';
 import { HyperlaneIsmFactory } from '../ism/HyperlaneIsmFactory.js';
 import { IsmConfig, IsmType } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { randomAddress, testCoreConfig } from '../test/testUtils.js';
 import { normalizeConfig } from '../utils/ism.js';
 
@@ -40,9 +40,9 @@ describe('EvmCoreModule', async () => {
   let quotedCallsContract: any;
   let testRecipientContract: any;
   let timelockControllerContract: any;
-  async function sendTxs(txs: AnnotatedEV5Transaction[]) {
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(CHAIN, tx);
+  async function sendTxs(txs: EV5TransactionWithMetadata[]) {
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(CHAIN, transaction);
     }
   }
   before(async () => {
@@ -286,6 +286,58 @@ describe('EvmCoreModule', async () => {
 
         expect(updatedDefaultIsm).to.deep.equal(ismConfig);
       }
+    });
+
+    it('sends mailbox updates from the current mailbox owner', async () => {
+      const evmCoreModuleInstance = new EvmCoreModule(multiProvider, {
+        chain: CHAIN,
+        config,
+        addresses: {
+          ...evmCoreModule.serialize(),
+        },
+      });
+      const current = await evmCoreModuleInstance.read();
+      const { mailbox } = evmCoreModuleInstance.serialize();
+
+      const txs = await evmCoreModuleInstance.update({
+        ...current,
+        defaultIsm: { type: IsmType.TRUSTED_RELAYER, relayer: randomAddress() },
+        requiredHook: {
+          type: HookType.ROUTING,
+          domains: {},
+          owner: signer.address,
+        },
+        owner: randomAddress(),
+      });
+
+      const mailboxInterface = Mailbox__factory.createInterface();
+      expect(
+        txs.map(({ chain, sender, transaction }) => ({
+          chain,
+          sender: sender && normalizeAddressEvm(sender),
+          to: transaction.to && normalizeAddressEvm(transaction.to),
+          selector: transaction.data?.slice(0, 10),
+        })),
+      ).to.deep.equal([
+        {
+          chain: CHAIN,
+          sender: normalizeAddressEvm(current.owner),
+          to: normalizeAddressEvm(mailbox),
+          selector: mailboxInterface.getSighash('setDefaultIsm'),
+        },
+        {
+          chain: CHAIN,
+          sender: normalizeAddressEvm(current.owner),
+          to: normalizeAddressEvm(mailbox),
+          selector: mailboxInterface.getSighash('setRequiredHook'),
+        },
+        {
+          chain: CHAIN,
+          sender: normalizeAddressEvm(current.owner),
+          to: normalizeAddressEvm(mailbox),
+          selector: mailboxInterface.getSighash('transferOwnership'),
+        },
+      ]);
     });
 
     it('should not deploy and set a new Ism if the config is the same', async () => {

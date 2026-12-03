@@ -1,8 +1,8 @@
 import { Logger } from 'pino';
 
-import { Annotated, ProtocolType } from '@hyperlane-xyz/utils';
+import { ProtocolType } from '@hyperlane-xyz/utils';
 
-import { ProtocolTypedTransaction } from '../providers/ProviderType.js';
+import { ProtocolTransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainNameOrId } from '../types.js';
 
 export type HyperlaneModuleParams<
@@ -32,7 +32,7 @@ export abstract class HyperlaneModule<
   public abstract read(): Promise<TConfig>;
   public abstract update(
     config: TConfig,
-  ): Promise<Annotated<ProtocolTypedTransaction<TProtocol>['transaction']>[]>;
+  ): Promise<ProtocolTransactionWithMetadata<TProtocol>[]>;
 
   // /*
   //   Types and static methods can be challenging. Ensure each implementation includes a static create function.

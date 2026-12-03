@@ -8,6 +8,7 @@ import {
   TokenBridgeCctpBase__factory,
   TokenRouter__factory,
 } from '@hyperlane-xyz/core';
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { assert } from '@hyperlane-xyz/utils';
 
 import { TestChainName } from '../consts/testChains.js';
@@ -263,19 +264,27 @@ describe('EvmWarpModule', () => {
       });
 
       const module = createModule();
-      const txs = await module.createAddCctpDomainsTxs(cctpConfig, [
-        { hyperlane: module.domainId, circle: 1 },
-        { hyperlane: 1000, circle: 10 },
-        { hyperlane: 2000, circle: 20 },
-      ]);
+      const txs = await module.createAddCctpDomainsTxs(
+        cctpConfig,
+        [
+          { hyperlane: module.domainId, circle: 1 },
+          { hyperlane: 1000, circle: 10 },
+          { hyperlane: 2000, circle: 20 },
+        ],
+        OWNER_ADDRESS,
+      );
 
       expect(txs).to.have.length(1);
-      expect(txs[0].to).to.equal(ROUTER_ADDRESS);
-      assert(txs[0].data, 'Expected addDomains transaction data');
+      assertTransactionMetadata(txs[0], {
+        chain: TestChainName.test1,
+        sender: OWNER_ADDRESS,
+      });
+      expect(txs[0].transaction.to).to.equal(ROUTER_ADDRESS);
+      assert(txs[0].transaction.data, 'Expected addDomains transaction data');
       const [domains] =
         TokenBridgeCctpBase__factory.createInterface().decodeFunctionData(
           'addDomains',
-          txs[0].data,
+          txs[0].transaction.data,
         );
       expect(
         domains.map(
@@ -295,10 +304,14 @@ describe('EvmWarpModule', () => {
       const module = createModule();
 
       expect(
-        await module.createAddCctpDomainsTxs(cctpConfig, [
-          { hyperlane: 1000, circle: 10 },
-          { hyperlane: 2000, circle: 20 },
-        ]),
+        await module.createAddCctpDomainsTxs(
+          cctpConfig,
+          [
+            { hyperlane: 1000, circle: 10 },
+            { hyperlane: 2000, circle: 20 },
+          ],
+          OWNER_ADDRESS,
+        ),
       ).to.deep.equal([]);
     });
 
@@ -314,10 +327,14 @@ describe('EvmWarpModule', () => {
       };
       stubCctpBridge(read, read);
 
-      await createModule().createAddCctpDomainsTxs(cctpConfig, [
-        { hyperlane: 1000, circle: 10 },
-        { hyperlane: 2000, circle: 20 },
-      ]);
+      await createModule().createAddCctpDomainsTxs(
+        cctpConfig,
+        [
+          { hyperlane: 1000, circle: 10 },
+          { hyperlane: 2000, circle: 20 },
+        ],
+        OWNER_ADDRESS,
+      );
 
       expect(peakReads).to.equal(1);
     });
@@ -335,15 +352,17 @@ describe('EvmWarpModule', () => {
         },
       );
 
-      const txs = await createModule().createAddCctpDomainsTxs(cctpConfig, [
-        { hyperlane: 1000, circle: 10 },
-      ]);
+      const txs = await createModule().createAddCctpDomainsTxs(
+        cctpConfig,
+        [{ hyperlane: 1000, circle: 10 }],
+        OWNER_ADDRESS,
+      );
       expect(txs).to.have.length(1);
-      assert(txs[0].data, 'Expected addDomains transaction data');
+      assert(txs[0].transaction.data, 'Expected addDomains transaction data');
       const [domains] =
         TokenBridgeCctpBase__factory.createInterface().decodeFunctionData(
           'addDomains',
-          txs[0].data,
+          txs[0].transaction.data,
         );
       expect(domains[0].hyperlane).to.equal(1000);
       expect(domains[0].circle).to.equal(10);
@@ -358,9 +377,11 @@ describe('EvmWarpModule', () => {
         throw wrappedError;
       });
 
-      const txs = await createModule().createAddCctpDomainsTxs(cctpConfig, [
-        { hyperlane: 1000, circle: 10 },
-      ]);
+      const txs = await createModule().createAddCctpDomainsTxs(
+        cctpConfig,
+        [{ hyperlane: 1000, circle: 10 }],
+        OWNER_ADDRESS,
+      );
       expect(txs).to.have.length(1);
     });
 
@@ -381,9 +402,11 @@ describe('EvmWarpModule', () => {
       );
 
       try {
-        await createModule().createAddCctpDomainsTxs(cctpConfig, [
-          { hyperlane: 1000, circle: 10 },
-        ]);
+        await createModule().createAddCctpDomainsTxs(
+          cctpConfig,
+          [{ hyperlane: 1000, circle: 10 }],
+          OWNER_ADDRESS,
+        );
         expect.fail('expected RPC error');
       } catch (error) {
         expect(error).to.equal(rpcError);
@@ -397,9 +420,11 @@ describe('EvmWarpModule', () => {
       });
 
       try {
-        await createModule().createAddCctpDomainsTxs(cctpConfig, [
-          { hyperlane: 1000, circle: 10 },
-        ]);
+        await createModule().createAddCctpDomainsTxs(
+          cctpConfig,
+          [{ hyperlane: 1000, circle: 10 }],
+          OWNER_ADDRESS,
+        );
         expect.fail('expected RPC error');
       } catch (error) {
         expect(error).to.equal(rpcError);
@@ -442,7 +467,15 @@ describe('EvmWarpModule', () => {
       it('allows a transmitter change when an implementation upgrade is planned', async () => {
         const module = createModule();
         stubUpdateThroughUpgrade(module, [
-          { chainId: module.chainId, to: PROXY_ADMIN_ADDRESS, data: '0x' },
+          {
+            chain: module.chainName,
+            sender: OWNER_ADDRESS,
+            transaction: {
+              chainId: module.chainId,
+              to: PROXY_ADMIN_ADDRESS,
+              data: '0x',
+            },
+          },
         ]);
 
         await expect(
@@ -497,12 +530,13 @@ describe('EvmWarpModule', () => {
       );
 
       expect(txs).to.have.length(1);
-      expect(txs[0].to).to.equal(ROUTER_ADDRESS);
-      assert(txs[0].data, 'Expected setFeeHook transaction data');
+      expect(txs[0].sender).to.equal(OWNER_ADDRESS);
+      expect(txs[0].transaction.to).to.equal(ROUTER_ADDRESS);
+      assert(txs[0].transaction.data, 'Expected setFeeHook transaction data');
       const [feeHook] =
         TokenRouter__factory.createInterface().decodeFunctionData(
           'setFeeHook',
-          txs[0].data,
+          txs[0].transaction.data,
         );
       expect(feeHook).to.equal('0x0000000000000000000000000000000000000000');
     });
