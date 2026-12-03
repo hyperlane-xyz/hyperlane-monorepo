@@ -237,6 +237,55 @@ describe('proxy utilities', () => {
         ),
       );
     });
+
+    interface UnproxiedCase {
+      name: string;
+      actual: Parameters<typeof proxyAdminUpdateTxs>[2];
+      expected: Parameters<typeof proxyAdminUpdateTxs>[3];
+    }
+
+    const unproxiedCases: UnproxiedCase[] = [
+      {
+        name: 'owners differ',
+        actual: { owner: OWNER_A },
+        expected: { owner: OWNER_B },
+      },
+      {
+        name: 'owners are equal',
+        actual: { owner: OWNER_A },
+        expected: { owner: OWNER_A },
+      },
+      {
+        name: 'expected ownerOverrides.proxyAdmin differs from the actual owner',
+        actual: { owner: OWNER_A },
+        expected: { owner: OWNER_A, ownerOverrides: { proxyAdmin: OWNER_B } },
+      },
+      {
+        name: 'expected proxyAdmin owner is set',
+        actual: { owner: OWNER_A },
+        expected: { owner: OWNER_A, proxyAdmin: { owner: OWNER_B } },
+      },
+      {
+        name: 'expected proxyAdmin address and owner are set',
+        actual: { owner: OWNER_A },
+        expected: {
+          owner: OWNER_A,
+          proxyAdmin: { address: PROXY_ADMIN_ADDRESS, owner: OWNER_B },
+        },
+      },
+    ];
+
+    for (const c of unproxiedCases) {
+      it(`does not emit ProxyAdmin txs when the contract is unproxied and ${c.name}`, () => {
+        const txs = proxyAdminUpdateTxs(
+          CHAIN_ID,
+          PROXY_ADDRESS,
+          c.actual,
+          c.expected,
+        );
+        expect(txs).to.deep.equal([]);
+      });
+    }
   });
 
   describe('transferOwnershipTransactions', () => {
