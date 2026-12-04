@@ -89,7 +89,10 @@ export function createAbiHandler<
         request.query.callData ||
         '';
       if (!data) {
-        handlerLogger.warn(logContext, 'Missing callData in request');
+        handlerLogger.warn(
+          { requestId: request.id },
+          'Missing callData in request',
+        );
         return reply.code(400).send({ error: 'Missing callData' });
       }
 
@@ -102,7 +105,10 @@ export function createAbiHandler<
         iface.encodeFunctionData(fragment, args).toLowerCase() !==
         data.toLowerCase()
       ) {
-        handlerLogger.warn(logContext, 'Non-canonical callData in request');
+        handlerLogger.warn(
+          { requestId: request.id },
+          'Non-canonical callData in request',
+        );
         return reply.code(400).send({ error: 'Non-canonical callData' });
       }
       const finalArgs = [...args];

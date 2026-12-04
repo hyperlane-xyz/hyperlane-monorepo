@@ -20,6 +20,7 @@ import {
 } from '../../src/utils/errors.js';
 import { RpcUnavailableError } from '../../src/utils/rpcErrors.js';
 import {
+  captureLogger,
   nonCanonicalCallData,
   respondWithAbiError,
 } from '../utils/abiHandler.js';
@@ -34,6 +35,7 @@ const VAA_ID = `2/${'00'.repeat(32)}/7`;
 const ERROR_LOG = 'Error in ABI handler';
 const PENDING_LOG = 'Lookup pending';
 const DEBUG_LEVEL = 20;
+const WARN_LEVEL = 40;
 
 describe('ABI handler error responses', () => {
   interface Case {
@@ -144,15 +146,18 @@ describe('ABI handler error responses', () => {
 
 describe('ABI handler call data canonicality', () => {
   const sender = '0x' + '03'.repeat(20);
+  const IGNORED_BODY_FIELD = 'ignored-body-field-marker';
+  const NON_CANONICAL_LOG = 'Non-canonical callData in request';
+  const MISSING_CALL_DATA_LOG = 'Missing callData in request';
   const canonical = CctpService__factory.createInterface().encodeFunctionData(
     'getCCTPAttestation',
     ['0x1234'],
   );
 
-  async function cctpApp() {
+  async function cctpApp(logger = pino({ level: 'silent' })) {
     const service = sinon.stub().resolves(['0x12', '0x34']);
     const app: CcipApp = Fastify({
-      loggerInstance: pino({ level: 'silent' }),
+      loggerInstance: logger,
       routerOptions: { maxParamLength: MAX_CCIP_PARAMETER_LENGTH },
     });
     const handler = createAbiHandler(
@@ -183,24 +188,64 @@ describe('ABI handler call data canonicality', () => {
   });
 
   for (const c of nonCanonicalCallData(canonical)) {
-    it(`rejects call data with ${c.name}`, async () => {
-      const { app, service } = await cctpApp();
+    it(`rejects call data with ${c.name}, logging only the request ID`, async () => {
+      const { logger, lines } = captureLogger('warn');
+      const { app, service } = await cctpApp(logger);
       try {
         const response = await app.inject({
           method: 'POST',
           url: '/',
-          payload: { data: c.data },
+          payload: { data: c.data, note: IGNORED_BODY_FIELD },
         });
         expect(response.statusCode).to.equal(400);
         expect(response.json()).to.deep.equal({
           error: 'Non-canonical callData',
         });
         sinon.assert.notCalled(service);
+        const warnings = lines
+          .filter((line) => line.includes(NON_CANONICAL_LOG))
+          .map((line): unknown => JSON.parse(line));
+        expect(warnings).to.have.length(1);
+        const [entry] = warnings;
+        expect(entry).to.have.property('level', WARN_LEVEL);
+        expect(entry).to.have.property('requestId');
+        expect(entry).to.not.have.property('reqBody');
+        for (const line of lines) {
+          expect(line).to.not.include(IGNORED_BODY_FIELD);
+        }
       } finally {
         await app.close();
       }
     });
   }
+
+  it('rejects a request without call data, logging only the request ID', async () => {
+    const { logger, lines } = captureLogger('warn');
+    const { app, service } = await cctpApp(logger);
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/',
+        payload: { note: IGNORED_BODY_FIELD },
+      });
+      expect(response.statusCode).to.equal(400);
+      expect(response.json()).to.deep.equal({ error: 'Missing callData' });
+      sinon.assert.notCalled(service);
+      const warnings = lines
+        .filter((line) => line.includes(MISSING_CALL_DATA_LOG))
+        .map((line): unknown => JSON.parse(line));
+      expect(warnings).to.have.length(1);
+      const [entry] = warnings;
+      expect(entry).to.have.property('level', WARN_LEVEL);
+      expect(entry).to.have.property('requestId');
+      expect(entry).to.not.have.property('reqBody');
+      for (const line of lines) {
+        expect(line).to.not.include(IGNORED_BODY_FIELD);
+      }
+    } finally {
+      await app.close();
+    }
+  });
 
   it('rejects non-canonical call data in the request path', async () => {
     const { app, service } = await cctpApp();
