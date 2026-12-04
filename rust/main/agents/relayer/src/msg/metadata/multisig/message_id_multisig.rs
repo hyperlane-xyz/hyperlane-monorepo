@@ -472,8 +472,8 @@ mod tests {
             }
             let build = if retry {
                 match build_until_parked(build).await {
-                    Err((waiting, ParkedBuild::SignatureMiss)) => waiting,
-                    Err((_, ParkedBuild::SlotBudget)) | Ok(_) => {
+                    Err((waiting, ParkedBuild::SignatureMiss, _)) => waiting,
+                    Err((_, ParkedBuild::SlotBudget, _)) | Ok(_) => {
                         panic!("first confirmed miss should yield a suspended build")
                     }
                 }

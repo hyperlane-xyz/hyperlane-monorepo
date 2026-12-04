@@ -196,21 +196,42 @@ pub(crate) enum ParkedBuild {
     SlotBudget,
 }
 
+/// A build that left its prepare slot, still running, with the notifier its
+/// validator signature misses are sent to.
+pub(crate) type ParkedBuildFuture<T> = (BoxFuture<'static, T>, ParkedBuild, Arc<Notify>);
+
 /// Prefer a result already available from the first pass over yielding the
 /// slot. The build is parked, still running, on a signature miss or once it
 /// outlasts the slot budget.
 pub(crate) async fn build_until_parked<T>(
     build: impl Future<Output = T> + Send + 'static,
-) -> Result<T, (BoxFuture<'static, T>, ParkedBuild)> {
+) -> Result<T, ParkedBuildFuture<T>> {
     let missing = Arc::new(Notify::new());
     let mut build: BoxFuture<'static, T> =
         Box::pin(with_checkpoint_signature_miss(Arc::clone(&missing), build));
     tokio::select! {
         biased;
         result = &mut build => Ok(result),
-        () = missing.notified() => Err((build, ParkedBuild::SignatureMiss)),
+        () = missing.notified() => Err((build, ParkedBuild::SignatureMiss, missing)),
         () = tokio::time::sleep(METADATA_PREPARE_SLOT_BUDGET) => {
-            Err((build, ParkedBuild::SlotBudget))
+            Err((build, ParkedBuild::SlotBudget, missing))
+        }
+    }
+}
+
+/// Runs a build parked on the slot budget to completion, calling
+/// `on_signature_miss` once if it misses a validator signature while parked.
+async fn finish_slot_budget_park<T>(
+    mut build: BoxFuture<'static, T>,
+    missing: Arc<Notify>,
+    on_signature_miss: impl FnOnce(),
+) -> T {
+    tokio::select! {
+        biased;
+        result = &mut build => result,
+        () = missing.notified() => {
+            on_signature_miss();
+            build.await
         }
     }
 }
@@ -1842,7 +1863,7 @@ impl PendingMessage {
             };
             match build_until_parked(build).await {
                 Ok(result) => result,
-                Err((build, parked)) => {
+                Err((build, parked, missing)) => {
                     let (sender, result) = oneshot::channel();
                     self.parked_metadata = Some(ParkedMetadataBuild {
                         ism: ism_address,
@@ -1876,9 +1897,43 @@ impl PendingMessage {
                             next_attempt_at_millis: None,
                         },
                     );
+                    // A build parked on the slot budget may still miss a
+                    // signature; its wait is then recorded and reported as one.
+                    let ctx = Arc::clone(&self.ctx);
+                    let message = self.message.clone();
+                    let app_context = self.app_context.clone();
+                    let retry_count = self.num_retries;
                     return Err(QueuePrepareResult::WaitingForSignatures(Box::pin(
                         async move {
-                            let _ = sender.send(build.await);
+                            let result = match parked {
+                                ParkedBuild::SignatureMiss => build.await,
+                                ParkedBuild::SlotBudget => {
+                                    finish_slot_budget_park(build, missing, || {
+                                        let observation = ctx.metrics.record_metadata_wait(
+                                            message.id(),
+                                            app_context.as_deref(),
+                                        );
+                                        if observation.first_observation {
+                                            warn!(
+                                                message_id = ?message.id(),
+                                                "Waiting for validator signatures"
+                                            );
+                                        }
+                                        ctx.metadata_builder.report_activity(
+                                            &message,
+                                            Activity::Retry {
+                                                reason: Some(
+                                                    ReprepareReason::AwaitingValidatorSignatures,
+                                                ),
+                                                retry_count,
+                                                next_attempt_at_millis: None,
+                                            },
+                                        );
+                                    })
+                                    .await
+                                }
+                            };
+                            let _ = sender.send(result);
                         },
                     )));
                 }
@@ -2575,7 +2630,7 @@ mod test {
         assert_eq!(start.elapsed(), Duration::from_secs(5));
 
         let start = tokio::time::Instant::now();
-        let (parked, reason) = super::build_until_parked(async {
+        let (parked, reason, _) = super::build_until_parked(async {
             tokio::time::sleep(Duration::from_secs(70)).await;
             7
         })
@@ -2587,6 +2642,44 @@ mod test {
         // Parking hands back the running build: it is not cancelled.
         assert_eq!(parked.await, 7);
         assert_eq!(start.elapsed(), Duration::from_secs(70));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signature_miss_after_the_slot_budget_is_reported_once() {
+        let misses = std::sync::atomic::AtomicUsize::new(0);
+        let on_miss = || {
+            misses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+
+        let (parked, _, missing) = super::build_until_parked(async {
+            tokio::time::sleep(Duration::from_secs(70)).await;
+            7
+        })
+        .await
+        .err()
+        .expect("a build outlasting the budget is parked");
+        // The build misses a signature while parked, twice.
+        missing.notify_one();
+        missing.notify_one();
+        assert_eq!(
+            super::finish_slot_budget_park(parked, missing, on_miss).await,
+            7
+        );
+        assert_eq!(misses.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (parked, _, missing) = super::build_until_parked(async {
+            tokio::time::sleep(Duration::from_secs(70)).await;
+            7
+        })
+        .await
+        .err()
+        .expect("a build outlasting the budget is parked");
+        // Without a miss, the build finishes without reporting one.
+        assert_eq!(
+            super::finish_slot_budget_park(parked, missing, on_miss).await,
+            7
+        );
+        assert_eq!(misses.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A CCIP-read ISM whose `getOffchainVerifyInfo` answers only after 70s.
