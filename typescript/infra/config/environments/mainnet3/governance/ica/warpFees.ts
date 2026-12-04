@@ -75,4 +75,7 @@ export const warpFeesIcas: ChainMap<Address> = {
   // ----------------------------------------------------------
   arc: '0xDE1d71FCccf8a67332B281ce57FcE22Cf786Ad8C',
   viction: '0xD0d988ee307376Cf545d8737dd448083C05bD8F3',
+
+  // Nov 30, 2026 - Collect (v2 router)
+  collect: '0xD5a4241fa23bE5d1e89fBAfE154B56365d81fCaa',
 };
