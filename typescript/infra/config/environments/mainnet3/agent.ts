@@ -112,7 +112,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
@@ -179,7 +179,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
@@ -246,7 +246,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,

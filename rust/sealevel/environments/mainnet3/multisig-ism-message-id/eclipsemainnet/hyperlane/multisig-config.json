@@ -9,6 +9,15 @@
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
+  "collect": {
+    "type": "messageIdMultisigIsm",
+    "threshold": 2,
+    "validators": [
+      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
+      "0x774ac679b8ccd9781213432ba19e8226301732f6",
+      "0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee"
+    ]
+  },
   "elysium": {
     "type": "messageIdMultisigIsm",
     "threshold": 2,
@@ -67,10 +76,12 @@
   },
   "arc": {
     "type": "messageIdMultisigIsm",
-    "threshold": 2,
+    "threshold": 3,
     "validators": [
       "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
+      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
+      "0xad5f240f0187d16281f407ed8f019569a5ae6c48",
+      "0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee"
     ]
   },
   "avalanche": {
@@ -438,10 +449,12 @@
   },
   "robinhood": {
     "type": "messageIdMultisigIsm",
-    "threshold": 2,
+    "threshold": 3,
     "validators": [
       "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
+      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
+      "0xc9ec22da8648563a42882dfe3dcfc004e2d1e842",
+      "0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee"
     ]
   },
   "solanamainnet": {

@@ -64,6 +64,7 @@ import {
   type SubmitterMetadata,
   type SubmitterGetter,
   type TokenMetadataMap,
+  type TokenStandard,
   TokenType,
   type TrustedRelayerIsmConfig,
   type TxSubmitterBuilder,
@@ -75,6 +76,7 @@ import {
   type WarpRouteDeployConfigMailboxRequired,
   WarpRouteDeployConfigSchema,
   TOKEN_CROSS_COLLATERAL_STANDARDS,
+  XERC20_STANDARDS,
   WORMHOLE_LEAF_MATCHER,
   altVmChainLookup,
   assertDelayedFlowRoutePreconditions,
@@ -85,6 +87,7 @@ import {
   collectIsmAddresses,
   deriveCctpDomains,
   deriveDelayedFlowEnrollmentTargets,
+  deriveEvmXERC20Standard,
   enrollCrossChainRouters,
   executeWarpDeploy,
   executeWarpRouteExtensionDeploy,
@@ -109,6 +112,8 @@ import {
   type Annotated,
   addressToBytes32,
   assert,
+  eqAddressEvm,
+  eqOptionalAddress,
   formatError,
   isEVMLike,
   isNullish,
@@ -140,6 +145,7 @@ import {
   type ExtendedChainSubmissionStrategy,
   ExtendedChainSubmissionStrategySchema,
   type ExtendedSubmissionStrategy,
+  isRecord,
 } from '../submitters/types.js';
 import {
   indentYamlOrJson,
@@ -205,6 +211,13 @@ export async function runWarpRouteDeploy({
   // Validate ISM compatibility for all chains
   validateWarpIsmCompatibility(warpDeployConfig, context);
 
+  // Resolved before anything is deployed, so a failed lookup aborts the run
+  // while no gas has been spent, and reused for the registry config below.
+  const standards = await deriveOnChainStandards(
+    multiProvider,
+    warpDeployConfig,
+  );
+
   const chains = Object.keys(warpDeployConfig);
 
   let apiKeys: ChainMap<string> = {};
@@ -265,7 +278,11 @@ export async function runWarpRouteDeploy({
   deploymentParams.warpDeployConfig = effectiveWarpDeployConfig;
 
   logBlue('🚀 All systems ready, captain! Beginning deployment...');
-  const { deployedContracts } = await executeDeploy(deploymentParams, apiKeys);
+  const { deployedContracts } = await executeDeploy(
+    deploymentParams,
+    apiKeys,
+    standards,
+  );
 
   const registryAddresses = await registry.getAddresses();
 
@@ -340,6 +357,7 @@ export async function runWarpRouteDeploy({
   const { warpCoreConfig, addWarpRouteOptions } = await getWarpCoreConfig(
     deploymentParams,
     deployedContracts,
+    standards,
   );
 
   // Use warpRouteId if provided, otherwise if the user is deploying
@@ -527,6 +545,7 @@ async function runDeployPlanStep({ context, warpDeployConfig }: DeployParams) {
 async function executeDeploy(
   params: DeployParams,
   apiKeys: ChainMap<string>,
+  standards: ChainMap<TokenStandard>,
 ): Promise<{
   deployedContracts: ChainMap<Address>;
   deployments: WarpCoreConfig;
@@ -549,6 +568,7 @@ async function executeDeploy(
   const { warpCoreConfig: deployments } = await getWarpCoreConfig(
     { context: params.context, warpDeployConfig },
     deployedContracts,
+    standards,
   );
 
   logGreen('✅ Warp contract deployments complete');
@@ -565,9 +585,10 @@ async function writeDeploymentArtifacts(
   log(indentYamlOrJson(yamlStringify(warpCoreConfig, null, 2), 4));
 }
 
-async function getWarpCoreConfig(
+export async function getWarpCoreConfig(
   params: DeployParams,
   contracts: ChainMap<Address>,
+  standards: ChainMap<TokenStandard>,
 ): Promise<{
   warpCoreConfig: WarpCoreConfig;
   addWarpRouteOptions: AddWarpRouteConfigOptions;
@@ -597,6 +618,7 @@ async function getWarpCoreConfig(
     deployedWarpConfig,
     contracts,
     tokenMetadataMap,
+    standards,
   );
 
   fullyConnectTokens(warpCoreConfig, params.context.multiProvider);
@@ -607,7 +629,34 @@ async function getWarpCoreConfig(
 }
 
 /**
- * Creates token configs.
+ * The standards that the token a router wraps decides: an EVM xERC20 router has
+ * the standard of its token, one of its own for a Velodrome or an Aevo token.
+ * The chains of any other route are left out, as their token type alone decides
+ * their standard.
+ */
+export async function deriveOnChainStandards(
+  multiProvider: MultiProvider,
+  warpDeployConfig: WarpRouteDeployConfigMailboxRequired,
+): Promise<ChainMap<TokenStandard>> {
+  const entries = await Promise.all(
+    Object.entries(warpDeployConfig).flatMap(([chain, config]) =>
+      config.type === TokenType.XERC20 &&
+      multiProvider.getProtocol(chain) === ProtocolType.Ethereum
+        ? [
+            deriveEvmXERC20Standard(multiProvider, chain, config.token).then(
+              (standard) => [chain, standard] as const,
+            ),
+          ]
+        : [],
+    ),
+  );
+
+  return Object.fromEntries(entries);
+}
+
+/**
+ * Creates token configs. A chain in `standards` has the standard it gives,
+ * the others have the one of their token type.
  */
 export function generateTokenConfigs(
   multiProvider: MultiProvider,
@@ -615,6 +664,7 @@ export function generateTokenConfigs(
   warpDeployConfig: WarpRouteDeployConfigMailboxRequired,
   contracts: ChainMap<Address>,
   tokenMetadataMap: TokenMetadataMap,
+  standards?: ChainMap<TokenStandard>,
 ): void {
   for (const chainName of Object.keys(contracts)) {
     const config = warpDeployConfig[chainName];
@@ -631,7 +681,9 @@ export function generateTokenConfigs(
 
     warpCoreConfig.tokens.push({
       chainName,
-      standard: tokenTypeToStandard(protocol as ProtocolType, config.type),
+      standard:
+        standards?.[chainName] ??
+        tokenTypeToStandard(protocol as ProtocolType, config.type),
       tokenType: config.type,
       decimals: tokenMetadataMap.getDecimals(chainName)!,
       scale: tokenMetadataMap.getScale(chainName),
@@ -1025,6 +1077,60 @@ export async function extendWarpRoute(
 
   logBlue(`Extending Warp Route to ${filteredExtendedChains.join(', ')}`);
 
+  // The standards of the chains that exist are resolved before any router of the
+  // extension is deployed, and are reused for the registry config. A chain whose
+  // token cannot be read keeps the standard of its registry token when that is
+  // the configured token, and aborts the extension when it is not, before any
+  // of them is reported as reused. Those of the new chains are resolved below.
+  // The chains that are skipped keep the standard of their registry token, and
+  // are not looked up.
+  let standards: ChainMap<TokenStandard> = {};
+  const { fulfilled: readable, rejected: unreadable } = await mapAllSettled(
+    Object.keys(filteredExistingConfigs),
+    (chain) =>
+      deriveOnChainStandards(context.multiProvider, {
+        [chain]: filteredExistingConfigs[chain],
+      }),
+    (chain) => chain,
+  );
+  for (const [, chainStandards] of readable) {
+    standards = { ...standards, ...chainStandards };
+  }
+  const reused: {
+    chain: ChainName;
+    token: Address;
+    standard: TokenStandard;
+    error: Error;
+  }[] = [];
+  for (const [chain, error] of unreadable) {
+    const config = filteredExistingConfigs[chain];
+    const registryToken = filteredWarpCoreConfigByChain[chain];
+    if (
+      config.type !== TokenType.XERC20 ||
+      registryToken.tokenType !== config.type ||
+      !eqOptionalAddress(
+        registryToken.collateralAddressOrDenom,
+        config.token,
+        eqAddressEvm,
+      ) ||
+      !XERC20_STANDARDS.includes(registryToken.standard)
+    ) {
+      throw error;
+    }
+    reused.push({
+      chain,
+      token: config.token,
+      standard: registryToken.standard,
+      error,
+    });
+  }
+  for (const { chain, token, standard, error } of reused) {
+    warnYellow(
+      `Reusing the standard ${standard} of the registry token for the xERC20 token ${token} on ${chain}, as its standard could not be derived: ${formatError(error)}`,
+    );
+    standards = { ...standards, [chain]: standard };
+  }
+
   // Derive metadata once for all new chains
   const extendedConfigs = await deriveMetadataFromExisting(
     context.multiProvider,
@@ -1042,7 +1148,16 @@ export async function extendWarpRoute(
 
   if (Object.keys(hybridExtension).length > 0) {
     // Hybrid instances need every new router address before counterpart
-    // enrollment and surface wiring, so their extension is route-wide.
+    // enrollment and surface wiring, so their extension is route-wide, and so
+    // is the resolving of the standards of the new chains: none is deployed
+    // before they all are.
+    standards = {
+      ...standards,
+      ...(await deriveOnChainStandards(
+        context.multiProvider,
+        filteredExtendedConfigs,
+      )),
+    };
     newDeployedContracts = await executeWarpRouteExtensionDeploy(
       extendedConfigs,
       context.multiProvider,
@@ -1051,15 +1166,23 @@ export async function extendWarpRoute(
       apiKeys,
     );
   } else {
-    // Preserve partial-success retries for ordinary extensions.
-    const deployExtension = async (chain: ChainName) =>
-      executeWarpRouteExtensionDeploy(
+    // Preserve partial-success retries for ordinary extensions: the standard of
+    // a new chain is resolved before its router is deployed, and a lookup that
+    // fails fails that chain like its deployment does.
+    const deployExtension = async (chain: ChainName) => {
+      const chainStandards = await deriveOnChainStandards(
+        context.multiProvider,
+        { [chain]: filteredExtendedConfigs[chain] },
+      );
+      const contracts = await executeWarpRouteExtensionDeploy(
         { [chain]: extendedConfigs[chain] },
         context.multiProvider,
         context.altVmSigners,
         registryAddresses,
         apiKeys,
       );
+      return { contracts, chainStandards };
+    };
     const evmChains = filteredExtendedChains.filter((chain) =>
       isEVMLike(context.multiProvider.getProtocol(chain)),
     );
@@ -1071,8 +1194,9 @@ export async function extendWarpRoute(
       deployExtension,
       (chain) => chain,
     );
-    for (const [, contracts] of fulfilled) {
+    for (const [, { contracts, chainStandards }] of fulfilled) {
       newDeployedContracts = { ...newDeployedContracts, ...contracts };
+      standards = { ...standards, ...chainStandards };
     }
     for (const [chain, error] of rejected) {
       errorRed(`Failed to deploy extension to ${chain}: ${formatError(error)}`);
@@ -1080,10 +1204,9 @@ export async function extendWarpRoute(
     }
     for (const chain of nonEvmChains) {
       try {
-        newDeployedContracts = {
-          ...newDeployedContracts,
-          ...(await deployExtension(chain)),
-        };
+        const { contracts, chainStandards } = await deployExtension(chain);
+        newDeployedContracts = { ...newDeployedContracts, ...contracts };
+        standards = { ...standards, ...chainStandards };
       } catch (error) {
         errorRed(
           `Failed to deploy extension to ${chain}: ${formatError(error)}`,
@@ -1111,7 +1234,7 @@ export async function extendWarpRoute(
   );
 
   const { warpCoreConfig: updatedWarpCoreConfig, addWarpRouteOptions } =
-    await getWarpCoreConfig(params, mergedRouters);
+    await getWarpCoreConfig(params, mergedRouters, standards);
   WarpCoreConfigSchema.parse(updatedWarpCoreConfig);
 
   // Re-add the non compatible chains to the warp core config so that expanding the config
@@ -1179,6 +1302,53 @@ function isSafeTxBuilderPayload(value: unknown): value is SafeTxBuilderPayload {
     'transactions' in value &&
     Array.isArray((value as SafeTxBuilderPayload).transactions)
   );
+}
+
+function withSafeAddress(
+  payload: SafeTxBuilderPayload,
+  safeAddress: string,
+): SafeTxBuilderPayload {
+  return {
+    version: payload.version,
+    chainId: payload.chainId,
+    meta: { ...payload.meta, _safeAddress: safeAddress },
+    transactions: payload.transactions,
+  };
+}
+
+/**
+ * Splits a submit result into its Safe TX Builder payloads, tagged with the Safe
+ * address that keys the combined bundle, and the remaining receipts. Composite
+ * submitters (timelock, AccessManager) return the proposer's payload followed by
+ * the deferred execute txs, which end up in `rest`.
+ */
+export function splitSafeTxBuilderPayloads<T>(
+  result: void | T | T[],
+  safeAddress: string,
+): { safePayloads: SafeTxBuilderPayload[]; rest: void | T | T[] } {
+  if (!Array.isArray(result)) {
+    return isSafeTxBuilderPayload(result)
+      ? {
+          safePayloads: [withSafeAddress(result, safeAddress)],
+          rest: undefined,
+        }
+      : { safePayloads: [], rest: result };
+  }
+
+  const safePayloads: SafeTxBuilderPayload[] = [];
+  const rest: T[] = [];
+  for (const item of result) {
+    if (isSafeTxBuilderPayload(item)) {
+      safePayloads.push(withSafeAddress(item, safeAddress));
+    } else {
+      rest.push(item);
+    }
+  }
+
+  if (safePayloads.length === 0) {
+    return { safePayloads, rest: result };
+  }
+  return { safePayloads, rest: rest.length > 0 ? rest : undefined };
 }
 
 /** EVM update planning may deploy contracts, so it must never auto-retry. */
@@ -1857,18 +2027,15 @@ type ChainTxPayloads = {
 };
 
 // Extracts the Gnosis Safe address from a submitter metadata object via duck-typing.
-// Handles both direct Safe submitters (safeAddress) and ICA submitters with a
-// nested internalSubmitter that holds the Safe address.
-function extractSafeAddressFromSubmitter(meta: unknown): string {
-  if (meta == null || typeof meta !== 'object') return '';
-  const obj = meta as Record<string, unknown>;
-  if (typeof obj.safeAddress === 'string') return obj.safeAddress;
-  const inner = obj.internalSubmitter;
-  if (inner != null && typeof inner === 'object') {
-    const innerObj = inner as Record<string, unknown>;
-    if (typeof innerObj.safeAddress === 'string') return innerObj.safeAddress;
-  }
-  return '';
+// Handles direct Safe submitters (safeAddress) and wrapping submitters (ICA,
+// timelock, AccessManager) by recursing into internalSubmitter/proposerSubmitter.
+export function extractSafeAddressFromSubmitter(meta: unknown): string {
+  if (!isRecord(meta)) return '';
+  if (typeof meta.safeAddress === 'string') return meta.safeAddress;
+  return (
+    extractSafeAddressFromSubmitter(meta.internalSubmitter) ||
+    extractSafeAddressFromSubmitter(meta.proposerSubmitter)
+  );
 }
 
 /**
@@ -1890,6 +2057,7 @@ function submitterProducesPayload(
     case TxSubmitterType.INTERCHAIN_ACCOUNT:
       return submitterProducesPayload(submitter.internalSubmitter);
     case TxSubmitterType.TIMELOCK_CONTROLLER:
+    case TxSubmitterType.ACCESS_MANAGER:
       return submitterProducesPayload(submitter.proposerSubmitter);
     default:
       return false;
@@ -1916,6 +2084,64 @@ function submitChainBatch(
 }
 
 /**
+ * Retries a chain submission with fresh payload/fee-error state per attempt, so
+ * a failed attempt's payloads (e.g. an already-built schedule tx) are not
+ * duplicated into the result of the attempt that succeeds.
+ */
+export async function retryChainSubmission(
+  runAttempt: (attempt: ChainTxPayloads) => Promise<void>,
+  attempts: number,
+  baseRetryMs: number,
+): Promise<ChainTxPayloads> {
+  return retryAsync(
+    async () => {
+      const attempt: ChainTxPayloads = { safePayloads: [] };
+      await runAttempt(attempt);
+      return attempt;
+    },
+    attempts,
+    baseRetryMs,
+  );
+}
+
+/**
+ * Self-relays the message dispatched by the submitted receipts when `--relay`
+ * is set and the strategy allows it. Relay errors are logged, not thrown, so a
+ * failed relay does not re-run the already broadcast submission.
+ *
+ * @returns true when a self-relay was attempted and failed
+ */
+async function selfRelayReceipts({
+  params,
+  config,
+  receipts,
+}: {
+  params: WarpApplyParams;
+  config: ExtendedSubmissionStrategy;
+  receipts: Awaited<ReturnType<TxSubmitterBuilder<ProtocolType>['submit']>>;
+}): Promise<boolean> {
+  const canRelay = canSelfRelay(params.selfRelay ?? false, config, receipts);
+  if (!canRelay.relay) {
+    return false;
+  }
+
+  try {
+    await retryAsync(() =>
+      runSelfRelay({
+        txReceipt: canRelay.txReceipt,
+        multiProvider: params.context.multiProvider,
+        registry: params.context.registry,
+        successMessage: WarpSendLogs.SUCCESS,
+      }),
+    );
+    return false;
+  } catch (error) {
+    warnYellow(`Error when self-relaying Warp transaction`, error);
+    return true;
+  }
+}
+
+/**
  * Submits transactions for a single chain and handles receipts/self-relay.
  * Returns Safe TX Builder payloads for main and fee when dedicated submitters produced them,
  * so callers can merge payloads across chains into combined files per chain ID.
@@ -1929,8 +2155,6 @@ async function submitChainTransactions(
   isExtendedChain: boolean,
 ): Promise<ChainTxPayloads> {
   const protocol = params.context.multiProvider.getProtocol(chain);
-  const safePayloads: SafeTxBuilderPayload[] = [];
-  let returnedFeeError: string | undefined;
 
   // Read safe addresses once; used to key combined bundles by (chainId, safeAddress)
   // so payloads for two different Safes on the same origin chain stay separate.
@@ -1961,8 +2185,8 @@ async function submitChainTransactions(
     ? [...transactions, ...feeTxs]
     : transactions;
 
-  await retryAsync(
-    async () => {
+  return retryChainSubmission(
+    async (attempt) => {
       const { submitter, config } = await getSubmitterByStrategy({
         chain,
         context: params.context,
@@ -1975,48 +2199,31 @@ async function submitChainTransactions(
           ? await submitChainBatch(submitter, mainTransactions)
           : undefined;
 
-      if (isSafeTxBuilderPayload(transactionReceipts)) {
-        safePayloads.push({
-          ...transactionReceipts,
-          meta: { ...transactionReceipts.meta, _safeAddress: mainSafeAddress },
-        });
-      }
+      const { safePayloads: mainSafePayloads, rest: mainReceipts } =
+        splitSafeTxBuilderPayloads(transactionReceipts, mainSafeAddress);
+      attempt.safePayloads.push(...mainSafePayloads);
 
+      let mainRelayFailed = false;
       if (!isSafeTxBuilderPayload(transactionReceipts)) {
         if (!isEVMLike(protocol)) {
           return;
         }
 
-        if (transactionReceipts) {
+        if (mainReceipts) {
           const receiptPath = `${params.receiptsDir}/${chain}-${
             submitter.txSubmitterType
           }-${Date.now()}-receipts.json`;
-          writeYamlOrJson(receiptPath, transactionReceipts);
+          writeYamlOrJson(receiptPath, mainReceipts);
           logGreen(
             `Transaction receipts for ${protocol} chain ${chain} successfully written to ${receiptPath}`,
           );
         }
 
-        const canRelay = canSelfRelay(
-          params.selfRelay ?? false,
+        mainRelayFailed = await selfRelayReceipts({
+          params,
           config,
-          transactionReceipts,
-        );
-
-        if (canRelay.relay) {
-          try {
-            await retryAsync(() =>
-              runSelfRelay({
-                txReceipt: canRelay.txReceipt,
-                multiProvider: params.context.multiProvider,
-                registry: params.context.registry,
-                successMessage: WarpSendLogs.SUCCESS,
-              }),
-            );
-          } catch (error) {
-            warnYellow(`Error when self-relaying Warp transaction`, error);
-          }
-        }
+          receipts: mainReceipts,
+        });
       }
 
       // Runs whenever fee txs were NOT merged into the main submission: either a
@@ -2025,7 +2232,7 @@ async function submitChainTransactions(
       // here). Intentionally wrapped in try/catch so a fee failure does NOT bubble
       // up to retryAsync and re-run the main submit block (which would rebroadcast
       // already-submitted main txs); the failure is surfaced as a soft warning via
-      // returnedFeeError instead.
+      // attempt.feeError instead.
       if (!mergeFeeIntoMain && feeTxs.length > 0) {
         try {
           const dedicatedFeeSubmitter = await getFeeSubmitterByStrategy({
@@ -2036,32 +2243,37 @@ async function submitChainTransactions(
           // Fall back to the main submitter when no dedicated feeSubmitter is
           // configured (live-broadcast strategies that opted out of merging).
           const feeSubmitter = dedicatedFeeSubmitter ?? submitter;
+          let feeConfig: ExtendedSubmissionStrategy = config;
+          if (dedicatedFeeSubmitter) {
+            assert(
+              chainStrategyEntry?.feeSubmitter,
+              `Missing feeSubmitter strategy for ${chain}`,
+            );
+            feeConfig = { submitter: chainStrategyEntry.feeSubmitter };
+          }
           const feeSafeAddressForBundle = dedicatedFeeSubmitter
             ? feeSafeAddress
             : mainSafeAddress;
-          const feeReceipts = await submitChainBatch(feeSubmitter, feeTxs);
-          if (isSafeTxBuilderPayload(feeReceipts)) {
-            safePayloads.push({
-              ...feeReceipts,
-              meta: {
-                ...feeReceipts.meta,
-                _safeAddress: feeSafeAddressForBundle,
-              },
-            });
-          }
-          if (
-            feeReceipts &&
-            !isSafeTxBuilderPayload(feeReceipts) &&
-            isEVMLike(protocol)
-          ) {
+          const { safePayloads: feeSafePayloads, rest: feeReceipts } =
+            splitSafeTxBuilderPayloads(
+              await submitChainBatch(feeSubmitter, feeTxs),
+              feeSafeAddressForBundle,
+            );
+          attempt.safePayloads.push(...feeSafePayloads);
+          if (feeReceipts && isEVMLike(protocol)) {
             const feeReceiptPath = `${params.receiptsDir}/${chain}-fee-${Date.now()}-receipts.json`;
             writeYamlOrJson(feeReceiptPath, feeReceipts);
             logGreen(
               `Fee transaction receipts for ${protocol} chain ${chain} successfully written to ${feeReceiptPath}`,
             );
+            await selfRelayReceipts({
+              params,
+              config: feeConfig,
+              receipts: feeReceipts,
+            });
           }
         } catch (error) {
-          returnedFeeError =
+          attempt.feeError =
             error instanceof Error ? error.message : String(error);
           warnYellow(
             `Error when submitting fee transactions for ${chain}`,
@@ -2070,35 +2282,41 @@ async function submitChainTransactions(
         }
       }
 
-      // Submit ownership txs last — after fee txs — so onlyOwner calls (e.g.
-      // setFeeRecipient) execute before ownership is transferred to a new address.
+      // Submit ownership txs last so the main batch (including router-owner calls
+      // such as setFeeRecipient) and the fee-contract txs execute before
+      // ownership changes.
       if (ownershipTxs.length > 0) {
-        const ownershipReceipts = await submitChainBatch(
-          submitter,
-          ownershipTxs,
-        );
-        if (isSafeTxBuilderPayload(ownershipReceipts)) {
-          safePayloads.push({
-            ...ownershipReceipts,
-            meta: {
-              ...ownershipReceipts.meta,
-              _safeAddress: mainSafeAddress,
-            },
-          });
-        } else if (ownershipReceipts && isEVMLike(protocol)) {
+        const { safePayloads: ownershipSafePayloads, rest: ownershipReceipts } =
+          splitSafeTxBuilderPayloads(
+            await submitChainBatch(submitter, ownershipTxs),
+            mainSafeAddress,
+          );
+        attempt.safePayloads.push(...ownershipSafePayloads);
+        if (ownershipReceipts && isEVMLike(protocol)) {
           const ownershipReceiptPath = `${params.receiptsDir}/${chain}-ownership-${Date.now()}-receipts.json`;
           writeYamlOrJson(ownershipReceiptPath, ownershipReceipts);
           logGreen(
             `Ownership transaction receipts for ${protocol} chain ${chain} successfully written to ${ownershipReceiptPath}`,
           );
+          // Relaying the ownership transfer before the main messages are
+          // delivered would leave those messages without the owner's authority.
+          if (mainRelayFailed) {
+            warnYellow(
+              `Skipping self-relay of ownership transactions for ${chain} because the self-relay of its main transactions failed`,
+            );
+          } else {
+            await selfRelayReceipts({
+              params,
+              config,
+              receipts: ownershipReceipts,
+            });
+          }
         }
       }
     },
     5, // attempts
     100, // baseRetryMs
   );
-
-  return { safePayloads, feeError: returnedFeeError };
 }
 
 /**
@@ -2322,7 +2540,7 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
       coreAddressesByChain: await registry.getAddresses(),
       additionalSubmitterFactories,
     }),
-    config: submissionStrategy,
+    config: strategyToUse,
   };
 }
 

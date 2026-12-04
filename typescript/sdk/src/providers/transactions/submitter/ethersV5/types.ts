@@ -78,6 +78,7 @@ export type EvmIcaTxSubmitterProps = {
   destinationInterchainAccountRouter?: Address;
   interchainSecurityModule?: Address;
   gasLimit?: string;
+  refundAddress?: Address;
   internalSubmitter: EvmSubmitterMetadata;
 };
 
@@ -105,6 +106,7 @@ export const buildEvmIcaTxSubmitterPropsSchema = <TInternalSubmitter>(
         .optional(),
       interchainSecurityModule: ZHash.optional(),
       gasLimit: z.string().regex(/^\d+$/).optional(),
+      refundAddress: ZHash.optional(),
       internalSubmitter: getInternalSubmitterSchema(),
     }),
   );
@@ -146,6 +148,32 @@ export const EvmTimelockControllerSubmitterPropsSchema: z.ZodType<EvmTimelockCon
     EvmTimelockControllerSubmitterProps['proposerSubmitter']
   >(() => EvmSubmitterMetadataSchema);
 
+export type EvmAccessManagerSubmitterProps = {
+  type: TxSubmitterType.ACCESS_MANAGER;
+  chain: ChainName;
+  accessManagerAddress: Address;
+  caller?: Address;
+  proposerSubmitter: EvmSubmitterMetadata;
+};
+
+export const buildEvmAccessManagerSubmitterPropsSchema = <TProposerSubmitter>(
+  getProposerSubmitterSchema: () => z.ZodType<TProposerSubmitter, unknown>,
+) =>
+  z.lazy(() =>
+    z.object({
+      type: z.literal(TxSubmitterType.ACCESS_MANAGER),
+      chain: ZChainName,
+      accessManagerAddress: ZHash,
+      caller: ZHash.optional(),
+      proposerSubmitter: getProposerSubmitterSchema(),
+    }),
+  );
+
+export const EvmAccessManagerSubmitterPropsSchema: z.ZodType<EvmAccessManagerSubmitterProps> =
+  buildEvmAccessManagerSubmitterPropsSchema<
+    EvmAccessManagerSubmitterProps['proposerSubmitter']
+  >(() => EvmSubmitterMetadataSchema);
+
 export const EvmSubmitterMetadataSchema = z.union([
   z.object({
     type: z.literal(TxSubmitterType.JSON_RPC),
@@ -165,6 +193,7 @@ export const EvmSubmitterMetadataSchema = z.union([
   }),
   EvmIcaTxSubmitterPropsSchema,
   EvmTimelockControllerSubmitterPropsSchema,
+  EvmAccessManagerSubmitterPropsSchema,
 ]);
 
 export type EvmSubmitterMetadata = z.infer<typeof EvmSubmitterMetadataSchema>;
