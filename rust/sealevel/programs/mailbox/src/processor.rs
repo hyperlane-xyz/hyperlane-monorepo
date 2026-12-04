@@ -22,11 +22,9 @@ use solana_program::{
 use solana_system_interface::{instruction as system_instruction, program as system_program};
 
 use account_utils::{create_pda_account, verify_account_uninitialized};
-use hyperlane_sealevel_interchain_security_module_interface::{
-    InterchainSecurityModuleInstruction, VerifyInstruction,
-};
+use hyperlane_sealevel_interchain_security_module_interface::encode_verify_into;
 use hyperlane_sealevel_message_recipient_interface::{
-    HandleInstruction, MessageRecipientInstruction,
+    encode_handle_into, MessageRecipientInstruction,
 };
 use serializable_account_meta::SimulationReturnData;
 
@@ -36,7 +34,9 @@ use crate::{
         ProcessedMessage, ProcessedMessageAccount,
     },
     error::Error,
-    instruction::{InboxProcess, Init, Instruction as MailboxIxn, OutboxDispatch, VERSION},
+    instruction::{
+        InboxProcessFromAccount, Init, Instruction as MailboxIxn, OutboxDispatch, VERSION,
+    },
     mailbox_dispatched_message_pda_seeds, mailbox_inbox_pda_seeds,
     mailbox_message_dispatch_authority_pda_seeds, mailbox_outbox_pda_seeds,
     mailbox_process_authority_pda_seeds, mailbox_processed_message_pda_seeds,
@@ -63,7 +63,12 @@ pub fn process_instruction(
 
     match MailboxIxn::from_instruction_data(instruction_data)? {
         MailboxIxn::Init(init) => initialize(program_id, accounts, init),
-        MailboxIxn::InboxProcess(process) => inbox_process(program_id, accounts, process),
+        MailboxIxn::InboxProcess(process) => {
+            inbox_process(program_id, accounts, &process.metadata, &process.message)
+        }
+        MailboxIxn::InboxProcessFromAccount(process) => {
+            inbox_process_from_account(program_id, accounts, process)
+        }
         MailboxIxn::InboxSetDefaultIsm(ism) => inbox_set_default_ism(program_id, accounts, ism),
         MailboxIxn::InboxGetRecipientIsm(recipient) => {
             inbox_get_recipient_ism(program_id, accounts, recipient)
@@ -178,6 +183,30 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo], init: Init) -> Prog
     Ok(())
 }
 
+/// Reads the message from the first account, then uses the normal processing path.
+/// All remaining accounts have the same order and permissions as `inbox_process`.
+fn inbox_process_from_account(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    process: InboxProcessFromAccount,
+) -> ProgramResult {
+    let (buffer, process_accounts) = accounts
+        .split_first()
+        .ok_or(ProgramError::NotEnoughAccountKeys)?;
+    // The buffer must remain unchanged across verification and delivery.
+    if buffer.is_writable {
+        return Err(ProgramError::InvalidArgument);
+    }
+    // A 4-of-9 multisig Verify CPI and ICA Handle CPI were tested near this
+    // bound. The CPI data limit alone (10,224 bytes) exceeds the SBF heap.
+    const MAX_BUFFERED_VERIFY_BYTES: usize = 6_500;
+    if buffer.data_len().saturating_add(process.metadata.len()) > MAX_BUFFERED_VERIFY_BYTES {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    let message = buffer.try_borrow_data()?;
+    inbox_process(program_id, process_accounts, &process.metadata, &message)
+}
+
 /// Process a message. Non-reentrant through the use of a RefMut.
 ///
 // Accounts:
@@ -195,12 +224,12 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo], init: Init) -> Prog
 fn inbox_process(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
-    process: InboxProcess,
+    metadata: &[u8],
+    message_bytes: &[u8],
 ) -> ProgramResult {
     let accounts_iter = &mut accounts.iter().peekable();
 
-    // Decode the message bytes.
-    let message = HyperlaneMessage::read_from(&mut std::io::Cursor::new(&process.message))
+    let message = HyperlaneMessage::read_from(&mut std::io::Cursor::new(message_bytes))
         .map_err(|_| ProgramError::from(Error::DecodeError))?;
     let message_id = message.id();
 
@@ -208,7 +237,11 @@ fn inbox_process(
     if message.version != VERSION {
         return Err(ProgramError::from(Error::UnsupportedMessageVersion));
     }
+    let origin = message.origin;
+    let sender = message.sender;
+    let destination = message.destination;
     let recipient_program_id = Pubkey::new_from_array(message.recipient.0);
+    let body = &message.body;
 
     // Account 0: Payer account.
     let payer_info = next_account_info(accounts_iter)?;
@@ -231,7 +264,7 @@ fn inbox_process(
         Inbox::verify_account_and_fetch_inner_with_data_refmut(program_id, inbox_info)?;
 
     // Verify the message's destination matches the inbox's local domain.
-    if inbox.local_domain != message.destination {
+    if inbox.local_domain != destination {
         return Err(Error::DestinationDomainNotLocalDomain.into());
     }
 
@@ -376,12 +409,12 @@ fn inbox_process(
     }
 
     // Call into the ISM to verify the message.
-    let verify_instruction = InterchainSecurityModuleInstruction::Verify(VerifyInstruction {
-        metadata: process.metadata,
-        message: process.message,
-    });
-    let verify =
-        Instruction::new_with_bytes(ism, &verify_instruction.encode()?, ism_verify_account_metas);
+    let mut verify = Instruction {
+        program_id: ism,
+        accounts: ism_verify_account_metas,
+        data: Vec::new(),
+    };
+    encode_verify_into(&mut verify.data, metadata, message_bytes)?;
     invoke_signed(
         &verify,
         &ism_verify_infos,
@@ -418,18 +451,12 @@ fn inbox_process(
         .map_err(|_| ProgramError::BorshIoError)?;
 
     // Now call into the recipient program with the verified message!
-    let handle_instruction = Instruction::new_with_bytes(
-        recipient_program_id,
-        &MessageRecipientInstruction::Handle(HandleInstruction::new(
-            message.origin,
-            message.sender,
-            message.body,
-        ))
-        .encode()?,
-        recipient_account_metas,
-    );
+    // Reuse Verify's data allocation for Handle; Handle is always shorter.
+    verify.program_id = recipient_program_id;
+    verify.accounts = recipient_account_metas;
+    encode_handle_into(&mut verify.data, origin, &sender, body)?;
     invoke_signed(
-        &handle_instruction,
+        &verify,
         &recipient_infos,
         &[mailbox_process_authority_pda_seeds!(
             &recipient_program_id,

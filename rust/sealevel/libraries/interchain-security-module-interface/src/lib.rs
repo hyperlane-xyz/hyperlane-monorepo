@@ -102,6 +102,25 @@ impl VerifyMetadataSpecInstruction {
 const VERIFY_DISCRIMINATOR: [u8; Discriminator::LENGTH] = [243, 53, 214, 0, 208, 18, 231, 67];
 const VERIFY_DISCRIMINATOR_SLICE: &[u8] = &VERIFY_DISCRIMINATOR;
 
+/// Encodes `Verify` into a reusable buffer without copying the message into an
+/// owned `VerifyInstruction` first.
+pub fn encode_verify_into(
+    buf: &mut Vec<u8>,
+    metadata: &[u8],
+    message: &[u8],
+) -> Result<(), ProgramError> {
+    let encoded_len = 16usize
+        .checked_add(metadata.len())
+        .and_then(|len| len.checked_add(message.len()))
+        .ok_or(ProgramError::InvalidInstructionData)?;
+    buf.clear();
+    buf.reserve(encoded_len);
+    buf.extend_from_slice(VERIFY_DISCRIMINATOR_SLICE);
+    (metadata, message)
+        .serialize(buf)
+        .map_err(|_| ProgramError::BorshIoError)
+}
+
 /// First 8 bytes of `hash::hashv(&[b"hyperlane-interchain-security-module:verify-account-metas"])`
 const VERIFY_ACCOUNT_METAS_DISCRIMINATOR: [u8; Discriminator::LENGTH] =
     [200, 65, 157, 12, 89, 255, 131, 216];
@@ -225,6 +244,21 @@ mod test {
         );
         let decoded = InterchainSecurityModuleInstruction::decode(&encoded).unwrap();
         assert_eq!(instruction, decoded);
+    }
+
+    #[test]
+    fn test_encode_verify_into_matches_wire_format() {
+        let metadata = vec![5; 328];
+        let message = vec![7; 9_896];
+        let expected = InterchainSecurityModuleInstruction::Verify(VerifyInstruction::new(
+            metadata.clone(),
+            message.clone(),
+        ))
+        .encode()
+        .unwrap();
+        let mut buf = vec![0; 32];
+        encode_verify_into(&mut buf, &metadata, &message).unwrap();
+        assert_eq!(buf, expected);
     }
 
     #[test]
