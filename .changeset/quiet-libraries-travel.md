@@ -2,4 +2,4 @@
 "@hyperlane-xyz/core": minor
 ---
 
-Added a shared LayerZero V2 MessageLib that transported existing OApp packets through Hyperlane's default hook and ISM, preserving the original Endpoint and OFT receive flow.
+Added a shared ULN302 DVN and executor that used a discoverable 2-of-2 aggregation of the Mailbox’s current default ISM and the worker's CCIP-read payload check.
