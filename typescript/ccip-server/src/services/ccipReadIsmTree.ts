@@ -11,6 +11,7 @@ import { ModuleType } from '@hyperlane-xyz/sdk';
 import {
   bytes32ToAddress,
   eqAddress,
+  normalizeAddressEvm,
   parseMessage,
   redactErrorMessage,
 } from '@hyperlane-xyz/utils';
@@ -84,9 +85,22 @@ export async function treeContainsCcipReadIsm({
     depth < CCIP_READ_ISM_MAX_DEPTH && level.length > 0;
     depth++
   ) {
+    const pending = new Set(level.map((ism) => normalizeAddressEvm(ism)));
     const next: string[] = [];
+    const queued = new Set<string>();
+    // ISMs of this level are not queued, so no queued ISM is also read in this
+    // level and counted twice toward the limit.
+    const enqueue = (isms: readonly string[]) => {
+      for (const ism of isms) {
+        if (visited.size + queued.size >= CCIP_READ_ISM_MAX_COUNT) break;
+        const key = normalizeAddressEvm(ism);
+        if (visited.has(key) || pending.has(key) || queued.has(key)) continue;
+        queued.add(key);
+        next.push(ism);
+      }
+    };
     for (const ism of level) {
-      const key = ism.toLowerCase();
+      const key = normalizeAddressEvm(ism);
       if (visited.has(key)) continue;
       if (visited.size >= CCIP_READ_ISM_MAX_COUNT) return notFound();
       visited.add(key);
@@ -108,7 +122,7 @@ export async function treeContainsCcipReadIsm({
             ism,
             log,
           );
-          if (routed !== undefined) next.push(routed);
+          if (routed !== undefined) enqueue([routed]);
         } else if (moduleType === ModuleType.AGGREGATION) {
           const aggregation = await readIsm(
             () =>
@@ -119,7 +133,7 @@ export async function treeContainsCcipReadIsm({
             ism,
             log,
           );
-          if (aggregation !== undefined) next.push(...aggregation.modules);
+          if (aggregation !== undefined) enqueue(aggregation.modules);
         }
       } catch (error: unknown) {
         if (!(error instanceof RpcUnavailableError)) throw error;

@@ -617,6 +617,22 @@ describe('CCS authenticated reveal recovery integration', () => {
     | { kind: typeof FakeIsmKind.Reverts }
     | { kind: typeof FakeIsmKind.Unavailable };
 
+  const abiWord = (value: string) => utils.hexZeroPad(value, 32).slice(2);
+  /**
+   * The ABI encoding of a `modulesAndThreshold` result with a threshold of 1,
+   * built by hand: the ethers encoder checksums every address, which takes
+   * seconds for the widest aggregation below.
+   */
+  function encodeModulesAndThreshold(modules: string[]): string {
+    return (
+      '0x' +
+      abiWord('0x40') +
+      abiWord('0x01') +
+      abiWord(utils.hexlify(modules.length)) +
+      modules.map(abiWord).join('')
+    );
+  }
+
   const ccipReadIsm: FakeIsm = {
     kind: FakeIsmKind.Module,
     moduleType: ModuleType.CCIP_READ,
@@ -805,10 +821,7 @@ describe('CCS authenticated reveal recovery integration', () => {
       }
       if (ism.kind === FakeIsmKind.Aggregation) {
         aggregationInterface.decodeFunctionData('modulesAndThreshold', data);
-        return aggregationInterface.encodeFunctionResult(
-          'modulesAndThreshold',
-          [ism.modules, 1],
-        );
+        return encodeModulesAndThreshold(ism.modules);
       }
       throw missingSelector();
     }
@@ -1384,6 +1397,8 @@ describe('CCS authenticated reveal recovery integration', () => {
   const nestedMultisig = '0x' + '64'.repeat(20);
   const nestedLeaf = '0x' + '65'.repeat(20);
   const otherLeaf = '0x' + '66'.repeat(20);
+  const relistingIsm = '0x' + '67'.repeat(20);
+  const tailIsm = '0x' + '68'.repeat(20);
   const ismAt = (index: number) =>
     utils.hexZeroPad(utils.hexlify(0x7000 + index), 20);
 
@@ -1428,6 +1443,46 @@ describe('CCS authenticated reveal recovery integration', () => {
       [customLeaf]: ccipReadIsm,
     };
     for (const module of modules) isms[module] = multisigIsm;
+    return isms;
+  }
+
+  /**
+   * An aggregation listing each of `multisigs` multisig ISMs `times` times
+   * over, then `customLeaf`.
+   */
+  function repeatedAggregation(
+    multisigs: number,
+    times: number,
+  ): Record<string, FakeIsm> {
+    const isms = wideAggregation(multisigs);
+    const modules: string[] = [];
+    for (let round = 0; round < times; round++) {
+      for (let index = 0; index < multisigs; index++) {
+        modules.push(ismAt(index));
+      }
+    }
+    modules.push(customLeaf);
+    isms[aggregationIsm] = { kind: FakeIsmKind.Aggregation, modules };
+    return isms;
+  }
+
+  /**
+   * An aggregation of `relistingIsm`, 95 multisig ISMs and `tailIsm`, read as
+   * the 3rd to 99th ISMs. `relistingIsm` aggregates the 95 multisigs again and
+   * `tailIsm` aggregates `customLeaf`, the 100th ISM read.
+   */
+  function relistedSiblings(): Record<string, FakeIsm> {
+    const multisigs = Array.from({ length: 95 }, (_, index) => ismAt(index));
+    const isms: Record<string, FakeIsm> = {
+      [aggregationIsm]: {
+        kind: FakeIsmKind.Aggregation,
+        modules: [relistingIsm, ...multisigs, tailIsm],
+      },
+      [relistingIsm]: { kind: FakeIsmKind.Aggregation, modules: multisigs },
+      [tailIsm]: { kind: FakeIsmKind.Aggregation, modules: [customLeaf] },
+      [customLeaf]: ccipReadIsm,
+    };
+    for (const module of multisigs) isms[module] = multisigIsm;
     return isms;
   }
 
@@ -1633,6 +1688,24 @@ describe('CCS authenticated reveal recovery integration', () => {
       statusCode: 200,
     },
     {
+      name: 'counts modules listed many times once toward the 100 ISMs read',
+      options: {
+        revealIsm: aggregationIsm,
+        lookupSender: customLeaf,
+        isms: repeatedAggregation(97, 50),
+      },
+      statusCode: 200,
+    },
+    {
+      name: 'counts modules listed again by an ISM of their own level once toward the 100 ISMs read',
+      options: {
+        revealIsm: aggregationIsm,
+        lookupSender: customLeaf,
+        isms: relistedSiblings(),
+      },
+      statusCode: 200,
+    },
+    {
       name: 'returns HTTP 500, not a denial, when the mailbox recipient ISM read reverts',
       options: { recipientIsmFailure: FakeIsmKind.Reverts },
       statusCode: 500,
@@ -1795,6 +1868,37 @@ describe('CCS authenticated reveal recovery integration', () => {
         error: 'Chain read is pending',
       });
       expect(f.ismReads.get(customLeaf) ?? 0).to.equal(0);
+      sinon.assert.notCalled(f.updateMany);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('serves a CCIP-read ISM of an aggregation listing 150,000 modules', async function () {
+    // Decoding the response checksums every module address.
+    this.timeout(60_000);
+    // More modules than one call can take as arguments.
+    const modules = Array.from({ length: 150_000 }, (_, index) => ismAt(index));
+    modules[97] = customLeaf;
+    const f = await fixture({
+      revealIsm: aggregationIsm,
+      lookupSender: customLeaf,
+      isms: {
+        [aggregationIsm]: { kind: FakeIsmKind.Aggregation, modules },
+        [customLeaf]: ccipReadIsm,
+      },
+    });
+    try {
+      const response = await f.app.inject({
+        method: 'POST',
+        url: postPath,
+        payload: f.payload,
+      });
+      expect(response.statusCode).to.equal(200);
+      expect(response.json().data).to.equal(
+        f.dispatchedIca +
+          encodeIcaCalls(normalizeCalls(f.calls), f.salt).slice(2),
+      );
       sinon.assert.notCalled(f.updateMany);
     } finally {
       await f.app.close();
