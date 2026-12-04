@@ -5,6 +5,7 @@ serviceName: keyfunder
 hyperlane:
   runEnv: testnet4
   chains: []
+  cosmosChains: []
   chainsToSkip: []
   registryUri: ''
   keyfunderConfig: ''

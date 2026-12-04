@@ -6,6 +6,7 @@ export {
   SweepConfigSchema,
   ChainConfigSchema,
   MetricsConfigSchema,
+  isValidCosmosBech32Address,
 } from './config/types.js';
 export type {
   KeyFunderConfig,
@@ -23,4 +24,11 @@ export {
   calculateMultipliedBalance,
   type KeyFunderOptions,
 } from './core/KeyFunder.js';
+export {
+  assertCosmosAddressPrefix,
+  connectCosmosChainClient,
+  deriveCosmosAddressFromPrivateKey,
+  isCosmosProtocol,
+  type CosmosChainClient,
+} from './cosmos/CosmosChainClient.js';
 export { KeyFunderMetrics } from './metrics/Metrics.js';

@@ -17,7 +17,18 @@ import {
 
 import { KeyFunderConfigLoader } from './config/KeyFunderConfig.js';
 import { KeyFunder } from './core/KeyFunder.js';
+import {
+  connectCosmosChainClient,
+  isCosmosProtocol,
+  type CosmosChainClient,
+} from './cosmos/CosmosChainClient.js';
 import { KeyFunderMetrics } from './metrics/Metrics.js';
+
+function getPrivateKeyForChain(chain: string, defaultKey: string): string {
+  const envKey = `HYP_KEY_${chain.toUpperCase().replace(/-/g, '_')}`;
+  const chainKey = process.env[envKey]?.trim();
+  return chainKey && chainKey.length > 0 ? chainKey : defaultKey;
+}
 
 async function main(): Promise<void> {
   const VERSION = process.env.SERVICE_VERSION ?? 'dev';
@@ -43,6 +54,8 @@ async function main(): Promise<void> {
     { version: VERSION, configFile },
     'Starting Hyperlane KeyFunder Service',
   );
+
+  const cosmosClients: Record<string, CosmosChainClient> = {};
 
   try {
     const configLoader = KeyFunderConfigLoader.load(configFile);
@@ -74,41 +87,55 @@ async function main(): Promise<void> {
 
     const multiProvider = new MultiProvider(chainMetadata);
     // Tron's JSON-RPC rejects eth_sendRawTransaction, so Tron chains need a
-    // TronWallet (native HTTP wallet API) for the funding write path. Other
-    // chains use a standard ethers Wallet. setSharedSigner can't be mixed with
-    // per-chain signers, so wire every configured chain explicitly.
-    const evmSigner = new Wallet(privateKey);
+    // TronWallet (native HTTP wallet API) for the funding write path. Cosmos
+    // and CosmosNative chains use CosmJS clients; other chains use a standard
+    // ethers Wallet. setSharedSigner can't be mixed with per-chain signers, so
+    // wire every configured chain explicitly.
+    const defaultEvmSigner = new Wallet(privateKey);
     const tronChains: string[] = [];
+    const cosmosChains: string[] = [];
+
     for (const chain of configuredChains) {
       const metadata: ChainMetadata | undefined = chainMetadata[chain];
       assert(metadata, `Missing metadata for chain: ${chain}`);
-      if (metadata.protocol === ProtocolType.Tron) {
+      const chainPrivateKey = getPrivateKeyForChain(chain, privateKey);
+
+      if (isCosmosProtocol(metadata.protocol)) {
+        cosmosClients[chain] = await connectCosmosChainClient(
+          metadata,
+          chainPrivateKey,
+        );
+        cosmosChains.push(chain);
+      } else if (metadata.protocol === ProtocolType.Tron) {
         assert(
           metadata.rpcUrls.length,
           `No RPC URLs configured for Tron chain: ${chain}`,
         );
         const rpcUrl = metadata.rpcUrls[0].http;
-        multiProvider.setSigner(chain, new TronWallet(privateKey, rpcUrl));
+        multiProvider.setSigner(chain, new TronWallet(chainPrivateKey, rpcUrl));
         tronChains.push(chain);
       } else {
-        multiProvider.setSigner(chain, evmSigner);
+        const signer =
+          chainPrivateKey === privateKey
+            ? defaultEvmSigner
+            : new Wallet(chainPrivateKey);
+        multiProvider.setSigner(chain, signer);
       }
     }
     logger.info(
-      { tronChains, totalChains: configuredChains.length },
-      'Initialized MultiProvider with per-chain signers',
+      { tronChains, cosmosChains, totalChains: configuredChains.length },
+      'Initialized MultiProvider and chain signers',
     );
 
     let igp: HyperlaneIgp | undefined;
-    const igpEntries = Object.entries(config.chains)
-      .filter(([, cfg]) => cfg.igp)
-      .map(([chain, cfg]) => [
-        chain,
-        { interchainGasPaymaster: cfg.igp!.address },
-      ]);
+    const igpAddresses: Record<string, { interchainGasPaymaster: string }> = {};
+    for (const [chain, cfg] of Object.entries(config.chains)) {
+      if (cfg.igp && !isCosmosProtocol(chainMetadata[chain]?.protocol)) {
+        igpAddresses[chain] = { interchainGasPaymaster: cfg.igp.address };
+      }
+    }
 
-    if (igpEntries.length > 0) {
-      const igpAddresses = Object.fromEntries(igpEntries);
+    if (Object.keys(igpAddresses).length > 0) {
       igp = HyperlaneIgp.fromAddressesMap(igpAddresses, multiProvider);
       logger.info(
         { chains: Object.keys(igpAddresses) },
@@ -126,13 +153,14 @@ async function main(): Promise<void> {
       metrics,
       skipIgpClaim: process.env.SKIP_IGP_CLAIM === 'true',
       igp,
+      cosmosClients,
     });
 
     let fundingError: Error | undefined;
     try {
       await funder.fundAllChains();
     } catch (error) {
-      fundingError = error as Error;
+      fundingError = error instanceof Error ? error : new Error(String(error));
     }
 
     // Always push metrics, even on failure (matches original fund-keys-from-deployer.ts behavior)
@@ -146,14 +174,20 @@ async function main(): Promise<void> {
     logger.info('KeyFunder completed successfully');
     process.exit(0);
   } catch (error) {
-    const err = error as Error;
-    logger.error({ error: err.message, stack: err.stack }, 'KeyFunder failed');
+    const message = error instanceof Error ? error.message : String(error);
+    const stack = error instanceof Error ? error.stack : undefined;
+    logger.error({ error: message, stack }, 'KeyFunder failed');
     process.exit(1);
+  } finally {
+    for (const client of Object.values(cosmosClients)) {
+      client.disconnect();
+    }
   }
 }
 
 main().catch((error) => {
-  const err = error as Error;
-  rootLogger.error({ error: err.message, stack: err.stack }, 'Fatal error');
+  const message = error instanceof Error ? error.message : String(error);
+  const stack = error instanceof Error ? error.stack : undefined;
+  rootLogger.error({ error: message, stack }, 'Fatal error');
   process.exit(1);
 });

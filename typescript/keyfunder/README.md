@@ -60,13 +60,14 @@ chainsToSkip: []
 | Field                                    | Description                                                                                      |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `version`                                | Config version, must be "1"                                                                      |
-| `roles`                                  | Role definitions (address per role)                                                              |
-| `roles.<role>.address`                   | Ethereum address for this role                                                                   |
+| `roles`                                  | Role definitions (default address and/or per-chain addresses)                                    |
+| `roles.<role>.address`                   | Default Ethereum (`0x...`) or Cosmos Bech32 address for this role                                |
+| `roles.<role>.chainAddresses`            | Optional map of chain name to per-chain address (e.g., Bech32 addresses per Cosmos chain)        |
 | `chains`                                 | Per-chain configuration                                                                          |
 | `chains.<chain>.balances`                | Map of role name to desired balance                                                              |
 | `chains.<chain>.balances.<role>`         | Target balance decimal string (e.g., "0.5" ETH; up to 18 decimals)                               |
 | `chains.<chain>.igp`                     | IGP claim configuration                                                                          |
-| `chains.<chain>.igp.address`             | IGP contract address (required when `igp` is specified)                                          |
+| `chains.<chain>.igp.address`             | IGP address or 32-byte hex CosmosNative IGP ID (required when `igp` is specified)                |
 | `chains.<chain>.igp.claimThreshold`      | Minimum IGP balance before claiming (decimal string; up to 18 decimals)                          |
 | `chains.<chain>.sweep`                   | Sweep excess funds configuration                                                                 |
 | `chains.<chain>.sweep.enabled`           | Enable sweep functionality                                                                       |
@@ -88,7 +89,8 @@ chainsToSkip: []
 | Variable                  | Description                                                                                                                                  | Required |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
 | `KEYFUNDER_CONFIG_FILE`   | Path to config YAML file                                                                                                                     | Yes      |
-| `HYP_KEY`                 | Private key for funding wallet                                                                                                               | Yes      |
+| `HYP_KEY`                 | Default private key (or mnemonic) for funding wallets                                                                                        | Yes      |
+| `HYP_KEY_<CHAIN>`         | Optional per-chain private key or mnemonic override (e.g., `HYP_KEY_CELESTIA`). Falls back to `HYP_KEY` if unset.                            | No       |
 | `RPC_URL_<CHAIN>`         | RPC URL per chain (e.g., `RPC_URL_ETHEREUM`, `RPC_URL_ARBITRUM`). Falls back to registry defaults if not set.                                | No       |
 | `REGISTRY_URI`            | Hyperlane registry URI (default: GitHub registry). Supports commit pinning (e.g., `github://hyperlane-xyz/hyperlane-registry/commit/abc123`) | No       |
 | `SKIP_IGP_CLAIM`          | Set to "true" to skip IGP claims                                                                                                             | No       |

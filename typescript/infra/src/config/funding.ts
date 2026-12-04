@@ -1,8 +1,12 @@
 import { z } from 'zod';
 
-import type { ChainConfig } from '@hyperlane-xyz/keyfunder';
+import {
+  isValidCosmosBech32Address,
+  type ChainConfig,
+} from '@hyperlane-xyz/keyfunder';
 
 import { ChainMap, ChainName } from '@hyperlane-xyz/sdk';
+import { Address } from '@hyperlane-xyz/utils';
 
 import { Contexts } from '../../config/contexts.js';
 import { FundableRole, Role } from '../roles.js';
@@ -46,6 +50,10 @@ export interface KeyFunderConfig<
   igpClaimThresholdPerChain: ChainMap<string>;
   chainsToSkip: ChainName[];
   erc20GasTokens?: ChainMap<NonNullable<ChainConfig['erc20GasToken']>>;
+  // Per-chain Bech32 recipient addresses for Cosmos / CosmosNative roles
+  cosmosRoleAddresses?: ChainMap<
+    Partial<Record<Contexts, Partial<Record<FundableRole, Address>>>>
+  >;
   // Emergency kill switch for automatic sweeps. Defaults to enabled.
   sweepEnabled?: boolean;
   // Per-chain overrides for automatic sweep of excess funds
@@ -72,13 +80,20 @@ const MIN_TRIGGER = 1.1;
 const MAX_TARGET = 10.0;
 const MAX_TRIGGER = 200.0;
 
+const EVM_SWEEP_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
+
 const SweepOverrideConfigSchema = z
   .object({
     sweepAddress: z
       .string()
-      .regex(
-        /^0x[a-fA-F0-9]{40}$/,
-        'sweepAddress must be a valid Ethereum address (0x-prefixed, 40 hex characters)',
+      .refine(
+        (value) =>
+          EVM_SWEEP_ADDRESS_REGEX.test(value) ||
+          isValidCosmosBech32Address(value),
+        {
+          message:
+            'sweepAddress must be a valid Ethereum (0x-prefixed, 40 hex characters) or Cosmos Bech32 address',
+        },
       )
       .optional(),
     targetMultiplier: z

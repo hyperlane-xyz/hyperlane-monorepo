@@ -1,4 +1,5 @@
 import {
+  type MsgClaimEncodeObject,
   type MsgCreateIgpEncodeObject,
   type MsgCreateMerkleTreeHookEncodeObject,
   type MsgSetDestinationGasConfigEncodeObject,
@@ -106,6 +107,26 @@ export function getSetIgpDestinationGasConfigTx(
           gas_price: config.destinationGasConfig.gasOracle.gasPrice,
         },
       },
+    }),
+  };
+}
+
+/**
+ * Build transaction to claim accumulated fees from a Cosmos Native IGP hook.
+ *
+ * @param fromAddress - Address of the transaction sender
+ * @param igpAddress - Hex identifier of the IGP hook
+ * @returns EncodeObject for MsgClaim transaction
+ */
+export function getClaimIgpTx(
+  fromAddress: string,
+  igpAddress: string,
+): MsgClaimEncodeObject {
+  return {
+    typeUrl: MessageRegistry.MsgClaim.proto.type,
+    value: MessageRegistry.MsgClaim.proto.converter.create({
+      sender: fromAddress,
+      igp_id: igpAddress,
     }),
   };
 }
