@@ -35,7 +35,32 @@ const VAA_ID = `2/${'00'.repeat(32)}/7`;
 const ERROR_LOG = 'Error in ABI handler';
 const PENDING_LOG = 'Lookup pending';
 const DEBUG_LEVEL = 20;
+const INFO_LEVEL = 30;
 const WARN_LEVEL = 40;
+const ERROR_LEVEL = 50;
+const IGNORED_BODY_FIELD = 'ignored-body-field-marker';
+const sender = '0x' + '03'.repeat(20);
+const canonical = CctpService__factory.createInterface().encodeFunctionData(
+  'getCCTPAttestation',
+  ['0x1234'],
+);
+
+async function cctpApp(logger = pino({ level: 'silent' })) {
+  const service = sinon.stub().resolves(['0x12', '0x34']);
+  const app: CcipApp = Fastify({
+    loggerInstance: logger,
+    routerOptions: { maxParamLength: MAX_CCIP_PARAMETER_LENGTH },
+  });
+  const handler = createAbiHandler(
+    CctpService__factory,
+    'getCCTPAttestation',
+    service,
+  );
+  app.post<AbiRoute>('/', ABI_ROUTE_OPTIONS, handler);
+  app.get<AbiRoute>('/:sender/:callData.json', ABI_ROUTE_OPTIONS, handler);
+  await app.ready();
+  return { app, service };
+}
 
 describe('ABI handler error responses', () => {
   interface Case {
@@ -145,31 +170,8 @@ describe('ABI handler error responses', () => {
 });
 
 describe('ABI handler call data canonicality', () => {
-  const sender = '0x' + '03'.repeat(20);
-  const IGNORED_BODY_FIELD = 'ignored-body-field-marker';
   const NON_CANONICAL_LOG = 'Non-canonical callData in request';
   const MISSING_CALL_DATA_LOG = 'Missing callData in request';
-  const canonical = CctpService__factory.createInterface().encodeFunctionData(
-    'getCCTPAttestation',
-    ['0x1234'],
-  );
-
-  async function cctpApp(logger = pino({ level: 'silent' })) {
-    const service = sinon.stub().resolves(['0x12', '0x34']);
-    const app: CcipApp = Fastify({
-      loggerInstance: logger,
-      routerOptions: { maxParamLength: MAX_CCIP_PARAMETER_LENGTH },
-    });
-    const handler = createAbiHandler(
-      CctpService__factory,
-      'getCCTPAttestation',
-      service,
-    );
-    app.post<AbiRoute>('/', ABI_ROUTE_OPTIONS, handler);
-    app.get<AbiRoute>('/:sender/:callData.json', ABI_ROUTE_OPTIONS, handler);
-    await app.ready();
-    return { app, service };
-  }
 
   it('serves canonical call data with the decoded message', async () => {
     const { app, service } = await cctpApp();
@@ -270,4 +272,128 @@ describe('ABI handler call data canonicality', () => {
       await app.close();
     }
   });
+});
+
+describe('ABI handler request body logging', () => {
+  const originTxHash = '0x' + 'ab'.repeat(32);
+  const SIGNATURE_MARKER = 'signature-marker';
+  const NESTED_MARKER = 'nested-value-marker';
+  const PROCESSING_LOG = 'Processing ABI handler request';
+  const fullBody = {
+    data: canonical,
+    sender,
+    origin_tx_hash: originTxHash,
+    signature: SIGNATURE_MARKER,
+    note: IGNORED_BODY_FIELD,
+  };
+
+  interface Case {
+    name: string;
+    /** JSON request body; a case without one sends a GET. */
+    body?: unknown;
+    serviceError?: Error;
+    statusCode: number;
+    logMessage: typeof PROCESSING_LOG | typeof ERROR_LOG;
+    level: number;
+    reqBody: Record<string, string>;
+  }
+  const cases: Case[] = [
+    {
+      name: 'keeps only the known string fields in the request log',
+      body: fullBody,
+      statusCode: 200,
+      logMessage: PROCESSING_LOG,
+      level: INFO_LEVEL,
+      reqBody: { data: canonical, sender, origin_tx_hash: originTxHash },
+    },
+    {
+      name: 'keeps only the known string fields in the error log',
+      body: fullBody,
+      serviceError: new Error('service failed'),
+      statusCode: 500,
+      logMessage: ERROR_LOG,
+      level: ERROR_LEVEL,
+      reqBody: { data: canonical, sender, origin_tx_hash: originTxHash },
+    },
+    {
+      name: 'drops non-string values of known fields',
+      body: {
+        data: canonical,
+        sender: { nested: NESTED_MARKER },
+        origin_tx_hash: [NESTED_MARKER],
+      },
+      serviceError: new Error('service failed'),
+      statusCode: 500,
+      logMessage: ERROR_LOG,
+      level: ERROR_LEVEL,
+      reqBody: { data: canonical },
+    },
+    {
+      name: 'logs an empty body for a null JSON body',
+      body: null,
+      statusCode: 400,
+      logMessage: PROCESSING_LOG,
+      level: INFO_LEVEL,
+      reqBody: {},
+    },
+    {
+      name: 'logs an empty body for an array JSON body',
+      body: [SIGNATURE_MARKER],
+      statusCode: 400,
+      logMessage: PROCESSING_LOG,
+      level: INFO_LEVEL,
+      reqBody: {},
+    },
+    {
+      name: 'logs an empty body for a string JSON body',
+      body: SIGNATURE_MARKER,
+      statusCode: 400,
+      logMessage: PROCESSING_LOG,
+      level: INFO_LEVEL,
+      reqBody: {},
+    },
+    {
+      name: 'logs an empty body for a GET request',
+      statusCode: 200,
+      logMessage: PROCESSING_LOG,
+      level: INFO_LEVEL,
+      reqBody: {},
+    },
+  ];
+  for (const c of cases) {
+    it(c.name, async () => {
+      const { logger, lines } = captureLogger('info');
+      const { app, service } = await cctpApp(logger);
+      if (c.serviceError) service.rejects(c.serviceError);
+      try {
+        const response =
+          'body' in c
+            ? await app.inject({
+                method: 'POST',
+                url: '/',
+                headers: { 'content-type': 'application/json' },
+                payload: JSON.stringify(c.body),
+              })
+            : await app.inject({
+                method: 'GET',
+                url: `/${sender}/${canonical}.json`,
+              });
+        expect(response.statusCode).to.equal(c.statusCode);
+        const entries = lines
+          .filter((line) => line.includes(c.logMessage))
+          .map((line): unknown => JSON.parse(line));
+        expect(entries).to.have.length(1);
+        const [entry] = entries;
+        expect(entry).to.have.property('level', c.level);
+        expect(entry).to.have.property('reqBody').that.deep.equals(c.reqBody);
+        for (const line of lines) {
+          expect(line).to.not.include(SIGNATURE_MARKER);
+          expect(line).to.not.include(IGNORED_BODY_FIELD);
+          expect(line).to.not.include(NESTED_MARKER);
+        }
+      } finally {
+        await app.close();
+      }
+    });
+  }
 });

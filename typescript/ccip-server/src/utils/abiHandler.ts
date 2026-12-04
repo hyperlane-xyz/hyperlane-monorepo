@@ -19,6 +19,24 @@ export interface AbiRequestBody {
   origin_tx_hash?: unknown;
 }
 
+interface LoggedRequestBody {
+  data?: string;
+  sender?: string;
+  origin_tx_hash?: string;
+}
+
+function summarizeRequestBody(
+  body: AbiRequestBody | undefined,
+): LoggedRequestBody {
+  const { data, sender, origin_tx_hash } = body ?? {};
+  return {
+    data: typeof data === 'string' ? data : undefined,
+    sender: typeof sender === 'string' ? sender : undefined,
+    origin_tx_hash:
+      typeof origin_tx_hash === 'string' ? origin_tx_hash : undefined,
+  };
+}
+
 export interface AbiRoute {
   Body: AbiRequestBody;
   Params: { sender?: string; callData?: string };
@@ -74,7 +92,9 @@ export function createAbiHandler<
     handlerLogger.setBindings({ function: functionName as string });
     const logContext = {
       requestId: request.id,
-      ...(options.authenticatedRelayer ? {} : { reqBody: request.body }),
+      ...(options.authenticatedRelayer
+        ? {}
+        : { reqBody: summarizeRequestBody(request.body) }),
     };
 
     handlerLogger.info(logContext, 'Processing ABI handler request');
