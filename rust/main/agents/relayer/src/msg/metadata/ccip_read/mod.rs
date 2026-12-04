@@ -46,8 +46,11 @@ use super::{
 mod cache_types;
 
 pub const DEFAULT_TIMEOUT: u64 = 30;
-/// URLs tried per offchain lookup.
-const MAX_LOOKUP_URLS: usize = 10;
+/// Requests sent per offchain lookup. URLs refused by local validation or the
+/// allowlist are not requests and do not count.
+const MAX_LOOKUP_REQUESTS: usize = 10;
+/// URLs checked per offchain lookup, including those refused locally.
+const MAX_LOOKUP_URLS: usize = 20;
 
 // Cache compilation without changing the metadata builder's error propagation.
 static OFFCHAIN_LOOKUP_REGEX: LazyLock<Result<Regex, regex::Error>> =
@@ -536,27 +539,36 @@ async fn fetch_metadata(
     if info.urls.is_empty() {
         activity.report(OffchainReadState::NoEndpoints, None);
     }
-    // The ISM chooses its URLs; only the first ones are tried.
+    // The ISM chooses its URLs; only the first ones are checked, and only the
+    // first ones that pass local checks are requested.
     if info.urls.len() > MAX_LOOKUP_URLS {
         warn!(
             ?ism_address,
             message_id = ?message.id(),
             urls = info.urls.len(),
             max = MAX_LOOKUP_URLS,
-            "Offchain lookup lists more URLs than are tried"
+            "Offchain lookup lists more URLs than are checked"
         );
     }
-    let tried_urls = info.urls.len().min(MAX_LOOKUP_URLS);
-    let mut rejected_urls = 0usize;
+    let mut requested_urls = 0usize;
     let mut denied_by_allowlist = false;
     for (endpoint, url) in info.urls.iter().take(MAX_LOOKUP_URLS).enumerate() {
+        if requested_urls == MAX_LOOKUP_REQUESTS {
+            warn!(
+                ?ism_address,
+                message_id = ?message.id(),
+                max = MAX_LOOKUP_REQUESTS,
+                "Offchain lookup reached its request limit"
+            );
+            break;
+        }
         // Retry this URL while attestation is pending (transient), up to 10 attempts at 1s intervals.
         // Move to the next URL only on hard failures.
         const MAX_PENDING_RETRIES: u32 = 10;
         let mut pending_attempts = 0u32;
         let gateway = OffchainReadGateway::from_template(url);
         tracing::info!(?ism_address, url, message_id = ?message.id(), "Fetching CCIP read offchain data");
-        loop {
+        let rejected_locally = loop {
             let request_activity = ReadActivity {
                 endpoint: Some(endpoint),
                 gateway: gateway.as_ref(),
@@ -599,23 +611,25 @@ async fn fetch_metadata(
                         max = MAX_PENDING_RETRIES,
                         "Attestation still pending after max retries"
                     );
-                    break;
+                    break false;
                 }
                 Err(FetchOutcome::Failed(err)) => {
                     tracing::warn!(?ism_address, url, message_id = ?message.id(), origin_tx_hash = ?origin_tx_hash, error = ?err, "Failed to fetch offchain data");
-                    break;
+                    break false;
                 }
                 Err(FetchOutcome::UrlRejected(state, err)) => {
-                    rejected_urls = rejected_urls.saturating_add(1);
                     denied_by_allowlist |= state == OffchainReadState::DomainNotAllowed;
                     tracing::warn!(?ism_address, message_id = ?message.id(), error = %err, "Rejected CCIP-read endpoint");
-                    break;
+                    break true;
                 }
             }
+        };
+        if !rejected_locally {
+            requested_urls = requested_urls.saturating_add(1);
         }
     }
 
-    if denied_by_allowlist && rejected_urls == tried_urls {
+    if denied_by_allowlist && requested_urls == 0 {
         Err(MetadataBuildError::CcipReadNotAllowed)
     } else {
         Err(MetadataBuildError::CouldNotFetch)
@@ -1408,6 +1422,10 @@ mod test {
             .1
     }
 
+    /// The only host [`lookup_with_urls`] allows. It resolves to a loopback
+    /// address, so a request to it fails without leaving the machine.
+    const ALLOWED_LOOKUP_HOST: &str = "localhost";
+
     /// As `read_states_for_lookup`, also returning the lookup's error.
     async fn lookup_with_urls(
         domain: hyperlane_core::HyperlaneDomain,
@@ -1419,7 +1437,9 @@ mod test {
         use crate::test_utils::mock_base_builder::build_mock_base_builder;
         use ethers::abi::AbiEncode;
 
-        let base = Arc::new(build_mock_base_builder(domain.clone(), domain.clone()));
+        let mut base = build_mock_base_builder(domain.clone(), domain.clone());
+        base.responses.ccip_read_allowed_domains = vec![ALLOWED_LOOKUP_HOST.to_owned()];
+        let base = Arc::new(base);
         let lookup = OffchainLookup {
             sender,
             urls,
@@ -1505,13 +1525,13 @@ mod test {
     }
 
     #[tokio::test]
-    async fn lookup_tries_at_most_the_url_cap() {
+    async fn lookup_checks_at_most_the_url_cap() {
         let (ism, sender) = queried_ism();
         let (domain, format_revert) = ccip_read_destinations()
             .into_iter()
             .next()
             .expect("an EVM destination");
-        // Each URL is rejected by validation, so every endpoint tried reports once.
+        // Each URL is rejected by validation, so every URL checked reports once.
         let urls = (0..100)
             .map(|i| format!("https://127.0.0.1/lookup/{i}"))
             .collect();
@@ -1523,6 +1543,55 @@ mod test {
             .filter(|state| *state == "\"url_rejected\"")
             .count();
         assert_eq!(tried, MAX_LOOKUP_URLS);
+    }
+
+    #[tokio::test]
+    async fn lookup_sends_at_most_the_request_cap() {
+        let (ism, sender) = queried_ism();
+        let (domain, format_revert) = ccip_read_destinations()
+            .into_iter()
+            .next()
+            .expect("an EVM destination");
+        // Each URL passes local checks and its request fails.
+        let urls = (0..MAX_LOOKUP_URLS)
+            .map(|i| format!("https://{ALLOWED_LOOKUP_HOST}/lookup/{i}"))
+            .collect();
+
+        let states = read_states_for_lookup(domain, format_revert, ism, sender, urls).await;
+
+        let requested = states
+            .iter()
+            .filter(|state| *state == "\"request_failed\"")
+            .count();
+        assert_eq!(requested, MAX_LOOKUP_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn lookup_requests_an_allowed_url_after_more_disallowed_ones_than_the_request_cap() {
+        let (ism, sender) = queried_ism();
+        let (domain, format_revert) = ccip_read_destinations()
+            .into_iter()
+            .next()
+            .expect("an EVM destination");
+        let urls = (0..MAX_LOOKUP_REQUESTS)
+            .map(|i| format!("https://lookup.example/{i}"))
+            .chain([format!("https://{ALLOWED_LOOKUP_HOST}/lookup")])
+            .collect();
+
+        let (error, states) = lookup_with_urls(domain, format_revert, ism, sender, urls).await;
+
+        // Refused URLs are not requests, so the allowed one is still requested,
+        // and the message is retried rather than dropped.
+        assert_eq!(error, MetadataBuildError::CouldNotFetch);
+        assert_eq!(
+            states.last().map(String::as_str),
+            Some("\"request_failed\"")
+        );
+        let denied = states
+            .iter()
+            .filter(|state| *state == "\"domain_not_allowed\"")
+            .count();
+        assert_eq!(denied, MAX_LOOKUP_REQUESTS);
     }
 
     #[tokio::test]
