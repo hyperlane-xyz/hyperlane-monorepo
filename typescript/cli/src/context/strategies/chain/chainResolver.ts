@@ -20,6 +20,7 @@ import { CommandType } from '../../../commands/signCommands.js';
 import { readCoreDeployConfigs } from '../../../config/core.js';
 import { getTransactions } from '../../../config/submit.js';
 import { readChainSubmissionStrategy } from '../../../deploy/warp.js';
+import { loadDusterConfigFile } from '../../../duster/types.js';
 import { type ExtendedSubmissionStrategy } from '../../../submitters/types.js';
 import {
   filterOutDisabledChains,
@@ -74,6 +75,9 @@ export async function resolveChains(
       return resolveWarpCheckChains(argv);
     case CommandType.WARP_REBALANCER:
       return resolveWarpRebalancerChains(argv);
+    case CommandType.WARP_DUSTER:
+    case CommandType.WARP_DUST:
+      return resolveWarpDusterChains(argv);
 
     case CommandType.SUBMIT:
       return resolveSubmitChains(argv);
@@ -396,6 +400,93 @@ async function resolveWarpRebalancerChains(
   assert(chains.length !== 0, 'No chains configured in rebalancer config');
 
   return chains;
+}
+
+async function resolveWarpDusterChains(
+  argv: Record<string, any>,
+): Promise<ChainName[]> {
+  const { multiProvider } = argv.context;
+  const explicitChains: ChainName[] | undefined = argv.chains?.length
+    ? argv.chains
+    : undefined;
+
+  if (explicitChains) {
+    for (const chain of explicitChains) {
+      const protocol = multiProvider.getProtocol(chain);
+      assert(
+        protocol === ProtocolType.Ethereum,
+        `Chain "${chain}" uses protocol "${protocol}" — \`hyperlane warp duster\` currently supports EVM chains only`,
+      );
+    }
+  }
+
+  const configFile =
+    typeof argv.config === 'string' && argv.config.length > 0
+      ? loadDusterConfigFile(argv.config)
+      : undefined;
+
+  const routeIds = new Set<string>();
+  if (typeof argv.warpRouteId === 'string' && argv.warpRouteId.length > 0) {
+    routeIds.add(argv.warpRouteId);
+  }
+  if (configFile?.warpRouteId) {
+    routeIds.add(configFile.warpRouteId);
+  }
+  if (configFile?.warpRouteIds) {
+    for (const id of configFile.warpRouteIds) {
+      routeIds.add(id);
+    }
+  }
+
+  const candidateChains = new Set<ChainName>();
+
+  for (const routeId of routeIds) {
+    const warpCoreConfig = await getWarpCoreConfigOrExit({
+      context: argv.context,
+      warpRouteId: routeId,
+      chains: explicitChains,
+    });
+    if (routeIds.size === 1 && argv.warpRouteId) {
+      argv.context.warpCoreConfig = warpCoreConfig;
+    }
+    for (const token of warpCoreConfig.tokens) {
+      if (
+        multiProvider.tryGetProtocol(token.chainName) === ProtocolType.Ethereum
+      ) {
+        candidateChains.add(token.chainName);
+      }
+    }
+  }
+
+  if (configFile) {
+    for (const [chainName, chainCfg] of Object.entries(configFile.chains)) {
+      if (chainCfg.enabled === false) {
+        candidateChains.delete(chainName);
+        continue;
+      }
+      if (chainCfg.routers && chainCfg.routers.length > 0) {
+        assert(
+          multiProvider.getProtocol(chainName) === ProtocolType.Ethereum,
+          `Configured chain "${chainName}" is not an EVM chain — \`hyperlane warp duster\` currently supports EVM chains only`,
+        );
+        candidateChains.add(chainName);
+      }
+    }
+  }
+
+  const resolvedChains = explicitChains
+    ? explicitChains.filter(
+        (chain) => candidateChains.size === 0 || candidateChains.has(chain),
+      )
+    : Array.from(candidateChains);
+
+  assert(
+    resolvedChains.length > 0,
+    'No EVM chains found for `hyperlane warp duster`',
+  );
+
+  argv.context.chains = resolvedChains;
+  return resolvedChains;
 }
 
 /**

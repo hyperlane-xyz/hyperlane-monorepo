@@ -1,4 +1,7 @@
 import { expect } from 'chai';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 import {
   CONDITIONAL_SIGN_COMMANDS,
@@ -46,12 +49,35 @@ describe('signCommands', () => {
         expect(isSignCommand({ _: ['parent', 'status'], relay: true })).to.be
           .true;
       });
+
+      it('warp duster subcommand requires signing keys unless --dry-run or config dryRun is set', () => {
+        expect(isSignCommand({ _: ['warp', 'duster'] })).to.be.true;
+        expect(isSignCommand({ _: ['warp', 'dust'] })).to.be.true;
+        expect(isSignCommand({ _: ['warp', 'duster'], dryRun: false })).to.be
+          .true;
+        expect(isSignCommand({ _: ['warp', 'duster'], dryRun: true })).to.be
+          .false;
+        expect(isSignCommand({ _: ['warp', 'dust'], dryRun: true })).to.be
+          .false;
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sign-duster-'));
+        try {
+          const dryCfg = path.join(tmpDir, 'dry.yaml');
+          fs.writeFileSync(dryCfg, 'dryRun: true\n');
+          expect(isSignCommand({ _: ['warp', 'duster'], config: dryCfg })).to.be
+            .false;
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      });
     });
   });
 
   describe('CONDITIONAL_SIGN_COMMANDS', () => {
-    it('includes status command', () => {
+    it('includes status and duster commands', () => {
       expect(CONDITIONAL_SIGN_COMMANDS).to.include('status');
+      expect(CONDITIONAL_SIGN_COMMANDS).to.include('duster');
+      expect(CONDITIONAL_SIGN_COMMANDS).to.include('dust');
     });
   });
 });

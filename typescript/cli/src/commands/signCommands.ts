@@ -1,3 +1,5 @@
+import { readYamlOrJson } from '@hyperlane-xyz/utils/fs';
+
 // Commands that send tx and require a key to sign.
 // It's useful to have this listed here so the context
 
@@ -13,20 +15,35 @@ export const SIGN_COMMANDS = [
 ];
 
 // Commands that conditionally require keys based on flags
-// (e.g., status only needs keys when --relay is passed)
-export const CONDITIONAL_SIGN_COMMANDS = ['status'];
+// (e.g., status only needs keys when --relay is passed; duster skips keys when --dry-run is passed)
+export const CONDITIONAL_SIGN_COMMANDS = ['status', 'duster', 'dust'];
 
 export function isSignCommand(argv: any): boolean {
   const command = argv._[0];
   const subCommand = argv._.length > 1 ? argv._[1] : undefined;
   const nestedCommand = argv._.length > 2 ? argv._[2] : undefined;
 
-  // Check if it's a conditional command that only needs keys with --relay
-  if (
-    CONDITIONAL_SIGN_COMMANDS.includes(command) ||
-    (subCommand && CONDITIONAL_SIGN_COMMANDS.includes(subCommand)) ||
-    (nestedCommand && CONDITIONAL_SIGN_COMMANDS.includes(nestedCommand))
-  ) {
+  const matchedConditional = [command, subCommand, nestedCommand].find(
+    (cmd): cmd is string =>
+      typeof cmd === 'string' && CONDITIONAL_SIGN_COMMANDS.includes(cmd),
+  );
+  if (matchedConditional) {
+    if (matchedConditional === 'duster' || matchedConditional === 'dust') {
+      if (argv.dryRun) {
+        return false;
+      }
+      if (typeof argv.config === 'string' && argv.config.length > 0) {
+        try {
+          const parsed = readYamlOrJson<Record<string, unknown>>(argv.config);
+          if (parsed && typeof parsed === 'object' && parsed.dryRun === true) {
+            return false;
+          }
+        } catch {
+          // Defer config parse errors to command execution
+        }
+      }
+      return true;
+    }
     return !!argv.relay;
   }
 
@@ -44,6 +61,8 @@ export enum CommandType {
   WARP_APPLY = 'warp:apply',
   WARP_CHECK = 'warp:check',
   WARP_REBALANCER = 'warp:rebalancer',
+  WARP_DUSTER = 'warp:duster',
+  WARP_DUST = 'warp:dust',
   SEND_MESSAGE = 'send:message',
   STATUS = 'status:',
   SUBMIT = 'submit:',
