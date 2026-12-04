@@ -10,6 +10,7 @@ import {
   retryAsync,
   runWithTimeout,
   sleep,
+  sleepWithSignal,
   timeout,
 } from './async.js';
 
@@ -22,6 +23,90 @@ describe('Async Utilities', () => {
       expect(duration).to.be.at.least(95);
       expect(duration).to.be.lessThan(200);
     });
+
+    it('can be passed point-free to map', async () => {
+      // map passes the index as a second argument, which sleep must ignore.
+      await Promise.all([1, 1].map(sleep));
+    });
+  });
+
+  describe('sleepWithSignal', () => {
+    let clock: sinon.SinonFakeTimers;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+      try {
+        await promise;
+      } catch (error) {
+        return error;
+      }
+      return expect.fail('Expected sleepWithSignal to reject');
+    }
+
+    it('resolves after the delay and detaches its abort listener', async () => {
+      const controller = new AbortController();
+      const removeListener = sinon.spy(
+        controller.signal,
+        'removeEventListener',
+      );
+      // Both handlers are attached up front, so a rejection during the ticks
+      // fails the assertions below instead of going unhandled.
+      let outcome: { resolved: true } | { error: unknown } | undefined;
+      const pending = sleepWithSignal(1_000, controller.signal).then(
+        () => {
+          outcome = { resolved: true };
+        },
+        (error: unknown) => {
+          outcome = { error };
+        },
+      );
+
+      await clock.tickAsync(999);
+      expect(outcome).to.equal(undefined);
+      await clock.tickAsync(1);
+      await pending;
+
+      expect(outcome).to.deep.equal({ resolved: true });
+      expect(removeListener.calledOnceWith('abort')).to.equal(true);
+      expect(clock.countTimers()).to.equal(0);
+    });
+
+    const reasons: { name: string; reason: () => unknown }[] = [
+      { name: 'an Error reason', reason: () => new Error('aborted') },
+      { name: 'a non-Error reason', reason: () => 'aborted' },
+    ];
+
+    for (const { name, reason: createReason } of reasons) {
+      it(`rejects with ${name} unchanged when already aborted`, async () => {
+        const reason = createReason();
+        const controller = new AbortController();
+        controller.abort(reason);
+
+        expect(
+          await rejectionOf(sleepWithSignal(1_000, controller.signal)),
+        ).to.equal(reason);
+        expect(clock.countTimers()).to.equal(0);
+      });
+
+      it(`rejects with ${name} unchanged and clears its timer when aborted mid-wait`, async () => {
+        const reason = createReason();
+        const controller = new AbortController();
+        const pending = sleepWithSignal(10_000, controller.signal);
+        expect(clock.countTimers()).to.equal(1);
+
+        controller.abort(reason);
+
+        expect(await rejectionOf(pending)).to.equal(reason);
+        expect(clock.countTimers()).to.equal(0);
+      });
+    }
   });
 
   describe('timeout', () => {

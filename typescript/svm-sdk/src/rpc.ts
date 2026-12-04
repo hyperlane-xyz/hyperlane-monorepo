@@ -3,13 +3,76 @@ import {
   type MaybeEncodedAccount,
   type Rpc,
   type SolanaRpcApi,
+  createDefaultRpcTransport,
   createSolanaRpc,
+  createSolanaRpcFromTransport,
   fetchEncodedAccount,
   fetchEncodedAccounts,
 } from '@solana/kit';
 
+import {
+  type Logger,
+  type NonEmptyArray,
+  sleepWithSignal,
+} from '@hyperlane-xyz/utils';
+
+import { createTimeoutSignal } from './abort-signal.js';
+import {
+  type ResilientRpcEndpoint,
+  type RpcEndpointCooldowns,
+  createResilientRpcTransport,
+} from './rpc-failover.js';
+
 export function createRpc(url: string): Rpc<SolanaRpcApi> {
   return createSolanaRpc(url);
+}
+
+/**
+ * Creates a read-only RPC client over `urls` (at least one), retrying
+ * throttling (429), gateway (502/503/504), network failures and per-attempt
+ * timeouts (20s) up to 4 attempts within a 60s per-request deadline. A failed
+ * URL is put on cooldown in `cooldowns` for the wait its response asks for
+ * (Retry-After, else RateLimit-Reset / X-RateLimit-Reset, else 15s; stored for
+ * at most 1 minute, after which the URL is eligible again), so every client
+ * sharing `cooldowns` skips it; the next URL not on cooldown is tried
+ * immediately, and a request sleeps (plus up to 250ms of jitter) only while
+ * every URL is on cooldown, failing instead when no URL can be tried with at
+ * least 5s of its deadline left. Never use it to submit transactions:
+ * retries apply to every method. Low-level writers created by
+ * SvmProtocolProvider's artifact managers read through the signer's RPC to
+ * avoid lagging fallback state. High-level writer orchestration still reads
+ * through this client and can make transaction decisions using stale fallback
+ * reads; pinning those reads to the signer is a separate follow-up.
+ * Retry warnings go to `logger` and name a URL by its position in `urls` and
+ * its host only, never its path, query or credentials, which can carry API
+ * keys.
+ */
+export function createResilientRpc(
+  urls: NonEmptyArray<string>,
+  cooldowns: RpcEndpointCooldowns,
+  logger: Logger,
+): Rpc<SolanaRpcApi> {
+  const toEndpoint = (url: string): ResilientRpcEndpoint => ({
+    key: url,
+    host: new URL(url).host,
+    transport: createDefaultRpcTransport({ url }),
+  });
+  const [firstUrl, ...otherUrls] = urls;
+  const endpoints: NonEmptyArray<ResilientRpcEndpoint> = [
+    toEndpoint(firstUrl),
+    ...otherUrls.map((url) => toEndpoint(url)),
+  ];
+
+  return createSolanaRpcFromTransport(
+    createResilientRpcTransport(endpoints, cooldowns, {
+      logger,
+      sleep: sleepWithSignal,
+      now: () => performance.now(),
+      wallNow: () => Date.now(),
+      random: () => Math.random(),
+      createTimeoutSignal,
+    }),
+  );
 }
 
 // Returns MaybeEncodedAccount to preserve Kit's explicit existence-check shape.

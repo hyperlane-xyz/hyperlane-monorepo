@@ -37,12 +37,15 @@ export class SvmMailboxArtifactManager implements IRawMailboxArtifactManager {
     _type: T,
     signer: SvmSigner,
   ): ArtifactWriter<RawMailboxArtifactConfigs[T], DeployedMailboxAddress> {
+    // Writers read through the signer's RPC so tx contents derive from
+    // the endpoint that submits them, never a failover endpoint that may lag.
+    const rpc = signer.getRpc();
     return new SvmMailboxWriter(
       {
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.mailbox },
         domainId: this.domainId,
       },
-      this.rpc,
+      rpc,
       signer,
     );
   }
