@@ -645,6 +645,12 @@ export {
   randomIsmConfig,
   randomDeployableIsmConfig,
 } from './test/testUtils.js';
+export { contractDouble } from './test/contractDouble.js';
+export {
+  DeployedAevoXERC20Token,
+  deployAevoXERC20Token,
+} from './test/aevoToken.js';
+export { deployTestAccessManager } from './test/accessManager.js';
 
 export { TxSubmitterInterface } from './providers/transactions/submitter/TxSubmitterInterface.js';
 export { TxSubmitterType } from './providers/transactions/submitter/TxSubmitterTypes.js';
@@ -658,8 +664,11 @@ export {
   EV5GnosisSafeTxSubmitterPropsSchema,
   EV5ImpersonatedAccountTxSubmitterProps,
   EV5ImpersonatedAccountTxSubmitterPropsSchema,
+  EvmAccessManagerSubmitterProps,
+  EvmAccessManagerSubmitterPropsSchema,
   EvmIcaTxSubmitterProps,
   EvmTimelockControllerSubmitterProps,
+  buildEvmAccessManagerSubmitterPropsSchema,
   buildEvmIcaTxSubmitterPropsSchema,
   buildEvmTimelockControllerSubmitterPropsSchema,
   isJsonRpcSubmitterConfig,
@@ -685,6 +694,7 @@ export {
 } from './providers/transactions/submitter/ethersV5/EV5JsonRpcTxSubmitter.js';
 export { EV5TxSubmitterInterface } from './providers/transactions/submitter/ethersV5/EV5TxSubmitterInterface.js';
 export { EvmIcaTxSubmitter } from './providers/transactions/submitter/IcaTxSubmitter.js';
+export { EV5AccessManagerSubmitter } from './providers/transactions/submitter/ethersV5/EV5AccessManagerSubmitter.js';
 export {
   SubmitterBuilderSettings,
   SubmitterFactory,
@@ -812,6 +822,7 @@ export {
   CwTokenAdapter,
 } from './token/adapters/CosmWasmTokenAdapter.js';
 export {
+  EvmHypAevoXERC20Adapter,
   EvmHypCollateralAdapter,
   EvmMovableCollateralAdapter,
   EvmHypNativeAdapter,
@@ -825,8 +836,10 @@ export {
   EvmTokenAdapter,
   EvmXERC20VSAdapter,
   EvmXERC20Adapter,
+  EvmXERC20AevoAdapter,
 } from './token/adapters/EvmTokenAdapter.js';
 export {
+  AevoMintAuthority,
   IHypTokenAdapter,
   IHypVSXERC20Adapter,
   IHypXERC20Adapter,
@@ -912,6 +925,7 @@ export type {
   WarpRouteCheckViolation,
 } from './token/warpCheck.js';
 export {
+  AevoXERC20Limits,
   EvmXERC20Reader,
   StandardXERC20Limits,
   VeloXERC20Limits,
@@ -1014,6 +1028,8 @@ export {
   WarpRouteDeployConfigMailboxRequiredSchema,
   WarpRouteDeployConfigSchema,
   WarpRouteDeployConfigSchemaErrors,
+  XERC20AevoCapConfig,
+  XERC20AevoCapType,
   XERC20VSLimitConfig,
   XERC20Type,
   XERC20ExtraBridgeType,
@@ -1026,12 +1042,15 @@ export {
 export {
   UnknownXERC20TypeError,
   deriveBridgesConfig,
+  deriveEvmXERC20Standard,
   deriveStandardBridgesConfig,
   deriveXERC20TokenType,
   getExtraLockBoxConfigs,
 } from './token/xerc20.js';
 export {
+  AEVO_OUTSTANDING_SELECTOR,
   CONFIGURATION_CHANGED_EVENT_SELECTOR,
+  XERC20_AEVO_ABI,
   XERC20_VS_ABI,
 } from './token/xerc20-abi.js';
 export {
@@ -1099,10 +1118,16 @@ export {
   canProposeSafeTransactions,
   getSafe,
   getSafeDelegates,
+  getSafeQueueService,
   getSafeService,
   normalizeSafeTxServiceUrl,
   safeApiKeyRequired,
 } from './utils/gnosisSafe.js';
+export {
+  SafeQueueService,
+  SafeQueueServiceError,
+  type SafeQueueTransaction,
+} from './utils/safeQueueService.js';
 export { HyperlaneReader } from './utils/HyperlaneReader.js';
 export {
   extractIsmAndHookFactoryAddresses,
