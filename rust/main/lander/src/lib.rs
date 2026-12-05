@@ -12,7 +12,9 @@ pub use payload::{
     DropReason as PayloadDropReason, FullPayload, PayloadStatus, PayloadUuid,
     RetryReason as PayloadRetryReason,
 };
-pub use transaction::{DropReason as TransactionDropReason, TransactionStatus, TransactionUuid};
+pub use transaction::{
+    DropReason as TransactionDropReason, Transaction, TransactionStatus, TransactionUuid,
+};
 
 mod adapter;
 mod dispatcher;
