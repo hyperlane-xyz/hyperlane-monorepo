@@ -417,7 +417,14 @@ const icaV2RevealMatchingList = icaMatchingList(
   })),
 );
 
-const mevProtectedChains = ['arbitrum', 'arc', 'base', 'ethereum', 'robinhood'];
+// NOTE: ethereum intentionally omitted. Its ICA reveal txs submitted via the
+// private MEV relays were being silently dropped at inclusion (reverting reveals
+// are not included by private relays and the Lander has no public-RPC fallback),
+// which repeatedly froze the relayer signer's nonce and stalled all mainnet3
+// ethereum relaying. Routing ethereum reveals through the normal public RPC lets
+// them mine (success or revert) so the nonce can never wedge. Tradeoff: ethereum
+// reveals are no longer front-run protected.
+const mevProtectedChains = ['arbitrum', 'arc', 'base', 'robinhood'];
 const mevSubmission = Object.fromEntries(
   mevProtectedChains.map((chain) => {
     const [router, ...additionalRouters] = getIcaRouterAddresses(chain);
