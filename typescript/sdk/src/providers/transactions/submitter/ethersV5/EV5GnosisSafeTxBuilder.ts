@@ -13,7 +13,7 @@ import { EV5GnosisSafeTxBuilderProps } from './types.js';
 export interface GnosisTransactionBuilderPayload {
   version: string;
   chainId: string;
-  meta: {};
+  meta: { createdFromSafeAddress: string };
   transactions: SafeTransactionData[];
 }
 
@@ -71,7 +71,7 @@ export class EV5GnosisSafeTxBuilder extends EV5GnosisSafeTxSubmitter {
     return {
       version: this.props.version,
       chainId: chainId.toString(),
-      meta: {},
+      meta: { createdFromSafeAddress: this.props.safeAddress },
       transactions,
     };
   }
