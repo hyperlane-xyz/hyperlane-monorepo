@@ -59,6 +59,12 @@ import { getEthereumVictionUSDCWarpConfig } from './environments/mainnet3/warp/c
 import { getEthereumVictionUSDTWarpConfig } from './environments/mainnet3/warp/configGetters/getEthereumVictionUSDTWarpConfig.js';
 import { getMitosisMITOWarpConfig } from './environments/mainnet3/warp/configGetters/getMitosisMITOWarpConfig.js';
 import { getETHStageWarpConfig } from './environments/mainnet3/warp/configGetters/getETHStageWarpConfig.js';
+import {
+  getHYPERStrategyConfig,
+  getHYPERWarpConfig,
+  getStHYPERStrategyConfig,
+  getStHYPERWarpConfig,
+} from './environments/mainnet3/warp/configGetters/getHYPERWarpConfigs.js';
 import { getParadexUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getParadexUSDCWarpConfig.js';
 import { getPulsechainUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getPulsechainUSDCWarpConfig.js';
 import { getRadixUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getRadixUSDCWarpConfig.js';
@@ -105,6 +111,8 @@ type WarpConfigGetter = (
 export const warpConfigGetterMap: Record<string, WarpConfigGetter> = {
   [WarpRouteIds.EthereumInkUSDC]: getEthereumInkUSDCConfig,
   [WarpRouteIds.VictionETH]: getVictionETHWarpConfig,
+  [WarpRouteIds.HYPER]: getHYPERWarpConfig,
+  [WarpRouteIds.stHYPER]: getStHYPERWarpConfig,
   [WarpRouteIds.EthereumVictionUSDC]: getEthereumVictionUSDCWarpConfig,
   [WarpRouteIds.EthereumVictionUSDT]: getEthereumVictionUSDTWarpConfig,
   [WarpRouteIds.EclipseUSDC]: getEclipseUSDCWarpConfig,
@@ -171,6 +179,8 @@ export const strategyConfigGetterMap: Record<string, StrategyConfigGetter> = {
   [WarpRouteIds.MainnetCCTPV2Standard]: getCCTPV2StrategyConfig,
   [WarpRouteIds.oXAUT]: getoXAUTGnosisSafeSubmitterStrategyConfig,
   [WarpRouteIds.VictionETH]: getVictionETHStrategyConfig,
+  [WarpRouteIds.HYPER]: getHYPERStrategyConfig,
+  [WarpRouteIds.stHYPER]: getStHYPERStrategyConfig,
 };
 
 /** Sandbox strategy map — uses impersonated accounts for anvil fork testing */
