@@ -115,7 +115,7 @@
     "ethereum": {
       "oracleConfig": {
         "tokenExchangeRate": "352047357782269708345",
-        "gasPrice": "500000000",
+        "gasPrice": "15000000000",
         "tokenDecimals": 18
       },
       "overhead": 166887

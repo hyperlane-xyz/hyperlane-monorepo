@@ -52,9 +52,12 @@ function getOracleConfigWithOverrides(origin: ChainName) {
   // and is decaying noisily (~11-15 gwei live, with recurring secondary bumps to
   // 55-73 gwei) well above the 0.5 gwei baseline, tripping the Tollkeeper systemic
   // break-even breaker on base/arbitrum->ethereum. Pin the ethereum-destination
-  // gasPrice to 15 gwei on these two origins so quotes cover current L1 cost.
+  // gasPrice to 15 gwei on these origins so quotes cover current L1 cost. gasPrice
+  // models the (shared) ethereum destination gas price, so solanamainnet->ethereum
+  // takes the same floor; solana native is 9 decimals (== SOL_DECIMALS) so no
+  // decimal compensation is needed and tokenExchangeRate is left untouched.
   // Approved by nam; remove once L1 gas settles back to baseline.
-  if (origin === 'base' || origin === 'arbitrum') {
+  if (origin === 'base' || origin === 'arbitrum' || origin === 'solanamainnet') {
     const laneConfig = oracleConfig.ethereum;
     if (laneConfig) {
       oracleConfig.ethereum = {
