@@ -7,19 +7,18 @@ pragma solidity >=0.8.0;
    @@@@@@@@@       @@@@@@@@@
     @@@@@@@@@@@@@@@@@@@@@@@@@
      @@@@@  HYPERLANE  @@@@@@@
-    10|    @@@@@@@@@@@@@@@@@@@@@@@@@
+    @@@@@@@@@@@@@@@@@@@@@@@@@
    @@@@@@@@@       @@@@@@@@@
   @@@@@@@@@       @@@@@@@@@
  @@@@@@@@@       @@@@@@@@@
 @@@@@@@@@       @@@@@@@@*/
 
 // ============ External Imports ============
+/* solhint-disable import-path-check */
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {ReentrancyGuard} from "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Address} from "@openzeppelin/contracts/utils/Address.sol";
-import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+/* solhint-enable import-path-check */
 
 // ============ Internal Imports ============
 import {PackageVersioned} from "../../PackageVersioned.sol";
@@ -34,28 +33,39 @@ import {Quotes} from "../libs/Quotes.sol";
  *         PoolManager, withdraws matched output liquidity into escrow during `afterSwap`
  *         once the limit tick range is crossed, and allows permissionless cross-chain
  *         fulfillment via Hyperlane Warp Routes (`ITokenBridge`).
+ * @dev Token compatibility:
+ *      - Standard nominal-accounting ERC-20 tokens are supported as pool input and output
+ *        currencies, and native currency (`address(0)`) is supported as an output currency
+ *        via `HypNative` Warp Routes.
+ *      - Fee-on-transfer tokens, rebasing tokens (including rebasing Warp Routes such as
+ *        `HypERC4626`), and ERC-777 tokens with transfer hooks/callbacks are NOT supported;
+ *        placement settles nominal `PoolManager` input debt and epoch/bridge accounting
+ *        records nominal amounts without balance-delta measurement or rebase share tracking.
  */
 contract WarpLimitOrderHook is
     IHooks,
     IUnlockCallback,
     PackageVersioned,
-    Ownable2Step,
-    ReentrancyGuard
+    Ownable2Step
 {
     using SafeERC20 for IERC20;
-    using Address for address payable;
     using Quotes for Quote[];
 
     // ============ Constants ============
 
     /// @dev Canonical Uniswap v4 core StateLibrary POOLS_SLOT for reading Slot0 via extsload.
     bytes32 internal constant POOLS_SLOT = bytes32(uint256(6));
+    uint256 internal constant SAFE_REFUND_GAS = 50_000;
+    uint256 internal constant MAX_FEE_SEARCH_STEPS = 8;
     uint8 internal constant ACTION_PLACE = 1;
     uint8 internal constant ACTION_CANCEL = 2;
+    uint8 private constant LOCK_ENTERED = 1;
+    uint8 private constant LOCK_UNLOCK = 2;
 
     // ============ Immutables ============
 
     /// @notice The Uniswap v4 singleton PoolManager.
+    // solhint-disable-next-line immutable-vars-naming
     IPoolManager public immutable poolManager;
 
     // ============ Types ============
@@ -83,6 +93,18 @@ contract WarpLimitOrderHook is
         bool filled;
     }
 
+    struct EpochFeeState {
+        uint256 accFee0PerLiqX128;
+        uint256 accFee1PerLiqX128;
+        uint256 fee0Remaining;
+        uint256 fee1Remaining;
+    }
+
+    struct OrderFeeCheckpoint {
+        uint256 fee0PerLiqX128;
+        uint256 fee1PerLiqX128;
+    }
+
     struct LimitOrder {
         address maker;
         uint256 epochId;
@@ -97,6 +119,15 @@ contract WarpLimitOrderHook is
         OrderStatus status;
     }
 
+    /**
+     * @notice Order placement parameters.
+     * @dev `msg.sender` (stored as `order.maker`) receives all order proceeds, including
+     *      cancelled principal, accrued LP swap fees, locally withdrawn output, and any
+     *      unused native or ERC-20 output residual after Warp Route fee charges.
+     *      `refundAddress` receives unused native `gasDeposit` refunds; if a native payout
+     *      to `refundAddress` (or to `maker`) fails, the unpaid native balance is credited
+     *      to `claimableNative[maker]` for pull withdrawal via `claimNativeRefund`.
+     */
     struct PlaceOrderParams {
         PoolKey key;
         int24 tickLower;
@@ -119,7 +150,7 @@ contract WarpLimitOrderHook is
 
     uint256 public nextEpochId;
     uint256 public nextOrderId;
-    bool private _unlockInProgress;
+    uint8 private _lockFlags;
 
     /// @notice Owner-approved Hyperlane Warp Routers per output token (address(0) for native).
     mapping(address outputToken => mapping(address warpRouter => bool allowed))
@@ -141,6 +172,13 @@ contract WarpLimitOrderHook is
     /// @dev PoolKey associated with each epoch ID.
     mapping(uint256 epochId => PoolKey key) internal _epochPoolKeys;
 
+    /// @dev Cumulative LP fee growth and remaining unclaimed fee balances per epoch ID.
+    mapping(uint256 epochId => EpochFeeState feeState) internal _epochFees;
+
+    /// @dev Per-order LP fee growth checkpoint snapshotted upon order placement.
+    mapping(uint256 orderId => OrderFeeCheckpoint checkpoint)
+        internal _orderFeeCheckpoints;
+
     /// @notice Input-currency LP swap fees accrued by an epoch prior to completion.
     mapping(uint256 epochId => uint256 bonusInTotal) public epochBonusInTotal;
 
@@ -150,6 +188,9 @@ contract WarpLimitOrderHook is
 
     /// @notice Limit order records by order ID.
     mapping(uint256 orderId => LimitOrder order) public orders;
+
+    /// @notice Unpaid native currency (e.g. failed gas refunds) claimable by an order maker.
+    mapping(address maker => uint256 amount) public claimableNative;
 
     // ============ Events ============
 
@@ -209,6 +250,16 @@ contract WarpLimitOrderHook is
         uint256 nativeGasPaid,
         address relayer
     );
+    event NativeRefundEscrowed(
+        address indexed maker,
+        address indexed failedRecipient,
+        uint256 amount
+    );
+    event NativeRefundClaimed(
+        address indexed maker,
+        address indexed recipient,
+        uint256 amount
+    );
 
     // ============ Errors ============
 
@@ -232,6 +283,9 @@ contract WarpLimitOrderHook is
     error InsufficientBridgeOutput(uint256 available, uint256 required);
     error InsufficientGasPayment(uint256 available, uint256 required);
     error UnexpectedOppositeCurrencyDelta();
+    error NoClaimableNative();
+    error NativeTransferFailed();
+    error ReentrantCall();
     error HookNotImplemented();
 
     // ============ Modifiers ============
@@ -241,10 +295,21 @@ contract WarpLimitOrderHook is
         _;
     }
 
+    modifier nonReentrant() {
+        _enterNonReentrant();
+        _;
+        _lockFlags &= ~LOCK_ENTERED;
+    }
+
     function _checkPoolManager() internal view {
         if (msg.sender != address(poolManager)) {
             revert UnauthorizedPoolManager();
         }
+    }
+
+    function _enterNonReentrant() internal {
+        if ((_lockFlags & LOCK_ENTERED) != 0) revert ReentrantCall();
+        _lockFlags |= LOCK_ENTERED;
     }
 
     // ============ Constructor ============
@@ -303,10 +368,12 @@ contract WarpLimitOrderHook is
             _params.zeroForOne
         );
 
-        bytes memory raw = _unlockPoolManager(
-            abi.encode(ACTION_PLACE, msg.sender, epochId, _params.liquidity)
+        (amountIn, ) = _unlockPoolManager(
+            ACTION_PLACE,
+            msg.sender,
+            epochId,
+            _params.liquidity
         );
-        amountIn = abi.decode(raw, (uint256));
 
         Epoch storage epoch = epochs[epochId];
         epoch.totalLiquidity += _params.liquidity;
@@ -317,7 +384,7 @@ contract WarpLimitOrderHook is
 
     /**
      * @notice Cancels an open limit order before its tick epoch has been matched, returning
-     *         principal, any accrued LP swap fees, and escrowed interchain gas deposit.
+     *         principal, the order's share of accrued LP swap fees, and escrowed gas deposit.
      * @param _orderId Identifier of the open order to cancel.
      * @return amount0Returned Amount of `currency0` returned to maker.
      * @return amount1Returned Amount of `currency1` returned to maker.
@@ -336,44 +403,42 @@ contract WarpLimitOrderHook is
         Epoch storage epoch = epochs[epochId];
         if (epoch.filled) revert EpochAlreadyFilled(epochId);
 
-        int24 spacing = _epochPoolKeys[epochId].tickSpacing;
         uint128 liq = order.liquidity;
+        uint128 preCancelLiq = epoch.remainingLiquidity;
         uint256 gasRefund = order.gasDeposit;
         address refundTo = order.refundAddress;
+        address maker = order.maker;
 
         // Effects before external calls
         order.status = OrderStatus.Cancelled;
         order.gasDeposit = 0;
-        epoch.totalLiquidity -= liq;
-        epoch.remainingLiquidity -= liq;
-        if (epoch.totalLiquidity == 0) {
+        epoch.totalLiquidity = preCancelLiq - liq;
+        epoch.remainingLiquidity = preCancelLiq - liq;
+        if (preCancelLiq == liq) {
             _deactivateEpoch(
                 epoch.poolId,
                 epoch.tickLower,
-                spacing,
+                _epochPoolKeys[epochId].tickSpacing,
                 epoch.zeroForOne
             );
         }
 
-        bytes memory raw = _unlockPoolManager(
-            abi.encode(ACTION_CANCEL, order.maker, epochId, liq)
-        );
-        (amount0Returned, amount1Returned) = abi.decode(
-            raw,
-            (uint256, uint256)
+        (amount0Returned, amount1Returned) = _unlockPoolManager(
+            ACTION_CANCEL,
+            maker,
+            _orderId,
+            preCancelLiq
         );
 
-        if (gasRefund > 0) {
-            payable(refundTo).sendValue(gasRefund);
-        }
+        uint256 gasPaid = _refundOrEscrowNative(maker, refundTo, gasRefund);
 
         emit OrderCancelled(
             _orderId,
             epochId,
-            order.maker,
+            maker,
             amount0Returned,
             amount1Returned,
-            gasRefund
+            gasPaid
         );
     }
 
@@ -381,7 +446,7 @@ contract WarpLimitOrderHook is
      * @notice Allows the maker of a matched order to withdraw the escrowed output tokens and
      *         unused gas deposit directly on the origin chain if not yet fulfilled cross-chain.
      * @param _orderId Identifier of the matched order.
-     * @return amountOut Amount of output currency transferred to `order.maker`.
+     * @return amountOut Amount of output currency credited/transferred to `order.maker`.
      */
     function withdrawFilledOrder(
         uint256 _orderId
@@ -393,12 +458,14 @@ contract WarpLimitOrderHook is
         Epoch storage epoch = epochs[epochId];
         if (!epoch.filled) revert EpochNotFilled(epochId);
 
-        (uint256 outShare, uint256 bonusInShare) = _claimEpochShares(
-            epochId,
-            epoch,
-            order.liquidity
+        (uint256 outShare, uint256 bonusInShare) = _previewOrderShares(
+            _orderId,
+            order,
+            epoch
         );
+        _commitEpochClaim(_orderId, order, epoch, outShare);
         amountOut = outShare;
+
         uint256 gasRefund = order.gasDeposit;
         address refundTo = order.refundAddress;
         address maker = order.maker;
@@ -407,19 +474,30 @@ contract WarpLimitOrderHook is
         order.status = OrderStatus.Cancelled;
         order.gasDeposit = 0;
 
-        _transferCurrency(outToken, maker, amountOut);
+        _deliverCurrencyToMaker(outToken, maker, amountOut);
         _payoutInputBonus(epochId, epoch.zeroForOne, maker, bonusInShare);
-        if (gasRefund > 0) {
-            payable(refundTo).sendValue(gasRefund);
-        }
+        uint256 gasPaid = _refundOrEscrowNative(maker, refundTo, gasRefund);
 
-        emit FilledOrderWithdrawn(
-            _orderId,
-            epochId,
-            maker,
-            amountOut,
-            gasRefund
-        );
+        emit FilledOrderWithdrawn(_orderId, epochId, maker, amountOut, gasPaid);
+    }
+
+    /**
+     * @notice Claims unpaid native currency (e.g. failed gas refunds or native output payouts)
+     *         owed to `msg.sender` and sends it to `_recipient`.
+     * @param _recipient Payable destination address to receive the owed native balance.
+     * @return amount Native currency amount transferred to `_recipient`.
+     */
+    function claimNativeRefund(
+        address payable _recipient
+    ) external nonReentrant returns (uint256 amount) {
+        if (_recipient == address(0)) revert InvalidOrderParameters();
+        amount = claimableNative[msg.sender];
+        if (amount == 0) revert NoClaimableNative();
+
+        claimableNative[msg.sender] = 0;
+        _sendNative(_recipient, amount);
+
+        emit NativeRefundClaimed(msg.sender, _recipient, amount);
     }
 
     /**
@@ -443,7 +521,7 @@ contract WarpLimitOrderHook is
             msg.value
         );
         if (callerLeftover > 0) {
-            payable(msg.sender).sendValue(callerLeftover);
+            _sendNative(payable(msg.sender), callerLeftover);
         }
     }
 
@@ -467,7 +545,7 @@ contract WarpLimitOrderHook is
         }
 
         if (remainingCallerValue > 0) {
-            payable(msg.sender).sendValue(remainingCallerValue);
+            _sendNative(payable(msg.sender), remainingCallerValue);
         }
     }
 
@@ -479,25 +557,10 @@ contract WarpLimitOrderHook is
     function getHookPermissions()
         external
         pure
-        returns (HookPermissions memory)
+        returns (HookPermissions memory perms)
     {
-        return
-            HookPermissions({
-                beforeInitialize: false,
-                afterInitialize: true,
-                beforeAddLiquidity: false,
-                afterAddLiquidity: false,
-                beforeRemoveLiquidity: false,
-                afterRemoveLiquidity: false,
-                beforeSwap: false,
-                afterSwap: true,
-                beforeDonate: false,
-                afterDonate: false,
-                beforeSwapReturnDelta: false,
-                afterSwapReturnDelta: false,
-                afterAddLiquidityReturnDelta: false,
-                afterRemoveLiquidityReturnDelta: false
-            });
+        perms.afterInitialize = true;
+        perms.afterSwap = true;
     }
 
     /**
@@ -532,7 +595,7 @@ contract WarpLimitOrderHook is
             return (false, 0, 0, 0, 0);
         }
 
-        grossAmountOut = _previewEpochShare(epoch, order.liquidity);
+        (grossAmountOut, ) = _previewOrderShares(_orderId, order, epoch);
         address outToken = _resolveOutputToken(order.epochId, epoch.zeroForOne);
         if (!allowedWarpRouters[outToken][order.warpRouter]) {
             return (false, grossAmountOut, 0, 0, 0);
@@ -550,9 +613,12 @@ contract WarpLimitOrderHook is
         nativeGasTopUpRequired = nativeGasRequired > order.gasDeposit
             ? nativeGasRequired - order.gasDeposit
             : 0;
-        ready =
-            bridgeAmount >= order.minAmountOut &&
-            plan.tokenCharge <= grossAmountOut;
+        ready = _isPlanOutputValid(
+            plan,
+            grossAmountOut,
+            _minNonZeroBridgeAmount(order.warpRouter),
+            order.minAmountOut
+        );
     }
 
     // ============ Uniswap v4 Callbacks ============
@@ -561,18 +627,23 @@ contract WarpLimitOrderHook is
     function unlockCallback(
         bytes calldata _data
     ) external override onlyPoolManager returns (bytes memory) {
-        if (!_unlockInProgress) revert UnauthorizedPoolManager();
+        if ((_lockFlags & LOCK_UNLOCK) == 0) revert UnauthorizedPoolManager();
 
-        (uint8 action, address maker, uint256 epochId, uint128 liquidity) = abi
-            .decode(_data, (uint8, address, uint256, uint128));
+        (uint256 header, uint256 id, uint256 rawLiq) = abi.decode(
+            _data,
+            (uint256, uint256, uint256)
+        );
+        uint8 action = uint8(header >> 160);
+        address maker = address(uint160(header));
+        uint128 liq = uint128(rawLiq);
         if (action == ACTION_PLACE) {
-            return abi.encode(_handlePlaceCallback(maker, epochId, liquidity));
+            return abi.encode(_handlePlaceCallback(maker, id, liq), uint256(0));
         }
         if (action == ACTION_CANCEL) {
             (uint256 amt0, uint256 amt1) = _handleCancelCallback(
                 maker,
-                epochId,
-                liquidity
+                id,
+                liq
             );
             return abi.encode(amt0, amt1);
         }
@@ -589,7 +660,7 @@ contract WarpLimitOrderHook is
         if (_key.tickSpacing <= 0) {
             revert InvalidTickAlignment(0, _key.tickSpacing);
         }
-        bytes32 poolId = keccak256(abi.encode(_key));
+        bytes32 poolId = _computePoolId(_key);
         poolStates[poolId] = PoolState({initialized: true, lastTick: _tick});
         emit PoolInitialized(poolId, _tick);
         return IHooks.afterInitialize.selector;
@@ -603,15 +674,19 @@ contract WarpLimitOrderHook is
         BalanceDelta,
         bytes calldata
     ) external override onlyPoolManager returns (bytes4, int128) {
-        bytes32 poolId = keccak256(abi.encode(_key));
+        bytes32 poolId = _computePoolId(_key);
         int24 prevTick = poolStates[poolId].lastTick;
         int24 currentTick = _readPoolTick(poolId);
         poolStates[poolId].lastTick = currentTick;
 
-        if (currentTick > prevTick) {
-            _fillCrossedUpward(poolId, _key, prevTick, currentTick);
-        } else if (currentTick < prevTick) {
-            _fillCrossedDownward(poolId, _key, prevTick, currentTick);
+        if (currentTick != prevTick) {
+            _fillCrossedTicks(
+                poolId,
+                _key.tickSpacing,
+                prevTick,
+                currentTick,
+                currentTick > prevTick
+            );
         }
 
         return (IHooks.afterSwap.selector, 0);
@@ -714,7 +789,7 @@ contract WarpLimitOrderHook is
         PlaceOrderParams calldata _params
     ) internal view returns (bytes32 poolId) {
         _validateOrderConfig(_params);
-        poolId = keccak256(abi.encode(_params.key));
+        poolId = _computePoolId(_params.key);
         if (!poolStates[poolId].initialized) {
             revert PoolNotInitialized(poolId);
         }
@@ -744,6 +819,12 @@ contract WarpLimitOrderHook is
         ) {
             revert InvalidOrderParameters();
         }
+        _validateTickAndCurrencies(_params);
+    }
+
+    function _validateTickAndCurrencies(
+        PlaceOrderParams calldata _params
+    ) internal view {
         if (
             _params.key.tickSpacing <= 0 ||
             _params.tickLower % _params.key.tickSpacing != 0
@@ -754,24 +835,15 @@ contract WarpLimitOrderHook is
             );
         }
 
-        Currency inCurrency = _params.zeroForOne
-            ? _params.key.currency0
-            : _params.key.currency1;
-        Currency outCurrency = _params.zeroForOne
-            ? _params.key.currency1
-            : _params.key.currency0;
-        if (Currency.unwrap(inCurrency) == address(0)) {
-            revert UnsupportedNativeInput();
-        }
-        if (
-            !allowedWarpRouters[Currency.unwrap(outCurrency)][
-                _params.warpRouter
-            ]
-        ) {
-            revert DisallowedWarpRouter(
-                Currency.unwrap(outCurrency),
-                _params.warpRouter
-            );
+        address inToken = Currency.unwrap(
+            _params.zeroForOne ? _params.key.currency0 : _params.key.currency1
+        );
+        address outToken = Currency.unwrap(
+            _params.zeroForOne ? _params.key.currency1 : _params.key.currency0
+        );
+        if (inToken == address(0)) revert UnsupportedNativeInput();
+        if (!allowedWarpRouters[outToken][_params.warpRouter]) {
+            revert DisallowedWarpRouter(outToken, _params.warpRouter);
         }
     }
 
@@ -786,11 +858,36 @@ contract WarpLimitOrderHook is
     }
 
     function _unlockPoolManager(
-        bytes memory _data
-    ) internal returns (bytes memory result) {
-        _unlockInProgress = true;
-        result = poolManager.unlock(_data);
-        _unlockInProgress = false;
+        uint8 _action,
+        address _maker,
+        uint256 _id,
+        uint128 _liq
+    ) internal returns (uint256 res0, uint256 res1) {
+        _lockFlags |= LOCK_UNLOCK;
+        uint256 header = (uint256(_action) << 160) | uint256(uint160(_maker));
+        bytes memory raw = poolManager.unlock(
+            abi.encode(header, _id, uint256(_liq))
+        );
+        _lockFlags &= ~LOCK_UNLOCK;
+        (res0, res1) = abi.decode(raw, (uint256, uint256));
+    }
+
+    function _modifyEpochLiquidity(
+        PoolKey storage _key,
+        int24 _tickLower,
+        int256 _liquidityDelta,
+        uint256 _epochId
+    ) internal returns (BalanceDelta delta, BalanceDelta feesAccrued) {
+        (delta, feesAccrued) = poolManager.modifyLiquidity(
+            _key,
+            ModifyLiquidityParams({
+                tickLower: _tickLower,
+                tickUpper: _tickLower + _key.tickSpacing,
+                liquidityDelta: _liquidityDelta,
+                salt: bytes32(_epochId)
+            }),
+            ""
+        );
     }
 
     function _handlePlaceCallback(
@@ -798,32 +895,22 @@ contract WarpLimitOrderHook is
         uint256 _epochId,
         uint128 _liquidity
     ) internal returns (uint256 amountIn) {
-        PoolKey memory key = _epochPoolKeys[_epochId];
+        PoolKey storage key = _epochPoolKeys[_epochId];
         Epoch storage epoch = epochs[_epochId];
-        int24 tickLower = epoch.tickLower;
-        bool zeroForOne = epoch.zeroForOne;
-
-        (BalanceDelta delta, ) = poolManager.modifyLiquidity(
+        (BalanceDelta delta, BalanceDelta feesAccrued) = _modifyEpochLiquidity(
             key,
-            ModifyLiquidityParams({
-                tickLower: tickLower,
-                tickUpper: tickLower + key.tickSpacing,
-                liquidityDelta: int256(uint256(_liquidity)),
-                salt: bytes32(_epochId)
-            }),
-            ""
+            epoch.tickLower,
+            int256(uint256(_liquidity)),
+            _epochId
         );
 
-        int128 d0 = balanceDeltaAmount0(delta);
-        int128 d1 = balanceDeltaAmount1(delta);
-        int128 inDelta = zeroForOne ? d0 : d1;
-        int128 otherDelta = zeroForOne ? d1 : d0;
-        if (otherDelta != 0 || inDelta >= 0) {
-            revert UnexpectedOppositeCurrencyDelta();
-        }
+        (int128 p0, int128 p1, uint256 f0, uint256 f1) = _splitPrincipalAndFees(
+            delta,
+            feesAccrued
+        );
+        amountIn = _extractPlaceInputAmount(p0, p1, epoch.zeroForOne);
 
-        amountIn = uint256(uint128(-inDelta));
-        Currency inCurrency = zeroForOne ? key.currency0 : key.currency1;
+        Currency inCurrency = epoch.zeroForOne ? key.currency0 : key.currency1;
         poolManager.sync(inCurrency);
         IERC20(Currency.unwrap(inCurrency)).safeTransferFrom(
             _maker,
@@ -831,36 +918,210 @@ contract WarpLimitOrderHook is
             amountIn
         );
         poolManager.settle();
+
+        _takeAndAccrueFees(
+            _epochId,
+            key,
+            epoch.remainingLiquidity,
+            epoch.zeroForOne,
+            f0,
+            f1
+        );
     }
 
     function _handleCancelCallback(
         address _maker,
-        uint256 _epochId,
-        uint128 _liquidity
+        uint256 _orderId,
+        uint128 _preCancelLiq
     ) internal returns (uint256 amt0, uint256 amt1) {
-        PoolKey memory key = _epochPoolKeys[_epochId];
-        int24 tickLower = epochs[_epochId].tickLower;
+        LimitOrder storage order = orders[_orderId];
+        uint256 epochId = order.epochId;
+        Epoch storage epoch = epochs[epochId];
+        PoolKey storage key = _epochPoolKeys[epochId];
 
-        (BalanceDelta delta, ) = poolManager.modifyLiquidity(
+        (uint256 prin0, uint256 prin1) = _removeAndAccrueCancelLiquidity(
+            epochId,
             key,
-            ModifyLiquidityParams({
-                tickLower: tickLower,
-                tickUpper: tickLower + key.tickSpacing,
-                liquidityDelta: -int256(uint256(_liquidity)),
-                salt: bytes32(_epochId)
-            }),
-            ""
+            epoch,
+            order.liquidity,
+            _preCancelLiq
+        );
+        (uint256 feeShare0, uint256 feeShare1) = _claimOrderFees(
+            _orderId,
+            epochId,
+            order.liquidity,
+            _preCancelLiq,
+            epoch.zeroForOne
         );
 
-        int128 d0 = balanceDeltaAmount0(delta);
-        int128 d1 = balanceDeltaAmount1(delta);
-        if (d0 > 0) {
-            amt0 = uint256(uint128(d0));
-            poolManager.take(key.currency0, _maker, amt0);
+        _settleCancelCurrency(key.currency0, _maker, prin0, feeShare0);
+        _settleCancelCurrency(key.currency1, _maker, prin1, feeShare1);
+
+        amt0 = prin0 + feeShare0;
+        amt1 = prin1 + feeShare1;
+    }
+
+    function _removeAndAccrueCancelLiquidity(
+        uint256 _epochId,
+        PoolKey storage _key,
+        Epoch storage _epoch,
+        uint128 _liquidity,
+        uint128 _preCancelLiq
+    ) internal returns (uint256 prin0, uint256 prin1) {
+        (BalanceDelta delta, BalanceDelta feesAccrued) = _modifyEpochLiquidity(
+            _key,
+            _epoch.tickLower,
+            -int256(uint256(_liquidity)),
+            _epochId
+        );
+        (int128 p0, int128 p1, uint256 f0, uint256 f1) = _splitPrincipalAndFees(
+            delta,
+            feesAccrued
+        );
+        if (p0 < 0 || p1 < 0) revert UnexpectedOppositeCurrencyDelta();
+
+        _takeAndAccrueFees(
+            _epochId,
+            _key,
+            _preCancelLiq,
+            _epoch.zeroForOne,
+            f0,
+            f1
+        );
+        prin0 = uint256(uint128(p0));
+        prin1 = uint256(uint128(p1));
+    }
+
+    function _settleCancelCurrency(
+        Currency _currency,
+        address _maker,
+        uint256 _principalAmount,
+        uint256 _feeShare
+    ) internal {
+        address token = Currency.unwrap(_currency);
+        if (token == address(0)) {
+            _settleCancelNative(_currency, _maker, _principalAmount, _feeShare);
+            return;
         }
-        if (d1 > 0) {
-            amt1 = uint256(uint128(d1));
-            poolManager.take(key.currency1, _maker, amt1);
+        _settleCancelErc20(
+            _currency,
+            token,
+            _maker,
+            _principalAmount,
+            _feeShare
+        );
+    }
+
+    function _settleCancelNative(
+        Currency _currency,
+        address _maker,
+        uint256 _principalAmount,
+        uint256 _feeShare
+    ) internal {
+        if (_principalAmount > 0) {
+            poolManager.take(_currency, address(this), _principalAmount);
+        }
+        _deliverCurrencyToMaker(
+            address(0),
+            _maker,
+            _principalAmount + _feeShare
+        );
+    }
+
+    function _settleCancelErc20(
+        Currency _currency,
+        address _token,
+        address _maker,
+        uint256 _principalAmount,
+        uint256 _feeShare
+    ) internal {
+        if (_principalAmount > 0) {
+            poolManager.take(_currency, _maker, _principalAmount);
+        }
+        if (_feeShare > 0) {
+            IERC20(_token).safeTransfer(_maker, _feeShare);
+        }
+    }
+
+    function _splitPrincipalAndFees(
+        BalanceDelta _delta,
+        BalanceDelta _fees
+    )
+        internal
+        pure
+        returns (
+            int128 principal0,
+            int128 principal1,
+            uint256 fee0,
+            uint256 fee1
+        )
+    {
+        int128 rawFee0 = balanceDeltaAmount0(_fees);
+        int128 rawFee1 = balanceDeltaAmount1(_fees);
+        if (rawFee0 < 0 || rawFee1 < 0) {
+            revert UnexpectedOppositeCurrencyDelta();
+        }
+        principal0 = balanceDeltaAmount0(_delta) - rawFee0;
+        principal1 = balanceDeltaAmount1(_delta) - rawFee1;
+        fee0 = uint256(uint128(rawFee0));
+        fee1 = uint256(uint128(rawFee1));
+    }
+
+    function _extractPlaceInputAmount(
+        int128 _p0,
+        int128 _p1,
+        bool _zeroForOne
+    ) internal pure returns (uint256 amountIn) {
+        int128 inDelta = _zeroForOne ? _p0 : _p1;
+        int128 otherDelta = _zeroForOne ? _p1 : _p0;
+        if (otherDelta != 0 || inDelta >= 0) {
+            revert UnexpectedOppositeCurrencyDelta();
+        }
+        unchecked {
+            amountIn = uint256(uint128(-inDelta));
+        }
+    }
+
+    function _takeAndAccrueFees(
+        uint256 _epochId,
+        PoolKey storage _key,
+        uint128 _activeLiquidity,
+        bool _zeroForOne,
+        uint256 _fee0,
+        uint256 _fee1
+    ) internal {
+        if ((_fee0 | _fee1) == 0) return;
+        if (_activeLiquidity == 0) revert UnexpectedOppositeCurrencyDelta();
+        _creditEpochFeeCurrencies(
+            _epochId,
+            _key,
+            _activeLiquidity,
+            _fee0,
+            _fee1
+        );
+        uint256 inFee = _zeroForOne ? _fee0 : _fee1;
+        if (inFee > 0) {
+            epochBonusInTotal[_epochId] += inFee;
+        }
+    }
+
+    function _creditEpochFeeCurrencies(
+        uint256 _epochId,
+        PoolKey storage _key,
+        uint128 _activeLiquidity,
+        uint256 _fee0,
+        uint256 _fee1
+    ) internal {
+        EpochFeeState storage fs = _epochFees[_epochId];
+        if (_fee0 > 0) {
+            poolManager.take(_key.currency0, address(this), _fee0);
+            fs.accFee0PerLiqX128 += (_fee0 << 128) / _activeLiquidity;
+            fs.fee0Remaining += _fee0;
+        }
+        if (_fee1 > 0) {
+            poolManager.take(_key.currency1, address(this), _fee1);
+            fs.accFee1PerLiqX128 += (_fee1 << 128) / _activeLiquidity;
+            fs.fee1Remaining += _fee1;
         }
     }
 
@@ -870,19 +1131,23 @@ contract WarpLimitOrderHook is
         PlaceOrderParams calldata _params
     ) internal returns (uint256 orderId) {
         orderId = ++nextOrderId;
-        orders[orderId] = LimitOrder({
-            maker: msg.sender,
-            epochId: _epochId,
-            liquidity: _params.liquidity,
-            amountIn: _amountIn,
-            minAmountOut: _params.minAmountOut,
-            gasDeposit: msg.value,
-            destinationDomain: _params.destinationDomain,
-            recipient: _params.recipient,
-            warpRouter: _params.warpRouter,
-            refundAddress: _params.refundAddress,
-            status: OrderStatus.Open
-        });
+        EpochFeeState storage fs = _epochFees[_epochId];
+        OrderFeeCheckpoint storage cp = _orderFeeCheckpoints[orderId];
+        cp.fee0PerLiqX128 = fs.accFee0PerLiqX128;
+        cp.fee1PerLiqX128 = fs.accFee1PerLiqX128;
+
+        LimitOrder storage o = orders[orderId];
+        o.maker = msg.sender;
+        o.epochId = _epochId;
+        o.liquidity = _params.liquidity;
+        o.amountIn = _amountIn;
+        o.minAmountOut = _params.minAmountOut;
+        o.gasDeposit = msg.value;
+        o.destinationDomain = _params.destinationDomain;
+        o.recipient = _params.recipient;
+        o.warpRouter = _params.warpRouter;
+        o.refundAddress = _params.refundAddress;
+        o.status = OrderStatus.Open;
 
         emit OrderPlaced(
             orderId,
@@ -912,16 +1177,10 @@ contract WarpLimitOrderHook is
         epochId = ++nextEpochId;
         activeEpochs[eKey] = epochId;
         _epochPoolKeys[epochId] = _key;
-        epochs[epochId] = Epoch({
-            poolId: _poolId,
-            tickLower: _tickLower,
-            zeroForOne: _zeroForOne,
-            totalLiquidity: 0,
-            remainingLiquidity: 0,
-            amountOutTotal: 0,
-            amountOutClaimed: 0,
-            filled: false
-        });
+        Epoch storage ep = epochs[epochId];
+        ep.poolId = _poolId;
+        ep.tickLower = _tickLower;
+        ep.zeroForOne = _zeroForOne;
 
         int24 comp = _tickLower / _key.tickSpacing;
         (int16 wordPos, uint8 bitPos) = _bitmapCoords(comp);
@@ -949,92 +1208,81 @@ contract WarpLimitOrderHook is
         );
     }
 
-    function _fillCrossedUpward(
+    function _fillCrossedTicks(
         bytes32 _poolId,
-        PoolKey calldata _key,
+        int24 _spacing,
         int24 _prevTick,
-        int24 _currentTick
+        int24 _currentTick,
+        bool _upward
     ) internal {
-        int24 spacing = _key.tickSpacing;
-        int24 comp = _floorCompressed(_prevTick, spacing);
-        int24 endComp = _floorCompressed(_currentTick, spacing) - 1;
-        bytes32 sideKey = _poolSideKey(_poolId, true);
+        int24 comp = _floorCompressed(_prevTick, _spacing);
+        int24 step = _upward ? int24(1) : int24(-1);
+        int24 limitComp = _floorCompressed(_currentTick, _spacing) - step;
+        bytes32 sideKey = _poolSideKey(_poolId, _upward);
 
-        while (comp <= endComp) {
+        while (_withinCompressedBound(comp, limitComp, _upward)) {
             (int16 wordPos, uint8 bitPos) = _bitmapCoords(comp);
             uint256 word = epochTickBitmap[sideKey][wordPos];
             if (word == 0) {
-                comp = (int24(wordPos) + 1) * 256;
+                comp = _skipEmptyWord(wordPos, _upward);
             } else {
                 if (LibBit.isBitSet(word, bitPos)) {
-                    _fillEpochAtCompressed(_poolId, _key, comp, true);
+                    _fillEpochAtCompressed(_poolId, _spacing, comp, _upward);
                 }
-                comp += 1;
+                comp += step;
             }
         }
     }
 
-    function _fillCrossedDownward(
-        bytes32 _poolId,
-        PoolKey calldata _key,
-        int24 _prevTick,
-        int24 _currentTick
-    ) internal {
-        int24 spacing = _key.tickSpacing;
-        int24 comp = _floorCompressed(_prevTick, spacing);
-        int24 minComp = _floorCompressed(_currentTick, spacing) + 1;
-        bytes32 sideKey = _poolSideKey(_poolId, false);
+    function _withinCompressedBound(
+        int24 _comp,
+        int24 _limitComp,
+        bool _upward
+    ) internal pure returns (bool) {
+        return _upward ? _comp <= _limitComp : _comp >= _limitComp;
+    }
 
-        while (comp >= minComp) {
-            (int16 wordPos, uint8 bitPos) = _bitmapCoords(comp);
-            uint256 word = epochTickBitmap[sideKey][wordPos];
-            if (word == 0) {
-                comp = int24(wordPos) * 256 - 1;
-            } else {
-                if (LibBit.isBitSet(word, bitPos)) {
-                    _fillEpochAtCompressed(_poolId, _key, comp, false);
-                }
-                comp -= 1;
-            }
-        }
+    function _skipEmptyWord(
+        int16 _wordPos,
+        bool _upward
+    ) internal pure returns (int24) {
+        return
+            _upward ? (int24(_wordPos) + 1) * 256 : int24(_wordPos) * 256 - 1;
     }
 
     function _fillEpochAtCompressed(
         bytes32 _poolId,
-        PoolKey calldata _key,
+        int24 _spacing,
         int24 _comp,
         bool _zeroForOne
     ) internal {
-        int24 tickLower = _comp * _key.tickSpacing;
+        int24 tickLower = _comp * _spacing;
         uint256 epochId = activeEpochs[
             _epochKey(_poolId, tickLower, _zeroForOne)
         ];
         if (epochId == 0) return;
 
-        _deactivateEpoch(_poolId, tickLower, _key.tickSpacing, _zeroForOne);
+        _deactivateEpoch(_poolId, tickLower, _spacing, _zeroForOne);
 
         Epoch storage epoch = epochs[epochId];
-        uint128 liq = epoch.totalLiquidity;
-        (BalanceDelta delta, ) = poolManager.modifyLiquidity(
-            _key,
-            ModifyLiquidityParams({
-                tickLower: tickLower,
-                tickUpper: tickLower + _key.tickSpacing,
-                liquidityDelta: -int256(uint256(liq)),
-                salt: bytes32(epochId)
-            }),
-            ""
+        PoolKey storage key = _epochPoolKeys[epochId];
+        uint128 liq = epoch.remainingLiquidity;
+        (BalanceDelta delta, BalanceDelta feesAccrued) = _modifyEpochLiquidity(
+            key,
+            tickLower,
+            -int256(uint256(liq)),
+            epochId
         );
 
-        (uint256 outAmount, uint256 bonusIn) = _takeFilledDeltas(
-            _key,
+        uint256 outTotal = _settleEpochFill(
+            epochId,
+            key,
+            liq,
+            _zeroForOne,
             delta,
-            _zeroForOne
+            feesAccrued
         );
-        if (bonusIn > 0) {
-            epochBonusInTotal[epochId] = bonusIn;
-        }
-        epoch.amountOutTotal = outAmount;
+        epoch.amountOutTotal = outTotal;
         epoch.filled = true;
 
         emit EpochFilled(
@@ -1043,30 +1291,61 @@ contract WarpLimitOrderHook is
             tickLower,
             _zeroForOne,
             liq,
-            outAmount
+            outTotal
         );
     }
 
-    function _takeFilledDeltas(
-        PoolKey calldata _key,
+    function _settleEpochFill(
+        uint256 _epochId,
+        PoolKey storage _key,
+        uint128 _liquidity,
+        bool _zeroForOne,
         BalanceDelta _delta,
-        bool _zeroForOne
-    ) internal returns (uint256 outAmount, uint256 bonusIn) {
-        int128 d0 = balanceDeltaAmount0(_delta);
-        int128 d1 = balanceDeltaAmount1(_delta);
-        int128 outDelta = _zeroForOne ? d1 : d0;
-        int128 residualInDelta = _zeroForOne ? d0 : d1;
+        BalanceDelta _feesAccrued
+    ) internal returns (uint256 outTotal) {
+        (
+            uint256 principalOut,
+            uint256 fee0Total,
+            uint256 fee1Total
+        ) = _extractFillAmounts(_delta, _feesAccrued, _zeroForOne);
 
-        if (residualInDelta > 0) {
-            bonusIn = uint256(uint128(residualInDelta));
-            Currency inCurr = _zeroForOne ? _key.currency0 : _key.currency1;
-            poolManager.take(inCurr, address(this), bonusIn);
-        }
-        if (outDelta > 0) {
-            outAmount = uint256(uint128(outDelta));
+        _takeAndAccrueFees(
+            _epochId,
+            _key,
+            _liquidity,
+            _zeroForOne,
+            fee0Total,
+            fee1Total
+        );
+        if (principalOut > 0) {
             Currency outCurr = _zeroForOne ? _key.currency1 : _key.currency0;
-            poolManager.take(outCurr, address(this), outAmount);
+            poolManager.take(outCurr, address(this), principalOut);
         }
+
+        EpochFeeState storage fs = _epochFees[_epochId];
+        uint256 feeOutRem = _zeroForOne ? fs.fee1Remaining : fs.fee0Remaining;
+        outTotal = principalOut + feeOutRem;
+    }
+
+    function _extractFillAmounts(
+        BalanceDelta _delta,
+        BalanceDelta _feesAccrued,
+        bool _zeroForOne
+    )
+        internal
+        pure
+        returns (uint256 principalOut, uint256 fee0Total, uint256 fee1Total)
+    {
+        (int128 p0, int128 p1, uint256 f0, uint256 f1) = _splitPrincipalAndFees(
+            _delta,
+            _feesAccrued
+        );
+        if (p0 < 0 || p1 < 0) revert UnexpectedOppositeCurrencyDelta();
+        uint256 prin0 = uint256(uint128(p0));
+        uint256 prin1 = uint256(uint128(p1));
+        principalOut = _zeroForOne ? prin1 : prin0;
+        fee0Total = _zeroForOne ? f0 + prin0 : f0;
+        fee1Total = _zeroForOne ? f1 : f1 + prin1;
     }
 
     // ============ Internal: Cross-Chain Warp Route Fulfillment ============
@@ -1085,34 +1364,27 @@ contract WarpLimitOrderHook is
         LimitOrder storage order = orders[_orderId];
         if (order.status != OrderStatus.Open) revert OrderNotOpen(_orderId);
 
-        uint256 epochId = order.epochId;
-        Epoch storage epoch = epochs[epochId];
-        if (!epoch.filled) revert EpochNotFilled(epochId);
+        Epoch storage epoch = epochs[order.epochId];
+        if (!epoch.filled) revert EpochNotFilled(order.epochId);
 
-        address outToken = _resolveOutputToken(epochId, epoch.zeroForOne);
+        address outToken = _resolveOutputToken(order.epochId, epoch.zeroForOne);
         if (!allowedWarpRouters[outToken][order.warpRouter]) {
             revert DisallowedWarpRouter(outToken, order.warpRouter);
         }
 
-        (uint256 grossAmountOut, uint256 bonusInShare) = _claimEpochShares(
-            epochId,
-            epoch,
-            order.liquidity
-        );
-        BridgePlan memory plan = _planBridgeTransfer(
-            ITokenBridge(order.warpRouter),
-            outToken,
-            order.destinationDomain,
-            order.recipient,
-            grossAmountOut
-        );
-        _validateBridgePlan(
-            plan,
-            grossAmountOut,
-            order.minAmountOut,
-            order.gasDeposit + _availableCallerValue
-        );
+        (
+            uint256 grossAmountOut,
+            uint256 bonusInShare,
+            BridgePlan memory plan
+        ) = _prepareValidatedPlan(
+                _orderId,
+                order,
+                epoch,
+                outToken,
+                _availableCallerValue
+            );
 
+        _commitEpochClaim(_orderId, order, epoch, grossAmountOut);
         uint256 gasDeposit = order.gasDeposit;
         order.status = OrderStatus.Fulfilled;
         order.gasDeposit = 0;
@@ -1131,13 +1403,51 @@ contract WarpLimitOrderHook is
             grossAmountOut,
             plan
         );
-        _payoutInputBonus(epochId, epoch.zeroForOne, order.maker, bonusInShare);
-
-        if (makerGasRefund > 0) {
-            payable(order.refundAddress).sendValue(makerGasRefund);
-        }
+        _payoutInputBonus(
+            order.epochId,
+            epoch.zeroForOne,
+            order.maker,
+            bonusInShare
+        );
+        _refundOrEscrowNative(order.maker, order.refundAddress, makerGasRefund);
 
         _emitOrderFulfilled(_orderId, order, messageId, plan);
+    }
+
+    function _prepareValidatedPlan(
+        uint256 _orderId,
+        LimitOrder storage _order,
+        Epoch storage _epoch,
+        address _outToken,
+        uint256 _availableCallerValue
+    )
+        internal
+        view
+        returns (
+            uint256 grossAmountOut,
+            uint256 bonusInShare,
+            BridgePlan memory plan
+        )
+    {
+        (grossAmountOut, bonusInShare) = _previewOrderShares(
+            _orderId,
+            _order,
+            _epoch
+        );
+        plan = _planBridgeTransfer(
+            ITokenBridge(_order.warpRouter),
+            _outToken,
+            _order.destinationDomain,
+            _order.recipient,
+            grossAmountOut
+        );
+        _validateBridgePlan(
+            plan,
+            grossAmountOut,
+            _minNonZeroBridgeAmount(_order.warpRouter),
+            _order.minAmountOut,
+            _order.gasDeposit + _availableCallerValue
+        );
     }
 
     function _emitOrderFulfilled(
@@ -1171,24 +1481,27 @@ contract WarpLimitOrderHook is
             messageId = bridge.transferRemote{
                 value: _plan.nativeGasFee + _plan.tokenCharge
             }(_order.destinationDomain, _order.recipient, _plan.bridgeAmount);
-            if (residualToken > 0) {
-                payable(_order.refundAddress).sendValue(residualToken);
-            }
+            _refundOrEscrowNative(_order.maker, _order.maker, residualToken);
         } else {
-            IERC20(_outToken).forceApprove(
-                _order.warpRouter,
-                _plan.tokenCharge
-            );
+            _setBridgeApproval(_outToken, _order.warpRouter, _plan.tokenCharge);
             messageId = bridge.transferRemote{value: _plan.nativeGasFee}(
                 _order.destinationDomain,
                 _order.recipient,
                 _plan.bridgeAmount
             );
-            IERC20(_outToken).forceApprove(_order.warpRouter, 0);
+            _setBridgeApproval(_outToken, _order.warpRouter, 0);
             if (residualToken > 0) {
                 IERC20(_outToken).safeTransfer(_order.maker, residualToken);
             }
         }
+    }
+
+    function _setBridgeApproval(
+        address _token,
+        address _spender,
+        uint256 _amount
+    ) internal {
+        IERC20(_token).forceApprove(_spender, _amount);
     }
 
     function _planBridgeTransfer(
@@ -1200,51 +1513,113 @@ contract WarpLimitOrderHook is
     ) internal view returns (BridgePlan memory plan) {
         if (_grossAmountOut == 0) return plan;
 
-        Quote[] memory initial = _bridge.quoteTransferRemote(
+        (uint256 gasAtGross, uint256 tokenAtGross) = _quoteBridgeStep(
+            _bridge,
+            _outToken,
             _destination,
             _recipient,
             _grossAmountOut
         );
-        (uint256 gasAtGross, uint256 tokenAtGross) = _splitQuoteAmounts(
-            initial,
-            _outToken
-        );
-
         if (tokenAtGross <= _grossAmountOut) {
-            return
-                BridgePlan({
-                    bridgeAmount: _grossAmountOut,
-                    tokenCharge: tokenAtGross,
-                    nativeGasFee: gasAtGross
-                });
+            plan.bridgeAmount = _grossAmountOut;
+            plan.tokenCharge = tokenAtGross;
+            plan.nativeGasFee = gasAtGross;
+            return plan;
         }
 
-        uint256 feeOverhead = tokenAtGross - _grossAmountOut;
-        if (feeOverhead >= _grossAmountOut) {
-            return
-                BridgePlan({
-                    bridgeAmount: 0,
-                    tokenCharge: tokenAtGross,
-                    nativeGasFee: gasAtGross
-                });
-        }
-
-        uint256 adjustedAmount = _grossAmountOut - feeOverhead;
-        Quote[] memory adjusted = _bridge.quoteTransferRemote(
+        _searchAffordableBridgePlan(
+            plan,
+            _bridge,
+            _outToken,
             _destination,
             _recipient,
-            adjustedAmount
+            _grossAmountOut,
+            gasAtGross,
+            tokenAtGross
         );
-        (uint256 adjGas, uint256 adjToken) = _splitQuoteAmounts(
-            adjusted,
-            _outToken
+    }
+
+    function _searchAffordableBridgePlan(
+        BridgePlan memory _plan,
+        ITokenBridge _bridge,
+        address _outToken,
+        uint32 _destination,
+        bytes32 _recipient,
+        uint256 _grossAmountOut,
+        uint256 _gasAtGross,
+        uint256 _tokenAtGross
+    ) internal view {
+        uint256 cand = _scaleDownProbe(
+            _grossAmountOut,
+            _grossAmountOut,
+            _tokenAtGross
         );
+        for (uint256 i = 0; i <= MAX_FEE_SEARCH_STEPS; ++i) {
+            uint256 probe = _selectProbeCandidate(
+                i,
+                cand,
+                _grossAmountOut,
+                _tokenAtGross
+            );
+            (uint256 gasFee, uint256 charge) = _quoteBridgeStep(
+                _bridge,
+                _outToken,
+                _destination,
+                _recipient,
+                probe
+            );
+            if (charge <= _grossAmountOut) {
+                _plan.bridgeAmount = probe;
+                _plan.tokenCharge = charge;
+                _plan.nativeGasFee = gasFee;
+                return;
+            }
+            if (probe == 1) break;
+            cand = _scaleDownProbe(probe, _grossAmountOut, charge);
+        }
+        _plan.tokenCharge = _tokenAtGross;
+        _plan.nativeGasFee = _gasAtGross;
+    }
+
+    function _scaleDownProbe(
+        uint256 _probe,
+        uint256 _grossAmountOut,
+        uint256 _charge
+    ) internal pure returns (uint256) {
+        if (_grossAmountOut <= type(uint128).max) {
+            return (_probe * _grossAmountOut) / _charge;
+        }
+        return ((_probe >> 64) * (_grossAmountOut >> 64)) / (_charge >> 128);
+    }
+
+    function _selectProbeCandidate(
+        uint256 _step,
+        uint256 _cand,
+        uint256 _grossAmountOut,
+        uint256 _tokenAtGross
+    ) internal pure returns (uint256) {
+        if (_step < MAX_FEE_SEARCH_STEPS && _cand > 0) {
+            return _cand;
+        }
         return
-            BridgePlan({
-                bridgeAmount: adjustedAmount,
-                tokenCharge: adjToken,
-                nativeGasFee: adjGas
-            });
+            _tokenAtGross < 2 * _grossAmountOut
+                ? 2 * _grossAmountOut - _tokenAtGross
+                : 1;
+    }
+
+    function _quoteBridgeStep(
+        ITokenBridge _bridge,
+        address _outToken,
+        uint32 _destination,
+        bytes32 _recipient,
+        uint256 _amount
+    ) internal view returns (uint256 nativeGasFee, uint256 tokenCharge) {
+        Quote[] memory quotes = _bridge.quoteTransferRemote(
+            _destination,
+            _recipient,
+            _amount
+        );
+        return _splitQuoteAmounts(quotes, _outToken);
     }
 
     function _splitQuoteAmounts(
@@ -1264,23 +1639,88 @@ contract WarpLimitOrderHook is
         }
     }
 
+    function _isPlanOutputValid(
+        BridgePlan memory _plan,
+        uint256 _grossAmountOut,
+        uint256 _minNonZeroAmount,
+        uint256 _minAmountOut
+    ) internal pure returns (bool) {
+        if (_plan.tokenCharge > _grossAmountOut) return false;
+        if (_plan.bridgeAmount < _minNonZeroAmount) return false;
+        return _plan.bridgeAmount >= _minAmountOut;
+    }
+
     function _validateBridgePlan(
         BridgePlan memory _plan,
         uint256 _grossAmountOut,
+        uint256 _minNonZeroAmount,
         uint256 _minAmountOut,
         uint256 _totalAvailableGas
     ) internal pure {
-        if (_plan.bridgeAmount == 0 || _plan.tokenCharge > _grossAmountOut) {
-            revert InsufficientBridgeOutput(_grossAmountOut, _plan.tokenCharge);
-        }
-        if (_plan.bridgeAmount < _minAmountOut) {
-            revert SlippageExceeded(_plan.bridgeAmount, _minAmountOut);
-        }
+        _validatePlanOutput(
+            _plan,
+            _grossAmountOut,
+            _minNonZeroAmount,
+            _minAmountOut
+        );
         if (_totalAvailableGas < _plan.nativeGasFee) {
             revert InsufficientGasPayment(
                 _totalAvailableGas,
                 _plan.nativeGasFee
             );
+        }
+    }
+
+    function _validatePlanOutput(
+        BridgePlan memory _plan,
+        uint256 _grossAmountOut,
+        uint256 _minNonZeroAmount,
+        uint256 _minAmountOut
+    ) internal pure {
+        if (_plan.tokenCharge > _grossAmountOut) {
+            revert InsufficientBridgeOutput(_grossAmountOut, _plan.tokenCharge);
+        }
+        if (_plan.bridgeAmount < _minNonZeroAmount) {
+            revert InsufficientBridgeOutput(
+                _plan.bridgeAmount,
+                _minNonZeroAmount
+            );
+        }
+        if (_plan.bridgeAmount < _minAmountOut) {
+            revert SlippageExceeded(_plan.bridgeAmount, _minAmountOut);
+        }
+    }
+
+    function _minNonZeroBridgeAmount(
+        address _warpRouter
+    ) internal view returns (uint256) {
+        uint256 num = _readUintGetter(
+            _warpRouter,
+            bytes4(keccak256("scaleNumerator()"))
+        );
+        uint256 den = _readUintGetter(
+            _warpRouter,
+            bytes4(keccak256("scaleDenominator()"))
+        );
+        if (num == 0 || den == 0) return 1;
+        return (den - 1) / num + 1;
+    }
+
+    function _computePoolId(
+        PoolKey calldata _key
+    ) internal pure returns (bytes32) {
+        return keccak256(abi.encode(_key));
+    }
+
+    function _readUintGetter(
+        address _target,
+        bytes4 _selector
+    ) internal view returns (uint256 value) {
+        (bool ok, bytes memory data) = _target.staticcall(
+            abi.encodeWithSelector(_selector)
+        );
+        if (ok && data.length >= 32) {
+            value = abi.decode(data, (uint256));
         }
     }
 
@@ -1297,21 +1737,143 @@ contract WarpLimitOrderHook is
         callerLeftover = _callerValue - fromCaller;
     }
 
-    function _claimEpochShares(
-        uint256 _epochId,
+    /**
+     * @dev Commits `_orderId`'s claimed output share and accrued LP fee shares against `_epoch`
+     *      and `_epochFees`, advancing `remainingLiquidity`, `amountOutClaimed`, `fee0Remaining`,
+     *      `fee1Remaining`, and `epochBonusInClaimed`.
+     *      Rounding behavior: floor division in `_previewOrderShares` and `_previewOrderFees`
+     *      rounds down on each non-final claim so earlier claimants may receive up to 1 wei less,
+     *      while any rounding remainder stays in the unclaimed pool and is captured by later
+     *      claimants (with the final claimant receiving all remaining output and fee dust).
+     */
+    function _commitEpochClaim(
+        uint256 _orderId,
+        LimitOrder storage _order,
         Epoch storage _epoch,
-        uint128 _liquidity
-    ) internal returns (uint256 outShare, uint256 bonusInShare) {
+        uint256 _outShare
+    ) internal {
+        uint128 liq = _order.liquidity;
         uint128 remLiq = _epoch.remainingLiquidity;
-        outShare = _previewEpochShare(_epoch, _liquidity);
-        uint256 totalBonus = epochBonusInTotal[_epochId];
-        if (totalBonus > 0) {
-            uint256 unclaimedBonus = totalBonus - epochBonusInClaimed[_epochId];
-            bonusInShare = Math.mulDiv(unclaimedBonus, _liquidity, remLiq);
-            epochBonusInClaimed[_epochId] += bonusInShare;
+        _claimOrderFees(
+            _orderId,
+            _order.epochId,
+            liq,
+            remLiq,
+            _epoch.zeroForOne
+        );
+        _epoch.remainingLiquidity = remLiq - liq;
+        _epoch.amountOutClaimed += _outShare;
+    }
+
+    /**
+     * @dev Previews `_orderId`'s output share (`principalShare + outFeeShare`) and input-currency
+     *      LP fee bonus share (`bonusInShare`).
+     *      Rounding behavior: `(unclaimedPrincipal * _order.liquidity) / _epoch.remainingLiquidity`
+     *      (exact without overflow since both factors are bounded by `uint128`) rounds down per
+     *      claim; sub-unit truncation remainders remain in `amountOutTotal - amountOutClaimed`
+     *      for subsequent claimants and are fully swept when `_order.liquidity == _epoch.remainingLiquidity`.
+     */
+    function _previewOrderShares(
+        uint256 _orderId,
+        LimitOrder storage _order,
+        Epoch storage _epoch
+    ) internal view returns (uint256 outShare, uint256 bonusInShare) {
+        uint256 epochId = _order.epochId;
+        uint128 liq = _order.liquidity;
+        uint128 remLiq = _epoch.remainingLiquidity;
+        (uint256 fee0Share, uint256 fee1Share) = _previewOrderFees(
+            _orderId,
+            epochId,
+            liq,
+            remLiq
+        );
+        (
+            uint256 outFeeShare,
+            uint256 inFeeShare,
+            uint256 feeOutRem
+        ) = _orientEpochFees(epochId, fee0Share, fee1Share, _epoch.zeroForOne);
+        bonusInShare = inFeeShare;
+        uint256 unclaimedPrincipal = (_epoch.amountOutTotal -
+            _epoch.amountOutClaimed) - feeOutRem;
+        outShare = (unclaimedPrincipal * liq) / remLiq + outFeeShare;
+    }
+
+    function _orientEpochFees(
+        uint256 _epochId,
+        uint256 _fee0Share,
+        uint256 _fee1Share,
+        bool _zeroForOne
+    )
+        internal
+        view
+        returns (uint256 outFeeShare, uint256 inFeeShare, uint256 feeOutRem)
+    {
+        EpochFeeState storage fs = _epochFees[_epochId];
+        if (_zeroForOne) {
+            return (_fee1Share, _fee0Share, fs.fee1Remaining);
         }
-        _epoch.remainingLiquidity = remLiq - _liquidity;
-        _epoch.amountOutClaimed += outShare;
+        return (_fee0Share, _fee1Share, fs.fee0Remaining);
+    }
+
+    /**
+     * @dev Previews `_orderId`'s accrued LP swap fee shares in `currency0` and `currency1`.
+     *      Rounding behavior: `_mulDownX128(accFeePerLiqX128 - checkpoint, _liquidity)`
+     *      (`floor((deltaAcc * _liquidity) / 2^128)`) rounds down on non-final claims, leaving
+     *      any truncation remainder in `fee0Remaining` / `fee1Remaining` (and
+     *      `epochBonusInTotal - epochBonusInClaimed`) for later claimants; when
+     *      `_liquidity == _remainingLiquidity` (final order in the epoch), all remaining
+     *      unclaimed fee credit is returned so zero dust remains stranded.
+     */
+    function _previewOrderFees(
+        uint256 _orderId,
+        uint256 _epochId,
+        uint128 _liquidity,
+        uint128 _remainingLiquidity
+    ) internal view returns (uint256 fee0Share, uint256 fee1Share) {
+        EpochFeeState storage fs = _epochFees[_epochId];
+        if (_liquidity == _remainingLiquidity) {
+            return (fs.fee0Remaining, fs.fee1Remaining);
+        }
+        OrderFeeCheckpoint storage cp = _orderFeeCheckpoints[_orderId];
+        fee0Share = _mulDownX128(
+            fs.accFee0PerLiqX128 - cp.fee0PerLiqX128,
+            _liquidity
+        );
+        fee1Share = _mulDownX128(
+            fs.accFee1PerLiqX128 - cp.fee1PerLiqX128,
+            _liquidity
+        );
+    }
+
+    function _mulDownX128(
+        uint256 _accDeltaX128,
+        uint128 _liquidity
+    ) internal pure returns (uint256) {
+        uint256 hi = _accDeltaX128 >> 128;
+        uint256 lo = uint128(_accDeltaX128);
+        return hi * _liquidity + ((lo * _liquidity) >> 128);
+    }
+
+    function _claimOrderFees(
+        uint256 _orderId,
+        uint256 _epochId,
+        uint128 _liquidity,
+        uint128 _remainingLiquidity,
+        bool _zeroForOne
+    ) internal returns (uint256 fee0Share, uint256 fee1Share) {
+        (fee0Share, fee1Share) = _previewOrderFees(
+            _orderId,
+            _epochId,
+            _liquidity,
+            _remainingLiquidity
+        );
+        EpochFeeState storage fs = _epochFees[_epochId];
+        fs.fee0Remaining -= fee0Share;
+        fs.fee1Remaining -= fee1Share;
+        uint256 inShare = _zeroForOne ? fee0Share : fee1Share;
+        if (inShare > 0) {
+            epochBonusInClaimed[_epochId] += inShare;
+        }
     }
 
     function _payoutInputBonus(
@@ -1325,15 +1887,7 @@ contract WarpLimitOrderHook is
         address inToken = Currency.unwrap(
             _zeroForOne ? key.currency0 : key.currency1
         );
-        _transferCurrency(inToken, _maker, _bonusAmount);
-    }
-
-    function _previewEpochShare(
-        Epoch storage _epoch,
-        uint128 _liquidity
-    ) internal view returns (uint256) {
-        uint256 unclaimed = _epoch.amountOutTotal - _epoch.amountOutClaimed;
-        return Math.mulDiv(unclaimed, _liquidity, _epoch.remainingLiquidity);
+        IERC20(inToken).safeTransfer(_maker, _bonusAmount);
     }
 
     // ============ Internal: Low-Level Helpers ============
@@ -1352,17 +1906,37 @@ contract WarpLimitOrderHook is
         return Currency.unwrap(_zeroForOne ? key.currency1 : key.currency0);
     }
 
-    function _transferCurrency(
+    function _deliverCurrencyToMaker(
         address _token,
-        address _to,
+        address _maker,
         uint256 _amount
     ) internal {
         if (_amount == 0) return;
         if (_token == address(0)) {
-            payable(_to).sendValue(_amount);
+            _refundOrEscrowNative(_maker, _maker, _amount);
         } else {
-            IERC20(_token).safeTransfer(_to, _amount);
+            IERC20(_token).safeTransfer(_maker, _amount);
         }
+    }
+
+    function _refundOrEscrowNative(
+        address _maker,
+        address _recipient,
+        uint256 _amount
+    ) internal returns (uint256 paidAmount) {
+        if (_amount == 0) return 0;
+        (bool ok, ) = _recipient.call{gas: SAFE_REFUND_GAS, value: _amount}("");
+        if (ok) {
+            return _amount;
+        }
+        claimableNative[_maker] += _amount;
+        emit NativeRefundEscrowed(_maker, _recipient, _amount);
+        return 0;
+    }
+
+    function _sendNative(address payable _to, uint256 _amount) internal {
+        (bool ok, ) = _to.call{value: _amount}("");
+        if (!ok) revert NativeTransferFailed();
     }
 
     function _floorCompressed(
@@ -1387,14 +1961,14 @@ contract WarpLimitOrderHook is
         int24 _tickLower,
         bool _zeroForOne
     ) internal pure returns (bytes32) {
-        return keccak256(abi.encode(_poolId, _tickLower, _zeroForOne));
+        return keccak256(abi.encodePacked(_poolId, _tickLower, _zeroForOne));
     }
 
     function _poolSideKey(
         bytes32 _poolId,
         bool _zeroForOne
     ) internal pure returns (bytes32) {
-        return keccak256(abi.encode(_poolId, _zeroForOne));
+        return keccak256(abi.encodePacked(_poolId, _zeroForOne));
     }
 
     receive() external payable {}

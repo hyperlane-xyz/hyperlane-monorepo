@@ -9,6 +9,7 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 
 import {BalanceDelta, BeforeSwapDelta, Currency, HookPermissions, IHooks, IPoolManager, IUnlockCallback, ModifyLiquidityParams, PoolId, PoolKey, SwapParams, balanceDeltaAmount0, balanceDeltaAmount1, toBalanceDelta} from "../../contracts/interfaces/uniswap/IUniswapV4LimitOrder.sol";
+import {ITokenBridge, ITokenFee, Quote} from "../../contracts/interfaces/ITokenBridge.sol";
 import {WarpLimitOrderHook} from "../../contracts/token/extensions/WarpLimitOrderHook.sol";
 
 import {MockMailbox} from "../../contracts/mock/MockMailbox.sol";
@@ -23,6 +24,7 @@ import {HypERC20} from "../../contracts/token/HypERC20.sol";
 import {HypERC20Collateral} from "../../contracts/token/HypERC20Collateral.sol";
 import {HypNative} from "../../contracts/token/HypNative.sol";
 import {LinearFee} from "../../contracts/token/fees/LinearFee.sol";
+import {RegressiveFee} from "../../contracts/token/fees/RegressiveFee.sol";
 import {TypeCasts} from "../../contracts/libs/TypeCasts.sol";
 
 library TestTickMath {
@@ -139,23 +141,27 @@ library TestTickMath {
 
 /**
  * @notice Stateful Uniswap v4 singleton PoolManager harness with real concentrated-liquidity
- *         sqrtPrice math, flash accounting (unlock / sync / settle / take), LP fee simulation,
- *         and canonical POOLS_SLOT = 6 extsload layout matching Uniswap v4 core StateLibrary.
+ *         sqrtPrice math, flash accounting (unlock / sync / settle / take) enforcing zero
+ *         outstanding currency deltas on exit, checkpointed LP fee growth settled on every
+ *         position update, and canonical POOLS_SLOT = 6 extsload layout.
  */
 contract MockUniswapV4PoolManager is IPoolManager {
     using SafeERC20 for IERC20;
     using Address for address payable;
 
     bytes32 internal constant POOLS_SLOT = bytes32(uint256(6));
+    uint256 internal constant Q128 = 1 << 128;
 
     struct PositionState {
         uint128 liquidity;
-        uint128 fee0PerLiquidityX64;
-        uint128 fee1PerLiquidityX64;
+        uint256 fee0GrowthLastX128;
+        uint256 fee1GrowthLastX128;
     }
 
     mapping(bytes32 slot => bytes32 value) internal _rawSlots;
     mapping(bytes32 posKey => PositionState pos) public positions;
+    mapping(bytes32 posKey => uint256 growth0X128) public fee0GrowthGlobalX128;
+    mapping(bytes32 posKey => uint256 growth1X128) public fee1GrowthGlobalX128;
 
     bool public isUnlocked;
     address public unlockCaller;
@@ -165,6 +171,11 @@ contract MockUniswapV4PoolManager is IPoolManager {
 
     mapping(address caller => mapping(address currency => int256 delta))
         public currencyDelta;
+
+    address[] internal _sessionCallers;
+    address[] internal _sessionTokens;
+    mapping(address caller => mapping(address currency => bool tracked))
+        internal _sessionTracked;
 
     function extsload(bytes32 slot) external view override returns (bytes32) {
         return _rawSlots[slot];
@@ -205,13 +216,17 @@ contract MockUniswapV4PoolManager is IPoolManager {
         PositionState storage pos = positions[posKey];
         require(pos.liquidity > 0, "empty position");
         if (fee0Amount > 0) {
-            pos.fee0PerLiquidityX64 += uint128(
-                (uint256(fee0Amount) << 64) / pos.liquidity
+            fee0GrowthGlobalX128[posKey] += Math.mulDiv(
+                fee0Amount,
+                Q128,
+                pos.liquidity
             );
         }
         if (fee1Amount > 0) {
-            pos.fee1PerLiquidityX64 += uint128(
-                (uint256(fee1Amount) << 64) / pos.liquidity
+            fee1GrowthGlobalX128[posKey] += Math.mulDiv(
+                fee1Amount,
+                Q128,
+                pos.liquidity
             );
         }
     }
@@ -243,16 +258,7 @@ contract MockUniswapV4PoolManager is IPoolManager {
             require(sel == IHooks.afterSwap.selector, "invalid afterSwap");
         }
 
-        require(
-            currencyDelta[address(key.hooks)][Currency.unwrap(key.currency0)] ==
-                0 &&
-                currencyDelta[address(key.hooks)][
-                    Currency.unwrap(key.currency1)
-                ] ==
-                0,
-            "hook delta not settled"
-        );
-
+        _assertAndClearSessionDeltas();
         isUnlocked = false;
         unlockCaller = address(0);
     }
@@ -266,6 +272,7 @@ contract MockUniswapV4PoolManager is IPoolManager {
 
         result = IUnlockCallback(msg.sender).unlockCallback(data);
 
+        _assertAndClearSessionDeltas();
         isUnlocked = false;
         unlockCaller = address(0);
     }
@@ -276,6 +283,7 @@ contract MockUniswapV4PoolManager is IPoolManager {
         bytes calldata
     )
         external
+        virtual
         override
         returns (BalanceDelta callerDelta, BalanceDelta feesAccrued)
     {
@@ -305,12 +313,16 @@ contract MockUniswapV4PoolManager is IPoolManager {
             amt1
         );
 
-        currencyDelta[msg.sender][
-            Currency.unwrap(key.currency0)
-        ] += balanceDeltaAmount0(callerDelta);
-        currencyDelta[msg.sender][
-            Currency.unwrap(key.currency1)
-        ] += balanceDeltaAmount1(callerDelta);
+        _recordDelta(
+            msg.sender,
+            Currency.unwrap(key.currency0),
+            balanceDeltaAmount0(callerDelta)
+        );
+        _recordDelta(
+            msg.sender,
+            Currency.unwrap(key.currency1),
+            balanceDeltaAmount1(callerDelta)
+        );
     }
 
     function _applyPositionChange(
@@ -320,32 +332,36 @@ contract MockUniswapV4PoolManager is IPoolManager {
         uint256 amt1
     ) internal returns (BalanceDelta callerDelta, BalanceDelta feesAccrued) {
         PositionState storage pos = positions[posKey];
+        uint128 preLiq = pos.liquidity;
+        uint256 growth0 = fee0GrowthGlobalX128[posKey];
+        uint256 growth1 = fee1GrowthGlobalX128[posKey];
+
+        uint256 accrued0 = preLiq == 0
+            ? 0
+            : Math.mulDiv(growth0 - pos.fee0GrowthLastX128, preLiq, Q128);
+        uint256 accrued1 = preLiq == 0
+            ? 0
+            : Math.mulDiv(growth1 - pos.fee1GrowthLastX128, preLiq, Q128);
+
+        pos.fee0GrowthLastX128 = growth0;
+        pos.fee1GrowthLastX128 = growth1;
+
+        int128 principal0;
+        int128 principal1;
         if (liquidityDelta > 0) {
-            pos.liquidity += uint128(uint256(liquidityDelta));
-            callerDelta = toBalanceDelta(
-                -int128(uint128(amt0)),
-                -int128(uint128(amt1))
-            );
+            pos.liquidity = preLiq + uint128(uint256(liquidityDelta));
+            principal0 = -int128(uint128(amt0));
+            principal1 = -int128(uint128(amt1));
         } else {
-            uint128 absLiq = uint128(uint256(-liquidityDelta));
-            uint256 accrued0 = (uint256(pos.fee0PerLiquidityX64) * absLiq) >>
-                64;
-            uint256 accrued1 = (uint256(pos.fee1PerLiquidityX64) * absLiq) >>
-                64;
-            pos.liquidity -= absLiq;
-            if (pos.liquidity == 0) {
-                pos.fee0PerLiquidityX64 = 0;
-                pos.fee1PerLiquidityX64 = 0;
-            }
-            feesAccrued = toBalanceDelta(
-                int128(uint128(accrued0)),
-                int128(uint128(accrued1))
-            );
-            callerDelta = toBalanceDelta(
-                int128(uint128(amt0 + accrued0)),
-                int128(uint128(amt1 + accrued1))
-            );
+            pos.liquidity = preLiq - uint128(uint256(-liquidityDelta));
+            principal0 = int128(uint128(amt0));
+            principal1 = int128(uint128(amt1));
         }
+
+        int128 fee0 = int128(uint128(accrued0));
+        int128 fee1 = int128(uint128(accrued1));
+        feesAccrued = toBalanceDelta(fee0, fee1);
+        callerDelta = toBalanceDelta(principal0 + fee0, principal1 + fee1);
     }
 
     function sync(Currency currency) external override {
@@ -362,7 +378,7 @@ contract MockUniswapV4PoolManager is IPoolManager {
         require(isUnlocked, "not unlocked");
         if (msg.value > 0) {
             paid = msg.value;
-            currencyDelta[msg.sender][address(0)] += int256(paid);
+            _recordDelta(msg.sender, address(0), int256(paid));
             hasSynced = false;
             return paid;
         }
@@ -370,7 +386,7 @@ contract MockUniswapV4PoolManager is IPoolManager {
         address token = Currency.unwrap(syncedCurrency);
         uint256 currentBalance = IERC20(token).balanceOf(address(this));
         paid = currentBalance - syncedReserves;
-        currencyDelta[msg.sender][token] += int256(paid);
+        _recordDelta(msg.sender, token, int256(paid));
         hasSynced = false;
     }
 
@@ -381,12 +397,34 @@ contract MockUniswapV4PoolManager is IPoolManager {
     ) external override {
         require(isUnlocked, "not unlocked");
         address token = Currency.unwrap(currency);
-        currencyDelta[msg.sender][token] -= int256(amount);
+        _recordDelta(msg.sender, token, -int256(amount));
         if (token == address(0)) {
             payable(to).sendValue(amount);
         } else {
             IERC20(token).safeTransfer(to, amount);
         }
+    }
+
+    function _recordDelta(address caller, address token, int256 diff) internal {
+        if (diff == 0) return;
+        if (!_sessionTracked[caller][token]) {
+            _sessionTracked[caller][token] = true;
+            _sessionCallers.push(caller);
+            _sessionTokens.push(token);
+        }
+        currencyDelta[caller][token] += diff;
+    }
+
+    function _assertAndClearSessionDeltas() internal {
+        uint256 len = _sessionCallers.length;
+        for (uint256 i = 0; i < len; ++i) {
+            address caller = _sessionCallers[i];
+            address token = _sessionTokens[i];
+            require(currencyDelta[caller][token] == 0, "CurrencyNotSettled");
+            _sessionTracked[caller][token] = false;
+        }
+        delete _sessionCallers;
+        delete _sessionTokens;
     }
 
     function _computeAmountsForTick(
@@ -477,23 +515,166 @@ contract MockUniswapV4PoolManager is IPoolManager {
 contract ReentrantRefundReceiver {
     WarpLimitOrderHook public immutable hook;
     uint256 public targetOrderId;
-    bool public attackCancel;
+    bool public revertAfterBlocked;
+    bool public reentrancyBlocked;
 
     constructor(WarpLimitOrderHook _hook) {
         hook = _hook;
     }
 
-    function configure(uint256 _orderId, bool _attackCancel) external {
+    function configure(uint256 _orderId, bool _revertAfterBlocked) external {
         targetOrderId = _orderId;
-        attackCancel = _attackCancel;
+        revertAfterBlocked = _revertAfterBlocked;
+        reentrancyBlocked = false;
     }
 
     receive() external payable {
-        if (attackCancel) {
-            hook.cancelOrder(targetOrderId);
-        } else {
-            hook.fulfillOrder(targetOrderId);
+        try hook.fulfillOrder(targetOrderId) {} catch (bytes memory err) {
+            if (bytes4(err) == WarpLimitOrderHook.ReentrantCall.selector) {
+                reentrancyBlocked = true;
+            }
+            if (revertAfterBlocked) {
+                revert("reentry blocked");
+            }
         }
+    }
+}
+
+contract RejectingRefundReceiver {
+    error EthRejected();
+
+    receive() external payable {
+        revert EthRejected();
+    }
+}
+
+contract FixedTokenFee is ITokenFee {
+    address public immutable feeToken;
+    uint256 public feeAmount;
+
+    constructor(address _feeToken, uint256 _feeAmount) {
+        feeToken = _feeToken;
+        feeAmount = _feeAmount;
+    }
+
+    function setFeeAmount(uint256 _feeAmount) external {
+        feeAmount = _feeAmount;
+    }
+
+    function quoteTransferRemote(
+        uint32,
+        bytes32,
+        uint256
+    ) external view override returns (Quote[] memory quotes) {
+        quotes = new Quote[](1);
+        quotes[0] = Quote({token: feeToken, amount: feeAmount});
+    }
+}
+
+contract UnsettledUnlockHarness is IUnlockCallback {
+    using SafeERC20 for IERC20;
+
+    IPoolManager public immutable manager;
+    ERC20Test public immutable token0;
+
+    constructor(IPoolManager _manager, ERC20Test _token0) {
+        manager = _manager;
+        token0 = _token0;
+    }
+
+    function runUnlock(PoolKey calldata key, bool underpay) external {
+        manager.unlock(abi.encode(key, underpay));
+    }
+
+    function unlockCallback(
+        bytes calldata data
+    ) external override returns (bytes memory) {
+        (PoolKey memory key, bool underpay) = abi.decode(data, (PoolKey, bool));
+        (BalanceDelta delta, ) = manager.modifyLiquidity(
+            key,
+            ModifyLiquidityParams({
+                tickLower: 10,
+                tickUpper: 20,
+                liquidityDelta: 1e18,
+                salt: bytes32(uint256(999))
+            }),
+            ""
+        );
+        uint256 owed = uint256(uint128(-balanceDeltaAmount0(delta)));
+        uint256 payAmount = underpay ? owed - 1 : owed;
+        manager.sync(key.currency0);
+        IERC20(address(token0)).safeTransfer(address(manager), payAmount);
+        manager.settle();
+        return "";
+    }
+}
+
+contract MinimalUnscaledNativeBridge is ITokenBridge {
+    uint256 public lastAmount;
+
+    function quoteTransferRemote(
+        uint32,
+        bytes32,
+        uint256 _amount
+    ) external pure override returns (Quote[] memory quotes) {
+        quotes = new Quote[](2);
+        quotes[0] = Quote({token: address(1), amount: 0}); // non-native first entry
+        quotes[1] = Quote({token: address(0), amount: _amount});
+    }
+
+    function transferRemote(
+        uint32,
+        bytes32,
+        uint256 _amount
+    ) external payable override returns (bytes32) {
+        require(msg.value == _amount, "bad native charge");
+        lastAmount = _amount;
+        return keccak256(abi.encode(_amount));
+    }
+}
+
+contract MalformedDeltaPoolManager is MockUniswapV4PoolManager {
+    bool public injectOverride;
+    BalanceDelta public overrideCallerDelta;
+    BalanceDelta public overrideFeesAccrued;
+
+    function setDeltaOverride(
+        bool _enable,
+        BalanceDelta _callerDelta,
+        BalanceDelta _feesAccrued
+    ) external {
+        injectOverride = _enable;
+        overrideCallerDelta = _callerDelta;
+        overrideFeesAccrued = _feesAccrued;
+    }
+
+    function modifyLiquidity(
+        PoolKey calldata key,
+        ModifyLiquidityParams calldata params,
+        bytes calldata
+    )
+        external
+        override
+        returns (BalanceDelta callerDelta, BalanceDelta feesAccrued)
+    {
+        require(isUnlocked, "not unlocked");
+        if (injectOverride) {
+            callerDelta = overrideCallerDelta;
+            feesAccrued = overrideFeesAccrued;
+            _recordDelta(
+                msg.sender,
+                Currency.unwrap(key.currency0),
+                balanceDeltaAmount0(callerDelta)
+            );
+            _recordDelta(
+                msg.sender,
+                Currency.unwrap(key.currency1),
+                balanceDeltaAmount1(callerDelta)
+            );
+            return (callerDelta, feesAccrued);
+        }
+        bytes32 poolId = keccak256(abi.encode(key));
+        return _modifyLiquidityInternal(poolId, key, params);
     }
 }
 
@@ -626,18 +807,35 @@ contract WarpLimitOrderHookTest is Test {
         string memory synthName,
         string memory synthSymbol
     ) internal returns (HypERC20Collateral originRouter, HypERC20 destRouter) {
+        return
+            _deployScaledWarpRoutePair(
+                underlying,
+                SCALE,
+                SCALE,
+                synthName,
+                synthSymbol
+            );
+    }
+
+    function _deployScaledWarpRoutePair(
+        ERC20Test underlying,
+        uint256 scaleNum,
+        uint256 scaleDen,
+        string memory synthName,
+        string memory synthSymbol
+    ) internal returns (HypERC20Collateral originRouter, HypERC20 destRouter) {
         originRouter = new HypERC20Collateral(
             address(underlying),
-            SCALE,
-            SCALE,
+            scaleNum,
+            scaleDen,
             address(originMailbox)
         );
         originRouter.initialize(address(igp), address(ism), address(this));
 
         HypERC20 impl = new HypERC20(
             DECIMALS,
-            SCALE,
-            SCALE,
+            scaleNum,
+            scaleDen,
             address(destMailbox)
         );
         TransparentUpgradeableProxy proxy = new TransparentUpgradeableProxy(
@@ -746,7 +944,6 @@ contract WarpLimitOrderHookTest is Test {
     }
 
     function test_oneForZero_negativeTicksAndLpFeeAccrual() public {
-        // Re-initialize a second pool at tick = -50 and place a oneForZero order at [-80, -70]
         PoolKey memory negPoolKey = PoolKey({
             currency0: Currency.wrap(address(token0)),
             currency1: Currency.wrap(address(token1)),
@@ -1001,70 +1198,11 @@ contract WarpLimitOrderHookTest is Test {
     }
 
     function test_nativeOutputCurrency_viaHypNativeWarpRoute() public {
-        // Deploy HypNative -> HypERC20 Warp Route for native ETH output (currency0 = address(0))
-        HypNative originNativeRouter = new HypNative(
-            SCALE,
-            SCALE,
-            address(originMailbox)
-        );
-        originNativeRouter.initialize(
-            address(igp),
-            address(ism),
-            address(this)
-        );
-        HypERC20 impl = new HypERC20(
-            DECIMALS,
-            SCALE,
-            SCALE,
-            address(destMailbox)
-        );
-        TransparentUpgradeableProxy proxy = new TransparentUpgradeableProxy(
-            address(impl),
-            PROXY_ADMIN,
-            abi.encodeWithSelector(
-                HypERC20.initialize.selector,
-                0,
-                "Wrapped ETH",
-                "wETH",
-                address(noopHook),
-                address(ism),
-                address(this)
-            )
-        );
-        HypERC20 destNativeSynth = HypERC20(address(proxy));
-
-        originNativeRouter.enrollRemoteRouter(
-            DEST_DOMAIN,
-            address(destNativeSynth).addressToBytes32()
-        );
-        destNativeSynth.enrollRemoteRouter(
-            ORIGIN_DOMAIN,
-            address(originNativeRouter).addressToBytes32()
-        );
-
-        GasRouter.GasRouterConfig[]
-            memory gasConfigs = new GasRouter.GasRouterConfig[](1);
-        gasConfigs[0] = GasRouter.GasRouterConfig({
-            domain: DEST_DOMAIN,
-            gas: DEST_GAS_LIMIT
-        });
-        originNativeRouter.setDestinationGas(gasConfigs);
-
-        hook.setAllowedWarpRouter(
-            address(0),
-            address(originNativeRouter),
-            true
-        );
-        vm.deal(address(poolManager), 500 ether);
-
-        PoolKey memory ethPoolKey = PoolKey({
-            currency0: Currency.wrap(address(0)),
-            currency1: Currency.wrap(address(token1)),
-            fee: 3000,
-            tickSpacing: TICK_SPACING,
-            hooks: IHooks(address(hook))
-        });
-        poolManager.initializePool(ethPoolKey, 50);
+        (
+            HypNative originNativeRouter,
+            HypERC20 destNativeSynth,
+            PoolKey memory ethPoolKey
+        ) = _deployNativeOutputFixture();
 
         // Place oneForZero order (selling token1 to buy native ETH currency0 at [20, 30])
         vm.startPrank(ALICE);
@@ -1095,6 +1233,144 @@ contract WarpLimitOrderHookTest is Test {
         assertEq(address(hook).balance, 0);
     }
 
+    function test_nativeOutputResidualGoesToMakerWhileGasRefundGoesToRefundAddress()
+        public
+    {
+        (
+            HypNative originNativeRouter,
+            HypERC20 destNativeSynth,
+            PoolKey memory ethPoolKey
+        ) = _deployNativeOutputFixture();
+
+        // Configure a RegressiveFee in native ETH so probe leaves positive native residual
+        RegressiveFee nativeFee = new RegressiveFee(
+            address(0),
+            0.005 ether,
+            0.002 ether,
+            address(this)
+        );
+        originNativeRouter.setFeeRecipient(address(nativeFee));
+
+        uint256 extraGas = 0.04 ether;
+        vm.startPrank(ALICE);
+        token1.approve(address(hook), type(uint256).max);
+        (uint256 orderId, ) = hook.placeOrder{
+            value: _expectedGasPayment() + extraGas
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: ethPoolKey,
+                tickLower: 20,
+                zeroForOne: false,
+                liquidity: 5e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originNativeRouter),
+                refundAddress: CAROL // Distinct from maker ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(ethPoolKey, 15);
+
+        (bool ready, uint256 grossOut, uint256 bridgeOut, , ) = hook
+            .quoteFulfillOrder(orderId);
+        assertTrue(ready);
+        Quote[] memory quotes = originNativeRouter.quoteTransferRemote(
+            DEST_DOMAIN,
+            BOB.addressToBytes32(),
+            bridgeOut
+        );
+        uint256 expectedTokenCharge = quotes[1].amount + quotes[2].amount;
+        uint256 expectedResidual = grossOut - expectedTokenCharge;
+
+        uint256 aliceEthBefore = ALICE.balance;
+        uint256 carolEthBefore = CAROL.balance;
+
+        vm.prank(RELAYER);
+        hook.fulfillOrder(orderId);
+        destMailbox.processNextInboundMessage();
+
+        // CAROL (refundAddress) receives ONLY unused gasDeposit; ALICE (maker) receives native output residual
+        assertEq(CAROL.balance - carolEthBefore, extraGas);
+        assertEq(ALICE.balance - aliceEthBefore, expectedResidual);
+        assertEq(destNativeSynth.balanceOf(BOB), bridgeOut);
+        assertEq(address(hook).balance, 0);
+    }
+
+    function _deployNativeOutputFixture()
+        internal
+        returns (
+            HypNative originNativeRouter,
+            HypERC20 destNativeSynth,
+            PoolKey memory ethPoolKey
+        )
+    {
+        originNativeRouter = new HypNative(
+            SCALE,
+            SCALE,
+            address(originMailbox)
+        );
+        originNativeRouter.initialize(
+            address(igp),
+            address(ism),
+            address(this)
+        );
+        HypERC20 impl = new HypERC20(
+            DECIMALS,
+            SCALE,
+            SCALE,
+            address(destMailbox)
+        );
+        TransparentUpgradeableProxy proxy = new TransparentUpgradeableProxy(
+            address(impl),
+            PROXY_ADMIN,
+            abi.encodeWithSelector(
+                HypERC20.initialize.selector,
+                0,
+                "Wrapped ETH",
+                "wETH",
+                address(noopHook),
+                address(ism),
+                address(this)
+            )
+        );
+        destNativeSynth = HypERC20(address(proxy));
+
+        originNativeRouter.enrollRemoteRouter(
+            DEST_DOMAIN,
+            address(destNativeSynth).addressToBytes32()
+        );
+        destNativeSynth.enrollRemoteRouter(
+            ORIGIN_DOMAIN,
+            address(originNativeRouter).addressToBytes32()
+        );
+
+        GasRouter.GasRouterConfig[]
+            memory gasConfigs = new GasRouter.GasRouterConfig[](1);
+        gasConfigs[0] = GasRouter.GasRouterConfig({
+            domain: DEST_DOMAIN,
+            gas: DEST_GAS_LIMIT
+        });
+        originNativeRouter.setDestinationGas(gasConfigs);
+
+        hook.setAllowedWarpRouter(
+            address(0),
+            address(originNativeRouter),
+            true
+        );
+        vm.deal(address(poolManager), 500 ether);
+
+        ethPoolKey = PoolKey({
+            currency0: Currency.wrap(address(0)),
+            currency1: Currency.wrap(address(token1)),
+            fee: 3000,
+            tickSpacing: TICK_SPACING,
+            hooks: IHooks(address(hook))
+        });
+        poolManager.initializePool(ethPoolKey, 50);
+    }
+
     function test_withdrawFilledOrder_escapeHatchWhenSlippageOrPaused() public {
         vm.startPrank(ALICE);
         token0.approve(address(hook), type(uint256).max);
@@ -1115,9 +1391,17 @@ contract WarpLimitOrderHookTest is Test {
 
         poolManager.executeSwapToTick(poolKey, 20);
 
+        (, uint256 grossOut, , , ) = hook.quoteFulfillOrder(orderId);
+
         // Relayer cannot fulfill because minAmountOut is not met
         vm.prank(RELAYER);
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.SlippageExceeded.selector,
+                grossOut,
+                uint256(type(uint128).max)
+            )
+        );
         hook.fulfillOrder(orderId);
 
         // Maker can safely withdraw matched output + gasDeposit locally
@@ -1134,14 +1418,18 @@ contract WarpLimitOrderHookTest is Test {
     function test_securityGuards_onlyPoolManagerDisallowedRouterAndReentrancy()
         public
     {
-        // Direct call to afterSwap / unlockCallback by non-poolManager reverts
+        // Direct call to afterInitialize / unlockCallback by non-poolManager reverts
         vm.expectRevert(WarpLimitOrderHook.UnauthorizedPoolManager.selector);
         hook.afterInitialize(address(this), poolKey, 1, 0);
 
         vm.expectRevert(WarpLimitOrderHook.UnauthorizedPoolManager.selector);
         hook.unlockCallback("");
 
-        // Unapproved warpRouter reverts (prevents arbitrary approval target attack)
+        vm.prank(address(poolManager));
+        vm.expectRevert(WarpLimitOrderHook.UnauthorizedPoolManager.selector);
+        hook.unlockCallback("");
+
+        // Unapproved warpRouter reverts
         vm.startPrank(ALICE);
         token0.approve(address(hook), type(uint256).max);
         vm.expectRevert(
@@ -1166,7 +1454,14 @@ contract WarpLimitOrderHookTest is Test {
         );
 
         // Wrong side for current tick (zeroForOne at tickLower <= currentTick = 0) reverts
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InvalidOrderSideForCurrentTick.selector,
+                int24(0),
+                int24(0),
+                true
+            )
+        );
         hook.placeOrder(
             WarpLimitOrderHook.PlaceOrderParams({
                 key: poolKey,
@@ -1182,7 +1477,8 @@ contract WarpLimitOrderHookTest is Test {
         );
         vm.stopPrank();
 
-        // Reentrancy via malicious refundAddress on fulfillOrder reverts cleanly
+        // Malicious refundAddress attempting reentrancy has its reentrant call blocked by nonReentrant
+        // WITHOUT blocking fulfillment; unpaid gas refund is escrowed for maker pull-claim
         ReentrantRefundReceiver attacker = new ReentrantRefundReceiver(hook);
         vm.startPrank(ALICE);
         (uint256 orderId, ) = hook.placeOrder{
@@ -1202,12 +1498,649 @@ contract WarpLimitOrderHookTest is Test {
         );
         vm.stopPrank();
 
+        // Case A: reentrant call inside receive() is blocked by ReentrantCall without reverting refund
         attacker.configure(orderId, false);
         poolManager.executeSwapToTick(poolKey, 20);
 
         vm.prank(RELAYER);
-        vm.expectRevert();
         hook.fulfillOrder(orderId);
+        assertTrue(attacker.reentrancyBlocked());
+
+        // Case B: reentrant call inside receive() that also reverts escrows unpaid refund for maker
+        poolManager.executeSwapToTick(poolKey, 0);
+        uint256 depositWithExtra = _expectedGasPayment() + 0.01 ether;
+        vm.prank(ALICE);
+        (uint256 orderId2, ) = hook.placeOrder{value: depositWithExtra}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: address(attacker)
+            })
+        );
+        attacker.configure(orderId2, true);
+        poolManager.executeSwapToTick(poolKey, 20);
+
+        vm.prank(RELAYER);
+        hook.fulfillOrder(orderId2);
+        assertEq(hook.claimableNative(ALICE), 0.01 ether);
+
+        uint256 aliceEthBefore = ALICE.balance;
+        vm.prank(ALICE);
+        uint256 claimed = hook.claimNativeRefund(payable(ALICE));
+        assertEq(claimed, 0.01 ether);
+        assertEq(ALICE.balance - aliceEthBefore, 0.01 ether);
+        assertEq(hook.claimableNative(ALICE), 0);
+    }
+
+    function test_rejectingRefundAddress_doesNotBlockCancelWithdrawOrBatchFulfill()
+        public
+    {
+        RejectingRefundReceiver rejector = new RejectingRefundReceiver();
+        uint256 gasReq = _expectedGasPayment();
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+
+        // 1. cancelOrder succeeds even when refundAddress rejects ETH
+        (uint256 cancelId, ) = hook.placeOrder{value: 0.02 ether}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: address(rejector)
+            })
+        );
+        (, , uint256 escrowedAfterCancel) = _cancelAndReadClaimable(
+            ALICE,
+            cancelId
+        );
+        assertEq(escrowedAfterCancel, 0.02 ether);
+
+        // 2. withdrawFilledOrder and batch fulfillOrders succeed even when refundAddress rejects ETH
+        (uint256 withdrawId, ) = hook.placeOrder{value: 0.03 ether}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: address(rejector)
+            })
+        );
+        (uint256 batchRejectId, ) = hook.placeOrder{value: gasReq + 0.04 ether}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: address(rejector)
+            })
+        );
+        vm.stopPrank();
+
+        vm.startPrank(CAROL);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 batchNormalId, ) = hook.placeOrder{value: gasReq}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: CAROL
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 20);
+
+        vm.prank(ALICE);
+        uint256 localOut = hook.withdrawFilledOrder(withdrawId);
+        assertGt(localOut, 0);
+        assertEq(hook.claimableNative(ALICE), 0.05 ether);
+
+        uint256[] memory batchIds = new uint256[](2);
+        batchIds[0] = batchRejectId;
+        batchIds[1] = batchNormalId;
+
+        vm.prank(RELAYER);
+        bytes32[] memory msgIds = hook.fulfillOrders(batchIds);
+        assertEq(msgIds.length, 2);
+        assertEq(hook.claimableNative(ALICE), 0.09 ether);
+
+        // Validate claimNativeRefund guards and payout to an arbitrary payable address
+        vm.prank(ALICE);
+        vm.expectRevert(WarpLimitOrderHook.InvalidOrderParameters.selector);
+        hook.claimNativeRefund(payable(address(0)));
+
+        vm.prank(BOB);
+        vm.expectRevert(WarpLimitOrderHook.NoClaimableNative.selector);
+        hook.claimNativeRefund(payable(BOB));
+
+        vm.prank(ALICE);
+        vm.expectRevert(WarpLimitOrderHook.NativeTransferFailed.selector);
+        hook.claimNativeRefund(payable(address(rejector)));
+
+        uint256 bobEthBefore = BOB.balance;
+        vm.prank(ALICE);
+        uint256 totalClaimed = hook.claimNativeRefund(payable(BOB));
+        assertEq(totalClaimed, 0.09 ether);
+        assertEq(BOB.balance - bobEthBefore, 0.09 ether);
+        assertEq(hook.claimableNative(ALICE), 0);
+    }
+
+    function _cancelAndReadClaimable(
+        address maker,
+        uint256 orderId
+    ) internal returns (uint256 a0, uint256 a1, uint256 claimable) {
+        vm.stopPrank();
+        vm.prank(maker);
+        (a0, a1) = hook.cancelOrder(orderId);
+        claimable = hook.claimableNative(maker);
+        vm.startPrank(maker);
+    }
+
+    function test_joinEpochAfterFeesAccrued_chargesFullPrincipalAndPreservesPriorFees()
+        public
+    {
+        uint128 liq = 10e18;
+
+        // Fee-free control on [40, 50] to measure exact principal required at tick = 0
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (, uint256 controlPrincipalIn) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: liq,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: ALICE.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        (, uint256 epochId, , , , , , , , , ) = hook.orders(1);
+
+        // Simulate price entering [20, 30] and returning to 0, accruing BOTH currency0 and currency1 fees
+        poolManager.executeSwapToTick(poolKey, 25);
+        poolManager.accruePositionFees(
+            poolKey,
+            address(hook),
+            20,
+            30,
+            bytes32(epochId),
+            1e18, // input-side token0 fee
+            0.8e18 // opposite-side token1 fee
+        );
+        poolManager.executeSwapToTick(poolKey, 0);
+
+        // CAROL joins the same epoch [20, 30] with equal liquidity:
+        // must NOT revert on opposite-currency fee delta and must pay FULL controlPrincipalIn
+        uint256 carolToken0Before = token0.balanceOf(CAROL);
+        vm.startPrank(CAROL);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 carolOrder, uint256 carolAmountIn) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: liq,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: CAROL
+            })
+        );
+        vm.stopPrank();
+
+        assertEq(carolAmountIn, controlPrincipalIn);
+        assertEq(
+            carolToken0Before - token0.balanceOf(CAROL),
+            controlPrincipalIn
+        );
+
+        // Accrue post-join fees (0.6e18 token0, 0.4e18 token1) shared 50/50 across 20e18 total liquidity
+        poolManager.accruePositionFees(
+            poolKey,
+            address(hook),
+            20,
+            30,
+            bytes32(epochId),
+            0.6e18,
+            0.4e18
+        );
+
+        // Cross [20, 30] completely to fill the epoch
+        poolManager.executeSwapToTick(poolKey, 30);
+
+        uint256 aliceT0Before = token0.balanceOf(ALICE);
+        uint256 aliceT1Before = token1.balanceOf(ALICE);
+        uint256 carolT0Before = token0.balanceOf(CAROL);
+        uint256 carolT1Before = token1.balanceOf(CAROL);
+
+        vm.prank(ALICE);
+        uint256 aliceOut = hook.withdrawFilledOrder(1);
+        vm.prank(CAROL);
+        uint256 carolOut = hook.withdrawFilledOrder(carolOrder);
+
+        uint256 singlePrincipalOut = TestTickMath.getAmount1Delta(
+            TestTickMath.getSqrtRatioAtTick(20),
+            TestTickMath.getSqrtRatioAtTick(30),
+            liq,
+            false
+        );
+
+        // Alice earned 1.0e18 pre-join + 0.3e18 post-join = 1.3e18 token0, and 0.8e18 + 0.2e18 = 1.0e18 token1
+        assertApproxEqAbs(token0.balanceOf(ALICE) - aliceT0Before, 1.3e18, 2);
+        assertApproxEqAbs(aliceOut, singlePrincipalOut + 1.0e18, 2);
+        assertEq(token1.balanceOf(ALICE) - aliceT1Before, aliceOut);
+
+        // Carol earned ONLY her 0.3e18 post-join token0 and 0.2e18 post-join token1
+        assertApproxEqAbs(token0.balanceOf(CAROL) - carolT0Before, 0.3e18, 2);
+        assertApproxEqAbs(carolOut, singlePrincipalOut + 0.2e18, 2);
+        assertEq(token1.balanceOf(CAROL) - carolT1Before, carolOut);
+
+        assertEq(token0.balanceOf(address(hook)), 0);
+        assertEq(token1.balanceOf(address(hook)), 0);
+    }
+
+    function test_partialCancelAfterFeesAccrued_paysOnlyCancellingShareAndRetainsRest()
+        public
+    {
+        uint128 liq = uint128(1 << 64);
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 aliceOrder, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: liq,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: ALICE.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        vm.startPrank(CAROL);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 carolOrder, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: liq,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: CAROL
+            })
+        );
+        vm.stopPrank();
+
+        (, uint256 epochId, , , , , , , , , ) = hook.orders(aliceOrder);
+
+        // Accrue 1e18 + 3 wei of token0 and 0.6e18 + 3 wei of token1 across both equal orders
+        poolManager.accruePositionFees(
+            poolKey,
+            address(hook),
+            20,
+            30,
+            bytes32(epochId),
+            1e18 + 3,
+            0.6e18 + 3
+        );
+
+        uint256 expectedPrincipal0 = TestTickMath.getAmount0Delta(
+            TestTickMath.getSqrtRatioAtTick(20),
+            TestTickMath.getSqrtRatioAtTick(30),
+            liq,
+            false
+        );
+
+        // First cancellation realizes full position fees in PoolManager, pays Alice ONLY her half (rounded down),
+        // and retains Carol's half + rounding remainder in hook custody
+        uint256 aliceT0Before = token0.balanceOf(ALICE);
+        uint256 aliceT1Before = token1.balanceOf(ALICE);
+        vm.prank(ALICE);
+        (uint256 a0, uint256 a1) = hook.cancelOrder(aliceOrder);
+
+        assertApproxEqAbs(a0, expectedPrincipal0 + 0.5e18 + 1, 2);
+        assertApproxEqAbs(a1, 0.3e18 + 1, 2);
+        assertEq(token0.balanceOf(ALICE) - aliceT0Before, a0);
+        assertEq(token1.balanceOf(ALICE) - aliceT1Before, a1);
+
+        // Last cancellation pays Carol all remaining fee credit (including odd-wei remainder)
+        uint256 carolT0Before = token0.balanceOf(CAROL);
+        uint256 carolT1Before = token1.balanceOf(CAROL);
+        vm.prank(CAROL);
+        (uint256 c0, uint256 c1) = hook.cancelOrder(carolOrder);
+
+        assertEq(
+            (a0 - expectedPrincipal0) + (c0 - expectedPrincipal0),
+            1e18 + 3
+        );
+        assertEq(a1 + c1, 0.6e18 + 3);
+        assertEq(token0.balanceOf(CAROL) - carolT0Before, c0);
+        assertEq(token1.balanceOf(CAROL) - carolT1Before, c1);
+        assertEq(token0.balanceOf(address(hook)), 0);
+        assertEq(token1.balanceOf(address(hook)), 0);
+    }
+
+    function test_zeroOutputOrder_reportedNotReadyAndRejectedOnFulfill()
+        public
+    {
+        // 1-wei liquidity in [10, 20] pays 1 wei rounded up on placement and rounds down to 0 output on fill
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 orderId, uint256 amountIn) = hook.placeOrder{
+            value: _expectedGasPayment()
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 1,
+                minAmountOut: 0,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+        assertEq(amountIn, 1);
+
+        poolManager.executeSwapToTick(poolKey, 20);
+
+        (bool ready, uint256 grossOut, uint256 bridgeOut, , ) = hook
+            .quoteFulfillOrder(orderId);
+        assertEq(grossOut, 0);
+        assertEq(bridgeOut, 0);
+        assertFalse(ready);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InsufficientBridgeOutput.selector,
+                0,
+                1
+            )
+        );
+        hook.fulfillOrder(orderId);
+    }
+
+    function test_bridgePlanner_highLinearFee_fulfillsSmallerAffordableCandidate()
+        public
+    {
+        uint128 liq = 2_000_000;
+        uint256 grossExpected = TestTickMath.getAmount1Delta(
+            TestTickMath.getSqrtRatioAtTick(10),
+            TestTickMath.getSqrtRatioAtTick(20),
+            liq,
+            false
+        );
+        assertGt(grossExpected, 100);
+
+        // Exact CodeRabbit LinearFee case: fee(grossOut) == grossOut (tokenAtGross = 2 * grossOut),
+        // so a transfer of grossOut / 2 costs grossOut / 2 in fees and fits within grossOut!
+        LinearFee highLinear = new LinearFee(
+            address(token1),
+            2 * grossExpected,
+            grossExpected,
+            address(this)
+        );
+        originRouter1.setFeeRecipient(address(highLinear));
+
+        uint256 halfOut = grossExpected / 2;
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 linearOrderId, ) = hook.placeOrder{
+            value: _expectedGasPayment()
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: liq,
+                minAmountOut: halfOut,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 20);
+
+        (bool readyLin, uint256 grossLin, uint256 bridgeLin, , ) = hook
+            .quoteFulfillOrder(linearOrderId);
+        assertEq(grossLin, grossExpected);
+        assertTrue(readyLin);
+        assertEq(bridgeLin, halfOut);
+
+        vm.prank(RELAYER);
+        hook.fulfillOrder(linearOrderId);
+        destMailbox.processNextInboundMessage();
+        assertEq(destRouter1.balanceOf(BOB), halfOut);
+    }
+
+    function test_bridgePlanner_extremeFlatFeeFallbackAndUnaffordableRejection()
+        public
+    {
+        uint128 liq = 2_000_000;
+        uint256 grossExpected = TestTickMath.getAmount1Delta(
+            TestTickMath.getSqrtRatioAtTick(10),
+            TestTickMath.getSqrtRatioAtTick(20),
+            liq,
+            false
+        );
+
+        FixedTokenFee fixedFee = new FixedTokenFee(
+            address(token1),
+            grossExpected - 1
+        );
+        originRouter1.setFeeRecipient(address(fixedFee));
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 flatOrderId, ) = hook.placeOrder{value: _expectedGasPayment()}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: liq,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 20);
+
+        (bool readyFlat, , uint256 bridgeFlat, , ) = hook.quoteFulfillOrder(
+            flatOrderId
+        );
+        assertTrue(readyFlat);
+        assertEq(bridgeFlat, 1);
+
+        // Increase flat fee to grossExpected so NO positive transfer is affordable
+        fixedFee.setFeeAmount(grossExpected);
+        (bool readyUnaffordable, , uint256 bridgeUnaffordable, , ) = hook
+            .quoteFulfillOrder(flatOrderId);
+        assertFalse(readyUnaffordable);
+        assertEq(bridgeUnaffordable, 0);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InsufficientBridgeOutput.selector,
+                grossExpected,
+                2 * grossExpected
+            )
+        );
+        hook.fulfillOrder(flatOrderId);
+
+        // Lower fee back to grossExpected - 1 and fulfill the 1-unit transfer cleanly
+        fixedFee.setFeeAmount(grossExpected - 1);
+        vm.prank(RELAYER);
+        hook.fulfillOrder(flatOrderId);
+        destMailbox.processNextInboundMessage();
+        assertEq(destRouter1.balanceOf(CAROL), 1);
+    }
+
+    function test_downscalingWarpRoute_rejectsZeroOutboundAndPreservesOneToOneUnitTransfer()
+        public
+    {
+        // Deploy 1:2 downscaling Warp Route (scaleNumerator = 1, scaleDenominator = 2)
+        (
+            HypERC20Collateral scaledOrigin,
+            HypERC20 scaledDest
+        ) = _deployScaledWarpRoutePair(token1, 1, 2, "Scaled Token1", "sTKN1");
+        hook.setAllowedWarpRouter(address(token1), address(scaledOrigin), true);
+
+        // Liquidity = 2_002 in [10, 20] yields grossOut = 1 wei (`1 * (sqrt(20) - sqrt(10)) / Q96`)
+        uint128 oneWeiOutLiq = 2_002;
+        uint256 oneWeiOut = TestTickMath.getAmount1Delta(
+            TestTickMath.getSqrtRatioAtTick(10),
+            TestTickMath.getSqrtRatioAtTick(20),
+            oneWeiOutLiq,
+            false
+        );
+        assertEq(oneWeiOut, 1);
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+
+        // Order A on 1:2 downscaling route with grossOut = 1, minAmountOut = 1 -> outbound rounds to 0, MUST be rejected!
+        (uint256 scaledOrderId, ) = hook.placeOrder{
+            value: _expectedGasPayment()
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: oneWeiOutLiq,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(scaledOrigin),
+                refundAddress: ALICE
+            })
+        );
+
+        // Order B on 1:1 route at [20, 30] with 1-unit output -> MUST keep working!
+        uint128 oneWeiLiq20 = 2_005;
+        assertEq(
+            TestTickMath.getAmount1Delta(
+                TestTickMath.getSqrtRatioAtTick(20),
+                TestTickMath.getSqrtRatioAtTick(30),
+                oneWeiLiq20,
+                false
+            ),
+            1
+        );
+        (uint256 oneToOneOrderId, ) = hook.placeOrder{
+            value: _expectedGasPayment()
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: oneWeiLiq20,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 30);
+
+        // 1:2 route order with 1-wei output is marked NOT ready and rejected before claiming shares or marking Fulfilled
+        (bool scaledReady, uint256 scaledGross, , , ) = hook.quoteFulfillOrder(
+            scaledOrderId
+        );
+        assertEq(scaledGross, 1);
+        assertFalse(scaledReady);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InsufficientBridgeOutput.selector,
+                1,
+                2
+            )
+        );
+        hook.fulfillOrder(scaledOrderId);
+
+        // Maker retains full Open status and withdraws the 1-wei output locally without loss
+        uint256 aliceT1Before = token1.balanceOf(ALICE);
+        vm.prank(ALICE);
+        uint256 withdrawn = hook.withdrawFilledOrder(scaledOrderId);
+        assertEq(withdrawn, 1);
+        assertEq(token1.balanceOf(ALICE) - aliceT1Before, 1);
+        assertEq(scaledDest.balanceOf(BOB), 0);
+
+        // Meanwhile, 1-unit transfer on 1:1 route succeeds end-to-end
+        (bool oneToOneReady, , , , ) = hook.quoteFulfillOrder(oneToOneOrderId);
+        assertTrue(oneToOneReady);
+        vm.prank(RELAYER);
+        (, uint256 bridgedOne) = hook.fulfillOrder(oneToOneOrderId);
+        assertEq(bridgedOne, 1);
+        destMailbox.processNextInboundMessage();
+        assertEq(destRouter1.balanceOf(BOB), 1);
+    }
+
+    function test_mockPoolManager_revertsOnUnsettledUnlockDelta() public {
+        UnsettledUnlockHarness harness = new UnsettledUnlockHarness(
+            poolManager,
+            token0
+        );
+        token0.transfer(address(harness), 10e18);
+
+        vm.expectRevert(bytes("CurrencyNotSettled"));
+        harness.runUnlock(poolKey, true);
+
+        // Exact settlement succeeds cleanly
+        harness.runUnlock(poolKey, false);
     }
 
     function testFuzz_crossChainLimitOrderRoundTrip(
@@ -1251,6 +2184,95 @@ contract WarpLimitOrderHookTest is Test {
 
         assertEq(destRouter1.balanceOf(BOB), bridged);
         assertEq(ALICE.balance - aliceEthBefore, extraGasWei);
+        assertEq(token1.balanceOf(address(hook)), 0);
+    }
+
+    function testFuzz_multiMakerPreAndPostJoinFeeConservation(
+        uint64 rawLiqA,
+        uint64 rawLiqB,
+        uint64 rawPreFee0,
+        uint64 rawPostFee1,
+        bool cancelFirst
+    ) public {
+        uint128 liqA = uint128(bound(rawLiqA, 1e6, 1_000e18));
+        uint128 liqB = uint128(bound(rawLiqB, 1e6, 1_000e18));
+        uint128 preFee0 = uint128(bound(rawPreFee0, 0, 10e18));
+        uint128 postFee1 = uint128(bound(rawPostFee1, 0, 10e18));
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 orderA, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: liqA,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: ALICE.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        (, uint256 epochId, , , , , , , , , ) = hook.orders(orderA);
+
+        if (preFee0 > 0) {
+            poolManager.accruePositionFees(
+                poolKey,
+                address(hook),
+                20,
+                30,
+                bytes32(epochId),
+                preFee0,
+                0
+            );
+        }
+
+        vm.startPrank(CAROL);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 orderB, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: liqB,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: CAROL
+            })
+        );
+        vm.stopPrank();
+
+        if (postFee1 > 0) {
+            poolManager.accruePositionFees(
+                poolKey,
+                address(hook),
+                20,
+                30,
+                bytes32(epochId),
+                0,
+                postFee1
+            );
+        }
+
+        if (cancelFirst) {
+            vm.prank(ALICE);
+            hook.cancelOrder(orderA);
+            vm.prank(CAROL);
+            hook.cancelOrder(orderB);
+        } else {
+            poolManager.executeSwapToTick(poolKey, 30);
+            vm.prank(ALICE);
+            hook.withdrawFilledOrder(orderA);
+            vm.prank(CAROL);
+            hook.withdrawFilledOrder(orderB);
+        }
+
+        assertEq(token0.balanceOf(address(hook)), 0);
         assertEq(token1.balanceOf(address(hook)), 0);
     }
 
@@ -1317,6 +2339,10 @@ contract WarpLimitOrderHookTest is Test {
         uint256 carolBonus = token0.balanceOf(CAROL) - carolToken0Before;
         assertApproxEqAbs(aliceBonus, 0.5e18, 2);
         assertApproxEqAbs(carolBonus, 0.5e18, 2);
+        assertEq(
+            hook.epochBonusInClaimed(epochId),
+            hook.epochBonusInTotal(epochId)
+        );
         assertEq(token0.balanceOf(address(hook)), 0);
         assertEq(token1.balanceOf(address(hook)), 0);
     }
@@ -1386,9 +2412,10 @@ contract WarpLimitOrderHookTest is Test {
         assertEq(destRouter1.balanceOf(CAROL), wave2Out);
     }
 
-    function test_syntheticHypERC20WithErc20FeeHook_gaslessFulfill() public {
-        // Deploy an ERC20-denominated IGP + StorageGasOracle so gas is paid out of filled output tokens
-        InterchainGasPaymaster tokenIgp = new InterchainGasPaymaster();
+    function _configureErc20FeeHookIgp(
+        address feeTokenAddr
+    ) internal returns (InterchainGasPaymaster tokenIgp) {
+        tokenIgp = new InterchainGasPaymaster();
         tokenIgp.initialize(address(this), address(this));
         StorageGasOracle oracle = new StorageGasOracle();
 
@@ -1417,13 +2444,18 @@ contract WarpLimitOrderHookTest is Test {
                 1
             );
         tokenOracles[0] = InterchainGasPaymaster.TokenGasOracleConfig({
-            feeToken: address(token1),
+            feeToken: feeTokenAddr,
             remoteDomain: DEST_DOMAIN,
             gasOracle: oracle
         });
         tokenIgp.setTokenGasOracles(tokenOracles);
+    }
 
-        // Configure originRouter1 to use tokenIgp as its ERC20 feeHook (and noopHook as native hook)
+    function test_collateralHypERC20WithErc20FeeHook_gaslessFulfill() public {
+        InterchainGasPaymaster tokenIgp = _configureErc20FeeHookIgp(
+            address(token1)
+        );
+
         originRouter1.setHook(address(tokenIgp));
         originRouter1.setFeeHook(address(tokenIgp));
 
@@ -1466,6 +2498,150 @@ contract WarpLimitOrderHookTest is Test {
 
         assertEq(destRouter1.balanceOf(BOB), bridgeOut);
         assertGt(token1.balanceOf(address(tokenIgp)), 0);
+    }
+
+    function _deploySyntheticOriginPair()
+        internal
+        returns (
+            HypERC20 originSynth,
+            HypERC20 destSynth,
+            InterchainGasPaymaster synthIgp
+        )
+    {
+        HypERC20 originImpl = new HypERC20(
+            DECIMALS,
+            SCALE,
+            SCALE,
+            address(originMailbox)
+        );
+        TransparentUpgradeableProxy originProxy = new TransparentUpgradeableProxy(
+                address(originImpl),
+                PROXY_ADMIN,
+                abi.encodeWithSelector(
+                    HypERC20.initialize.selector,
+                    INITIAL_SUPPLY,
+                    "Origin Synth",
+                    "oSYN",
+                    address(noopHook),
+                    address(ism),
+                    address(this)
+                )
+            );
+        originSynth = HypERC20(address(originProxy));
+
+        HypERC20 destImpl = new HypERC20(
+            DECIMALS,
+            SCALE,
+            SCALE,
+            address(destMailbox)
+        );
+        TransparentUpgradeableProxy destProxy = new TransparentUpgradeableProxy(
+            address(destImpl),
+            PROXY_ADMIN,
+            abi.encodeWithSelector(
+                HypERC20.initialize.selector,
+                0,
+                "Dest Synth",
+                "dSYN",
+                address(noopHook),
+                address(ism),
+                address(this)
+            )
+        );
+        destSynth = HypERC20(address(destProxy));
+
+        originSynth.enrollRemoteRouter(
+            DEST_DOMAIN,
+            address(destSynth).addressToBytes32()
+        );
+        destSynth.enrollRemoteRouter(
+            ORIGIN_DOMAIN,
+            address(originSynth).addressToBytes32()
+        );
+
+        GasRouter.GasRouterConfig[]
+            memory gasConfigs = new GasRouter.GasRouterConfig[](1);
+        gasConfigs[0] = GasRouter.GasRouterConfig({
+            domain: DEST_DOMAIN,
+            gas: DEST_GAS_LIMIT
+        });
+        originSynth.setDestinationGas(gasConfigs);
+
+        synthIgp = _configureErc20FeeHookIgp(address(originSynth));
+        originSynth.setHook(address(synthIgp));
+        originSynth.setFeeHook(address(synthIgp));
+
+        hook.setAllowedWarpRouter(
+            address(originSynth),
+            address(originSynth),
+            true
+        );
+    }
+
+    function test_syntheticHypERC20OriginWithErc20FeeHook_gaslessFulfill()
+        public
+    {
+        (
+            HypERC20 originSynth,
+            HypERC20 destSynth,
+            InterchainGasPaymaster synthIgp
+        ) = _deploySyntheticOriginPair();
+
+        // Seed poolManager with originSynth reserves and build ordered PoolKey
+        originSynth.transfer(address(poolManager), INITIAL_SUPPLY / 2);
+        bool zeroForOne = address(token0) < address(originSynth);
+        PoolKey memory synthKey = PoolKey({
+            currency0: Currency.wrap(
+                zeroForOne ? address(token0) : address(originSynth)
+            ),
+            currency1: Currency.wrap(
+                zeroForOne ? address(originSynth) : address(token0)
+            ),
+            fee: 3000,
+            tickSpacing: TICK_SPACING,
+            hooks: IHooks(address(hook))
+        });
+        poolManager.initializePool(synthKey, 0);
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 orderId, ) = hook.placeOrder{value: 0}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: synthKey,
+                tickLower: zeroForOne ? int24(10) : int24(-20),
+                zeroForOne: zeroForOne,
+                liquidity: 20e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originSynth),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(
+            synthKey,
+            zeroForOne ? int24(20) : int24(-25)
+        );
+
+        (bool ready, uint256 grossOut, uint256 bridgeOut, , ) = hook
+            .quoteFulfillOrder(orderId);
+        assertTrue(ready);
+        assertLt(bridgeOut, grossOut);
+
+        uint256 supplyBefore = originSynth.totalSupply();
+        uint256 igpBalBefore = originSynth.balanceOf(address(synthIgp));
+
+        vm.prank(RELAYER);
+        hook.fulfillOrder(orderId);
+        destMailbox.processNextInboundMessage();
+
+        // Synthetic origin router pulls hookFee separately to synthIgp and burns ONLY bridgeOut principal!
+        assertGt(originSynth.balanceOf(address(synthIgp)) - igpBalBefore, 0);
+        assertEq(supplyBefore - originSynth.totalSupply(), bridgeOut);
+        assertEq(originSynth.allowance(address(hook), address(originSynth)), 0);
+        assertEq(destSynth.balanceOf(BOB), bridgeOut);
     }
 
     function test_hookPermissionsViewsAndAllValidationErrors() public {
@@ -1565,7 +2741,12 @@ contract WarpLimitOrderHookTest is Test {
             tickSpacing: TICK_SPACING,
             hooks: IHooks(address(hook))
         });
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.PoolNotInitialized.selector,
+                keccak256(abi.encode(uninitKey))
+            )
+        );
         hook.placeOrder(
             WarpLimitOrderHook.PlaceOrderParams({
                 key: uninitKey,
@@ -1650,8 +2831,303 @@ contract WarpLimitOrderHookTest is Test {
         );
         hook.cancelOrder(orderId);
 
-        vm.expectRevert();
+        uint256 expectedGas = _expectedGasPayment();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InsufficientGasPayment.selector,
+                0,
+                expectedGas
+            )
+        );
         hook.fulfillOrder{value: 0}(orderId);
         vm.stopPrank();
+    }
+
+    function test_edgeCases_revokedRouterNativeWithdrawCancelAndLeftoverRefund()
+        public
+    {
+        // 1. tickSpacing <= 0 on afterInitialize reverts
+        PoolKey memory zeroSpacingKey = PoolKey({
+            currency0: Currency.wrap(address(token0)),
+            currency1: Currency.wrap(address(token1)),
+            fee: 3000,
+            tickSpacing: 0,
+            hooks: IHooks(address(hook))
+        });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InvalidTickAlignment.selector,
+                0,
+                0
+            )
+        );
+        poolManager.initializePool(zeroSpacingKey, 0);
+
+        // 2. InvalidOrderParameters (liquidity == 0) & OrderNotOpen on cancel/withdraw
+        vm.startPrank(ALICE);
+        vm.expectRevert(WarpLimitOrderHook.InvalidOrderParameters.selector);
+        hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 0,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.OrderNotOpen.selector,
+                9999
+            )
+        );
+        hook.cancelOrder(9999);
+        vm.stopPrank();
+
+        // 3. Native-output pool: test mid-range cancel (native principal > 0), out-of-range cancel,
+        //    withdrawFilledOrder (native output), unscaled custom ITokenBridge, revoked router, and single fulfillOrder caller leftover refund
+        (, , PoolKey memory ethPoolKey) = _deployNativeOutputFixture();
+        MinimalUnscaledNativeBridge customBridge = new MinimalUnscaledNativeBridge();
+        hook.setAllowedWarpRouter(address(0), address(customBridge), true);
+
+        vm.startPrank(ALICE);
+        token1.approve(address(hook), type(uint256).max);
+        (uint256 cancelOutId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: ethPoolKey,
+                tickLower: 20,
+                zeroForOne: false,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(customBridge),
+                refundAddress: ALICE
+            })
+        );
+        // Out-of-range native cancel (_principalAmount == 0 for currency0)
+        hook.cancelOrder(cancelOutId);
+
+        (uint256 cancelMidId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: ethPoolKey,
+                tickLower: 20,
+                zeroForOne: false,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(customBridge),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        // Swap into middle of [20, 30] at tick 25 so cancelling yields BOTH native currency0 principal > 0 and token1 principal > 0
+        poolManager.executeSwapToTick(ethPoolKey, 25);
+        vm.prank(ALICE);
+        (uint256 natPrin0, uint256 ercPrin1) = hook.cancelOrder(cancelMidId);
+        assertGt(natPrin0, 0);
+        assertGt(ercPrin1, 0);
+
+        // Place two native orders at [0, 10] (current tick 25 >= 10), cross down to -5, withdraw one & fulfill one via custom unscaled bridge
+        vm.startPrank(ALICE);
+        (uint256 natWithdrawId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: ethPoolKey,
+                tickLower: 0,
+                zeroForOne: false,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(customBridge),
+                refundAddress: ALICE
+            })
+        );
+        (uint256 natFulfillId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: ethPoolKey,
+                tickLower: 0,
+                zeroForOne: false,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(customBridge),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(ethPoolKey, -5);
+
+        // Native withdrawFilledOrder
+        uint256 aliceEthBefore = ALICE.balance;
+        vm.prank(ALICE);
+        uint256 natWithdrawn = hook.withdrawFilledOrder(natWithdrawId);
+        assertEq(ALICE.balance - aliceEthBefore, natWithdrawn);
+
+        // Revoke customBridge -> quoteFulfillOrder returns ready=false & fulfillOrder reverts DisallowedWarpRouter
+        hook.setAllowedWarpRouter(address(0), address(customBridge), false);
+        (bool revokedReady, , , , ) = hook.quoteFulfillOrder(natFulfillId);
+        assertFalse(revokedReady);
+        vm.prank(RELAYER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.DisallowedWarpRouter.selector,
+                address(0),
+                address(customBridge)
+            )
+        );
+        hook.fulfillOrder(natFulfillId);
+
+        // Re-allow customBridge and fulfill with excess caller msg.value to cover single fulfillOrder callerLeftover > 0 refund
+        hook.setAllowedWarpRouter(address(0), address(customBridge), true);
+        uint256 relayerBefore = RELAYER.balance;
+        vm.prank(RELAYER);
+        (, uint256 bridgedNat) = hook.fulfillOrder{value: 0.05 ether}(
+            natFulfillId
+        );
+        assertEq(customBridge.lastAmount(), bridgedNat);
+        assertEq(RELAYER.balance, relayerBefore);
+    }
+
+    function test_defensiveDeltaGuards_revertOnMalformedPoolManagerDeltas()
+        public
+    {
+        MalformedDeltaPoolManager badPm = new MalformedDeltaPoolManager();
+        WarpLimitOrderHook guardedHook = new WarpLimitOrderHook(
+            badPm,
+            address(this)
+        );
+        guardedHook.setAllowedWarpRouter(
+            address(token1),
+            address(originRouter1),
+            true
+        );
+        token0.mintTo(address(badPm), INITIAL_SUPPLY);
+        token1.mintTo(address(badPm), INITIAL_SUPPLY);
+
+        PoolKey memory badKey = PoolKey({
+            currency0: Currency.wrap(address(token0)),
+            currency1: Currency.wrap(address(token1)),
+            fee: 3000,
+            tickSpacing: TICK_SPACING,
+            hooks: IHooks(address(guardedHook))
+        });
+        badPm.initializePool(badKey, 0);
+
+        vm.startPrank(ALICE);
+        token0.approve(address(guardedHook), type(uint256).max);
+
+        // 1. Negative fee delta on placeOrder
+        badPm.setDeltaOverride(
+            true,
+            toBalanceDelta(-100, 0),
+            toBalanceDelta(-1, 0)
+        );
+        vm.expectRevert(
+            WarpLimitOrderHook.UnexpectedOppositeCurrencyDelta.selector
+        );
+        guardedHook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: badKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 1e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+
+        // 2. Non-zero opposite principal delta on placeOrder
+        badPm.setDeltaOverride(
+            true,
+            toBalanceDelta(-100, 5),
+            toBalanceDelta(0, 0)
+        );
+        vm.expectRevert(
+            WarpLimitOrderHook.UnexpectedOppositeCurrencyDelta.selector
+        );
+        guardedHook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: badKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 1e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+
+        // 3. Positive fee accrued when activeLiquidity == 0 on brand-new epoch
+        badPm.setDeltaOverride(
+            true,
+            toBalanceDelta(-90, 0),
+            toBalanceDelta(10, 0)
+        );
+        vm.expectRevert(
+            WarpLimitOrderHook.UnexpectedOppositeCurrencyDelta.selector
+        );
+        guardedHook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: badKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 1e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+
+        // Place a valid order, then test negative principal delta on cancel and on fill
+        badPm.setDeltaOverride(
+            false,
+            toBalanceDelta(0, 0),
+            toBalanceDelta(0, 0)
+        );
+        (uint256 validOrder, ) = guardedHook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: badKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 1e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+
+        badPm.setDeltaOverride(
+            true,
+            toBalanceDelta(-1, 0),
+            toBalanceDelta(0, 0)
+        );
+        vm.expectRevert(
+            WarpLimitOrderHook.UnexpectedOppositeCurrencyDelta.selector
+        );
+        guardedHook.cancelOrder(validOrder);
+        vm.stopPrank();
+
+        vm.expectRevert(
+            WarpLimitOrderHook.UnexpectedOppositeCurrencyDelta.selector
+        );
+        badPm.executeSwapToTick(badKey, 20);
     }
 }
