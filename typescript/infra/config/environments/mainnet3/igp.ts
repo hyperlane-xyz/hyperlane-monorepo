@@ -48,6 +48,22 @@ function getOracleConfigWithOverrides(origin: ChainName) {
     };
   }
 
+  // Defensive IGP floor: Ethereum L1 gas spiked to ~300 gwei (2026-12-04 ~23:30Z)
+  // and is decaying noisily (~11-15 gwei live, with recurring secondary bumps to
+  // 55-73 gwei) well above the 0.5 gwei baseline, tripping the Tollkeeper systemic
+  // break-even breaker on base/arbitrum->ethereum. Pin the ethereum-destination
+  // gasPrice to 15 gwei on these two origins so quotes cover current L1 cost.
+  // Approved by nam; remove once L1 gas settles back to baseline.
+  if (origin === 'base' || origin === 'arbitrum') {
+    const laneConfig = oracleConfig.ethereum;
+    if (laneConfig) {
+      oracleConfig.ethereum = {
+        ...laneConfig,
+        gasPrice: '15000000000',
+      };
+    }
+  }
+
   // Price-elasticity experiment: +20% on two price-insensitive bsc lanes
   // (bsc→ethereum, bsc→base). Scales the market-derived exchange rate by 1.2 so
   // the bump tracks live prices and stays isolated to these origin→remote pairs.
