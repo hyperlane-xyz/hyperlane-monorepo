@@ -143,7 +143,6 @@ import {
   type ExtendedChainSubmissionStrategy,
   ExtendedChainSubmissionStrategySchema,
   type ExtendedSubmissionStrategy,
-  isRecord,
 } from '../submitters/types.js';
 import {
   indentYamlOrJson,
@@ -1304,34 +1303,19 @@ function isSafeTxBuilderPayload(value: unknown): value is SafeTxBuilderPayload {
   );
 }
 
-function withSafeAddress(
-  payload: SafeTxBuilderPayload,
-  safeAddress: string,
-): SafeTxBuilderPayload {
-  return {
-    version: payload.version,
-    chainId: payload.chainId,
-    meta: { ...payload.meta, _safeAddress: safeAddress },
-    transactions: payload.transactions,
-  };
-}
-
 /**
- * Splits a submit result into its Safe TX Builder payloads, tagged with the Safe
- * address that keys the combined bundle, and the remaining receipts. Composite
- * submitters (timelock, AccessManager) return the proposer's payload followed by
- * the deferred execute txs, which end up in `rest`.
+ * Splits a submit result into its Safe TX Builder payloads and the remaining
+ * receipts. Composite submitters (timelock, AccessManager) return the
+ * proposer's payload followed by the deferred execute txs, which end up in
+ * `rest`.
  */
-export function splitSafeTxBuilderPayloads<T>(
-  result: void | T | T[],
-  safeAddress: string,
-): { safePayloads: SafeTxBuilderPayload[]; rest: void | T | T[] } {
+export function splitSafeTxBuilderPayloads<T>(result: void | T | T[]): {
+  safePayloads: SafeTxBuilderPayload[];
+  rest: void | T | T[];
+} {
   if (!Array.isArray(result)) {
     return isSafeTxBuilderPayload(result)
-      ? {
-          safePayloads: [withSafeAddress(result, safeAddress)],
-          rest: undefined,
-        }
+      ? { safePayloads: [result], rest: undefined }
       : { safePayloads: [], rest: result };
   }
 
@@ -1339,7 +1323,7 @@ export function splitSafeTxBuilderPayloads<T>(
   const rest: T[] = [];
   for (const item of result) {
     if (isSafeTxBuilderPayload(item)) {
-      safePayloads.push(withSafeAddress(item, safeAddress));
+      safePayloads.push(item);
     } else {
       rest.push(item);
     }
@@ -2015,18 +1999,6 @@ type ChainTxPayloads = {
   feeError?: string;
 };
 
-// Extracts the Gnosis Safe address from a submitter metadata object via duck-typing.
-// Handles direct Safe submitters (safeAddress) and wrapping submitters (ICA,
-// timelock, AccessManager) by recursing into internalSubmitter/proposerSubmitter.
-export function extractSafeAddressFromSubmitter(meta: unknown): string {
-  if (!isRecord(meta)) return '';
-  if (typeof meta.safeAddress === 'string') return meta.safeAddress;
-  return (
-    extractSafeAddressFromSubmitter(meta.internalSubmitter) ||
-    extractSafeAddressFromSubmitter(meta.proposerSubmitter)
-  );
-}
-
 /**
  * True when the submitter materializes its batch into a payload/file artifact
  * (or wraps one) instead of broadcasting transactions live. For these submitters
@@ -2126,7 +2098,7 @@ async function selfRelayReceipts({
  * Returns Safe TX Builder payloads for main and fee when dedicated submitters produced them,
  * so callers can merge payloads across chains into combined files per chain ID.
  */
-async function submitChainTransactions(
+export async function submitChainTransactions(
   params: WarpApplyParams,
   chain: ChainName,
   transactions: ChainTransactions,
@@ -2136,17 +2108,9 @@ async function submitChainTransactions(
 ): Promise<ChainTxPayloads> {
   const protocol = params.context.multiProvider.getProtocol(chain);
 
-  // Read safe addresses once; used to key combined bundles by (chainId, safeAddress)
-  // so payloads for two different Safes on the same origin chain stay separate.
   const chainStrategyEntry = params.strategyUrl
     ? readChainSubmissionStrategy(params.strategyUrl)[chain]
     : undefined;
-  const mainSafeAddress = extractSafeAddressFromSubmitter(
-    chainStrategyEntry?.submitter,
-  );
-  const feeSafeAddress = extractSafeAddressFromSubmitter(
-    chainStrategyEntry?.feeSubmitter ?? chainStrategyEntry?.submitter,
-  );
 
   // Fee-contract-owner txs are merged into the main submission only when there is
   // no dedicated feeSubmitter AND the main submitter materializes a payload/file
@@ -2180,7 +2144,7 @@ async function submitChainTransactions(
           : undefined;
 
       const { safePayloads: mainSafePayloads, rest: mainReceipts } =
-        splitSafeTxBuilderPayloads(transactionReceipts, mainSafeAddress);
+        splitSafeTxBuilderPayloads(transactionReceipts);
       attempt.safePayloads.push(...mainSafePayloads);
 
       let mainRelayFailed = false;
@@ -2231,13 +2195,9 @@ async function submitChainTransactions(
             );
             feeConfig = { submitter: chainStrategyEntry.feeSubmitter };
           }
-          const feeSafeAddressForBundle = dedicatedFeeSubmitter
-            ? feeSafeAddress
-            : mainSafeAddress;
           const { safePayloads: feeSafePayloads, rest: feeReceipts } =
             splitSafeTxBuilderPayloads(
               await submitChainBatch(feeSubmitter, feeTxs),
-              feeSafeAddressForBundle,
             );
           attempt.safePayloads.push(...feeSafePayloads);
           if (feeReceipts && isEVMLike(protocol)) {
@@ -2269,7 +2229,6 @@ async function submitChainTransactions(
         const { safePayloads: ownershipSafePayloads, rest: ownershipReceipts } =
           splitSafeTxBuilderPayloads(
             await submitChainBatch(submitter, ownershipTxs),
-            mainSafeAddress,
           );
         attempt.safePayloads.push(...ownershipSafePayloads);
         if (ownershipReceipts && isEVMLike(protocol)) {
@@ -2416,7 +2375,7 @@ async function submitWarpApplyTransactions(
 }
 
 /** Writes one combined bundle per (chainId, safeAddress) and returns their paths. */
-function writeCombinedBundles(
+export function writeCombinedBundles(
   receiptsDir: string,
   payloads: SafeTxBuilderPayload[],
 ): string[] {
@@ -2424,7 +2383,9 @@ function writeCombinedBundles(
   // chain stay separate; main and fee payloads for the same Safe are merged together.
   const byGroup = new Map<string, SafeTxBuilderPayload[]>();
   for (const payload of payloads) {
-    const safeAddress = (payload.meta._safeAddress as string) ?? '';
+    const { createdFromSafeAddress } = payload.meta;
+    const safeAddress =
+      typeof createdFromSafeAddress === 'string' ? createdFromSafeAddress : '';
     const groupKey = `${payload.chainId}:${safeAddress}`;
     const list = byGroup.get(groupKey) ?? [];
     list.push(payload);
@@ -2433,12 +2394,10 @@ function writeCombinedBundles(
   const writtenPaths: string[] = [];
   for (const [groupKey, group] of byGroup.entries()) {
     const [chainId, safeAddress] = groupKey.split(':');
-    const combinedMeta: Record<string, unknown> = { ...group[0].meta };
-    delete combinedMeta._safeAddress;
     const combined: SafeTxBuilderPayload = {
       version: group[0].version,
       chainId,
-      meta: combinedMeta,
+      meta: group[0].meta,
       transactions: group.flatMap((p) => p.transactions),
     };
     const safeSegment = safeAddress ? `-safe${safeAddress.slice(0, 8)}` : '';
