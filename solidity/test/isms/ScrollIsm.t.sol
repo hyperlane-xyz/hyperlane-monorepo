@@ -127,8 +127,22 @@ contract ScrollIsmTest is ExternalBridgeTest {
         uint64 customGasLimit,
         uint96 forwardedValue
     ) public {
-        uint256 boundedGas = bound(uint256(customGasLimit), 1, 2_000_000);
         uint256 valueToForward = uint256(forwardedValue);
+        bytes memory expectedPayload = _encodeHookData(
+            messageId,
+            valueToForward
+        );
+        uint256 minGas = l1Queue.calculateIntrinsicGasFee(
+            abi.encodeWithSignature(
+                "relayMessage(address,address,uint256,uint256,bytes)",
+                address(hook),
+                address(ism),
+                valueToForward,
+                uint256(0),
+                expectedPayload
+            )
+        );
+        uint256 boundedGas = bound(uint256(customGasLimit), minGas, 2_000_000);
         bytes memory customMetadata = StandardHookMetadata.format(
             valueToForward,
             boundedGas,
@@ -142,10 +156,6 @@ contract ScrollIsmTest is ExternalBridgeTest {
         );
 
         originMailbox.updateLatestDispatchedId(messageId);
-        bytes memory expectedPayload = _encodeHookData(
-            messageId,
-            valueToForward
-        );
         vm.expectCall(
             L1_MESSENGER_ADDRESS,
             expectedQuote,
@@ -165,11 +175,59 @@ contract ScrollIsmTest is ExternalBridgeTest {
 
         vm.deal(address(this), expectedQuote);
         hook.postDispatch{value: expectedQuote}(customMetadata, encodedMessage);
+
+        // Verify L2 relay delivery and recipient ETH settlement
+        vm.deal(L2_MESSENGER_ADDRESS, valueToForward);
+        l2Messenger.relayMessage(
+            address(hook),
+            address(ism),
+            valueToForward,
+            0,
+            expectedPayload
+        );
+        assertTrue(ism.isVerified(encodedMessage));
+        assertTrue(ism.verify("", encodedMessage));
+        assertEq(address(testRecipient).balance, valueToForward);
     }
 
-    function test_quoteDispatch_emptyMetadataUsesDefaultGasLimit() public {
+    function testFuzz_quoteAndDispatch_revertsWhen_gasLimitBelowIntrinsic(
+        uint16 rawShortGas
+    ) public {
+        bytes memory payload = _encodeHookData(messageId, 0);
+        uint256 minGas = l1Queue.calculateIntrinsicGasFee(
+            abi.encodeWithSignature(
+                "relayMessage(address,address,uint256,uint256,bytes)",
+                address(hook),
+                address(ism),
+                uint256(0),
+                uint256(0),
+                payload
+            )
+        );
+        uint256 shortGas = bound(uint256(rawShortGas), 1, minGas - 1);
+        bytes memory shortGasMeta = StandardHookMetadata.overrideGasLimit(
+            shortGas
+        );
+
+        vm.expectRevert("ScrollHook: gas limit below intrinsic");
+        hook.quoteDispatch(shortGasMeta, encodedMessage);
+
+        originMailbox.updateLatestDispatchedId(messageId);
+        vm.deal(address(this), 1 ether);
+        vm.expectRevert("ScrollHook: gas limit below intrinsic");
+        hook.postDispatch{value: 1 ether}(shortGasMeta, encodedMessage);
+    }
+
+    function test_quoteDispatch_emptyAndZeroGasMetadataUsesDefaultGasLimit()
+        public
+    {
         assertEq(
             hook.quoteDispatch("", encodedMessage),
+            DEFAULT_GAS_LIMIT * L2_GAS_PRICE
+        );
+        bytes memory zeroGasMeta = StandardHookMetadata.overrideGasLimit(0);
+        assertEq(
+            hook.quoteDispatch(zeroGasMeta, encodedMessage),
             DEFAULT_GAS_LIMIT * L2_GAS_PRICE
         );
 
@@ -196,13 +254,63 @@ contract ScrollIsmTest is ExternalBridgeTest {
         assertFalse(ism.isVerified(encodedMessage));
     }
 
-    function test_preVerifyMessage_externalBridgeCall() public override {}
+    function test_preVerifyMessage_externalBridgeCall() public override {
+        bytes memory hookData = _encodeHookData(messageId, 0);
+        vm.expectEmit(true, false, false, true, address(ism));
+        emit AbstractMessageIdAuthorizedIsm.ReceivedMessage(messageId, 0);
+        l2Messenger.relayMessage(address(hook), address(ism), 0, 0, hookData);
 
-    function test_verify_msgValue_externalBridgeCall() public override {}
+        assertTrue(ism.isVerified(encodedMessage));
+        assertTrue(ism.verify("", encodedMessage));
+    }
 
-    function test_verify_revertsWhen_invalidIsm() public override {}
+    function test_verify_msgValue_externalBridgeCall() public override {
+        bytes memory hookData = _encodeHookData(messageId, MSG_VALUE);
+        vm.deal(L2_MESSENGER_ADDRESS, MSG_VALUE);
+        l2Messenger.relayMessage(
+            address(hook),
+            address(ism),
+            MSG_VALUE,
+            0,
+            hookData
+        );
 
-    function test_verify_false_arbitraryCall() public override {}
+        assertEq(address(ism).balance, MSG_VALUE);
+        assertTrue(ism.verify("", encodedMessage));
+        assertEq(address(ism).balance, 0);
+        assertEq(address(testRecipient).balance, MSG_VALUE);
+    }
+
+    function test_verify_revertsWhen_invalidIsm() public override {
+        bytes memory hookData = _encodeHookData(messageId, 0);
+        l2Messenger.setRevertOnFailure(true);
+        vm.expectRevert();
+        l2Messenger.relayMessage(address(hook), address(hook), 0, 0, hookData);
+
+        l2Messenger.setRevertOnFailure(false);
+        l2Messenger.relayMessage(address(hook), address(hook), 0, 0, hookData);
+        l2Messenger.setRevertOnFailure(true);
+
+        assertFalse(ism.isVerified(encodedMessage));
+        assertFalse(ism.verify("", encodedMessage));
+    }
+
+    function test_verify_false_arbitraryCall() public override {
+        bytes memory arbitraryPayload = abi.encodeWithSignature(
+            "preVerifyMessage(bytes32)",
+            messageId
+        );
+        l2Messenger.relayMessage(
+            address(hook),
+            address(this),
+            0,
+            0,
+            arbitraryPayload
+        );
+
+        assertFalse(ism.isVerified(encodedMessage));
+        assertFalse(ism.verify("", encodedMessage));
+    }
 
     function test_verify_revertsWhen_notAuthorizedHook() public override {
         // Direct call from non-messenger reverts

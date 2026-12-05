@@ -3,6 +3,9 @@ import { Logger } from 'pino';
 import { z } from 'zod';
 
 import {
+  AbstractMessageIdAuthorizedIsm__factory,
+  IL1ScrollMessenger__factory,
+  IScrollChain__factory,
   IScrollL2ToL1Service__factory,
   ScrollL2ToL1Hook__factory,
   ScrollL2ToL1Ism__factory,
@@ -25,7 +28,7 @@ import {
   PrometheusMetrics,
   UnhandledErrorReason,
 } from '../utils/prometheus.js';
-import { RpcUnavailableError } from '../utils/rpcErrors.js';
+import { RpcUnavailableError, readOnchain } from '../utils/rpcErrors.js';
 
 import {
   BaseService,
@@ -34,6 +37,7 @@ import {
 } from './BaseService.js';
 import { HyperlaneService } from './HyperlaneService.js';
 import {
+  type BatchWithdrawRootReader,
   ScrollBridgeFetcher,
   ScrollProofPendingError,
   redactScrollApiUrl,
@@ -42,7 +46,11 @@ import {
   type ScrollSentMessagePublication,
   type ScrollWithdrawalProof,
   findMatchingScrollSentMessage,
+  verifyScrollWithdrawMerkleProof,
 } from './scrollWithdrawalMatcher.js';
+
+const AUTHORIZED_ISM_IFACE =
+  AbstractMessageIdAuthorizedIsm__factory.createInterface();
 
 const CommaSeparatedUrls = z
   .string()
@@ -56,6 +64,7 @@ const EnvSchema = z.object({
   SCROLL_BRIDGE_API_URLS: CommaSeparatedUrls,
   SCROLL_BRIDGE_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
   SCROLL_BRIDGE_MAX_BYTES: z.coerce.number().int().positive().default(131_072),
+  SCROLL_BRIDGE_MAX_PAGES: z.coerce.number().int().positive().default(10),
   SCROLL_BRIDGE_MAX_ATTEMPTS: z.coerce.number().int().positive().default(3),
   SCROLL_BRIDGE_RETRY_DELAY_MS: z.coerce
     .number()
@@ -68,6 +77,7 @@ const EndpointFailureKind = {
   Pending: 'pending',
   Unavailable: 'unavailable',
   Mismatch: 'mismatch',
+  RpcUnavailable: 'rpc_unavailable',
 } as const;
 type EndpointFailureKind =
   (typeof EndpointFailureKind)[keyof typeof EndpointFailureKind];
@@ -139,6 +149,7 @@ export class ScrollService extends BaseService {
       bridgeFetcher: new ScrollBridgeFetcher(serviceName, {
         timeoutMs: env.SCROLL_BRIDGE_TIMEOUT_MS,
         maxResponseBytes: env.SCROLL_BRIDGE_MAX_BYTES,
+        maxFallbackPages: env.SCROLL_BRIDGE_MAX_PAGES,
       }),
       hyperlaneService: new HyperlaneService(
         serviceName,
@@ -226,17 +237,53 @@ export class ScrollService extends BaseService {
       'Processing Scroll withdrawal proof request',
     );
 
-    const { l1Ism, l2Hook, l2Messenger } = await this.resolveRoute(
-      parsed.origin,
-      parsed.destination,
-      requestIsm,
-      log,
-    );
+    const { l1Ism, l1Rollup, l2Hook, l2Messenger, alreadyVerified } =
+      await this.resolveRoute(
+        parsed.origin,
+        parsed.destination,
+        requestIsm,
+        message,
+        log,
+      );
+
+    if (alreadyVerified) {
+      log.info(
+        { messageId, l1Ism },
+        'Scroll withdrawal already verified on L1 ISM; returning fast-path CCIP response',
+      );
+      return [
+        l2Hook,
+        l1Ism,
+        BigNumber.from(0),
+        BigNumber.from(0),
+        AUTHORIZED_ISM_IFACE.encodeFunctionData('preVerifyMessage', [
+          messageId,
+          BigNumber.from(0),
+        ]),
+        {
+          batchIndex: BigNumber.from(0),
+          merkleProof: '0x',
+        },
+      ];
+    }
 
     const txHash = await this.resolveOriginTxHash(originTxHash, messageId, log);
-    const receipt = await this.multiProvider
-      .getProvider(parsed.origin)
-      .getTransactionReceipt(txHash);
+    let receipt: ethers.providers.TransactionReceipt | null;
+    try {
+      receipt = await readOnchain(() =>
+        this.multiProvider
+          .getProvider(parsed.origin)
+          .getTransactionReceipt(txHash),
+      );
+    } catch (error) {
+      if (error instanceof RpcUnavailableError) {
+        PrometheusMetrics.logUnhandledError(
+          this.config.serviceName,
+          UnhandledErrorReason.RPC_UNAVAILABLE,
+        );
+      }
+      throw error;
+    }
     assert(receipt, `No receipt found for Scroll origin transaction ${txHash}`);
     assert(
       receipt.status === 1,
@@ -250,7 +297,13 @@ export class ScrollService extends BaseService {
       messageId,
     });
 
-    const proof = await this.fetchFinalizedProof(txHash, publication, log);
+    const proof = await this.fetchFinalizedProof(
+      parsed.destination,
+      l1Rollup,
+      txHash,
+      publication,
+      log,
+    );
 
     log.info(
       {
@@ -278,8 +331,15 @@ export class ScrollService extends BaseService {
     originDomain: number,
     destinationDomain: number,
     requestIsm: unknown,
+    message: string,
     logger: Logger,
-  ): Promise<{ l1Ism: string; l2Hook: string; l2Messenger: string }> {
+  ): Promise<{
+    l1Ism: string;
+    l1Rollup: string;
+    l2Hook: string;
+    l2Messenger: string;
+    alreadyVerified: boolean;
+  }> {
     try {
       assert(
         typeof requestIsm === 'string' && ethers.utils.isAddress(requestIsm),
@@ -304,11 +364,22 @@ export class ScrollService extends BaseService {
         `Hyperlane destination domain ${destinationDomain} has no configured RPC provider`,
       );
 
+      const destinationProvider =
+        this.multiProvider.getProvider(destinationDomain);
+      const originProvider = this.multiProvider.getProvider(originDomain);
+
       const ismContract = ScrollL2ToL1Ism__factory.connect(
         l1Ism,
-        this.multiProvider.getProvider(destinationDomain),
+        destinationProvider,
       );
-      const authorizedHookBytes32 = await ismContract.authorizedHook();
+      const [authorizedHookBytes32, l1MessengerRaw, alreadyVerified] =
+        await readOnchain(() =>
+          Promise.all([
+            ismContract.authorizedHook(),
+            ismContract.l1Messenger(),
+            ismContract.isVerified(message),
+          ]),
+        );
       assert(
         authorizedHookBytes32 !== ethers.constants.HashZero,
         `ScrollL2ToL1Ism ${l1Ism} has no authorizedHook configured`,
@@ -316,16 +387,35 @@ export class ScrollService extends BaseService {
       const l2Hook = ethers.utils.getAddress(
         ethers.utils.hexDataSlice(authorizedHookBytes32, 12),
       );
+      const l1Messenger = ethers.utils.getAddress(l1MessengerRaw);
+      assert(
+        l1Messenger !== ethers.constants.AddressZero,
+        `ScrollL2ToL1Ism ${l1Ism} has invalid L1 messenger`,
+      );
 
+      const l1MessengerContract = IL1ScrollMessenger__factory.connect(
+        l1Messenger,
+        destinationProvider,
+      );
       const hookContract = ScrollL2ToL1Hook__factory.connect(
         l2Hook,
-        this.multiProvider.getProvider(originDomain),
+        originProvider,
       );
-      const l2Messenger = ethers.utils.getAddress(
-        await hookContract.l2Messenger(),
+      const [l1RollupRaw, l2MessengerRaw] = await readOnchain(() =>
+        Promise.all([l1MessengerContract.rollup(), hookContract.l2Messenger()]),
+      );
+      const l1Rollup = ethers.utils.getAddress(l1RollupRaw);
+      const l2Messenger = ethers.utils.getAddress(l2MessengerRaw);
+      assert(
+        l1Rollup !== ethers.constants.AddressZero,
+        `L1ScrollMessenger ${l1Messenger} reported zero rollup address`,
+      );
+      assert(
+        l2Messenger !== ethers.constants.AddressZero,
+        `ScrollL2ToL1Hook ${l2Hook} reported zero L2 messenger address`,
       );
 
-      return { l1Ism, l2Hook, l2Messenger };
+      return { l1Ism, l1Rollup, l2Hook, l2Messenger, alreadyVerified };
     } catch (error) {
       const reason =
         error instanceof RpcUnavailableError
@@ -375,16 +465,29 @@ export class ScrollService extends BaseService {
   }
 
   private async fetchFinalizedProof(
+    destinationDomain: number,
+    l1Rollup: string,
     originTxHash: string,
     publication: ScrollSentMessagePublication,
     logger: Logger,
   ): Promise<ScrollWithdrawalProof> {
+    const rollupContract = IScrollChain__factory.connect(
+      l1Rollup,
+      this.multiProvider.getProvider(destinationDomain),
+    );
+
     for (let attempt = 0; ; attempt++) {
       let failures: Array<ScrollEndpointError>;
       try {
         return await Promise.any(
           this.bridgeApiUrls.map((url) =>
-            this.fetchFromEndpoint(url, originTxHash, publication, logger),
+            this.fetchFromEndpoint(
+              url,
+              rollupContract,
+              originTxHash,
+              publication,
+              logger,
+            ),
           ),
         );
       } catch (error) {
@@ -410,6 +513,22 @@ export class ScrollService extends BaseService {
         continue;
       }
 
+      const rpcFailure = failures.find(
+        ({ kind }) => kind === EndpointFailureKind.RpcUnavailable,
+      );
+      if (
+        rpcFailure &&
+        failures.every(
+          ({ kind }) => kind === EndpointFailureKind.RpcUnavailable,
+        )
+      ) {
+        PrometheusMetrics.logUnhandledError(
+          this.config.serviceName,
+          UnhandledErrorReason.RPC_UNAVAILABLE,
+        );
+        throw rpcFailure.reason;
+      }
+
       PrometheusMetrics.logUnhandledError(
         this.config.serviceName,
         failures.every(({ kind }) => kind === EndpointFailureKind.Mismatch)
@@ -429,20 +548,67 @@ export class ScrollService extends BaseService {
 
   private async fetchFromEndpoint(
     url: string,
+    rollupContract: ReturnType<typeof IScrollChain__factory.connect>,
     originTxHash: string,
     publication: ScrollSentMessagePublication,
     logger: Logger,
   ): Promise<ScrollWithdrawalProof> {
     try {
-      return await this.bridgeFetcher.fetchWithdrawalProof(
+      let verifiedAgainstL1 = false;
+      const readBatchWithdrawRoot: BatchWithdrawRootReader = async (
+        batchIndex: BigNumber,
+      ) => {
+        const [finalized, withdrawRoot] = await readOnchain(() =>
+          Promise.all([
+            rollupContract.isBatchFinalized(batchIndex),
+            rollupContract.withdrawRoots(batchIndex),
+          ]),
+        );
+        verifiedAgainstL1 = true;
+        return { finalized, withdrawRoot };
+      };
+
+      const proof = await this.bridgeFetcher.fetchWithdrawalProof(
         url,
         originTxHash,
         publication,
         logger,
+        readBatchWithdrawRoot,
       );
+
+      if (!verifiedAgainstL1) {
+        assert(
+          proof.batchIndex.gte(0) &&
+            proof.batchIndex.lte(ethers.constants.MaxUint256),
+          'Scroll claim_info batch_index must be a uint256',
+        );
+        const { finalized, withdrawRoot } = await readBatchWithdrawRoot(
+          proof.batchIndex,
+        );
+        if (!finalized) {
+          throw new ScrollProofPendingError(originTxHash);
+        }
+        assert(
+          verifyScrollWithdrawMerkleProof(
+            withdrawRoot,
+            publication,
+            proof.merkleProof,
+          ),
+          'Scroll claim_info merkle_proof does not match finalized L1 withdrawRoot',
+        );
+      }
+
+      return proof;
     } catch (error) {
       if (error instanceof ScrollProofPendingError) {
         throw new ScrollEndpointError(url, EndpointFailureKind.Pending, error);
+      }
+      if (error instanceof RpcUnavailableError) {
+        throw new ScrollEndpointError(
+          url,
+          EndpointFailureKind.RpcUnavailable,
+          error,
+        );
       }
       const isMismatch =
         error instanceof Error &&

@@ -13,4 +13,9 @@ interface IL1MessageQueue {
 
     /// @notice Returns the queue index assigned to the next L1 -> L2 message.
     function nextCrossDomainMessageIndex() external view returns (uint256);
+
+    /// @notice Returns the minimum intrinsic L2 gas required for cross-domain calldata.
+    function calculateIntrinsicGasFee(
+        bytes calldata data
+    ) external view returns (uint256);
 }

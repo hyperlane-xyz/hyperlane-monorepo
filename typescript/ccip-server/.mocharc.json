@@ -17,7 +17,8 @@
     "./tests/**/WormholeVaaFetcher.test.ts",
     "./tests/**/wormholeVaaMatcher.test.ts",
     "./tests/**/layerZeroPacketMatcher.test.ts",
-    "./tests/**/LayerZeroPacketService.test.ts"
+    "./tests/**/LayerZeroPacketService.test.ts",
+    "./tests/**/ScrollService.test.ts"
   ],
   "exit": true
 }

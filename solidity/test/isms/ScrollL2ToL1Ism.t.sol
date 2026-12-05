@@ -6,6 +6,7 @@ import {StandardHookMetadata} from "../../contracts/hooks/libs/StandardHookMetad
 import {Message} from "../../contracts/libs/Message.sol";
 import {AbstractMessageIdAuthorizedIsm} from "../../contracts/isms/hook/AbstractMessageIdAuthorizedIsm.sol";
 import {ICcipReadIsm} from "../../contracts/interfaces/isms/ICcipReadIsm.sol";
+import {IInterchainGasPaymaster} from "../../contracts/interfaces/IInterchainGasPaymaster.sol";
 import {IInterchainSecurityModule} from "../../contracts/interfaces/IInterchainSecurityModule.sol";
 import {IPostDispatchHook} from "../../contracts/interfaces/hooks/IPostDispatchHook.sol";
 import {IL1ScrollMessenger} from "../../contracts/interfaces/scroll/IL1ScrollMessenger.sol";
@@ -170,9 +171,23 @@ contract ScrollL2ToL1IsmTest is ExternalBridgeTest {
         );
 
         originMailbox.updateLatestDispatchedId(messageId);
+        uint256 igpBalanceBefore = address(mockChildIgp).balance;
+        vm.expectEmit(true, false, false, true, address(mockChildIgp));
+        emit IInterchainGasPaymaster.GasPayment(
+            messageId,
+            DESTINATION_DOMAIN,
+            80_000,
+            expectedIgpFee
+        );
         _expectOriginExternalBridgeCall(_encodeHookData(messageId, 0));
         vm.deal(address(this), expectedIgpFee);
         hook.postDispatch{value: expectedIgpFee}(igpMetadata, encodedMessage);
+
+        assertEq(
+            address(mockChildIgp).balance,
+            igpBalanceBefore + expectedIgpFee
+        );
+        assertEq(address(this).balance, 0);
 
         // Also test ScrollL2ToL1Hook deployed without a childHook (address(0))
         ScrollL2ToL1Hook standaloneHook = new ScrollL2ToL1Hook(
@@ -459,13 +474,59 @@ contract ScrollL2ToL1IsmTest is ExternalBridgeTest {
         );
         assertTrue(ism.isVerified(encodedMessage));
 
-        // Subsequent verify() succeeds with empty metadata and releases ETH once
-        assertTrue(ism.verify("", encodedMessage));
+        // Subsequent verify() succeeds with fast-path CCIP tuple (or empty metadata) and releases ETH once
+        IL1ScrollMessenger.L2MessageProof memory emptyProof = IL1ScrollMessenger
+            .L2MessageProof({batchIndex: 0, merkleProof: ""});
+        bytes memory fastPathCcipMetadata = abi.encode(
+            address(hook),
+            address(ism),
+            uint256(0),
+            uint256(0),
+            _encodeHookData(messageId, 0),
+            emptyProof
+        );
+        assertTrue(ism.verify(fastPathCcipMetadata, encodedMessage));
         assertEq(address(testRecipient).balance, val);
 
-        // Repeated verify() remains idempotent without re-calling relayMessageWithProof
+        // Repeated verify() with empty metadata also remains idempotent without re-calling relayMessageWithProof
         assertTrue(ism.verify("", encodedMessage));
         assertEq(address(testRecipient).balance, val);
+    }
+
+    function test_verify_revertsWhen_notAuthorizedHook() public override {
+        bytes memory unauthorizedHookErrorMsg = _setExternalOriginSender(
+            address(this)
+        );
+        bytes memory externalCalldata = _encodeExternalDestinationBridgeCall(
+            address(this),
+            address(ism),
+            0,
+            messageId
+        );
+
+        // Direct verify() checks relay envelope sender before invoking L1ScrollMessenger
+        vm.expectRevert(unauthorizedHookErrorMsg);
+        assertFalse(ism.verify(externalCalldata, encodedMessage));
+
+        // Async L1ScrollMessenger relay with valid Merkle proof for unauthorized sender reaches ISM _isAuthorized()
+        bytes memory rawPreVerifyCalldata = _encodeHookData(messageId, 0);
+        bytes32 unauthorizedLeaf = l1Messenger.computeXDomainCalldataHash(
+            address(this),
+            address(ism),
+            0,
+            nextAsyncNonce,
+            rawPreVerifyCalldata
+        );
+        l1Messenger.setBatchWithdrawRoot(
+            MOCK_BATCH_INDEX,
+            unauthorizedLeaf,
+            true
+        );
+        vm.expectRevert(
+            "AbstractMessageIdAuthorizedIsm: sender is not the hook"
+        );
+        _externalBridgeDestinationCall(rawPreVerifyCalldata, 0);
+        assertFalse(ism.isVerified(encodedMessage));
     }
 
     /* ============ ExternalBridgeTest Overrides ============ */

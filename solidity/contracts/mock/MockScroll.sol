@@ -2,7 +2,7 @@
 pragma solidity >=0.8.0;
 
 import {IL1MessageQueue} from "../interfaces/scroll/IL1MessageQueue.sol";
-import {IL1ScrollMessenger} from "../interfaces/scroll/IL1ScrollMessenger.sol";
+import {IL1ScrollMessenger, IScrollChain} from "../interfaces/scroll/IL1ScrollMessenger.sol";
 import {IL2ScrollMessenger} from "../interfaces/scroll/IL2ScrollMessenger.sol";
 
 /**
@@ -10,6 +10,9 @@ import {IL2ScrollMessenger} from "../interfaces/scroll/IL2ScrollMessenger.sol";
  * @notice Test double for Scroll's `L1MessageQueueV2` fee estimator and queue index counter.
  */
 contract MockL1MessageQueue is IL1MessageQueue {
+    uint256 public constant INTRINSIC_GAS_TX = 21_000;
+    uint256 public constant INTRINSIC_GAS_PER_BYTE = 40;
+
     uint256 public l2BaseFee;
     uint256 public nextCrossDomainMessageIndex;
 
@@ -31,6 +34,12 @@ contract MockL1MessageQueue is IL1MessageQueue {
     ) external view override returns (uint256) {
         return gasLimit * l2BaseFee;
     }
+
+    function calculateIntrinsicGasFee(
+        bytes calldata data
+    ) public pure override returns (uint256) {
+        return INTRINSIC_GAS_TX + data.length * INTRINSIC_GAS_PER_BYTE;
+    }
 }
 
 /**
@@ -38,9 +47,10 @@ contract MockL1MessageQueue is IL1MessageQueue {
  * @notice Test double faithfully mirroring `L1ScrollMessenger` fee accounting, withdraw trie Merkle
  * verification, `xDomainMessageSender` lifecycle, and non-reverting `FailedRelayedMessage` semantics.
  */
-contract MockL1ScrollMessenger is IL1ScrollMessenger {
+contract MockL1ScrollMessenger is IL1ScrollMessenger, IScrollChain {
     address internal constant DEFAULT_XDOMAIN_MESSAGE_SENDER = address(1);
 
+    address internal rollupOverride;
     address public override messageQueueV2;
     address public override xDomainMessageSender =
         DEFAULT_XDOMAIN_MESSAGE_SENDER;
@@ -48,7 +58,7 @@ contract MockL1ScrollMessenger is IL1ScrollMessenger {
     mapping(bytes32 messageHash => bool executed)
         public
         override isL2MessageExecuted;
-    mapping(uint256 batchIndex => bytes32 root) public withdrawRoots;
+    mapping(uint256 batchIndex => bytes32 root) public override withdrawRoots;
     mapping(uint256 batchIndex => bool finalized) public finalizedBatches;
 
     bool public forceFailRelay;
@@ -57,6 +67,21 @@ contract MockL1ScrollMessenger is IL1ScrollMessenger {
 
     constructor(address _messageQueueV2) {
         messageQueueV2 = _messageQueueV2;
+        rollupOverride = address(this);
+    }
+
+    function rollup() external view override returns (address) {
+        return rollupOverride == address(0) ? address(this) : rollupOverride;
+    }
+
+    function setRollup(address _rollup) external {
+        rollupOverride = _rollup;
+    }
+
+    function isBatchFinalized(
+        uint256 batchIndex
+    ) external view override returns (bool) {
+        return finalizedBatches[batchIndex];
     }
 
     function setMessageQueue(address _messageQueueV2) external {
@@ -170,12 +195,25 @@ contract MockL1ScrollMessenger is IL1ScrollMessenger {
         uint256 gasLimit,
         address refundAddress
     ) internal {
+        uint256 messageNonce = MockL1MessageQueue(messageQueueV2)
+            .nextCrossDomainMessageIndex();
+        bytes memory xDomainCalldata = abi.encodeWithSignature(
+            "relayMessage(address,address,uint256,uint256,bytes)",
+            msg.sender,
+            target,
+            value,
+            messageNonce,
+            message
+        );
+        uint256 intrinsicGas = MockL1MessageQueue(messageQueueV2)
+            .calculateIntrinsicGasFee(xDomainCalldata);
+        require(gasLimit >= intrinsicGas, "Gas limit below intrinsic gas");
+
         uint256 fee = MockL1MessageQueue(messageQueueV2)
             .estimateCrossDomainMessageFee(gasLimit);
         require(msg.value >= fee + value, "Insufficient msg.value");
 
-        uint256 messageNonce = MockL1MessageQueue(messageQueueV2)
-            .incrementIndex();
+        MockL1MessageQueue(messageQueueV2).incrementIndex();
         emit SentMessage(
             msg.sender,
             target,

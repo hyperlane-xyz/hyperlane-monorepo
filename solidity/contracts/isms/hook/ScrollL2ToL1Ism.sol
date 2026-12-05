@@ -85,6 +85,9 @@ contract ScrollL2ToL1Ism is
     // ============ Internal Functions ============
 
     /// @inheritdoc AbstractCcipReadIsm
+    /// @dev `ScrollService.getWithdrawalProof` returns a fast-path response tuple when
+    /// `isVerified(message)` is already true on L1, keeping out-of-band relayed
+    /// withdrawals deliverable via `verify` even after the Scroll API drops claimed proofs.
     function _offchainLookupCalldata(
         bytes calldata message
     ) internal pure override returns (bytes memory) {

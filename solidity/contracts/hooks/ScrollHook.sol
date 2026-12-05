@@ -71,11 +71,16 @@ contract ScrollHook is AbstractMessageIdAuthHook {
     /// @inheritdoc AbstractPostDispatchHook
     function _quoteDispatch(
         bytes calldata metadata,
-        bytes calldata
+        bytes calldata message
     ) internal view override returns (uint256) {
-        uint256 gasLimit = _resolveGasLimit(metadata);
+        uint256 forwardedValue = metadata.msgValue(0);
+        bytes memory payload = _encodePreVerifyPayload(
+            message.id(),
+            forwardedValue
+        );
+        uint256 gasLimit = _resolveGasLimit(metadata, forwardedValue, payload);
         return
-            metadata.msgValue(0) +
+            forwardedValue +
             l1MessageQueue.estimateCrossDomainMessageFee(gasLimit);
     }
 
@@ -85,7 +90,11 @@ contract ScrollHook is AbstractMessageIdAuthHook {
         bytes calldata message
     ) internal override {
         uint256 forwardedValue = metadata.msgValue(0);
-        uint256 gasLimit = _resolveGasLimit(metadata);
+        bytes memory payload = _encodePreVerifyPayload(
+            message.id(),
+            forwardedValue
+        );
+        uint256 gasLimit = _resolveGasLimit(metadata, forwardedValue, payload);
         uint256 requiredValue = forwardedValue +
             l1MessageQueue.estimateCrossDomainMessageFee(gasLimit);
         require(
@@ -95,10 +104,6 @@ contract ScrollHook is AbstractMessageIdAuthHook {
 
         address refundRecipient = metadata.refundAddress(
             message.senderAddress()
-        );
-        bytes memory payload = abi.encodeCall(
-            AbstractMessageIdAuthorizedIsm.preVerifyMessage,
-            (message.id(), forwardedValue)
         );
 
         l1Messenger.sendMessage{value: requiredValue}(
@@ -111,9 +116,36 @@ contract ScrollHook is AbstractMessageIdAuthHook {
     }
 
     function _resolveGasLimit(
-        bytes calldata metadata
-    ) internal pure returns (uint256) {
+        bytes calldata metadata,
+        uint256 forwardedValue,
+        bytes memory payload
+    ) internal view returns (uint256) {
         uint256 gasLimit = metadata.gasLimit(DEFAULT_GAS_LIMIT);
-        return gasLimit == 0 ? DEFAULT_GAS_LIMIT : gasLimit;
+        uint256 resolved = gasLimit == 0 ? DEFAULT_GAS_LIMIT : gasLimit;
+        bytes memory xDomainCalldata = abi.encodeWithSignature(
+            "relayMessage(address,address,uint256,uint256,bytes)",
+            address(this),
+            TypeCasts.bytes32ToAddress(ism),
+            forwardedValue,
+            l1MessageQueue.nextCrossDomainMessageIndex(),
+            payload
+        );
+        require(
+            resolved >=
+                l1MessageQueue.calculateIntrinsicGasFee(xDomainCalldata),
+            "ScrollHook: gas limit below intrinsic"
+        );
+        return resolved;
+    }
+
+    function _encodePreVerifyPayload(
+        bytes32 messageId,
+        uint256 forwardedValue
+    ) internal pure returns (bytes memory) {
+        return
+            abi.encodeCall(
+                AbstractMessageIdAuthorizedIsm.preVerifyMessage,
+                (messageId, forwardedValue)
+            );
     }
 }

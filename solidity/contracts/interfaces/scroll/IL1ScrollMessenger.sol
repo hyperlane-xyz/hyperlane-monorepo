@@ -4,6 +4,18 @@ pragma solidity >=0.8.0;
 import {IScrollMessenger} from "./IScrollMessenger.sol";
 
 /**
+ * @title IScrollChain
+ * @notice Minimal interface for Scroll's canonical L1 rollup contract.
+ */
+interface IScrollChain {
+    /// @notice Returns true once a committed L2 batch has been finalized on L1.
+    function isBatchFinalized(uint256 batchIndex) external view returns (bool);
+
+    /// @notice Returns the withdraw trie Merkle root committed for a batch.
+    function withdrawRoots(uint256 batchIndex) external view returns (bytes32);
+}
+
+/**
  * @title IL1ScrollMessenger
  * @notice Interface for Scroll's canonical L1ScrollMessenger contract.
  */
@@ -13,6 +25,9 @@ interface IL1ScrollMessenger is IScrollMessenger {
         uint256 batchIndex;
         bytes merkleProof;
     }
+
+    /// @notice Returns the canonical ScrollChain rollup contract on L1.
+    function rollup() external view returns (address);
 
     /// @notice Returns the L1MessageQueueV2 contract used to price L1 -> L2 gas.
     function messageQueueV2() external view returns (address);
