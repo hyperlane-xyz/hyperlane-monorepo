@@ -48,6 +48,25 @@ function getOracleConfigWithOverrides(origin: ChainName) {
     };
   }
 
+  // Defensive IGP floor: Ethereum L1 gas spiked to ~300 gwei (2026-12-04 ~23:30Z)
+  // then decayed back toward the ~1 gwei baseline by 2026-12-05 ~05Z. The 15 gwei
+  // floor first set during the spike is now ~15x above live L1 gas, so nam directed
+  // lowering it to 5 gwei on these origins: still a defensive floor above current
+  // cost (and above recurring minor bumps) without overcharging. gasPrice models
+  // the (shared) ethereum destination gas price, so solanamainnet->ethereum takes
+  // the same floor; solana native is 9 decimals (== SOL_DECIMALS) so no decimal
+  // compensation is needed and tokenExchangeRate is left untouched.
+  // Approved by nam; remove once L1 gas fully settles back to baseline.
+  if (origin === 'base' || origin === 'arbitrum' || origin === 'solanamainnet') {
+    const laneConfig = oracleConfig.ethereum;
+    if (laneConfig) {
+      oracleConfig.ethereum = {
+        ...laneConfig,
+        gasPrice: '5000000000',
+      };
+    }
+  }
+
   // Price-elasticity experiment: +20% on two price-insensitive bsc lanes
   // (bsc→ethereum, bsc→base). Scales the market-derived exchange rate by 1.2 so
   // the bump tracks live prices and stays isolated to these origin→remote pairs.
