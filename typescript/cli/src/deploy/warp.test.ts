@@ -46,6 +46,9 @@ import {
   MultiProtocolProvider,
   MultiProvider,
   OnchainHookType,
+  type ProtocolTransactionWithMetadata,
+  ROUTING_SENDER_SUBMIT_ATTEMPTS,
+  RoutingSenderSubmissionError,
   TestChainName,
   TokenStandard,
   TokenMetadataMap,
@@ -59,6 +62,7 @@ import {
 } from '@hyperlane-xyz/sdk';
 
 import { type WriteCommandContext } from '../context/types.js';
+import { EV5FileSubmitter } from '../submitters/EV5FileSubmitter.js';
 import { writeCombinedBundles } from '../submitters/results.js';
 import {
   CustomTxSubmitterType,
@@ -2864,6 +2868,259 @@ describe('routingSender warp apply submission', () => {
       );
       expect(getAddresses.called).to.equal(false);
       expect(updatePhases.called).to.equal(false);
+    });
+  });
+
+  describe('submitChainTransactions', () => {
+    type ChainTx = ProtocolTransactionWithMetadata<ProtocolType>;
+
+    function tx(sender: string, data: string): ChainTx {
+      return {
+        chain: CHAIN,
+        sender,
+        annotation: `call ${data}`,
+        transaction: { to: OWNER_A, data },
+      };
+    }
+
+    function filePath(name: string): string {
+      return path.join(directory, `${name}.json`);
+    }
+
+    function fileSubmitter(name: string) {
+      return { type: CustomTxSubmitterType.FILE, filepath: filePath(name) };
+    }
+
+    function routingWithFiles() {
+      return {
+        type: TxSubmitterType.ROUTING_SENDER,
+        submitters: {
+          [OWNER_A]: fileSubmitter('owner-a'),
+          [OWNER_B]: fileSubmitter('owner-b'),
+        },
+        fallbackSubmitter: fileSubmitter('fallback'),
+      };
+    }
+
+    function submittedBatches(spy: sinon.SinonSpy): string[][] {
+      return spy.getCalls().map((call) =>
+        call.args.map((entry: ChainTx) => {
+          const { transaction } = entry;
+          assert('data' in transaction, 'Expected an EVM transaction');
+          return String(transaction.data);
+        }),
+      );
+    }
+
+    interface FeeCase {
+      name: string;
+      entry: () => Record<string, unknown>;
+      expectedBatches: string[][];
+    }
+
+    const feeCases: FeeCase[] = [
+      {
+        name: 'submits the fee txs apart through a routingSender submitter when there is no feeSubmitter',
+        entry: () => ({ submitter: routingWithFiles() }),
+        expectedBatches: [['0xa1'], ['0xb1'], ['0xbf'], ['0xa2']],
+      },
+      {
+        name: 'submits the fee txs apart through a dedicated feeSubmitter next to a routingSender submitter',
+        entry: () => ({
+          submitter: routingWithFiles(),
+          feeSubmitter: fileSubmitter('fee'),
+        }),
+        expectedBatches: [['0xa1'], ['0xb1'], ['0xbf'], ['0xa2']],
+      },
+    ];
+
+    for (const { name, entry, expectedBatches } of feeCases) {
+      it(name, async () => {
+        const submit = sinon.spy(EV5FileSubmitter.prototype, 'submit');
+        writeStrategy(entry());
+
+        await submitChainTransactions(
+          params,
+          CHAIN,
+          [tx(OWNER_A, '0xa1'), tx(OWNER_B, '0xb1')],
+          [tx(OWNER_B, '0xbf')],
+          [tx(OWNER_A, '0xa2')],
+          false,
+        );
+
+        expect(submittedBatches(submit)).to.deep.equal(expectedBatches);
+      });
+    }
+
+    it('reports failing fee txs of a routingSender submitter without re-submitting the main txs or skipping the ownership txs', async function () {
+      this.timeout(10_000);
+      const submit = sinon
+        .stub(EV5FileSubmitter.prototype, 'submit')
+        .callsFake(async (...txs) => {
+          if (txs.some(({ transaction }) => transaction.data === '0xbf')) {
+            throw new Error('fee write failed');
+          }
+          return [];
+        });
+      writeStrategy({ submitter: routingWithFiles() });
+
+      const result = await submitChainTransactions(
+        params,
+        CHAIN,
+        [tx(OWNER_A, '0xa1'), tx(OWNER_B, '0xb1')],
+        [tx(OWNER_B, '0xbf')],
+        [tx(OWNER_A, '0xa2')],
+        false,
+      );
+
+      expect(result).to.deep.equal({
+        safePayloads: [],
+        feeError: `Failed to submit 1 transaction(s) of sender ${OWNER_B} through the ${CustomTxSubmitterType.FILE} submitter on ${CHAIN} after 0 of 1 bucket(s) were submitted: fee write failed`,
+      });
+      expect(submittedBatches(submit)).to.deep.equal([
+        ['0xa1'],
+        ['0xb1'],
+        ...Array<string[]>(ROUTING_SENDER_SUBMIT_ATTEMPTS).fill(['0xbf']),
+        ['0xa2'],
+      ]);
+    });
+
+    it('merges the fee payload of a routingSender Safe child into the bundle of its Safe', async () => {
+      const SAFE_A = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
+      const SAFE_B = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
+      sinon
+        .stub(EV5GnosisSafeTxBuilder, 'create')
+        .callsFake(
+          async (builderMultiProvider, props) =>
+            new EV5GnosisSafeTxBuilder(
+              builderMultiProvider,
+              props,
+              Object.create(null),
+              Object.create(null),
+            ),
+        );
+      // Mirrors the payload of the Safe Transaction Builder, which names its
+      // Safe in `createdFromSafeAddress`.
+      sinon
+        .stub(EV5GnosisSafeTxBuilder.prototype, 'submit')
+        .callsFake(async function (
+          this: EV5GnosisSafeTxBuilder,
+          ...txs: ChainTx[]
+        ) {
+          return {
+            version: this.props.version,
+            chainId: String(multiProvider.getChainId(CHAIN)),
+            meta: { createdFromSafeAddress: this.props.safeAddress },
+            transactions: txs.map(({ transaction }) => {
+              assert('data' in transaction, 'Expected an EVM transaction');
+              return { data: transaction.data };
+            }),
+          };
+        });
+      const safeBuilder = (safeAddress: string) => ({
+        type: TxSubmitterType.GNOSIS_TX_BUILDER,
+        safeAddress,
+        version: '1.0',
+      });
+      writeStrategy({
+        submitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          submitters: {
+            [OWNER_A]: safeBuilder(SAFE_A),
+            [OWNER_B]: safeBuilder(SAFE_B),
+          },
+          fallbackSubmitter: fileSubmitter('fallback'),
+        },
+      });
+
+      const result = await submitChainTransactions(
+        params,
+        CHAIN,
+        [tx(OWNER_A, '0xa1'), tx(OWNER_B, '0xb1')],
+        [tx(OWNER_B, '0xbf')],
+        [],
+        false,
+      );
+
+      expect(result.feeError).to.equal(undefined);
+      const bundles = writeCombinedBundles(directory, result.safePayloads).map(
+        (bundlePath) => readYamlOrJson(bundlePath),
+      );
+      const chainId = String(multiProvider.getChainId(CHAIN));
+      expect(bundles).to.deep.equal([
+        {
+          version: '1.0',
+          chainId,
+          meta: { createdFromSafeAddress: SAFE_A },
+          transactions: [{ data: '0xa1' }],
+        },
+        {
+          version: '1.0',
+          chainId,
+          meta: { createdFromSafeAddress: SAFE_B },
+          transactions: [{ data: '0xb1' }, { data: '0xbf' }],
+        },
+      ]);
+    });
+
+    it('does not re-run the chain submission when its fee txs went through a routingSender feeSubmitter', async () => {
+      let ownershipFailures = 1;
+      const submit = sinon
+        .stub(EV5FileSubmitter.prototype, 'submit')
+        .callsFake(async (...txs) => {
+          if (
+            ownershipFailures > 0 &&
+            txs.some(({ transaction }) => transaction.data === '0xa2')
+          ) {
+            ownershipFailures -= 1;
+            throw new Error('ownership write failed');
+          }
+          return [];
+        });
+      writeStrategy({
+        submitter: fileSubmitter('main'),
+        feeSubmitter: routingWithFiles(),
+      });
+
+      await expect(
+        submitChainTransactions(
+          params,
+          CHAIN,
+          [tx(OWNER_A, '0xa1')],
+          [tx(OWNER_B, '0xbf')],
+          [tx(OWNER_A, '0xa2')],
+          false,
+        ),
+      ).to.be.rejectedWith(Error, 'ownership write failed');
+      expect(submittedBatches(submit)).to.deep.equal([
+        ['0xa1'],
+        ['0xbf'],
+        ['0xa2'],
+      ]);
+    });
+
+    it('does not re-run a failing routingSender submission, whose buckets retry on their own', async function () {
+      this.timeout(10_000);
+      const submit = sinon
+        .stub(EV5FileSubmitter.prototype, 'submit')
+        .rejects(new Error('file write failed'));
+      writeStrategy({ submitter: routingWithFiles() });
+
+      await expect(
+        submitChainTransactions(
+          params,
+          CHAIN,
+          [tx(OWNER_A, '0xa1')],
+          [],
+          [],
+          false,
+        ),
+      ).to.be.rejectedWith(
+        RoutingSenderSubmissionError,
+        `Failed to submit 1 transaction(s) of sender ${OWNER_A} through the ${CustomTxSubmitterType.FILE} submitter on ${CHAIN} after 0 of 1 bucket(s) were submitted: file write failed`,
+      );
+      // Each attempt of the CLI would re-run every retry of the bucket.
+      expect(submit.callCount).to.equal(ROUTING_SENDER_SUBMIT_ATTEMPTS);
     });
   });
 });

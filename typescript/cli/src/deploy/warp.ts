@@ -2103,6 +2103,13 @@ export async function submitChainTransactions(
   const chainStrategyEntry = params.strategyUrl
     ? readChainSubmissionStrategy(params.strategyUrl)[chain]
     : undefined;
+  // A routingSender submitter retries each sender's batch on its own. Extended
+  // chains submit their main and ownership txs through the default jsonRpc
+  // submitter, but their fee txs through the configured feeSubmitter.
+  const submitsThroughRoutingSender =
+    (!isExtendedChain &&
+      chainStrategyEntry?.submitter.type === TxSubmitterType.ROUTING_SENDER) ||
+    chainStrategyEntry?.feeSubmitter?.type === TxSubmitterType.ROUTING_SENDER;
 
   // Fee-contract-owner txs are merged into the main submission only when there is
   // no dedicated feeSubmitter AND the main submitter materializes a payload/file
@@ -2245,7 +2252,9 @@ export async function submitChainTransactions(
         }
       }
     },
-    5, // attempts
+    // Re-running a routingSender submission would re-submit the txs of the
+    // senders already submitted.
+    submitsThroughRoutingSender ? 1 : 5, // attempts
     100, // baseRetryMs
   );
 }
