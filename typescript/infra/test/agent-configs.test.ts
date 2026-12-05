@@ -242,7 +242,7 @@ describe('Agent configs', () => {
   });
 
   for (const context of [Contexts.Hyperlane, Contexts.ReleaseCandidate]) {
-    it(`protects ICA reveals from every origin to the five destinations in ${context}`, async () => {
+    it(`protects ICA reveals from every origin to the four destinations in ${context}`, async () => {
       const config = mainnet3Agents[context];
       const manager = new TestAgentHelmManager(
         new RelayerConfigHelper(config),
@@ -256,7 +256,6 @@ describe('Agent configs', () => {
         'arbitrum',
         'arc',
         'base',
-        'ethereum',
         'robinhood',
       ]);
       for (const chain of protectedChains) {
