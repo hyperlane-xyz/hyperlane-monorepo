@@ -3,17 +3,23 @@ import { BigNumber, Wallet, constants, providers, utils } from 'ethers';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import sinon from 'sinon';
 
 import { TokenRouter__factory } from '@hyperlane-xyz/core';
+import { PartialRegistry } from '@hyperlane-xyz/registry';
 import {
+  type ChainMap,
   type ChainMetadata,
   MultiProtocolProvider,
   MultiProvider,
+  type NormalizedScale,
   TokenStandard,
   type WarpCoreConfig,
 } from '@hyperlane-xyz/sdk';
-import { PartialRegistry } from '@hyperlane-xyz/registry';
 import { ProtocolType, addressToBytes32 } from '@hyperlane-xyz/utils';
+
+import { resolveChains } from '../context/strategies/chain/chainResolver.js';
+import { duster as dusterCommand } from '../commands/warp.js';
 
 import {
   WarpRecipientDuster,
@@ -21,9 +27,16 @@ import {
   resolveConfirmedBlockNumber,
 } from './WarpRecipientDuster.js';
 import { runWarpRouteDuster } from './runner.js';
-import { buildDusterChainTargets, loadDusterConfigFile } from './types.js';
+import {
+  MAX_TIMER_DELAY_MS,
+  MAX_UINT32_DOMAIN,
+  buildDusterChainTargets,
+  loadDusterConfigFile,
+} from './types.js';
 
 const ROUTER_IFACE = TokenRouter__factory.createInterface();
+const SCALE_NUMERATOR_SIGHASH = ROUTER_IFACE.getSighash('scaleNumerator');
+const SCALE_DENOMINATOR_SIGHASH = ROUTER_IFACE.getSighash('scaleDenominator');
 
 const ROUTER_ADDR_A = '0x1111111111111111111111111111111111111111';
 const ROUTER_ADDR_B = '0x2222222222222222222222222222222222222222';
@@ -72,7 +85,12 @@ class MockDusterProvider extends providers.BaseProvider {
   public currentBlockNumber: number;
   public finalizedBlockNumber: number | null = null;
   public throwOnFinalizedTag = false;
+  public throwOnGetLogs = false;
+  public gasPriceWei = 1_000_000_000n;
+  public estimatedGasLimit = 21_000n;
   public logs: providers.Log[] = [];
+  public routerScales = new Map<string, NormalizedScale>();
+  public onGetLogsHook?: () => Promise<void>;
   public getLogsCalls: Array<{
     fromBlock: number;
     toBlock: number;
@@ -97,8 +115,40 @@ class MockDusterProvider extends providers.BaseProvider {
     return this.balances.get(address.toLowerCase()) ?? 0n;
   }
 
+  setRouterScale(address: string, scale: NormalizedScale): void {
+    this.routerScales.set(address.toLowerCase(), scale);
+  }
+
   override async getBlockNumber(): Promise<number> {
     return this.currentBlockNumber;
+  }
+
+  override async getGasPrice(): Promise<BigNumber> {
+    return BigNumber.from(this.gasPriceWei);
+  }
+
+  override async estimateGas(
+    _transaction: utils.Deferrable<providers.TransactionRequest>,
+  ): Promise<BigNumber> {
+    return BigNumber.from(this.estimatedGasLimit);
+  }
+
+  override async call(
+    transaction: utils.Deferrable<providers.TransactionRequest>,
+  ): Promise<string> {
+    const resolvedTo = String((await transaction.to) ?? '').toLowerCase();
+    const resolvedData = String((await transaction.data) ?? '');
+    const scale = this.routerScales.get(resolvedTo) ?? {
+      numerator: 1n,
+      denominator: 1n,
+    };
+    if (resolvedData.startsWith(SCALE_NUMERATOR_SIGHASH)) {
+      return utils.defaultAbiCoder.encode(['uint256'], [scale.numerator]);
+    }
+    if (resolvedData.startsWith(SCALE_DENOMINATOR_SIGHASH)) {
+      return utils.defaultAbiCoder.encode(['uint256'], [scale.denominator]);
+    }
+    throw new Error(`Unexpected eth_call data ${resolvedData} in unit test`);
   }
 
   override async getBlock(
@@ -140,6 +190,12 @@ class MockDusterProvider extends providers.BaseProvider {
   }
 
   override async getLogs(filter: providers.Filter): Promise<providers.Log[]> {
+    if (this.onGetLogsHook) {
+      await this.onGetLogsHook();
+    }
+    if (this.throwOnGetLogs) {
+      throw new Error('Simulated RPC getLogs failure');
+    }
     const fromBlock =
       typeof filter.fromBlock === 'number' ? filter.fromBlock : 0;
     const toBlock =
@@ -188,6 +244,7 @@ class MockDusterSigner extends Wallet {
     private readonly options?: {
       failForRecipients?: Set<string>;
       revertForRecipients?: Set<string>;
+      onBeforeConfirm?: () => void | Promise<void>;
     },
   ) {
     super(Wallet.createRandom().privateKey, mockProvider);
@@ -202,6 +259,7 @@ class MockDusterSigner extends Wallet {
   ): Promise<providers.TransactionResponse> {
     const resolvedTo = await tx.to;
     const resolvedVal = await tx.value;
+    const resolvedGasPrice = await tx.gasPrice;
     const to = utils.getAddress(String(resolvedTo));
     const value = BigNumber.from(resolvedVal ?? 0).toBigInt();
 
@@ -212,10 +270,18 @@ class MockDusterSigner extends Wallet {
     const txHash = makeHash((this.nonceCounter++).toString(16));
     const shouldRevert =
       this.options?.revertForRecipients?.has(to.toLowerCase()) ?? false;
+    const effectiveGasPriceWei =
+      resolvedGasPrice != null
+        ? BigNumber.from(resolvedGasPrice).toBigInt()
+        : this.mockProvider.gasPriceWei;
+    const gasFeeWei = 21_000n * effectiveGasPriceWei;
 
     if (!shouldRevert) {
       const funderBal = this.mockProvider.getStoredBalance(FUNDER_ADDRESS);
-      this.mockProvider.setBalance(FUNDER_ADDRESS, funderBal - value);
+      this.mockProvider.setBalance(
+        FUNDER_ADDRESS,
+        funderBal - value - gasFeeWei,
+      );
       const recipBal = this.mockProvider.getStoredBalance(to);
       this.mockProvider.setBalance(to, recipBal + value);
       this.sentTxs.push({ to, value, txHash });
@@ -231,8 +297,11 @@ class MockDusterSigner extends Wallet {
       value: BigNumber.from(value),
       chainId: 1337,
       confirmations: 1,
-      wait: async () =>
-        ({
+      wait: async () => {
+        if (this.options?.onBeforeConfirm) {
+          await this.options.onBeforeConfirm();
+        }
+        return {
           to,
           from: FUNDER_ADDRESS,
           contractAddress: '',
@@ -245,11 +314,12 @@ class MockDusterSigner extends Wallet {
           blockNumber: this.mockProvider.currentBlockNumber,
           confirmations: 1,
           cumulativeGasUsed: BigNumber.from(21_000),
-          effectiveGasPrice: BigNumber.from(1_000_000_000),
+          effectiveGasPrice: BigNumber.from(effectiveGasPriceWei),
           byzantium: true,
           type: 2,
           status: shouldRevert ? 0 : 1,
-        }) satisfies providers.TransactionReceipt,
+        } satisfies providers.TransactionReceipt;
+      },
     };
   }
 }
@@ -259,6 +329,7 @@ function createMockSigner(
   options?: {
     failForRecipients?: Set<string>;
     revertForRecipients?: Set<string>;
+    onBeforeConfirm?: () => void | Promise<void>;
   },
 ): {
   signer: Wallet;
@@ -269,9 +340,9 @@ function createMockSigner(
 }
 
 function createTestMultiProvider(
-  chainOverrides?: Partial<Record<string, Partial<ChainMetadata>>>,
+  chainOverrides?: ChainMap<Partial<ChainMetadata>>,
 ): MultiProvider {
-  const baseMetadata: Record<string, ChainMetadata> = {
+  const baseMetadata: ChainMap<ChainMetadata> = {
     originchain: {
       name: 'originchain',
       chainId: 100,
@@ -280,6 +351,7 @@ function createTestMultiProvider(
       rpcUrls: [{ http: 'http://127.0.0.1:8545' }],
       nativeToken: { name: 'Ether', symbol: 'ETH', decimals: 18 },
       blocks: { confirmations: 1, reorgPeriod: 0 },
+      ...chainOverrides?.originchain,
     },
     destchain: {
       name: 'destchain',
@@ -324,6 +396,7 @@ describe('WarpRecipientDuster', () => {
   });
 
   afterEach(() => {
+    sinon.restore();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -402,6 +475,100 @@ describe('WarpRecipientDuster', () => {
         JSON.stringify({ dustAmount: '0.001', chains: {} }),
       );
       expect(() => loadDusterConfigFile(configPath)).to.throw();
+    });
+
+    it('rejects origin domain selectors outside uint32 while accepting 0, max uint32, and named chains', () => {
+      const mp = createTestMultiProvider();
+
+      // Valid: 0, "0", MAX_UINT32_DOMAIN, and named chain
+      const validTargets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        originsFilter: ['0', 0, MAX_UINT32_DOMAIN, 'originchain'],
+      });
+      expect(validTargets[0].allowedOriginDomains).to.deep.equal(
+        new Set([0, MAX_UINT32_DOMAIN, 100]),
+      );
+
+      // Invalid numeric string > uint32 via CLI originsFilter
+      expect(() =>
+        buildDusterChainTargets({
+          multiProvider: mp,
+          warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+          chainsFilter: ['destchain'],
+          originsFilter: ['4294967296'],
+        }),
+      ).to.throw(/uint32/);
+
+      // Invalid numeric string > uint32 in config file
+      const overflowCfg = path.join(tempDir, 'overflow-origin.json');
+      fs.writeFileSync(
+        overflowCfg,
+        JSON.stringify({
+          warpRouteId: 'USDC/originchain-destchain',
+          allowedOrigins: ['4294967296'],
+        }),
+      );
+      expect(() => loadDusterConfigFile(overflowCfg)).to.throw(/uint32/);
+
+      // Invalid numeric number > uint32 in config file
+      const overflowNumCfg = path.join(tempDir, 'overflow-origin-num.json');
+      fs.writeFileSync(
+        overflowNumCfg,
+        JSON.stringify({
+          warpRouteId: 'USDC/originchain-destchain',
+          allowedOrigins: [4294967296],
+        }),
+      );
+      expect(() => loadDusterConfigFile(overflowNumCfg)).to.throw();
+    });
+
+    it('preserves registry decimals and symbol when config repeats a router address as shorthand', () => {
+      const configPath = path.join(tempDir, 'repeat-router.json');
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          warpRouteId: 'USDC/originchain-destchain',
+          minTransferAmount: '1',
+          chains: {
+            destchain: {
+              routers: [
+                ROUTER_ADDR_A,
+                '0x7777777777777777777777777777777777777777',
+              ],
+            },
+          },
+        }),
+      );
+
+      const loaded = loadDusterConfigFile(configPath);
+      const mp = createTestMultiProvider();
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        configFile: loaded,
+        chainsFilter: ['destchain'],
+      });
+
+      const knownRouter = targets[0].routers.find(
+        (r) => r.address.toLowerCase() === ROUTER_ADDR_A.toLowerCase(),
+      );
+      const unknownRouter = targets[0].routers.find(
+        (r) =>
+          r.address.toLowerCase() ===
+          '0x7777777777777777777777777777777777777777',
+      );
+
+      expect(knownRouter?.symbol).to.equal('USDC');
+      expect(knownRouter?.decimals).to.equal(6);
+      expect(knownRouter?.minTransferAmountBaseUnits).to.equal(1_000_000n);
+
+      expect(unknownRouter?.symbol).to.equal('WARP');
+      expect(unknownRouter?.decimals).to.equal(18);
+      expect(unknownRouter?.minTransferAmountBaseUnits).to.equal(
+        utils.parseEther('1').toBigInt(),
+      );
     });
   });
 
@@ -568,52 +735,126 @@ describe('WarpRecipientDuster', () => {
       expect(sentTxs).to.have.lengthOf(2);
     });
 
-    it('enforces minTransferAmount, allowedOrigins, and skips self/router/native legs', async () => {
+    it('starts the recipient cooldown at transfer confirmation rather than pre-send', async () => {
+      let fakeNow = 1_700_000_000_000;
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(10);
+      // Confirmation takes 70s while cooldown is 60s
+      const { signer, sentTxs } = createMockSigner(provider, {
+        onBeforeConfirm: () => {
+          fakeNow += 70_000;
+        },
+      });
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 5_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: '41',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        lookbackBlocks: 0,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        now: () => fakeNow,
+      });
+
+      const first = await duster.runCycle();
+      expect(first.totalDusted).to.equal(1);
+      expect(sentTxs).to.have.lengthOf(1);
+
+      // 10s after confirmation (80s after pre-send): cooldown (60s from confirmation) must still be active
+      fakeNow += 10_000;
+      provider.setBalance(RECIPIENT_ALICE, 0n);
+      provider.currentBlockNumber = 11;
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 5_000_000n,
+          blockNumber: 11,
+          logIndex: 0,
+          txHashByte: '42',
+        }),
+      );
+
+      const second = await duster.runCycle();
+      expect(second.totalDusted).to.equal(0);
+      expect(second.chains[0].actions[0].status).to.equal('skipped-cooldown');
+    });
+
+    it('enforces minTransferAmount against inbound credited amount (including scaled routers), allowedOrigins, and skips self/router/native legs', async () => {
       const mp = createTestMultiProvider();
       const provider = new MockDusterProvider(30);
       const { signer, sentTxs } = createMockSigner(provider);
       mp.setProvider('destchain', provider);
       mp.setSigner('destchain', signer);
 
+      // Configure 10:1 inbound scale (scaleNumerator=10, scaleDenominator=1) on ROUTER_ADDR_A
+      provider.setRouterScale(ROUTER_ADDR_A, {
+        numerator: 10n,
+        denominator: 1n,
+      });
+
       provider.logs.push(
-        // Below minTransferAmount (1 USDC = 1_000_000)
+        // Event amount 2_000_000 -> inbound credited amount 200_000 (0.2 USDC < 1 USDC minTransferAmount)
         encodeReceivedTransferLog({
           originDomain: 100,
           recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
-          amountOrId: 500_000n,
+          amountOrId: 2_000_000n,
           blockNumber: 28,
           logIndex: 0,
+          txHashByte: '51',
         }),
         // Disallowed origin domain (999 != 100)
         encodeReceivedTransferLog({
           originDomain: 999,
           recipientBytes32: addressToBytes32(RECIPIENT_BOB),
-          amountOrId: 5_000_000n,
+          amountOrId: 50_000_000n,
           blockNumber: 28,
           logIndex: 1,
+          txHashByte: '52',
         }),
         // Self-transfer to funder address & router address
         encodeReceivedTransferLog({
           originDomain: 100,
           recipientBytes32: addressToBytes32(FUNDER_ADDRESS),
-          amountOrId: 5_000_000n,
+          amountOrId: 50_000_000n,
           blockNumber: 29,
           logIndex: 0,
+          txHashByte: '53',
         }),
         encodeReceivedTransferLog({
           originDomain: 100,
           recipientBytes32: addressToBytes32(ROUTER_ADDR_A),
-          amountOrId: 5_000_000n,
+          amountOrId: 50_000_000n,
           blockNumber: 29,
           logIndex: 1,
+          txHashByte: '54',
         }),
-        // Valid transfer to Carol
+        // Event amount 20_000_000 -> inbound credited amount 2_000_000 (2 USDC >= 1 USDC) to Carol
         encodeReceivedTransferLog({
           originDomain: 100,
           recipientBytes32: addressToBytes32(RECIPIENT_CAROL),
-          amountOrId: 2_000_000n,
+          amountOrId: 20_000_000n,
           blockNumber: 30,
           logIndex: 0,
+          txHashByte: '55',
         }),
       );
 
@@ -622,7 +863,11 @@ describe('WarpRecipientDuster', () => {
         warpCoreConfigs: [
           {
             tokens: [
-              ...SAMPLE_WARP_CORE_CONFIG.tokens,
+              SAMPLE_WARP_CORE_CONFIG.tokens[0],
+              {
+                ...SAMPLE_WARP_CORE_CONFIG.tokens[1],
+                scale: { numerator: 10, denominator: 1 },
+              },
               // EvmHypNative leg on destchain should be excluded automatically
               {
                 chainName: 'destchain',
@@ -657,11 +902,55 @@ describe('WarpRecipientDuster', () => {
       expect(summary.totalEventsObserved).to.equal(5);
       expect(summary.chains[0].eligibleTransfers).to.equal(1);
       expect(summary.totalDusted).to.equal(1);
+      expect(summary.chains[0].actions[0].transferAmountBaseUnits).to.equal(
+        2_000_000n,
+      );
       expect(sentTxs).to.have.lengthOf(1);
       expect(sentTxs[0].to).to.equal(utils.getAddress(RECIPIENT_CAROL));
     });
 
-    it('chunks log queries by maxBlockRange, persists state across restarts, and retries failed recipients without double-dusting', async () => {
+    it('also resolves on-chain scaleNumerator/scaleDenominator when scale is omitted from config', async () => {
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(10);
+      const { signer, sentTxs } = createMockSigner(provider);
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.setRouterScale(ROUTER_ADDR_A, {
+        numerator: 10n,
+        denominator: 1n,
+      });
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 2_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        minTransferAmount: '1',
+        lookbackBlocks: 0,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+      });
+
+      const summary = await duster.runCycle();
+      expect(summary.totalDusted).to.equal(0);
+      expect(sentTxs).to.have.lengthOf(0);
+    });
+
+    it('chunks log queries by maxBlockRange, persists durable state across restarts, and retries failed recipients without double-dusting', async () => {
       const stateFile = path.join(tempDir, 'duster-state.json');
       const mp = createTestMultiProvider();
       const provider = new MockDusterProvider(15);
@@ -680,6 +969,7 @@ describe('WarpRecipientDuster', () => {
           amountOrId: 1_000_000n,
           blockNumber: 11,
           logIndex: 0,
+          txHashByte: '61',
         }),
         encodeReceivedTransferLog({
           originDomain: 100,
@@ -687,6 +977,7 @@ describe('WarpRecipientDuster', () => {
           amountOrId: 1_000_000n,
           blockNumber: 13,
           logIndex: 0,
+          txHashByte: '62',
         }),
         encodeReceivedTransferLog({
           originDomain: 100,
@@ -694,6 +985,7 @@ describe('WarpRecipientDuster', () => {
           amountOrId: 1_000_000n,
           blockNumber: 14,
           logIndex: 1,
+          txHashByte: '63',
         }),
       );
 
@@ -705,6 +997,9 @@ describe('WarpRecipientDuster', () => {
         lookbackBlocks: 5,
         maxBlockRange: 3,
       });
+
+      const fsyncSpy = sinon.spy(fs, 'fsyncSync');
+      const renameSpy = sinon.spy(fs, 'renameSync');
 
       const firstDuster = new WarpRecipientDuster(mp, targets, {
         pollIntervalMs: 1000,
@@ -727,8 +1022,12 @@ describe('WarpRecipientDuster', () => {
         utils.getAddress(RECIPIENT_CAROL),
       ]);
 
-      // Restart from persisted stateFile after RPC recovers for Bob:
-      // Cursor stays at 12 (end of last fully succeeded chunk), Carol is NOT double-dusted, Bob IS dusted!
+      // Verify durable checkpointing: fsyncSync called before and after each renameSync
+      expect(renameSpy.called).to.be.true;
+      expect(fsyncSpy.callCount).to.be.at.least(renameSpy.callCount * 2);
+
+      // Reset Carol's balance to 0 before restarting so her balance cannot mask a lost cooldown record
+      provider.setBalance(RECIPIENT_CAROL, 0n);
       failSet.clear();
       provider.getLogsCalls = [];
 
@@ -745,6 +1044,16 @@ describe('WarpRecipientDuster', () => {
       ).to.deep.equal([[13, 15]]);
       expect(secondSummary.totalDusted).to.equal(1);
       expect(secondSummary.totalFailed).to.equal(0);
+
+      const carolAction = secondSummary.chains[0].actions.find(
+        (a) => a.recipient === utils.getAddress(RECIPIENT_CAROL),
+      );
+      const bobAction = secondSummary.chains[0].actions.find(
+        (a) => a.recipient === utils.getAddress(RECIPIENT_BOB),
+      );
+      expect(carolAction?.status).to.equal('skipped-cooldown');
+      expect(bobAction?.status).to.equal('dusted');
+
       expect(sentTxs.map((t) => t.to)).to.deep.equal([
         utils.getAddress(RECIPIENT_ALICE),
         utils.getAddress(RECIPIENT_CAROL),
@@ -752,7 +1061,339 @@ describe('WarpRecipientDuster', () => {
       ]);
     });
 
-    it('supports dry-run mode without any signer and enforces minFunderBalance in live mode', async () => {
+    it('remembers completed payments when replaying a capped chunk with cooldown disabled, without suppressing new transfers', async () => {
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(12);
+      const { signer, sentTxs } = createMockSigner(provider);
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: '71',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_BOB),
+          amountOrId: 1_000_000n,
+          blockNumber: 11,
+          logIndex: 0,
+          txHashByte: '72',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        maxRecipientBalance: '0.01',
+        lookbackBlocks: 2,
+        maxBlockRange: 5,
+        maxDustsPerCycle: 1,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 0,
+        dryRun: false,
+      });
+
+      // Cycle 1: Alice paid (0.001 <= 0.01), Bob deferred due to maxDustsPerCycle=1
+      const cycle1 = await duster.runCycle();
+      expect(cycle1.totalDusted).to.equal(1);
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_ALICE),
+      ]);
+
+      // Before Cycle 2, a new transfer T3 arrives for Alice at block 13 within the same chunk (10..14)
+      provider.currentBlockNumber = 13;
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 13,
+          logIndex: 0,
+          txHashByte: '73',
+        }),
+      );
+
+      // Cycle 2: T1 is remembered as completed; Bob (block 11) gets the cap slot ahead of T3 (block 13)
+      const cycle2 = await duster.runCycle();
+      expect(cycle2.totalDusted).to.equal(1);
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_ALICE),
+        utils.getAddress(RECIPIENT_BOB),
+      ]);
+
+      // Cycle 3: T1 and T2 are completed; new transfer T3 (block 13) for Alice now gets dusted
+      const cycle3 = await duster.runCycle();
+      expect(cycle3.totalDusted).to.equal(1);
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_ALICE),
+        utils.getAddress(RECIPIENT_BOB),
+        utils.getAddress(RECIPIENT_ALICE),
+      ]);
+    });
+
+    it('keeps initial retry boundary fixed across polls and restarts when lookbackBlocks is 0', async () => {
+      const stateFile = path.join(tempDir, 'fixed-boundary-state.json');
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(100);
+      const { signer, sentTxs } = createMockSigner(provider);
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      // Wallet initially too low to cover minFunderBalance (1 ETH) + dustAmount (0.005 ETH) + fee
+      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('0.5').toBigInt());
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 100,
+          logIndex: 0,
+          txHashByte: '81',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.005',
+        minFunderBalance: '1',
+        lookbackBlocks: 0,
+      });
+
+      const firstDuster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        stateFile,
+      });
+
+      const halted = await firstDuster.runCycle();
+      expect(halted.totalDusted).to.equal(0);
+      expect(halted.chains[0].actions[0].status).to.equal(
+        'skipped-funder-balance',
+      );
+
+      // Confirmed head advances to 105 and process restarts after wallet is funded
+      provider.currentBlockNumber = 105;
+      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('5').toBigInt());
+
+      const restarted = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        stateFile,
+      });
+
+      const recovered = await restarted.runCycle();
+      expect(recovered.chains[0].fromBlock).to.equal(100);
+      expect(recovered.totalDusted).to.equal(1);
+      expect(sentTxs).to.have.lengthOf(1);
+      expect(sentTxs[0].to).to.equal(utils.getAddress(RECIPIENT_ALICE));
+    });
+
+    it('bounds per-transfer retries so a permanently failing recipient marks failed-terminal and unblocks later chunks', async () => {
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(15);
+      // Alice permanently reverts (e.g. contract without receive()), Bob in chunk 2 is healthy
+      const { signer, sentTxs } = createMockSigner(provider, {
+        revertForRecipients: new Set([RECIPIENT_ALICE.toLowerCase()]),
+      });
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 11,
+          logIndex: 0,
+          txHashByte: '91',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_BOB),
+          amountOrId: 1_000_000n,
+          blockNumber: 14,
+          logIndex: 0,
+          txHashByte: '92',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        lookbackBlocks: 5,
+        maxBlockRange: 3,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        maxTransferAttempts: 2,
+      });
+
+      // Poll 1: Alice fails attempt 1/2 (transient, halts chunk 10..12 for retry)
+      const poll1 = await duster.runCycle();
+      expect(poll1.totalFailed).to.equal(1);
+      expect(poll1.totalTerminalFailed).to.equal(0);
+      expect(poll1.chains[0].actions[0].status).to.equal('failed');
+      expect(poll1.totalDusted).to.equal(0);
+
+      // Poll 2: Alice hits attempt 2/2 -> failed-terminal, chunk 10..12 completes, chunk 13..15 dusts Bob!
+      const poll2 = await duster.runCycle();
+      expect(poll2.totalTerminalFailed).to.equal(1);
+      expect(poll2.totalDusted).to.equal(1);
+      expect(poll2.chains[0].actions.map((a) => a.status)).to.deep.equal([
+        'failed-terminal',
+        'dusted',
+      ]);
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_BOB),
+      ]);
+    });
+
+    it('continues scanning healthy chains when another chain RPC fails', async () => {
+      const mp = createTestMultiProvider();
+      const brokenProvider = new MockDusterProvider(20);
+      brokenProvider.throwOnGetLogs = true;
+      const healthyProvider = new MockDusterProvider(20);
+
+      const { signer: signerOrigin } = createMockSigner(brokenProvider);
+      const { signer: signerDest, sentTxs: destSentTxs } =
+        createMockSigner(healthyProvider);
+
+      mp.setProvider('originchain', brokenProvider);
+      mp.setSigner('originchain', signerOrigin);
+      mp.setProvider('destchain', healthyProvider);
+      mp.setSigner('destchain', signerDest);
+
+      healthyProvider.logs.push(
+        encodeReceivedTransferLog({
+          routerAddress: ROUTER_ADDR_A,
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 5_000_000n,
+          blockNumber: 19,
+          logIndex: 0,
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        dustAmount: '0.001',
+        lookbackBlocks: 2,
+      });
+      expect(targets.map((t) => t.chainName)).to.deep.equal([
+        'originchain',
+        'destchain',
+      ]);
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+      });
+
+      const summary = await duster.runCycle();
+      expect(summary.chains).to.have.lengthOf(2);
+      expect(summary.chains[0].chainName).to.equal('originchain');
+      expect(summary.chains[0].failedCount).to.equal(1);
+      expect(summary.chains[0].chainError).to.include('Simulated RPC getLogs');
+
+      expect(summary.chains[1].chainName).to.equal('destchain');
+      expect(summary.chains[1].dustedCount).to.equal(1);
+      expect(destSentTxs).to.have.lengthOf(1);
+    });
+
+    it('reports checkpoint errors separately from confirmed payments without losing tx hash or double-dusting', async () => {
+      const stateFile = path.join(tempDir, 'checkpoint-err-state.json');
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(10);
+      const { signer, sentTxs } = createMockSigner(provider);
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        lookbackBlocks: 0,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        stateFile,
+      });
+
+      const renameStub = sinon
+        .stub(fs, 'renameSync')
+        .onSecondCall()
+        .throws(new Error('Simulated disk EIO on rename'));
+      renameStub.callThrough();
+
+      const summary = await duster.runCycle();
+      expect(summary.totalDusted).to.equal(1);
+      expect(summary.totalFailed).to.equal(0);
+      expect(summary.totalCheckpointErrors).to.equal(1);
+      expect(summary.chains[0].actions[0].status).to.equal('dusted');
+      expect(summary.chains[0].actions[0].dustTxHash).to.equal(
+        sentTxs[0].txHash,
+      );
+      expect(summary.chains[0].actions[0].checkpointError).to.include(
+        'Simulated disk EIO',
+      );
+
+      // Next cycle after disk recovers: Alice is not double-dusted and stateFile is persisted
+      renameStub.restore();
+      const recovered = await duster.runCycle();
+      expect(recovered.totalDusted).to.equal(0);
+      expect(recovered.totalCheckpointErrors).to.equal(0);
+      expect(sentTxs).to.have.lengthOf(1);
+      const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      expect(persisted.lastProcessedBlocks.destchain).to.equal(10);
+    });
+
+    it('supports dry-run without advancing live stateFile and includes transaction fee in wallet reserve check', async () => {
+      const stateFile = path.join(tempDir, 'dry-vs-live-state.json');
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          lastProcessedBlocks: { destchain: 9 },
+          dustedRecipients: {},
+        }),
+      );
+      const initialStateContents = fs.readFileSync(stateFile, 'utf8');
+
       const mp = createTestMultiProvider();
       const provider = new MockDusterProvider(10);
       mp.setProvider('destchain', provider);
@@ -775,34 +1416,53 @@ describe('WarpRecipientDuster', () => {
         lookbackBlocks: 2,
       });
 
-      // Dry-run works with no signer attached to MultiProvider
+      // Dry-run works with no signer attached, advances in-memory cursor across polls, and leaves stateFile untouched
       const dryRunDuster = new WarpRecipientDuster(mp, targets, {
         pollIntervalMs: 50,
         recipientCooldownMs: 60_000,
         dryRun: true,
+        stateFile,
       });
 
-      const drySummary = await dryRunDuster.runCycle();
-      expect(drySummary.totalDryRun).to.equal(1);
-      expect(drySummary.totalDusted).to.equal(0);
+      const drySummary1 = await dryRunDuster.runCycle();
+      expect(drySummary1.totalDryRun).to.equal(1);
+      expect(drySummary1.totalDusted).to.equal(0);
+      expect(fs.readFileSync(stateFile, 'utf8')).to.equal(initialStateContents);
 
-      // Live mode halts dusting when funder balance would drop below minFunderBalance
+      // Second dry-run poll does not repeat already-previewed block 10
+      const drySummary2 = await dryRunDuster.runCycle();
+      expect(drySummary2.totalDryRun).to.equal(0);
+      expect(fs.readFileSync(stateFile, 'utf8')).to.equal(initialStateContents);
+
+      // Live mode starting from the same stateFile still sees block 10!
+      // Exact minFunderBalance (1.0 ETH) + dustAmount (0.005 ETH) = 1.005 ETH is rejected because it cannot cover gas fee
       const { signer, sentTxs } = createMockSigner(provider);
       mp.setSigner('destchain', signer);
-      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('1.001').toBigInt());
+      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('1.005').toBigInt());
 
       const liveDuster = new WarpRecipientDuster(mp, targets, {
         pollIntervalMs: 50,
         recipientCooldownMs: 60_000,
         dryRun: false,
+        stateFile,
       });
 
-      const lowFunderSummary = await liveDuster.runCycle();
-      expect(lowFunderSummary.totalDusted).to.equal(0);
-      expect(lowFunderSummary.chains[0].actions[0].status).to.equal(
+      const exactWithoutFeeSummary = await liveDuster.runCycle();
+      expect(exactWithoutFeeSummary.totalDusted).to.equal(0);
+      expect(exactWithoutFeeSummary.chains[0].actions[0].status).to.equal(
         'skipped-funder-balance',
       );
       expect(sentTxs).to.have.lengthOf(0);
+
+      // Adding conservative fee headroom (1.006 ETH) allows the send and keeps post-tx funder balance >= 1.0 ETH
+      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('1.006').toBigInt());
+      const fundedSummary = await liveDuster.runCycle();
+      expect(fundedSummary.totalDusted).to.equal(1);
+      expect(sentTxs).to.have.lengthOf(1);
+      expect(
+        provider.getStoredBalance(FUNDER_ADDRESS) >=
+          utils.parseEther('1').toBigInt(),
+      ).to.be.true;
 
       // Daemon start/stop halts promptly on AbortController abort
       const controller = new AbortController();
@@ -810,7 +1470,74 @@ describe('WarpRecipientDuster', () => {
       await dryRunDuster.start(controller.signal);
     });
 
-    it('runs a single cycle via runWarpRouteDuster (--once) and records reverted dust txs as failed', async () => {
+    it('guarantees at most one active polling loop when stop() is followed by start() during an in-flight cycle', async () => {
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(10);
+      mp.setProvider('destchain', provider);
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        lookbackBlocks: 0,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 25,
+        recipientCooldownMs: 60_000,
+        dryRun: true,
+      });
+
+      let activeCycles = 0;
+      let maxConcurrentCycles = 0;
+      let totalCycles = 0;
+      let firstCycleEntered = false;
+      let resolveFirstCycle = () => {};
+      const firstCycleGate = new Promise<void>((resolve) => {
+        resolveFirstCycle = resolve;
+      });
+      const secondAbort = new AbortController();
+
+      provider.onGetLogsHook = async () => {
+        activeCycles += 1;
+        totalCycles += 1;
+        maxConcurrentCycles = Math.max(maxConcurrentCycles, activeCycles);
+        try {
+          if (totalCycles === 1) {
+            firstCycleEntered = true;
+            await firstCycleGate;
+          } else if (totalCycles >= 2) {
+            secondAbort.abort();
+          }
+        } finally {
+          activeCycles -= 1;
+        }
+      };
+
+      const firstStartPromise = duster.start();
+      try {
+        while (!firstCycleEntered) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        // Stop and immediately restart while cycle 1 is still in flight
+        duster.stop();
+        const secondStartPromise = duster.start(secondAbort.signal);
+
+        // Advance confirmed head so the restarted loop executes a log scan on cycle 2
+        provider.currentBlockNumber = 11;
+        resolveFirstCycle();
+        await Promise.all([firstStartPromise, secondStartPromise]);
+
+        expect(maxConcurrentCycles).to.equal(1);
+        expect(totalCycles).to.equal(2);
+      } finally {
+        duster.stop();
+        resolveFirstCycle();
+      }
+    });
+
+    it('runs a single cycle via runWarpRouteDuster (--once), reuses cached config routes, exits nonzero on failed transfers, and rejects timer-overflow pollInterval', async () => {
       const mp = createTestMultiProvider();
       const provider = new MockDusterProvider(40);
       const { signer } = createMockSigner(provider, {
@@ -826,6 +1553,7 @@ describe('WarpRecipientDuster', () => {
           amountOrId: 3_000_000n,
           blockNumber: 39,
           logIndex: 0,
+          txHashByte: 'a1',
         }),
         encodeReceivedTransferLog({
           originDomain: 100,
@@ -833,36 +1561,97 @@ describe('WarpRecipientDuster', () => {
           amountOrId: 3_000_000n,
           blockNumber: 40,
           logIndex: 0,
+          txHashByte: 'a2',
         }),
       );
 
-      const registry = new PartialRegistry({
-        chainMetadata: mp.metadata,
-      });
+      let getWarpRouteCalls = 0;
+      const configPath = path.join(tempDir, 'config-only-route.json');
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          warpRouteId: 'USDC/originchain-destchain',
+        }),
+      );
 
+      const baseRegistry = new PartialRegistry({
+        chainMetadata: mp.metadata,
+        warpRoutes: [SAMPLE_WARP_CORE_CONFIG],
+      });
+      const getWarpRouteStub = sinon
+        .stub(baseRegistry, 'getWarpRoute')
+        .callsFake(() => {
+          getWarpRouteCalls += 1;
+          return SAMPLE_WARP_CORE_CONFIG;
+        });
+
+      const context = {
+        registry: baseRegistry,
+        chainMetadata: mp.metadata,
+        multiProvider: mp,
+        multiProtocolProvider: new MultiProtocolProvider(mp.metadata),
+        altVmProviders: {},
+        altVmSigners: {},
+        supportedProtocols: [ProtocolType.Ethereum],
+        key: {},
+        skipConfirmation: true,
+      };
+
+      // Signer chain resolution resolves config-only route during setup
+      const resolvedChains = await resolveChains({
+        _: ['warp', 'duster'],
+        config: configPath,
+        chains: ['destchain'],
+        context,
+      });
+      expect(resolvedChains).to.deep.equal(['destchain']);
+      const callsDuringResolve = getWarpRouteCalls;
+      expect(callsDuringResolve).to.be.greaterThan(0);
+
+      // Runner reuses the cached route selection without calling getWarpRoute again
       const summary = await runWarpRouteDuster({
-        context: {
-          registry,
-          chainMetadata: mp.metadata,
-          multiProvider: mp,
-          multiProtocolProvider: new MultiProtocolProvider(mp.metadata),
-          altVmProviders: {},
-          altVmSigners: {},
-          supportedProtocols: [ProtocolType.Ethereum],
-          key: {},
-          skipConfirmation: true,
-          warpCoreConfig: SAMPLE_WARP_CORE_CONFIG,
-        },
-        warpRouteId: 'USDC/originchain-destchain',
+        context,
+        configPath,
         chains: ['destchain'],
         dustAmount: '0.0015',
         lookbackBlocks: 3,
         once: true,
       });
 
+      expect(getWarpRouteStub.callCount).to.equal(callsDuringResolve);
       expect(summary).to.not.be.undefined;
       expect(summary?.totalDusted).to.equal(1);
       expect(summary?.totalFailed).to.equal(1);
+
+      // One-shot CLI command handler exits with status 1 when summary reports failed transfers
+      const exitStub = sinon.stub(process, 'exit');
+      await dusterCommand.handler({
+        _: ['warp', 'duster'],
+        $0: 'hyperlane',
+        context,
+        config: configPath,
+        chains: ['destchain'],
+        dustAmount: '0.0015',
+        lookbackBlocks: 3,
+        once: true,
+      });
+      expect(exitStub.calledWith(1)).to.be.true;
+      exitStub.restore();
+
+      // Rejects pollInterval exceeding Node's 32-bit timer limit
+      let timerErr: unknown;
+      try {
+        await runWarpRouteDuster({
+          context,
+          configPath,
+          chains: ['destchain'],
+          pollInterval: MAX_TIMER_DELAY_MS + 1,
+          once: true,
+        });
+      } catch (err) {
+        timerErr = err;
+      }
+      expect(timerErr).to.be.instanceOf(Error);
     });
   });
 });

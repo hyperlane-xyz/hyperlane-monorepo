@@ -952,7 +952,7 @@ export const duster: CommandModuleWithContext<
   handler: async (args) => {
     logCommandHeader('Hyperlane Warp Route Recipient Duster');
     try {
-      await runWarpRouteDuster({
+      const summary = await runWarpRouteDuster({
         context: args.context,
         warpRouteId: args.warpRouteId,
         configPath: args.config,
@@ -972,6 +972,12 @@ export const duster: CommandModuleWithContext<
         once: args.once,
         dryRun: args.dryRun,
       });
+      if (summary && summary.totalFailed > 0) {
+        errorRed(
+          `Warp duster cycle completed with ${summary.totalFailed} failed dust transfer(s)`,
+        );
+        process.exit(1);
+      }
     } catch (e: unknown) {
       errorRed(`Warp duster error: ${util.format(e)}`);
       process.exit(1);

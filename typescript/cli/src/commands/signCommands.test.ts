@@ -2,6 +2,14 @@ import { expect } from 'chai';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import sinon from 'sinon';
+
+import { MultiProtocolProvider, MultiProvider } from '@hyperlane-xyz/sdk';
+import { PartialRegistry } from '@hyperlane-xyz/registry';
+import { ProtocolType, rootLogger } from '@hyperlane-xyz/utils';
+
+import { resolveChains } from '../context/strategies/chain/chainResolver.js';
+import { runWarpRouteDuster } from '../duster/runner.js';
 
 import {
   CONDITIONAL_SIGN_COMMANDS,
@@ -10,6 +18,10 @@ import {
 } from './signCommands.js';
 
 describe('signCommands', () => {
+  afterEach(() => {
+    sinon.restore();
+  });
+
   describe('isSignCommand', () => {
     it('returns true for commands in SIGN_COMMANDS', () => {
       for (const cmd of SIGN_COMMANDS) {
@@ -66,6 +78,100 @@ describe('signCommands', () => {
           fs.writeFileSync(dryCfg, 'dryRun: true\n');
           expect(isSignCommand({ _: ['warp', 'duster'], config: dryCfg })).to.be
             .false;
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      });
+
+      it('logs caught config read errors instead of swallowing silently', () => {
+        const debugSpy = sinon.spy(rootLogger, 'debug');
+        const missingPath = path.join(
+          os.tmpdir(),
+          `nonexistent-duster-${Date.now()}.yaml`,
+        );
+
+        expect(isSignCommand({ _: ['warp', 'duster'], config: missingPath })).to
+          .be.true;
+        expect(debugSpy.calledOnce).to.be.true;
+      });
+
+      it('reuses a single captured config snapshot across signing check, chain resolution, and execution', async () => {
+        const tmpDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'sign-duster-snapshot-'),
+        );
+        try {
+          const cfgPath = path.join(tmpDir, 'duster.json');
+          const routerAddress = '0x1111111111111111111111111111111111111111';
+          fs.writeFileSync(
+            cfgPath,
+            JSON.stringify({
+              dryRun: true,
+              chains: {
+                ethereum: {
+                  routers: [routerAddress],
+                },
+              },
+            }),
+          );
+
+          const metadata = {
+            ethereum: {
+              name: 'ethereum',
+              chainId: 1,
+              domainId: 1,
+              protocol: ProtocolType.Ethereum,
+              rpcUrls: [{ http: 'http://127.0.0.1:8545' }],
+            },
+          };
+          const multiProvider = new MultiProvider(metadata);
+          const provider = multiProvider.getProvider('ethereum');
+          sinon.stub(provider, 'getBlockNumber').resolves(10);
+          sinon.stub(provider, 'getLogs').resolves([]);
+
+          const registry = new PartialRegistry({ chainMetadata: metadata });
+          const context = {
+            registry,
+            chainMetadata: multiProvider.metadata,
+            multiProvider,
+            multiProtocolProvider: new MultiProtocolProvider(metadata),
+            altVmProviders: {},
+            altVmSigners: {},
+            supportedProtocols: [ProtocolType.Ethereum],
+            skipConfirmation: true,
+          };
+
+          const argv = {
+            _: ['warp', 'duster'],
+            config: cfgPath,
+            context,
+          };
+
+          expect(isSignCommand(argv)).to.be.false;
+
+          // Mutate the on-disk config to dryRun: false after isSignCommand ran
+          fs.writeFileSync(
+            cfgPath,
+            JSON.stringify({
+              dryRun: false,
+              chains: {
+                ethereum: {
+                  routers: [routerAddress],
+                },
+              },
+            }),
+          );
+
+          const chains = await resolveChains(argv);
+          expect(chains).to.deep.equal(['ethereum']);
+          expect(context).to.have.property('dusterConfigFile');
+
+          // Execution still runs in dryRun mode using the initial snapshot (no signer required)
+          const summary = await runWarpRouteDuster({
+            context,
+            configPath: cfgPath,
+            once: true,
+          });
+          expect(summary?.totalFailed).to.equal(0);
         } finally {
           fs.rmSync(tmpDir, { recursive: true, force: true });
         }

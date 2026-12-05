@@ -4,21 +4,36 @@ import { z } from 'zod';
 import {
   type ChainName,
   type MultiProvider,
+  type NormalizedScale,
   TOKEN_HYP_STANDARDS,
   TokenStandard,
   type WarpCoreConfig,
+  normalizeScale,
 } from '@hyperlane-xyz/sdk';
 import { type Address, ProtocolType, assert } from '@hyperlane-xyz/utils';
 
 import { readYamlOrJson } from '../utils/files.js';
 
 const DECIMAL_STRING_REGEX = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const DIGITS_ONLY_REGEX = /^\d+$/;
+
+export const MAX_UINT32_DOMAIN = 0xffffffff;
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+export const DEFAULT_MAX_TRANSFER_ATTEMPTS = 3;
 
 function hasNonZeroDigit(decimalValue: string): boolean {
   for (const ch of decimalValue) {
     if (ch >= '1' && ch <= '9') return true;
   }
   return false;
+}
+
+function isValidUint32NumericSelector(value: string): boolean {
+  if (!DIGITS_ONLY_REGEX.test(value)) {
+    return true;
+  }
+  const parsed = BigInt(value);
+  return parsed >= 0n && parsed <= BigInt(MAX_UINT32_DOMAIN);
 }
 
 export const NonNegativeDecimalStringSchema = z
@@ -39,16 +54,34 @@ export const EvmAddressSchema = z
   .transform((val) => ethersUtils.getAddress(val));
 
 export const OriginSelectorSchema = z.union([
-  z.string().trim().min(1),
-  z.number().int().nonnegative(),
+  z
+    .string()
+    .trim()
+    .min(1)
+    .refine(
+      isValidUint32NumericSelector,
+      `Numeric origin domain ID must be within uint32 range (0..${MAX_UINT32_DOMAIN})`,
+    ),
+  z.number().int().min(0).max(MAX_UINT32_DOMAIN),
 ]);
 
 export type OriginSelector = z.infer<typeof OriginSelectorSchema>;
 
+export const RouterScaleConfigSchema = z.union([
+  z.number().int().positive(),
+  z.object({
+    numerator: z.number().int().positive(),
+    denominator: z.number().int().positive(),
+  }),
+]);
+
+export type RouterScaleConfig = z.infer<typeof RouterScaleConfigSchema>;
+
 export const DusterRouterConfigSchema = z.object({
   address: EvmAddressSchema,
-  symbol: z.string().trim().min(1).default('WARP'),
-  decimals: z.number().int().min(0).max(36).default(18),
+  symbol: z.string().trim().min(1).optional(),
+  decimals: z.number().int().min(0).max(36).optional(),
+  scale: RouterScaleConfigSchema.optional(),
   minTransferAmount: NonNegativeDecimalStringSchema.optional(),
 });
 
@@ -87,6 +120,11 @@ export const DusterConfigFileSchema = z
     confirmations: z.number().int().nonnegative().optional(),
     recipientCooldownMs: z.number().int().nonnegative().default(86_400_000),
     maxDustsPerCycle: z.number().int().positive().default(50),
+    maxTransferAttempts: z
+      .number()
+      .int()
+      .positive()
+      .default(DEFAULT_MAX_TRANSFER_ATTEMPTS),
     stateFile: z.string().trim().min(1).optional(),
     dryRun: z.boolean().default(false),
     chains: z.record(z.string(), DusterChainConfigSchema).default({}),
@@ -120,6 +158,8 @@ export interface MonitoredRouter {
   symbol: string;
   decimals: number;
   minTransferAmountBaseUnits: bigint;
+  scale?: NormalizedScale;
+  standard?: TokenStandard;
 }
 
 export interface DusterChainTarget {
@@ -144,7 +184,8 @@ export type DustActionStatus =
   | 'skipped-cooldown'
   | 'skipped-cap'
   | 'skipped-funder-balance'
-  | 'failed';
+  | 'failed'
+  | 'failed-terminal';
 
 export interface DustActionRecord {
   chainName: ChainName;
@@ -159,6 +200,8 @@ export interface DustActionRecord {
   status: DustActionStatus;
   dustTxHash?: string;
   error?: string;
+  checkpointError?: string;
+  attempt?: number;
 }
 
 export interface ChainCycleSummary {
@@ -171,6 +214,9 @@ export interface ChainCycleSummary {
   dryRunCount: number;
   skippedCount: number;
   failedCount: number;
+  terminalFailedCount: number;
+  checkpointErrors: string[];
+  chainError?: string;
   actions: DustActionRecord[];
 }
 
@@ -181,21 +227,57 @@ export interface DustCycleSummary {
   totalDryRun: number;
   totalSkipped: number;
   totalFailed: number;
+  totalTerminalFailed: number;
+  totalCheckpointErrors: number;
 }
 
 export const DusterPersistedStateSchema = z.object({
   lastProcessedBlocks: z
     .record(z.string(), z.number().int().nonnegative())
     .default({}),
+  pendingStartBlocks: z
+    .record(z.string(), z.number().int().nonnegative())
+    .default({}),
   dustedRecipients: z
+    .record(z.string(), z.record(z.string(), z.number().int().nonnegative()))
+    .default({}),
+  completedTransfers: z
+    .record(z.string(), z.record(z.string(), z.number().int().nonnegative()))
+    .default({}),
+  transferFailureCounts: z
     .record(z.string(), z.record(z.string(), z.number().int().nonnegative()))
     .default({}),
 });
 
 export type DusterPersistedState = z.infer<typeof DusterPersistedStateSchema>;
 
-export function loadDusterConfigFile(configPath: string): DusterConfigFile {
+interface RawDusterConfigSnapshot {
+  configPath: string;
+  raw: unknown;
+}
+
+const configSnapshotCache = new WeakMap<object, RawDusterConfigSnapshot>();
+
+export function captureDusterConfigSnapshot(
+  carrier: object,
+  configPath: string,
+): unknown {
+  const cached = configSnapshotCache.get(carrier);
+  if (cached && cached.configPath === configPath) {
+    return cached.raw;
+  }
   const raw = readYamlOrJson(configPath);
+  configSnapshotCache.set(carrier, { configPath, raw });
+  return raw;
+}
+
+export function loadDusterConfigFile(
+  configPath: string,
+  snapshotCarrier?: object,
+): DusterConfigFile {
+  const raw = snapshotCarrier
+    ? captureDusterConfigSnapshot(snapshotCarrier, configPath)
+    : readYamlOrJson(configPath);
   const parsed = DusterConfigFileSchema.safeParse(raw);
   if (!parsed.success) {
     throw new Error(
@@ -222,6 +304,27 @@ export function isEligibleEvmWarpRouterStandard(
   );
 }
 
+function parseNumericUint32Domain(
+  rawValue: number | string,
+  label: string,
+): number {
+  if (typeof rawValue === 'number') {
+    assert(
+      Number.isInteger(rawValue) &&
+        rawValue >= 0 &&
+        rawValue <= MAX_UINT32_DOMAIN,
+      `Origin domain "${label}" in warp duster allowedOrigins must be an integer within uint32 range (0..${MAX_UINT32_DOMAIN})`,
+    );
+    return rawValue;
+  }
+  const parsed = BigInt(rawValue);
+  assert(
+    parsed >= 0n && parsed <= BigInt(MAX_UINT32_DOMAIN),
+    `Origin domain "${label}" in warp duster allowedOrigins must be within uint32 range (0..${MAX_UINT32_DOMAIN})`,
+  );
+  return Number(parsed);
+}
+
 function resolveOriginDomains(
   multiProvider: MultiProvider,
   selectors: readonly OriginSelector[] | undefined,
@@ -232,49 +335,45 @@ function resolveOriginDomains(
   const domains = new Set<number>();
   for (const selector of selectors) {
     if (typeof selector === 'number') {
-      domains.add(selector);
+      domains.add(parseNumericUint32Domain(selector, String(selector)));
       continue;
     }
-    if (/^\d+$/.test(selector)) {
-      domains.add(Number(selector));
+    const trimmed = selector.trim();
+    if (DIGITS_ONLY_REGEX.test(trimmed)) {
+      domains.add(parseNumericUint32Domain(trimmed, trimmed));
       continue;
     }
-    const domainId = multiProvider.tryGetDomainId(selector);
+    if (/^[+-]?\d+$/.test(trimmed)) {
+      throw new Error(
+        `Origin domain "${trimmed}" in warp duster allowedOrigins must be within uint32 range (0..${MAX_UINT32_DOMAIN})`,
+      );
+    }
+    const domainId = multiProvider.tryGetDomainId(trimmed);
     assert(
       domainId !== null,
-      `Unknown origin chain "${selector}" in warp duster allowedOrigins`,
+      `Unknown origin chain "${trimmed}" in warp duster allowedOrigins`,
     );
     domains.add(domainId);
   }
   return domains;
 }
 
-export interface BuildDusterTargetsParams {
-  multiProvider: MultiProvider;
-  warpCoreConfigs?: readonly WarpCoreConfig[];
-  configFile?: DusterConfigFile;
-  chainsFilter?: readonly ChainName[];
-  originsFilter?: readonly OriginSelector[];
-  dustAmount?: string;
-  maxRecipientBalance?: string;
-  minTransferAmount?: string;
-  minFunderBalance?: string;
-  confirmations?: number;
-  lookbackBlocks?: number;
-  maxBlockRange?: number;
-  maxDustsPerCycle?: number;
+interface RawMonitoredRouterInfo {
+  address: Address;
+  symbol: string;
+  decimals: number;
+  scale?: NormalizedScale;
+  standard?: TokenStandard;
+  routerMinTransfer?: string;
 }
 
-export function buildDusterChainTargets(
-  params: BuildDusterTargetsParams,
-): DusterChainTarget[] {
-  const {
-    multiProvider,
-    warpCoreConfigs = [],
-    configFile,
-    chainsFilter,
-    originsFilter,
-  } = params;
+function collectRawRoutersByChain(params: {
+  multiProvider: MultiProvider;
+  warpCoreConfigs: readonly WarpCoreConfig[];
+  configFile?: DusterConfigFile;
+  chainsFilter?: readonly ChainName[];
+}): Map<ChainName, Map<string, RawMonitoredRouterInfo>> {
+  const { multiProvider, warpCoreConfigs, configFile, chainsFilter } = params;
 
   const explicitChainsSet =
     chainsFilter && chainsFilter.length > 0 ? new Set(chainsFilter) : undefined;
@@ -291,15 +390,7 @@ export function buildDusterChainTargets(
 
   const rawRoutersByChain = new Map<
     ChainName,
-    Map<
-      string,
-      {
-        address: Address;
-        symbol: string;
-        decimals: number;
-        routerMinTransfer?: string;
-      }
-    >
+    Map<string, RawMonitoredRouterInfo>
   >();
 
   const ensureRouterMap = (chainName: ChainName) => {
@@ -337,6 +428,9 @@ export function buildDusterChainTargets(
           address: checksumAddress,
           symbol: token.symbol,
           decimals: token.decimals,
+          scale:
+            token.scale !== undefined ? normalizeScale(token.scale) : undefined,
+          standard: token.standard,
         });
       }
     }
@@ -363,22 +457,100 @@ export function buildDusterChainTargets(
       for (const routerEntry of chainCfg.routers) {
         if (typeof routerEntry === 'string') {
           const checksumAddress = ethersUtils.getAddress(routerEntry);
-          chainRouters.set(checksumAddress.toLowerCase(), {
-            address: checksumAddress,
-            symbol: 'WARP',
-            decimals: 18,
-          });
+          const lower = checksumAddress.toLowerCase();
+          if (!chainRouters.has(lower)) {
+            chainRouters.set(lower, {
+              address: checksumAddress,
+              symbol: 'WARP',
+              decimals: 18,
+            });
+          }
         } else {
-          chainRouters.set(routerEntry.address.toLowerCase(), {
+          const lower = routerEntry.address.toLowerCase();
+          const existing = chainRouters.get(lower);
+          chainRouters.set(lower, {
             address: routerEntry.address,
-            symbol: routerEntry.symbol,
-            decimals: routerEntry.decimals,
-            routerMinTransfer: routerEntry.minTransferAmount,
+            symbol: routerEntry.symbol ?? existing?.symbol ?? 'WARP',
+            decimals: routerEntry.decimals ?? existing?.decimals ?? 18,
+            scale:
+              routerEntry.scale !== undefined
+                ? normalizeScale(routerEntry.scale)
+                : existing?.scale,
+            standard: existing?.standard,
+            routerMinTransfer:
+              routerEntry.minTransferAmount ?? existing?.routerMinTransfer,
           });
         }
       }
     }
   }
+
+  return rawRoutersByChain;
+}
+
+export function resolveEligibleDusterChains(params: {
+  multiProvider: MultiProvider;
+  warpCoreConfigs?: readonly WarpCoreConfig[];
+  configFile?: DusterConfigFile;
+  chainsFilter?: readonly ChainName[];
+}): ChainName[] {
+  const rawRoutersByChain = collectRawRoutersByChain({
+    multiProvider: params.multiProvider,
+    warpCoreConfigs: params.warpCoreConfigs ?? [],
+    configFile: params.configFile,
+    chainsFilter: params.chainsFilter,
+  });
+
+  const eligibleChains = new Set<ChainName>();
+  for (const [chainName, routers] of rawRoutersByChain.entries()) {
+    if (
+      routers.size > 0 &&
+      params.configFile?.chains[chainName]?.enabled !== false
+    ) {
+      eligibleChains.add(chainName);
+    }
+  }
+
+  if (params.chainsFilter && params.chainsFilter.length > 0) {
+    return params.chainsFilter.filter((chain) => eligibleChains.has(chain));
+  }
+
+  return Array.from(eligibleChains);
+}
+
+export interface BuildDusterTargetsParams {
+  multiProvider: MultiProvider;
+  warpCoreConfigs?: readonly WarpCoreConfig[];
+  configFile?: DusterConfigFile;
+  chainsFilter?: readonly ChainName[];
+  originsFilter?: readonly OriginSelector[];
+  dustAmount?: string;
+  maxRecipientBalance?: string;
+  minTransferAmount?: string;
+  minFunderBalance?: string;
+  confirmations?: number;
+  lookbackBlocks?: number;
+  maxBlockRange?: number;
+  maxDustsPerCycle?: number;
+}
+
+export function buildDusterChainTargets(
+  params: BuildDusterTargetsParams,
+): DusterChainTarget[] {
+  const {
+    multiProvider,
+    warpCoreConfigs = [],
+    configFile,
+    chainsFilter,
+    originsFilter,
+  } = params;
+
+  const rawRoutersByChain = collectRawRoutersByChain({
+    multiProvider,
+    warpCoreConfigs,
+    configFile,
+    chainsFilter,
+  });
 
   const targets: DusterChainTarget[] = [];
 
@@ -463,6 +635,8 @@ export function buildDusterChainTargets(
         symbol: routerInfo.symbol,
         decimals: routerInfo.decimals,
         minTransferAmountBaseUnits,
+        scale: routerInfo.scale,
+        standard: routerInfo.standard,
       });
     }
 

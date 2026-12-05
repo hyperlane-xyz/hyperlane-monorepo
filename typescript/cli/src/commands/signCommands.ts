@@ -1,4 +1,6 @@
-import { readYamlOrJson } from '@hyperlane-xyz/utils/fs';
+import { rootLogger } from '@hyperlane-xyz/utils';
+
+import { captureDusterConfigSnapshot } from '../duster/types.js';
 
 // Commands that send tx and require a key to sign.
 // It's useful to have this listed here so the context
@@ -29,18 +31,26 @@ export function isSignCommand(argv: any): boolean {
   );
   if (matchedConditional) {
     if (matchedConditional === 'duster' || matchedConditional === 'dust') {
-      if (argv.dryRun) {
-        return false;
-      }
       if (typeof argv.config === 'string' && argv.config.length > 0) {
         try {
-          const parsed = readYamlOrJson<Record<string, unknown>>(argv.config);
-          if (parsed && typeof parsed === 'object' && parsed.dryRun === true) {
+          const parsed = captureDusterConfigSnapshot(argv, argv.config);
+          if (
+            typeof parsed === 'object' &&
+            parsed !== null &&
+            'dryRun' in parsed &&
+            parsed.dryRun === true
+          ) {
             return false;
           }
-        } catch {
-          // Defer config parse errors to command execution
+        } catch (error) {
+          rootLogger.debug(
+            { config: argv.config, error },
+            'Failed to read warp duster config during signing check; deferring validation to execution',
+          );
         }
+      }
+      if (argv.dryRun) {
+        return false;
       }
       return true;
     }
