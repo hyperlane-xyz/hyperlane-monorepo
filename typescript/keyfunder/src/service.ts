@@ -1,16 +1,11 @@
 #!/usr/bin/env node
 import 'zod/compile';
 
-import { Wallet } from 'ethers';
-
 import { DEFAULT_GITHUB_REGISTRY } from '@hyperlane-xyz/registry';
 import { getRegistry } from '@hyperlane-xyz/registry/fs';
-import { ChainMetadata, HyperlaneIgp, MultiProvider } from '@hyperlane-xyz/sdk';
-import { TronWallet } from '@hyperlane-xyz/tron-sdk';
+import { HyperlaneIgp, MultiProvider } from '@hyperlane-xyz/sdk';
 import {
-  ProtocolType,
   applyRpcUrlOverridesFromEnv,
-  assert,
   createServiceLogger,
   rootLogger,
 } from '@hyperlane-xyz/utils';
@@ -18,17 +13,11 @@ import {
 import { KeyFunderConfigLoader } from './config/KeyFunderConfig.js';
 import { KeyFunder } from './core/KeyFunder.js';
 import {
-  connectCosmosChainClient,
   isCosmosProtocol,
   type CosmosChainClient,
 } from './cosmos/CosmosChainClient.js';
 import { KeyFunderMetrics } from './metrics/Metrics.js';
-
-function getPrivateKeyForChain(chain: string, defaultKey: string): string {
-  const envKey = `HYP_KEY_${chain.toUpperCase().replace(/-/g, '_')}`;
-  const chainKey = process.env[envKey]?.trim();
-  return chainKey && chainKey.length > 0 ? chainKey : defaultKey;
-}
+import { configureKeyFunderSigners } from './utils/keyFunderSigners.js';
 
 async function main(): Promise<void> {
   const VERSION = process.env.SERVICE_VERSION ?? 'dev';
@@ -61,7 +50,11 @@ async function main(): Promise<void> {
     const configLoader = KeyFunderConfigLoader.load(configFile);
     const config = configLoader.config;
     const configuredChains = configLoader.getConfiguredChains();
-    logger.info({ chains: configuredChains }, 'Loaded keyfunder configuration');
+    const chainsToProcess = configLoader.getChainsToProcess();
+    logger.info(
+      { chains: configuredChains, activeChains: chainsToProcess },
+      'Loaded keyfunder configuration',
+    );
 
     const registryUri = process.env.REGISTRY_URI ?? DEFAULT_GITHUB_REGISTRY;
     const registry = getRegistry({
@@ -73,7 +66,7 @@ async function main(): Promise<void> {
 
     const chainMetadata = await registry.getMetadata();
     const overriddenChains = applyRpcUrlOverridesFromEnv(chainMetadata, {
-      chainNames: configuredChains,
+      chainNames: chainsToProcess,
     });
     if (overriddenChains.length > 0) {
       logger.info(
@@ -85,51 +78,36 @@ async function main(): Promise<void> {
       `Loaded metadata for ${Object.keys(chainMetadata).length} chains`,
     );
 
+    const metrics = new KeyFunderMetrics(
+      config.metrics,
+      config.metrics?.labels,
+    );
+
     const multiProvider = new MultiProvider(chainMetadata);
     // Tron's JSON-RPC rejects eth_sendRawTransaction, so Tron chains need a
     // TronWallet (native HTTP wallet API) for the funding write path. Cosmos
     // and CosmosNative chains use CosmJS clients; other chains use a standard
     // ethers Wallet. setSharedSigner can't be mixed with per-chain signers, so
-    // wire every configured chain explicitly.
-    const defaultEvmSigner = new Wallet(privateKey);
-    const tronChains: string[] = [];
-    const cosmosChains: string[] = [];
-
-    for (const chain of configuredChains) {
-      const metadata: ChainMetadata | undefined = chainMetadata[chain];
-      assert(metadata, `Missing metadata for chain: ${chain}`);
-      const chainPrivateKey = getPrivateKeyForChain(chain, privateKey);
-
-      if (isCosmosProtocol(metadata.protocol)) {
-        cosmosClients[chain] = await connectCosmosChainClient(
-          metadata,
-          chainPrivateKey,
-        );
-        cosmosChains.push(chain);
-      } else if (metadata.protocol === ProtocolType.Tron) {
-        assert(
-          metadata.rpcUrls.length,
-          `No RPC URLs configured for Tron chain: ${chain}`,
-        );
-        const rpcUrl = metadata.rpcUrls[0].http;
-        multiProvider.setSigner(chain, new TronWallet(chainPrivateKey, rpcUrl));
-        tronChains.push(chain);
-      } else {
-        const signer =
-          chainPrivateKey === privateKey
-            ? defaultEvmSigner
-            : new Wallet(chainPrivateKey);
-        multiProvider.setSigner(chain, signer);
-      }
-    }
+    // wire every active chain explicitly.
+    const { cosmosClientErrors, cosmosChains, tronChains } =
+      await configureKeyFunderSigners({
+        config,
+        chainMetadata,
+        multiProvider,
+        privateKey,
+        logger,
+        metrics,
+        cosmosClients,
+      });
     logger.info(
-      { tronChains, cosmosChains, totalChains: configuredChains.length },
+      { tronChains, cosmosChains, totalChains: chainsToProcess.length },
       'Initialized MultiProvider and chain signers',
     );
 
     let igp: HyperlaneIgp | undefined;
     const igpAddresses: Record<string, { interchainGasPaymaster: string }> = {};
-    for (const [chain, cfg] of Object.entries(config.chains)) {
+    for (const chain of chainsToProcess) {
+      const cfg = config.chains[chain];
       if (cfg.igp && !isCosmosProtocol(chainMetadata[chain]?.protocol)) {
         igpAddresses[chain] = { interchainGasPaymaster: cfg.igp.address };
       }
@@ -143,17 +121,13 @@ async function main(): Promise<void> {
       );
     }
 
-    const metrics = new KeyFunderMetrics(
-      config.metrics,
-      config.metrics?.labels,
-    );
-
     const funder = new KeyFunder(multiProvider, config, {
       logger,
       metrics,
       skipIgpClaim: process.env.SKIP_IGP_CLAIM === 'true',
       igp,
       cosmosClients,
+      cosmosClientErrors,
     });
 
     let fundingError: Error | undefined;

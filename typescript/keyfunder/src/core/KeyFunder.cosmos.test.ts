@@ -436,15 +436,140 @@ describe('KeyFunder Cosmos support', () => {
         cosmosClients: { celestia: celestiaClient },
       });
 
+      let caughtError: unknown;
       try {
         await keyFunder.fundChain('celestia');
-        expect.fail('Expected erc20GasToken on Cosmos chain to fail');
       } catch (error) {
-        expect(error).to.be.instanceOf(Error);
-        if (error instanceof Error) {
-          expect(error.message).to.include('erc20GasToken');
-        }
+        caughtError = error;
       }
+      expect(caughtError).to.be.instanceOf(Error);
+      expect((caughtError as Error).message).to.include('erc20GasToken');
+    });
+
+    it('rejects excess fractional decimals in sweep, claim, or role balances before any IGP claim or funding transfer', async () => {
+      for (const invalidCase of [
+        {
+          label: 'sweep.threshold',
+          patch: (cfg: KeyFunderConfig) => {
+            cfg.chains.celestia.sweep = {
+              enabled: true,
+              address: CELESTIA_SWEEP,
+              threshold: '0.0000001',
+              targetMultiplier: 1.5,
+              triggerMultiplier: 2.0,
+            };
+          },
+        },
+        {
+          label: 'igp.claimThreshold',
+          patch: (cfg: KeyFunderConfig) => {
+            cfg.chains.celestia.igp = {
+              address: COSMOS_NATIVE_IGP_ID,
+              claimThreshold: '1.0000005',
+            };
+          },
+        },
+        {
+          label: 'balances.hyperlane-relayer',
+          patch: (cfg: KeyFunderConfig) => {
+            cfg.chains.celestia.balances = {
+              'hyperlane-relayer': '12.0000009',
+            };
+          },
+        },
+      ]) {
+        const multiProvider = createCosmosMultiProvider();
+        const celestiaClient = new MockCosmosChainClient(
+          'celestia',
+          'celestia',
+          CELESTIA_FUNDER,
+          BigNumber.from('40000000'),
+        );
+        celestiaClient.balances.set(CELESTIA_RELAYER, BigNumber.from(0));
+        celestiaClient.igpClaimable = BigNumber.from('9000000');
+
+        const config: KeyFunderConfig = {
+          version: '1',
+          roles: {
+            'hyperlane-relayer': { address: CELESTIA_RELAYER },
+          },
+          chains: {
+            celestia: {
+              balances: { 'hyperlane-relayer': '12' },
+              igp: { address: COSMOS_NATIVE_IGP_ID, claimThreshold: '2' },
+              sweep: {
+                enabled: true,
+                address: CELESTIA_SWEEP,
+                threshold: '15',
+                targetMultiplier: 1.5,
+                triggerMultiplier: 2.0,
+              },
+            },
+          },
+        };
+        invalidCase.patch(config);
+
+        const keyFunder = new KeyFunder(multiProvider, config, {
+          logger: pino({ level: 'silent' }),
+          cosmosClients: { celestia: celestiaClient },
+        });
+
+        let precisionError: unknown;
+        try {
+          await keyFunder.fundChain('celestia');
+        } catch (error) {
+          precisionError = error;
+        }
+        expect(precisionError).to.be.instanceOf(Error);
+        expect((precisionError as Error).message).to.include(invalidCase.label);
+        expect((precisionError as Error).message).to.include('6 decimals');
+        expect(celestiaClient.claimedIgps).to.have.lengthOf(0);
+        expect(celestiaClient.sentTransfers).to.have.lengthOf(0);
+      }
+    });
+
+    it('accepts amounts with extra trailing fractional zeros on 6-decimal chains', async () => {
+      const multiProvider = createCosmosMultiProvider();
+      const celestiaClient = new MockCosmosChainClient(
+        'celestia',
+        'celestia',
+        CELESTIA_FUNDER,
+        BigNumber.from('40000000'),
+      );
+      celestiaClient.balances.set(CELESTIA_RELAYER, BigNumber.from('2000000'));
+      celestiaClient.igpClaimable = BigNumber.from('5000000');
+
+      const config: KeyFunderConfig = {
+        version: '1',
+        roles: {
+          'hyperlane-relayer': { address: CELESTIA_RELAYER },
+        },
+        chains: {
+          celestia: {
+            balances: { 'hyperlane-relayer': '12.00000000' },
+            igp: {
+              address: COSMOS_NATIVE_IGP_ID,
+              claimThreshold: '2.40000000',
+            },
+            sweep: {
+              enabled: true,
+              address: CELESTIA_SWEEP,
+              threshold: '15.00000000',
+              targetMultiplier: 1.5,
+              triggerMultiplier: 2.0,
+            },
+          },
+        },
+      };
+
+      const keyFunder = new KeyFunder(multiProvider, config, {
+        logger: pino({ level: 'silent' }),
+        cosmosClients: { celestia: celestiaClient },
+      });
+
+      await keyFunder.fundChain('celestia');
+      expect(celestiaClient.claimedIgps).to.deep.equal([COSMOS_NATIVE_IGP_ID]);
+      expect(celestiaClient.sentTransfers).to.have.lengthOf(2);
     });
 
     it('fails fast when funder balance is insufficient or CosmosChainClient is missing', async () => {
@@ -478,11 +603,9 @@ describe('KeyFunder Cosmos support', () => {
         insufficientErr = error;
       }
       expect(insufficientErr).to.be.instanceOf(Error);
-      if (insufficientErr instanceof Error) {
-        expect(insufficientErr.message).to.include(
-          'Insufficient funder balance on celestia',
-        );
-      }
+      expect((insufficientErr as Error).message).to.include(
+        'Insufficient funder balance on celestia',
+      );
       expect(lowBalanceClient.sentTransfers).to.have.lengthOf(0);
 
       const missingClientFunder = new KeyFunder(multiProvider, config, {
@@ -496,11 +619,9 @@ describe('KeyFunder Cosmos support', () => {
         missingClientErr = error;
       }
       expect(missingClientErr).to.be.instanceOf(Error);
-      if (missingClientErr instanceof Error) {
-        expect(missingClientErr.message).to.include(
-          'Missing CosmosChainClient for Cosmos chain: celestia',
-        );
-      }
+      expect((missingClientErr as Error).message).to.include(
+        'Missing CosmosChainClient for Cosmos chain: celestia',
+      );
     });
   });
 });

@@ -8,7 +8,7 @@ import {
   assertCosmosAddressPrefix,
 } from '@hyperlane-xyz/keyfunder';
 import { DEFAULT_GITHUB_REGISTRY } from '@hyperlane-xyz/registry';
-import { assert } from '@hyperlane-xyz/utils';
+import { assert, isAddressEvm } from '@hyperlane-xyz/utils';
 
 import { Contexts } from '../../config/contexts.js';
 import { DockerImageRepos } from '../../config/docker.js';
@@ -255,7 +255,13 @@ export class KeyFunderHelmManager extends HelmManager {
           );
           sweepAddress = override.sweepAddress;
         } else {
-          sweepAddress = override?.sweepAddress ?? DEFAULT_SWEEP_ADDRESS;
+          const candidateSweepAddress =
+            override?.sweepAddress ?? DEFAULT_SWEEP_ADDRESS;
+          assert(
+            isAddressEvm(candidateSweepAddress),
+            `Invalid EVM sweep address "${candidateSweepAddress}" for chain ${chain}`,
+          );
+          sweepAddress = candidateSweepAddress;
         }
 
         chainConfig.sweep = {

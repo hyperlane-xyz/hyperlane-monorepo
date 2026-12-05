@@ -235,10 +235,47 @@ describe('KeyFunderHelmManager', () => {
     }
 
     expect(caughtError).to.be.instanceOf(Error);
-    if (caughtError instanceof Error) {
-      expect(caughtError.message).to.include(
-        'has Bech32 prefix "kyve", expected "celestia"',
-      );
+    expect((caughtError as Error).message).to.include(
+      'has Bech32 prefix "kyve", expected "celestia"',
+    );
+  });
+
+  it('rejects non-EVM sweep override addresses on EVM chains', async () => {
+    const envConfig = getEnvironmentConfig('mainnet3');
+    const baseConfig = getKeyFunderConfig(envConfig);
+    const agentConfig = getAgentConfig(Contexts.Hyperlane, 'mainnet3');
+    const cosmosSweepAddr = bytesToAddressCosmos(
+      new Uint8Array(20).fill(0x25),
+      'celestia',
+    );
+
+    const manager = new KeyFunderHelmManager(
+      {
+        ...baseConfig,
+        sweepEnabled: true,
+        sweepOverrides: {
+          ...baseConfig.sweepOverrides,
+          ethereum: {
+            sweepAddress: cosmosSweepAddr,
+            targetMultiplier: 1.5,
+            triggerMultiplier: 2.0,
+          },
+        },
+      },
+      agentConfig,
+      'test-registry-commit',
+    );
+
+    let caughtError: unknown;
+    try {
+      await manager.helmValues();
+    } catch (error) {
+      caughtError = error;
     }
+
+    expect(caughtError).to.be.instanceOf(Error);
+    expect((caughtError as Error).message).to.include(
+      `Invalid EVM sweep address "${cosmosSweepAddr}" for chain ethereum`,
+    );
   });
 });

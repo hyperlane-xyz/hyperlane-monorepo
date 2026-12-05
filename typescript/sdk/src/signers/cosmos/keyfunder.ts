@@ -119,16 +119,19 @@ class CosmosNativeChainClient implements CosmosChainClient {
   constructor(
     private readonly chain: string,
     private readonly bech32Prefix: string,
-    private readonly denom: string,
+    private readonly nativeDenom: string,
     private readonly funderAddress: string,
     private readonly cometClient: CometClient,
     private readonly signingClient: SigningStargateClient,
+    queryClient?: QueryClient & BankExtension & PostDispatchExtension,
   ) {
-    this.queryClient = QueryClient.withExtensions(
-      cometClient,
-      setupBankExtension,
-      setupPostDispatchExtension,
-    );
+    this.queryClient =
+      queryClient ??
+      QueryClient.withExtensions(
+        cometClient,
+        setupBankExtension,
+        setupPostDispatchExtension,
+      );
   }
 
   getFunderAddress(): string {
@@ -137,7 +140,7 @@ class CosmosNativeChainClient implements CosmosChainClient {
 
   async getBalance(address: string): Promise<BigNumber> {
     assertCosmosAddressPrefix(address, this.bech32Prefix, this.chain);
-    const coin = await this.queryClient.bank.balance(address, this.denom);
+    const coin = await this.queryClient.bank.balance(address, this.nativeDenom);
     return BigNumber.from(coin.amount);
   }
 
@@ -149,7 +152,7 @@ class CosmosNativeChainClient implements CosmosChainClient {
     const receipt = await this.signingClient.sendTokens(
       this.funderAddress,
       recipient,
-      [{ denom: this.denom, amount: amount.toString() }],
+      [{ denom: this.nativeDenom, amount: amount.toString() }],
       'auto',
     );
     assertIsDeliverTxSuccess(receipt);
@@ -163,8 +166,14 @@ class CosmosNativeChainClient implements CosmosChainClient {
     );
     const { igp } = await this.queryClient.postDispatch.Igp({ id: igpAddress });
     assert(igp, `IGP hook not found on ${this.chain}: ${igpAddress}`);
-    const feeDenom = igp.denom.length > 0 ? igp.denom : this.denom;
-    const feeCoin = igp.claimable_fees.find((coin) => coin.denom === feeDenom);
+    if (igp.denom && igp.denom !== this.nativeDenom) {
+      throw new Error(
+        `CosmosNative IGP ${igpAddress} on ${this.chain} uses fee denom "${igp.denom}", expected native denom "${this.nativeDenom}"`,
+      );
+    }
+    const feeCoin = igp.claimable_fees.find(
+      (coin) => coin.denom === this.nativeDenom,
+    );
     return BigNumber.from(feeCoin?.amount ?? '0');
   }
 
@@ -247,9 +256,19 @@ class CosmWasmChainClient implements CosmosChainClient {
   }
 }
 
+export interface ConnectCosmosChainClientDeps {
+  connectCometFn?: typeof connectComet;
+  createStargateSigningClient?: typeof SigningStargateClient.createWithSigner;
+  createCosmWasmSigningClient?: typeof SigningCosmWasmClient.createWithSigner;
+  createNativeQueryClient?: (
+    cometClient: CometClient,
+  ) => QueryClient & BankExtension & PostDispatchExtension;
+}
+
 export async function connectCosmosChainClient(
   metadata: ChainMetadata,
   privateKeyOrMnemonic: string,
+  deps: ConnectCosmosChainClientDeps = {},
 ): Promise<CosmosChainClient> {
   assert(
     isCosmosProtocol(metadata.protocol),
@@ -286,39 +305,57 @@ export async function connectCosmosChainClient(
   const gasPrice = GasPrice.fromString(
     `${metadata.gasPrice.amount}${metadata.gasPrice.denom}`,
   );
-  const cometClient = await connectComet(rpcUrl);
+  const connectCometFn = deps.connectCometFn ?? connectComet;
+  const createStargateSigningClient =
+    deps.createStargateSigningClient ?? SigningStargateClient.createWithSigner;
+  const createCosmWasmSigningClient =
+    deps.createCosmWasmSigningClient ?? SigningCosmWasmClient.createWithSigner;
 
-  if (metadata.protocol === ProtocolType.CosmosNative) {
-    const signingClient = await SigningStargateClient.createWithSigner(
-      cometClient,
-      wallet,
-      { gasPrice },
-    );
-    signingClient.registry.register(
-      COSMOS_MODULE_MESSAGE_REGISTRY.MsgClaim.proto.type,
-      COSMOS_MODULE_MESSAGE_REGISTRY.MsgClaim.proto.converter,
-    );
-    return new CosmosNativeChainClient(
+  const cometClient = await connectCometFn(rpcUrl);
+  try {
+    const status = await cometClient.status();
+    const rpcChainId = status.nodeInfo.network;
+    const expectedChainId = String(metadata.chainId);
+    if (rpcChainId !== expectedChainId) {
+      throw new Error(
+        `Cosmos RPC chain ID mismatch for ${metadata.name} at ${rpcUrl}: expected "${expectedChainId}", got "${rpcChainId}"`,
+      );
+    }
+
+    if (metadata.protocol === ProtocolType.CosmosNative) {
+      const signingClient = await createStargateSigningClient(
+        cometClient,
+        wallet,
+        { gasPrice },
+      );
+      signingClient.registry.register(
+        COSMOS_MODULE_MESSAGE_REGISTRY.MsgClaim.proto.type,
+        COSMOS_MODULE_MESSAGE_REGISTRY.MsgClaim.proto.converter,
+      );
+      return new CosmosNativeChainClient(
+        metadata.name,
+        metadata.bech32Prefix,
+        metadata.nativeToken.denom,
+        account.address,
+        cometClient,
+        signingClient,
+        deps.createNativeQueryClient?.(cometClient),
+      );
+    }
+
+    const wasmClient = await createCosmWasmSigningClient(cometClient, wallet, {
+      gasPrice,
+    });
+    return new CosmWasmChainClient(
       metadata.name,
       metadata.bech32Prefix,
       metadata.nativeToken.denom,
       account.address,
       cometClient,
-      signingClient,
+      wasmClient,
     );
+  } catch (error) {
+    cometClient.disconnect();
+    throw error;
   }
-
-  const wasmClient = await SigningCosmWasmClient.createWithSigner(
-    cometClient,
-    wallet,
-    { gasPrice },
-  );
-  return new CosmWasmChainClient(
-    metadata.name,
-    metadata.bech32Prefix,
-    metadata.nativeToken.denom,
-    account.address,
-    cometClient,
-    wasmClient,
-  );
 }

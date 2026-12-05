@@ -22,6 +22,7 @@ export type {
 export {
   KeyFunder,
   calculateMultipliedBalance,
+  parseAmountForDecimals,
   type KeyFunderOptions,
 } from './core/KeyFunder.js';
 export {
@@ -29,6 +30,15 @@ export {
   connectCosmosChainClient,
   deriveCosmosAddressFromPrivateKey,
   isCosmosProtocol,
+  type ConnectCosmosChainClientDeps,
   type CosmosChainClient,
 } from './cosmos/CosmosChainClient.js';
 export { KeyFunderMetrics } from './metrics/Metrics.js';
+export {
+  configureKeyFunderSigners,
+  createEvmSigner,
+  getChainPrivateKeyEnvVar,
+  getPrivateKeyForChain,
+  type ConfigureKeyFunderSignersOptions,
+  type KeyFunderSignerSetup,
+} from './utils/keyFunderSigners.js';

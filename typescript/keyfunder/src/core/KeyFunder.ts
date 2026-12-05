@@ -32,6 +32,7 @@ export interface KeyFunderOptions {
   skipIgpClaim?: boolean;
   igp?: HyperlaneIgp;
   cosmosClients?: Record<string, CosmosChainClient>;
+  cosmosClientErrors?: Record<string, Error>;
 }
 
 export class KeyFunder {
@@ -114,6 +115,7 @@ export class KeyFunder {
     const logger = this.options.logger.child({ chain });
 
     await this.validateGasTokenDecimals(chain);
+    this.validateChainAmounts(chain, chainConfig);
 
     if (!this.options.skipIgpClaim && chainConfig.igp) {
       await this.claimFromIgp(chain, chainConfig);
@@ -147,6 +149,10 @@ export class KeyFunder {
   }
 
   private getCosmosClient(chain: string): CosmosChainClient | undefined {
+    const connectionError = this.options.cosmosClientErrors?.[chain];
+    if (connectionError) {
+      throw connectionError;
+    }
     const configuredClient = this.options.cosmosClients?.[chain];
     const metadata = this.multiProvider.tryGetChainMetadata(chain);
     if (isCosmosProtocol(metadata?.protocol)) {
@@ -157,6 +163,49 @@ export class KeyFunder {
       return configuredClient;
     }
     return configuredClient;
+  }
+
+  private validateChainAmounts(chain: string, chainConfig: ChainConfig): void {
+    const decimals = this.getNativeDecimals(chain);
+
+    if (chainConfig.igp) {
+      parseAmountForDecimals(
+        chainConfig.igp.claimThreshold,
+        decimals,
+        'igp.claimThreshold',
+        chain,
+      );
+    }
+
+    if (chainConfig.balances) {
+      for (const [roleName, desiredBalance] of Object.entries(
+        chainConfig.balances,
+      )) {
+        parseAmountForDecimals(
+          desiredBalance,
+          decimals,
+          `balances.${roleName}`,
+          chain,
+        );
+      }
+    }
+
+    if (chainConfig.sweep?.enabled) {
+      const sweepConfig = chainConfig.sweep;
+      if (!sweepConfig.address || !sweepConfig.threshold) {
+        throw new Error(
+          `Sweep config is invalid for chain ${chain}: address and threshold are required when sweep is enabled`,
+        );
+      }
+      const threshold = parseAmountForDecimals(
+        sweepConfig.threshold,
+        decimals,
+        'sweep.threshold',
+        chain,
+      );
+      calculateMultipliedBalance(threshold, sweepConfig.targetMultiplier);
+      calculateMultipliedBalance(threshold, sweepConfig.triggerMultiplier);
+    }
   }
 
   private async validateGasTokenDecimals(chain: string): Promise<void> {
@@ -181,9 +230,17 @@ export class KeyFunder {
 
   private getNativeDecimals(chain: string): number {
     const cosmosClient = this.getCosmosClient(chain);
+    const metadata = this.multiProvider.tryGetChainMetadata(chain);
+    const nativeToken =
+      metadata?.nativeToken ??
+      (
+        this.multiProvider.getChainMetadata(chain) as
+          | { nativeToken?: { decimals?: number } }
+          | undefined
+      )?.nativeToken;
     return (
       this.config.chains[chain].erc20GasToken?.decimals ??
-      this.multiProvider.getChainMetadata(chain).nativeToken?.decimals ??
+      nativeToken?.decimals ??
       (cosmosClient ? 6 : 18)
     );
   }
@@ -321,9 +378,11 @@ export class KeyFunder {
 
     const logger = this.options.logger.child({ chain, operation: 'igp-claim' });
     const decimals = this.getNativeDecimals(chain);
-    const claimThreshold = ethers.utils.parseUnits(
+    const claimThreshold = parseAmountForDecimals(
       igpConfig.claimThreshold,
       decimals,
+      'igp.claimThreshold',
+      chain,
     );
 
     if (cosmosClient) {
@@ -406,9 +465,11 @@ export class KeyFunder {
     });
 
     const decimals = this.getNativeDecimals(chain);
-    const desiredBalance = ethers.utils.parseUnits(
+    const desiredBalance = parseAmountForDecimals(
       key.desiredBalance,
       decimals,
+      `balances.${key.role}`,
+      chain,
     );
     const currentBalance = await this.getBalance(chain, key.address);
     const fundingAmount = this.calculateFundingAmount(
@@ -516,7 +577,12 @@ export class KeyFunder {
     }
 
     const decimals = this.getNativeDecimals(chain);
-    const threshold = ethers.utils.parseUnits(sweepConfig.threshold, decimals);
+    const threshold = parseAmountForDecimals(
+      sweepConfig.threshold,
+      decimals,
+      'sweep.threshold',
+      chain,
+    );
     const targetBalance = calculateMultipliedBalance(
       threshold,
       sweepConfig.targetMultiplier,
@@ -635,6 +701,34 @@ export class KeyFunder {
       logger.debug('Funder balance below trigger threshold, no sweep needed');
     }
   }
+}
+
+/**
+ * Parses a decimal token amount against the chain's native decimals,
+ * allowing trailing fractional zeros while rejecting excess significant digits.
+ */
+export function parseAmountForDecimals(
+  amount: string,
+  decimals: number,
+  fieldName: string,
+  chain: string,
+): BigNumber {
+  assert(
+    /^\d+(?:\.\d+)?$/.test(amount),
+    `Invalid decimal amount "${amount}" for ${fieldName} on ${chain}`,
+  );
+  const dotIndex = amount.indexOf('.');
+  const whole = dotIndex === -1 ? amount : amount.slice(0, dotIndex);
+  const fraction = dotIndex === -1 ? '' : amount.slice(dotIndex + 1);
+  const trimmedFraction = fraction.replace(/0+$/, '');
+  if (trimmedFraction.length > decimals) {
+    throw new Error(
+      `Configured ${fieldName} "${amount}" on ${chain} exceeds chain token precision (${decimals} decimals)`,
+    );
+  }
+  const normalized =
+    trimmedFraction.length > 0 ? `${whole}.${trimmedFraction}` : whole;
+  return ethers.utils.parseUnits(normalized, decimals);
 }
 
 /**

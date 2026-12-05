@@ -1295,5 +1295,6 @@ export {
   deriveCosmosAddressFromPrivateKey,
   isCosmosProtocol,
   isValidCosmosBech32Address,
+  type ConnectCosmosChainClientDeps,
   type CosmosChainClient,
 } from './signers/cosmos/keyfunder.js';
