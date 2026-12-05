@@ -103,12 +103,19 @@ library AxelarMessage {
         address _addr
     ) internal pure returns (string memory) {
         bytes memory out = new bytes(EVM_HEX_STRING_LENGTH);
-        out[0] = "0";
-        out[1] = "x";
-        uint160 value = uint160(_addr);
-        for (uint256 i = EVM_HEX_STRING_LENGTH - 1; i > 1; i -= 1) {
-            out[i] = LOWER_HEX_DIGITS[value & 0xf];
-            value >>= 4;
+        bytes16 digits = LOWER_HEX_DIGITS;
+        assembly {
+            mstore8(add(out, 32), 0x30)
+            mstore8(add(out, 33), 0x78)
+            let v := shr(96, shl(96, _addr))
+            for {
+                let p := add(out, 73)
+            } gt(p, add(out, 33)) {
+                p := sub(p, 1)
+            } {
+                mstore8(p, byte(and(v, 0xf), digits))
+                v := shr(4, v)
+            }
         }
         return string(out);
     }
@@ -139,8 +146,11 @@ library AxelarMessage {
         _validateHexPrefix(raw[0], raw[1]);
 
         uint160 acc = 0;
-        for (uint256 i = 2; i < EVM_HEX_STRING_LENGTH; i += 1) {
+        for (uint256 i = 2; i < EVM_HEX_STRING_LENGTH; ) {
             acc = (acc << 4) | uint160(_hexCharToNibble(raw[i]));
+            unchecked {
+                ++i;
+            }
         }
         return address(acc);
     }
@@ -150,14 +160,26 @@ library AxelarMessage {
      */
     function lowerChainKey(
         string memory _chainName
-    ) internal pure returns (bytes32) {
+    ) internal pure returns (bytes32 digest) {
         bytes memory raw = bytes(_chainName);
         uint256 len = raw.length;
         bytes memory lowered = new bytes(len);
-        for (uint256 i = 0; i < len; i += 1) {
-            lowered[i] = _toLowerAsciiByte(raw[i]);
+        assembly {
+            let src := add(raw, 32)
+            let dst := add(lowered, 32)
+            for {
+                let i := 0
+            } lt(i, len) {
+                i := add(i, 1)
+            } {
+                let b := byte(0, mload(add(src, i)))
+                if and(gt(b, 0x40), lt(b, 0x5b)) {
+                    b := add(b, 32)
+                }
+                mstore8(add(dst, i), b)
+            }
+            digest := keccak256(dst, len)
         }
-        return keccak256(lowered);
     }
 
     function _recipientIdentityHash(
@@ -169,14 +191,6 @@ library AxelarMessage {
         }
         address parsed = parseNonZeroEvmAddress(_destinationAddress);
         return keccak256(bytes(formatEvmAddress(parsed)));
-    }
-
-    function _toLowerAsciiByte(bytes1 _ch) private pure returns (bytes1) {
-        uint8 code = uint8(_ch);
-        if (code >= 0x41 && code <= 0x5a) {
-            return bytes1(code + 32);
-        }
-        return _ch;
     }
 
     function _validateHexPrefix(bytes1 _first, bytes1 _second) private pure {

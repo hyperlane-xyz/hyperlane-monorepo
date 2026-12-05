@@ -2822,30 +2822,55 @@ contract AxelarGatewayRouterTest is Test {
             vm.stopPrank();
         }
 
-        // 17th distinct live token slot reverts BEFORE pulling payment
-        ERC20Test overflowToken = new ERC20Test("Overflow", "OVF", 0, 18);
-        overflowToken.mintTo(bob, 1_000);
-        vm.startPrank(bob);
-        overflowToken.approve(address(originGasService), 1_000);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IHyperlaneAxelarGasService.MaxThirdPartyTokensReached.selector,
-                16
-            )
-        );
-        originGasService.payGasForContractCall(
-            address(originApp),
-            REMOTE_CHAIN,
-            dstAddr,
-            payload,
-            address(overflowToken),
-            1_000,
-            bob
-        );
-        assertEq(overflowToken.balanceOf(bob), 1_000);
+        // 17th distinct live token slot reverts BEFORE pulling payment (leave unapproved so premature transferFrom would fail differently)
+        {
+            ERC20Test overflowToken = new ERC20Test("Overflow", "OVF", 0, 18);
+            overflowToken.mintTo(bob, 1_000);
+            vm.startPrank(bob);
+            assertEq(
+                overflowToken.allowance(bob, address(originGasService)),
+                0
+            );
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    IHyperlaneAxelarGasService
+                        .MaxThirdPartyTokensReached
+                        .selector,
+                    16
+                )
+            );
+            originGasService.payGasForContractCall(
+                address(originApp),
+                REMOTE_CHAIN,
+                dstAddr,
+                payload,
+                address(overflowToken),
+                1_000,
+                bob
+            );
+            assertEq(overflowToken.balanceOf(bob), 1_000);
 
-        // Reclaim all 15 junk tokens, then churn 10 more deposit+reclaim cycles (>16 historical tokens)
-        for (uint256 i = 0; i < 15; i += 1) {
+            // Free one slot, approve the same overflowToken, and confirm deposit now succeeds
+            originGasService.reclaimGasDeposit(junkIds[0]);
+            overflowToken.approve(address(originGasService), 1_000);
+            originGasService.payGasForContractCall(
+                address(originApp),
+                REMOTE_CHAIN,
+                dstAddr,
+                payload,
+                address(overflowToken),
+                1_000,
+                bob
+            );
+            uint256 overflowDepId = originGasService.nextDepositId();
+            assertEq(overflowToken.balanceOf(bob), 0);
+
+            // Reclaim overflowToken + remaining 14 junk tokens
+            originGasService.reclaimGasDeposit(overflowDepId);
+            assertEq(overflowToken.balanceOf(bob), 1_000);
+        }
+        vm.startPrank(bob);
+        for (uint256 i = 1; i < 15; i += 1) {
             originGasService.reclaimGasDeposit(junkIds[i]);
         }
         for (uint256 i = 0; i < 10; i += 1) {
@@ -2931,11 +2956,79 @@ contract AxelarGatewayRouterTest is Test {
             uint256 junkId = originGasService.nextDepositId();
             vm.stopPrank();
 
+            vm.recordLogs();
             originApp.sendCrossChain(REMOTE_CHAIN, dstAddr, zeroPayload, alice);
+            bytes memory zeroDispatched = _extractDispatchedMessage(
+                vm.getRecordedLogs(),
+                address(originMailbox)
+            );
+            assertGt(zeroDispatched.length, 0);
 
             vm.prank(bob);
             originGasService.reclaimGasDeposit(junkId);
             assertEq(feeToken.balanceOf(bob), 1_000);
+        }
+
+        // 1b. Router-only signed zero-fee quote (with positive fallback oracle price) dispatches with 0 sponsor/native funds
+        {
+            gasOracle.setRemoteGasData(
+                StorageGasOracle.RemoteGasDataConfig({
+                    remoteDomain: REMOTE_DOMAIN,
+                    tokenExchangeRate: 1e10,
+                    gasPrice: 20
+                })
+            );
+            _submitRouterSignedQuoteAt(realIgp, 0, 500, 900);
+
+            bytes memory routerZeroPayload = abi.encode(
+                "router-only-zero-quote"
+            );
+            assertEq(
+                originRouter.quoteCallContract(
+                    REMOTE_CHAIN,
+                    dstAddr,
+                    routerZeroPayload,
+                    address(0)
+                ),
+                0
+            );
+            // Non-router callers (such as originGasService) still see positive oracle price 4_000_000
+            assertEq(
+                realIgp.quoteGasPayment(REMOTE_DOMAIN, 200_000),
+                4_000_000
+            );
+
+            feeToken.mintTo(bob, 1_000);
+            vm.startPrank(bob);
+            feeToken.approve(address(originGasService), 1_000);
+            originGasService.payGasForContractCall(
+                address(originApp),
+                REMOTE_CHAIN,
+                dstAddr,
+                routerZeroPayload,
+                address(feeToken),
+                1_000,
+                bob
+            );
+            uint256 routerZeroJunkId = originGasService.nextDepositId();
+            vm.stopPrank();
+
+            vm.recordLogs();
+            originApp.sendCrossChain(
+                REMOTE_CHAIN,
+                dstAddr,
+                routerZeroPayload,
+                alice
+            );
+            bytes memory routerZeroDispatched = _extractDispatchedMessage(
+                vm.getRecordedLogs(),
+                address(originMailbox)
+            );
+            assertGt(routerZeroDispatched.length, 0);
+
+            vm.prank(bob);
+            originGasService.reclaimGasDeposit(routerZeroJunkId);
+            assertEq(feeToken.balanceOf(bob), 2_000);
         }
 
         // 2. Signed EIP-712 quote scoped to originRouter is honored during third-party selection
@@ -2949,7 +3042,7 @@ contract AxelarGatewayRouterTest is Test {
                 })
             );
 
-            _submitRouterSignedQuote(realIgp, 10);
+            _submitRouterSignedQuoteAt(realIgp, 10, 1_000, 2_000);
 
             bytes memory signedPayload = abi.encode("router-signed-quote");
             uint256 routerQuote = originRouter.quoteCallContract(
@@ -2973,6 +3066,7 @@ contract AxelarGatewayRouterTest is Test {
                 signedPayload,
                 alice
             );
+            uint256 aliceSignedDepId = originGasService.nextDepositId();
 
             // Newer unsupported token deposit must NOT override Alice's router-funded native deposit
             feeToken.mintTo(bob, 10_000_000);
@@ -2990,12 +3084,23 @@ contract AxelarGatewayRouterTest is Test {
             uint256 bobJunkId = originGasService.nextDepositId();
             vm.stopPrank();
 
+            uint256 igpBalBefore = address(realIgp).balance;
+            uint256 aliceBalBefore = alice.balance;
+            vm.recordLogs();
             originApp.sendCrossChain(
                 REMOTE_CHAIN,
                 dstAddr,
                 signedPayload,
                 alice
             );
+            bytes memory signedDispatched = _extractDispatchedMessage(
+                vm.getRecordedLogs(),
+                address(originMailbox)
+            );
+            assertGt(signedDispatched.length, 0);
+            assertEq(address(realIgp).balance - igpBalBefore, routerQuote);
+            assertTrue(originGasService.getDeposit(aliceSignedDepId).consumed);
+            assertEq(alice.balance, aliceBalBefore);
 
             vm.prank(bob);
             originGasService.reclaimGasDeposit(bobJunkId);
@@ -3046,12 +3151,18 @@ contract AxelarGatewayRouterTest is Test {
                 vm.stopPrank();
 
                 // Selection safely ignores malformed token-collector tree and dispatches natively
+                vm.recordLogs();
                 originApp.sendCrossChain(
                     REMOTE_CHAIN,
                     dstAddr,
                     malPayload,
                     alice
                 );
+                bytes memory malDispatched = _extractDispatchedMessage(
+                    vm.getRecordedLogs(),
+                    address(originMailbox)
+                );
+                assertGt(malDispatched.length, 0);
 
                 vm.prank(bob);
                 originGasService.reclaimGasDeposit(depId);
@@ -3059,15 +3170,17 @@ contract AxelarGatewayRouterTest is Test {
         }
     }
 
-    function _submitRouterSignedQuote(
+    function _submitRouterSignedQuoteAt(
         InterchainGasPaymaster _igp,
-        uint128 _gasPrice
+        uint128 _gasPrice,
+        uint48 _issuedAt,
+        uint48 _expiry
     ) internal {
         uint256 signerKey = 0xA11CE;
         vm.prank(owner);
         _igp.addQuoteSigner(vm.addr(signerKey));
 
-        vm.warp(1_000);
+        vm.warp(_issuedAt);
         SignedQuote memory sq = SignedQuote({
             context: abi.encodePacked(
                 address(0),
@@ -3075,9 +3188,9 @@ contract AxelarGatewayRouterTest is Test {
                 address(originRouter)
             ),
             data: abi.encodePacked(uint128(1e10), _gasPrice),
-            issuedAt: 1_000,
-            expiry: 2_000,
-            salt: keccak256("router-quote-salt"),
+            issuedAt: _issuedAt,
+            expiry: _expiry,
+            salt: keccak256(abi.encode("router-quote-salt", _issuedAt)),
             submitter: address(0)
         });
         bytes32 domainSep = keccak256(

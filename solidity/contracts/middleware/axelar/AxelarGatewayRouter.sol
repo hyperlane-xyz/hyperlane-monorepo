@@ -22,7 +22,6 @@ import {StandardHookMetadata} from "../../hooks/libs/StandardHookMetadata.sol";
 import {EnumerableMapExtended} from "../../libs/EnumerableMapExtended.sol";
 
 // ============ External Imports ============
-import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
@@ -121,8 +120,11 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         if (len != _chainNames.length || len != _routers.length) {
             revert ArrayLengthMismatch();
         }
-        for (uint256 i = 0; i < len; i += 1) {
+        for (uint256 i = 0; i < len; ) {
             _enrollAxelarDomain(_domains[i], _chainNames[i], _routers[i]);
+            unchecked {
+                ++i;
+            }
         }
     }
 
@@ -131,7 +133,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         uint32 _domain,
         string calldata _chainName
     ) external override onlyOwner {
-        _mustHaveRemoteRouter(_domain);
+        _requireEnrolledRouter(_domain);
         _bindChainName(_domain, _chainName);
     }
 
@@ -140,7 +142,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         uint32 _domain,
         bool _isNonEvm
     ) external override onlyOwner {
-        _mustHaveRemoteRouter(_domain);
+        _requireEnrolledRouter(_domain);
         _storage().nonEvmDestination[_domain] = _isNonEvm;
         emit NonEvmDestinationUpdated(_domain, _isNonEvm);
     }
@@ -162,7 +164,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         uint32 _domain,
         uint256 _gasLimit
     ) external override onlyOwner {
-        _mustHaveRemoteRouter(_domain);
+        _requireEnrolledRouter(_domain);
         _storage().destinationGas[_domain] = _gasLimit;
         emit DestinationGasUpdated(_domain, _gasLimit);
     }
@@ -181,18 +183,17 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         bytes calldata _payload
     ) external override {
         uint32 destinationDomain = _mustGetDomain(_destinationChain);
-        if (bytes(_contractAddress).length == 0) {
-            if (_storage().nonEvmDestination[destinationDomain]) {
-                revert EmptyDestinationAddress();
-            }
-        }
-
         bytes32 payloadHash = keccak256(_payload);
+        bytes32 callKey = _validateAndComputeCallKey(
+            destinationDomain,
+            _contractAddress,
+            payloadHash
+        );
         _dispatchCallContract(
             destinationDomain,
             _contractAddress,
             _payload,
-            payloadHash
+            callKey
         );
         emit ContractCall(
             msg.sender,
@@ -311,16 +312,19 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         address _feeToken
     ) external view override returns (uint256) {
         uint32 domain = _mustGetDomain(_destinationChain);
-        _validateDestinationAddress(domain, _contractAddress);
+        _validateAndComputeCallKey(domain, _contractAddress, bytes32(0));
 
-        uint64 nextSeq = _storage().outboundSequence + 1;
+        uint64 nextSeq;
+        unchecked {
+            nextSeq = _storage().outboundSequence + 1;
+        }
         bytes memory body = AxelarMessage.encode(
             nextSeq,
             AxelarMessage.formatEvmAddress(msg.sender),
             _contractAddress,
             _payload
         );
-        (uint256 fee, , , ) = _quoteAndResolve(
+        (uint256 fee, , , , , ) = _quoteAndResolve(
             domain,
             body,
             msg.sender,
@@ -336,7 +340,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         address _refundAddress,
         address _feeToken
     ) external view override returns (uint256) {
-        (uint256 fee, , , ) = _quoteAndResolve(
+        (uint256 fee, , , , , ) = _quoteAndResolve(
             _destinationDomain,
             _body,
             _refundAddress,
@@ -456,7 +460,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         destinationContract = AxelarMessage.parseNonZeroEvmAddress(
             _destinationAddress
         );
-        if (!Address.isContract(destinationContract)) {
+        if (destinationContract.code.length == 0) {
             revert InvalidDestinationContract(destinationContract);
         }
     }
@@ -576,16 +580,9 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         uint32 _destinationDomain,
         string calldata _contractAddress,
         bytes calldata _payload,
-        bytes32 _payloadHash
+        bytes32 _callKey
     ) private {
         AxelarGatewayRouterStorage storage s = _storage();
-        bytes32 callKey = AxelarMessage.computeCallKey(
-            msg.sender,
-            _destinationDomain,
-            _contractAddress,
-            _payloadHash,
-            s.nonEvmDestination[_destinationDomain]
-        );
         IHyperlaneAxelarGasService gs = _mustGetGasService();
 
         uint64 seq = s.outboundSequence + 1;
@@ -597,7 +594,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
             _contractAddress,
             _payload
         );
-        _settleAndDispatch(gs, _destinationDomain, callKey, body);
+        _settleAndDispatch(gs, _destinationDomain, _callKey, body);
     }
 
     function _settleAndDispatch(
@@ -611,6 +608,8 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
 
         (
             uint256 requiredFee,
+            bytes32 remoteRouter,
+            IPostDispatchHook targetHook,
             bytes memory metadata,
             address[] memory collectors,
             uint256[] memory amounts
@@ -624,10 +623,10 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         _gs.settleDeposit(_callKey, depositId, requiredFee);
         _executeDispatch(
             _destinationDomain,
-            _mustHaveRemoteRouter(_destinationDomain),
+            remoteRouter,
             _body,
             metadata,
-            _effectiveHook(),
+            targetHook,
             gasToken,
             requiredFee,
             collectors,
@@ -713,7 +712,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         bool _grant
     ) private {
         uint256 len = _collectors.length;
-        for (uint256 i = 0; i < len; i += 1) {
+        for (uint256 i = 0; i < len; ) {
             _syncSingleCollector(
                 _gasToken,
                 _collectors[i],
@@ -722,6 +721,9 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
                 i,
                 _grant
             );
+            unchecked {
+                ++i;
+            }
         }
     }
 
@@ -774,33 +776,28 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         view
         returns (
             uint256 fee,
+            bytes32 remoteRouter,
+            IPostDispatchHook targetHook,
             bytes memory metadata,
             address[] memory collectors,
             uint256[] memory amounts
         )
     {
-        bytes32 remoteRouter = _mustHaveRemoteRouter(_domain);
-        address hookAddr = address(_effectiveHook());
+        remoteRouter = _requireEnrolledRouter(_domain);
+        targetHook = _effectiveHook();
+        address hookAddr = address(targetHook);
         metadata = _formatMetadata(_domain, _refundAddress, _feeToken);
-        if (_feeToken == address(0)) {
-            fee = _Router_quoteDispatch(
-                _domain,
-                remoteRouter,
-                _body,
-                metadata,
-                hookAddr
-            );
-            return (fee, metadata, collectors, amounts);
-        }
         uint256 collectorTotal;
-        (collectors, amounts, collectorTotal) = _mustGetGasService()
-            .resolveTokenCollectors(
-                _domain,
-                remoteRouter,
-                _body,
-                metadata,
-                hookAddr
-            );
+        if (_feeToken != address(0)) {
+            (collectors, amounts, collectorTotal) = _mustGetGasService()
+                .resolveTokenCollectors(
+                    _domain,
+                    remoteRouter,
+                    _body,
+                    metadata,
+                    hookAddr
+                );
+        }
         fee = _Router_quoteDispatch(
             _domain,
             remoteRouter,
@@ -808,12 +805,22 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
             metadata,
             hookAddr
         );
-        if (collectorTotal != fee) {
+        if (_feeToken != address(0) && collectorTotal != fee) {
             revert UnsupportedFeeTokenHook(hookAddr);
         }
     }
 
     // ============ Internal Helpers ============
+
+    function _requireEnrolledRouter(
+        uint32 _domain
+    ) private view returns (bytes32 remoteRouter) {
+        bool contained;
+        (contained, remoteRouter) = _routers.tryGet(_domain);
+        if (!contained || remoteRouter == bytes32(0)) {
+            revert ZeroRemoteRouter();
+        }
+    }
 
     function _mustGetGasService()
         private
@@ -825,7 +832,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
     }
 
     function _setGasService(address _gasService) private {
-        if (!Address.isContract(_gasService)) revert ZeroGasService();
+        if (_gasService.code.length == 0) revert ZeroGasService();
         _storage().gasService = IHyperlaneAxelarGasService(_gasService);
         emit GasServiceUpdated(_gasService);
     }
@@ -918,17 +925,24 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         return name;
     }
 
-    function _validateDestinationAddress(
+    function _validateAndComputeCallKey(
         uint32 _domain,
-        string calldata _destinationAddress
-    ) private view {
-        if (_storage().nonEvmDestination[_domain]) {
-            if (bytes(_destinationAddress).length == 0) {
-                revert EmptyDestinationAddress();
-            }
-            return;
+        string calldata _destinationAddress,
+        bytes32 _payloadHash
+    ) private view returns (bytes32) {
+        if (
+            _storage().nonEvmDestination[_domain] &&
+            bytes(_destinationAddress).length == 0
+        ) {
+            revert EmptyDestinationAddress();
         }
-        AxelarMessage.parseNonZeroEvmAddress(_destinationAddress);
+        return
+            _mustGetGasService().computeCallKey(
+                msg.sender,
+                _domain,
+                _destinationAddress,
+                _payloadHash
+            );
     }
 
     function _formatMetadata(

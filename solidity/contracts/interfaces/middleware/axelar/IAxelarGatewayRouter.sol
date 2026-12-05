@@ -215,6 +215,11 @@ interface IAxelarGasService {
 /**
  * @title IHyperlaneAxelarGasService
  * @notice Settlement and escrow management interface for `AxelarGasService`.
+ * @dev Third-party ERC-20 deposits (`msg.sender != sender` with `gasToken != address(0)`) are
+ *      bounded to `16` live distinct token addresses per `callKey` (`MaxThirdPartyTokensReached`),
+ *      including unquotable or dust token slots, until an existing live slot is consumed or
+ *      reclaimed by its payer. Self-paid deposits (`msg.sender == sender`), third-party native
+ *      deposits, and sponsored native gas remain unaffected by this cap.
  */
 interface IHyperlaneAxelarGasService is IAxelarGasService {
     error OnlyGatewayRouter();
@@ -282,6 +287,13 @@ interface IHyperlaneAxelarGasService is IAxelarGasService {
     function reclaimGasDeposit(uint256 depositId) external;
 
     function claimNativeRefund(address payable recipient) external;
+
+    function computeCallKey(
+        address sender,
+        uint32 destinationDomain,
+        string calldata destinationAddress,
+        bytes32 payloadHash
+    ) external view returns (bytes32);
 
     function peekDeposit(
         bytes32 callKey

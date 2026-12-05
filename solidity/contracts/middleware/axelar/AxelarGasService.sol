@@ -40,18 +40,28 @@ interface IMailboxView {
  *         prepaid native or ERC-20 gas payments, refunds excess over Hyperlane hook quotes, supports
  *         optional sponsored native gas pools, resolves ERC-20 hook fee collectors, and isolates
  *         unconsumed ERC-20 deposits from hook allowances.
- * @dev Token support status:
- *      - **Fee-on-transfer / deflationary / sender-surcharge tokens**: Unsupported for settlement.
- *        Deposits record actual net tokens received, and `settleDeposit` verifies both full
- *        recipient receipts (on router fee transfers and excess refunds) and bounded escrow debits
- *        (`<=` deposit amount removed), reverting with `UnsupportedFeeOnTransferToken` or
- *        `ExcessiveTokenDebit` so unconsumed deposits remain reclaimable via `reclaimGasDeposit`.
- *        Reclaims likewise reject any outbound escrow debit exceeding the reclaimed deposit record
- *        so sender-surcharge tokens cannot spend another depositor's escrowed balance.
- *      - **Rebasing tokens**: Unsupported. Negative rebases can reduce escrowed balances below recorded
- *        deposit liabilities, and positive rebases are not distributed to depositors.
+ * @dev Token support and third-party capacity policies:
+ *      - **Recipient-taxed / deflationary fee-on-transfer tokens**: Unsupported for settlement.
+ *        Deposits record actual net tokens received, and `settleDeposit` reverts with
+ *        `UnsupportedFeeOnTransferToken` on short router or excess-refund receipts, leaving the
+ *        recorded net deposit unconsumed and reclaimable via `reclaimGasDeposit` (whose outbound
+ *        escrow debit matches the recorded deposit amount, as with standard ERC-20 tokens).
+ *      - **Sender-surcharge tokens** (tokens that debit the sender by more than the transferred
+ *        amount): Unsupported, and deposits may be **unrecoverable** while the surcharge applies
+ *        because both `settleDeposit` and `reclaimGasDeposit` enforce `escrowLoss <= depositAmount`
+ *        (`ExcessiveTokenDebit`) so an outbound transfer can never spend another depositor's
+ *        escrowed balance.
+ *      - **Rebasing tokens**: Unsupported. Negative rebases can reduce escrowed balances below
+ *        recorded deposit liabilities, and positive rebases are not distributed to depositors.
  *      - **ERC-777 / callback tokens**: Reentrant callbacks into `AxelarGasService` during deposit,
- *        reclaim, withdrawal, or settlement are rejected by `ReentrancyGuardTransient`.
+ *        reclaim, withdrawal, or settlement are rejected by `ReentrancyGuardTransient`; non-reentrant
+ *        transfers remain subject to the exact receipt and outbound debit bounds above.
+ *      - **Third-party ERC-20 slot limit**: Third-party ERC-20 deposits (`msg.sender != _sender`)
+ *        are capped at `MAX_THIRD_PARTY_TOKENS` (`16`) live distinct token slots per `callKey`
+ *        (including unquotable or dust token deposits) and revert with `MaxThirdPartyTokensReached`
+ *        when full until a live slot is consumed or reclaimed by its payer. Self-paid deposits
+ *        (`msg.sender == _sender`), third-party native deposits, and sponsored native gas are
+ *        unaffected by this limit.
  */
 contract AxelarGasService is
     OwnableUpgradeable,
@@ -441,7 +451,7 @@ contract AxelarGasService is
         uint32 _destinationDomain,
         string calldata _destinationAddress,
         bytes32 _payloadHash
-    ) public view returns (bytes32) {
+    ) public view override returns (bytes32) {
         bool isNonEvm = IAxelarGatewayRouter(_storage().gatewayRouter)
             .nonEvmDestination(_destinationDomain);
         return
