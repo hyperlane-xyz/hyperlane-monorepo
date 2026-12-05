@@ -1,15 +1,19 @@
 import { expect } from 'chai';
+import { z } from 'zod';
 
 import { Address, assert } from '@hyperlane-xyz/utils';
 
 import { ChainName } from '../../../../types.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
+import { buildSubmitterMetadataSchemas } from '../ethersV5/types.js';
+import { SubmitterMetadata, SubmitterMetadataSchema } from '../types.js';
 
 import {
   ChainSubmissionStrategy,
   ChainSubmissionStrategySchema,
   SubmissionStrategy,
   SubmissionStrategySchema,
+  buildChainSubmissionStrategySchemas,
 } from './types.js';
 
 describe('ChainSubmissionStrategySchema', () => {
@@ -869,6 +873,495 @@ describe('ChainSubmissionStrategySchema', () => {
     });
   });
 
+  describe(TxSubmitterType.ROUTING_SENDER, () => {
+    const SENDER_A: Address = '0x00000000000000000000000000000000000000Aa';
+    const SENDER_B: Address = '0x00000000000000000000000000000000000000Bb';
+    const ACCESS_MANAGER_MOCK: Address =
+      '0x3D079E977d644c914a344Dcb5Ba54dB243Cc4863';
+
+    function buildRouting(
+      submitters: Record<string, unknown>,
+      fallbackSubmitter: unknown = { type: TxSubmitterType.JSON_RPC },
+    ) {
+      return {
+        type: TxSubmitterType.ROUTING_SENDER,
+        submitters,
+        fallbackSubmitter,
+      };
+    }
+
+    it('should default the chain of the routing submitter, its children and its fallback from the key', () => {
+      const result = ChainSubmissionStrategySchema.safeParse({
+        [CHAIN_MOCK]: {
+          submitter: buildRouting(
+            {
+              [SENDER_A]: { type: TxSubmitterType.JSON_RPC },
+              [SENDER_B]: {
+                type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+                chain: DESTINATION_CHAIN_MOCK,
+                owner: OWNER_ADDRESS_MOCK,
+              },
+            },
+            {
+              type: TxSubmitterType.GNOSIS_SAFE,
+              safeAddress: ADDRESS_MOCK,
+            },
+          ),
+        },
+      });
+
+      assert(result.success, 'Expected parsing to succeed');
+      expect(result.data[CHAIN_MOCK].submitter).to.deep.equal({
+        type: TxSubmitterType.ROUTING_SENDER,
+        chain: CHAIN_MOCK,
+        submitters: {
+          [SENDER_A]: { type: TxSubmitterType.JSON_RPC, chain: CHAIN_MOCK },
+          [SENDER_B]: {
+            type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+            chain: DESTINATION_CHAIN_MOCK,
+            owner: OWNER_ADDRESS_MOCK,
+            destinationChain: CHAIN_MOCK,
+            internalSubmitter: {
+              type: TxSubmitterType.JSON_RPC,
+              chain: DESTINATION_CHAIN_MOCK,
+            },
+          },
+        },
+        fallbackSubmitter: {
+          type: TxSubmitterType.GNOSIS_SAFE,
+          chain: CHAIN_MOCK,
+          safeAddress: ADDRESS_MOCK,
+        },
+      });
+    });
+
+    it('should fail parsing without a fallbackSubmitter', () => {
+      const result = ChainSubmissionStrategySchema.safeParse({
+        [CHAIN_MOCK]: {
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: { [SENDER_A]: { type: TxSubmitterType.JSON_RPC } },
+          },
+        },
+      });
+
+      assert(!result.success, 'Expected parsing to fail');
+      expect(
+        result.error.issues.map(({ code, path }) => ({ code, path })),
+      ).to.deep.equal([
+        {
+          code: 'invalid_type',
+          path: [CHAIN_MOCK, 'submitter', 'fallbackSubmitter'],
+        },
+      ]);
+    });
+
+    interface RoutingCase {
+      name: string;
+      submitter: unknown;
+      expectedIssues: Array<{ message: string; path: PropertyKey[] }>;
+    }
+
+    const nestedRoutingIssue = (...path: PropertyKey[]) => ({
+      message: 'routingSender submitter must be the top-level submitter',
+      path: [CHAIN_MOCK, 'submitter', ...path, 'type'],
+    });
+
+    const cases: RoutingCase[] = [
+      {
+        name: 'submitters keyed by different senders',
+        submitter: buildRouting({
+          [SENDER_A]: { type: TxSubmitterType.JSON_RPC },
+          [SENDER_B]: {
+            type: TxSubmitterType.IMPERSONATED_ACCOUNT,
+            userAddress: SENDER_B,
+          },
+        }),
+        expectedIssues: [],
+      },
+      {
+        name: `a ${TxSubmitterType.ROUTING_SENDER} child`,
+        submitter: buildRouting({
+          [SENDER_A]: buildRouting({}),
+        }),
+        expectedIssues: [nestedRoutingIssue('submitters', SENDER_A)],
+      },
+      {
+        name: `a ${TxSubmitterType.ROUTING_SENDER} fallback`,
+        submitter: buildRouting({}, buildRouting({})),
+        expectedIssues: [nestedRoutingIssue('fallbackSubmitter')],
+      },
+      {
+        name: `a ${TxSubmitterType.ROUTING_SENDER} proposer of an ${TxSubmitterType.ACCESS_MANAGER}`,
+        submitter: {
+          type: TxSubmitterType.ACCESS_MANAGER,
+          accessManagerAddress: ACCESS_MANAGER_MOCK,
+          proposerSubmitter: buildRouting({}),
+        },
+        expectedIssues: [nestedRoutingIssue('proposerSubmitter')],
+      },
+      {
+        name: `a ${TxSubmitterType.ROUTING_SENDER} internal submitter of an ${TxSubmitterType.INTERCHAIN_ACCOUNT}`,
+        submitter: {
+          type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+          chain: DESTINATION_CHAIN_MOCK,
+          owner: OWNER_ADDRESS_MOCK,
+          internalSubmitter: buildRouting({}),
+        },
+        expectedIssues: [nestedRoutingIssue('internalSubmitter')],
+      },
+      {
+        name: `a ${TxSubmitterType.ROUTING_SENDER} proposer of a ${TxSubmitterType.TIMELOCK_CONTROLLER}`,
+        submitter: {
+          type: TxSubmitterType.TIMELOCK_CONTROLLER,
+          timelockAddress: ADDRESS_MOCK,
+          proposerSubmitter: buildRouting({}),
+        },
+        expectedIssues: [nestedRoutingIssue('proposerSubmitter')],
+      },
+      {
+        name: `an ${TxSubmitterType.ACCESS_MANAGER} child whose caller does not match its proposer`,
+        submitter: buildRouting({
+          [ACCESS_MANAGER_MOCK]: {
+            type: TxSubmitterType.ACCESS_MANAGER,
+            accessManagerAddress: ACCESS_MANAGER_MOCK,
+            caller: SENDER_A,
+            proposerSubmitter: {
+              type: TxSubmitterType.GNOSIS_SAFE,
+              safeAddress: SENDER_B,
+            },
+          },
+        }),
+        expectedIssues: [
+          {
+            message: `AccessManager caller ${SENDER_A} must match the multisig address ${SENDER_B} for ${CHAIN_MOCK}`,
+            path: [],
+          },
+        ],
+      },
+    ];
+
+    for (const { name, submitter, expectedIssues } of cases) {
+      it(`should ${expectedIssues.length > 0 ? 'reject' : 'accept'} ${name}`, () => {
+        const result = ChainSubmissionStrategySchema.safeParse({
+          [CHAIN_MOCK]: { submitter },
+        });
+        const issues = result.success
+          ? []
+          : result.error.issues.map(({ message, path }) => ({ message, path }));
+        expect(issues).to.deep.equal(expectedIssues);
+      });
+    }
+
+    it('should not type a routingSender nested in another submitter', () => {
+      const nested: SubmitterMetadata = {
+        type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+        chain: CHAIN_MOCK,
+        owner: OWNER_ADDRESS_MOCK,
+        destinationChain: DESTINATION_CHAIN_MOCK,
+        internalSubmitter: {
+          // @ts-expect-error a routingSender is only accepted top-level
+          type: TxSubmitterType.ROUTING_SENDER,
+          chain: CHAIN_MOCK,
+          submitters: {},
+          fallbackSubmitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: CHAIN_MOCK,
+          },
+        },
+      };
+
+      expect(SubmitterMetadataSchema.safeParse(nested).success).to.equal(false);
+    });
+  });
+
+  describe('feeSubmitter', () => {
+    const OWNER_SAFE_MISMATCH_MESSAGE = `Interchain account owner address and multisig address must match for ${CHAIN_MOCK}`;
+    const ownerSafeMismatchIca = {
+      type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+      chain: DESTINATION_CHAIN_MOCK,
+      owner: OWNER_ADDRESS_MOCK,
+      internalSubmitter: {
+        type: TxSubmitterType.GNOSIS_SAFE,
+        safeAddress: ADDRESS_MOCK,
+      },
+    };
+
+    interface PreprocessCase {
+      name: string;
+      feeSubmitter: unknown;
+      expected: SubmitterMetadata;
+    }
+
+    const preprocessCases: PreprocessCase[] = [
+      {
+        name: TxSubmitterType.GNOSIS_SAFE,
+        feeSubmitter: {
+          type: TxSubmitterType.GNOSIS_SAFE,
+          safeAddress: ADDRESS_MOCK,
+        },
+        expected: {
+          type: TxSubmitterType.GNOSIS_SAFE,
+          chain: CHAIN_MOCK,
+          safeAddress: ADDRESS_MOCK,
+        },
+      },
+      {
+        name: TxSubmitterType.INTERCHAIN_ACCOUNT,
+        feeSubmitter: {
+          type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+          chain: DESTINATION_CHAIN_MOCK,
+          owner: OWNER_ADDRESS_MOCK,
+        },
+        expected: {
+          type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+          chain: DESTINATION_CHAIN_MOCK,
+          owner: OWNER_ADDRESS_MOCK,
+          destinationChain: CHAIN_MOCK,
+          internalSubmitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: DESTINATION_CHAIN_MOCK,
+          },
+        },
+      },
+      {
+        name: TxSubmitterType.TIMELOCK_CONTROLLER,
+        feeSubmitter: {
+          type: TxSubmitterType.TIMELOCK_CONTROLLER,
+          timelockAddress: ADDRESS_MOCK,
+        },
+        expected: {
+          type: TxSubmitterType.TIMELOCK_CONTROLLER,
+          chain: CHAIN_MOCK,
+          timelockAddress: ADDRESS_MOCK,
+          proposerSubmitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: CHAIN_MOCK,
+          },
+        },
+      },
+    ];
+
+    for (const { name, feeSubmitter, expected } of preprocessCases) {
+      it(`should preprocess the ${name} feeSubmitter like the submitter`, () => {
+        const result = ChainSubmissionStrategySchema.safeParse({
+          [CHAIN_MOCK]: {
+            submitter: { type: TxSubmitterType.JSON_RPC },
+            feeSubmitter,
+          },
+        });
+
+        assert(result.success, 'Expected parsing to succeed');
+        expect(result.data[CHAIN_MOCK]).to.deep.equal({
+          submitter: { type: TxSubmitterType.JSON_RPC, chain: CHAIN_MOCK },
+          feeSubmitter: expected,
+        });
+      });
+    }
+
+    it('should treat a null feeSubmitter as unset', () => {
+      const result = ChainSubmissionStrategySchema.safeParse({
+        [CHAIN_MOCK]: {
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: null,
+        },
+      });
+
+      assert(result.success, 'Expected parsing to succeed');
+      expect(result.data[CHAIN_MOCK]).to.deep.equal({
+        submitter: { type: TxSubmitterType.JSON_RPC, chain: CHAIN_MOCK },
+      });
+    });
+
+    it('should not treat a null submitter as unset', () => {
+      const result = ChainSubmissionStrategySchema.safeParse({
+        [CHAIN_MOCK]: {
+          submitter: null,
+          feeSubmitter: { type: TxSubmitterType.JSON_RPC },
+        },
+      });
+
+      assert(!result.success, 'Expected parsing to fail');
+      expect(
+        result.error.issues.map(({ message, path }) => ({ message, path })),
+      ).to.deep.equal([
+        {
+          message: 'Invalid input: expected object, received null',
+          path: [CHAIN_MOCK, 'submitter'],
+        },
+      ]);
+    });
+
+    interface RefineCase {
+      name: string;
+      strategy: unknown;
+      expectedMessages: string[];
+    }
+
+    const refineCases: RefineCase[] = [
+      {
+        name: `reject an ${TxSubmitterType.INTERCHAIN_ACCOUNT} submitter whose owner is not its Safe`,
+        strategy: { submitter: ownerSafeMismatchIca },
+        expectedMessages: [OWNER_SAFE_MISMATCH_MESSAGE],
+      },
+      {
+        // Only a routingSender feeSubmitter is refined.
+        name: `accept an ${TxSubmitterType.INTERCHAIN_ACCOUNT} feeSubmitter whose owner is not its Safe`,
+        strategy: {
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: ownerSafeMismatchIca,
+        },
+        expectedMessages: [],
+      },
+      {
+        name: `reject a ${TxSubmitterType.ROUTING_SENDER} feeSubmitter with an ${TxSubmitterType.INTERCHAIN_ACCOUNT} child whose owner is not its Safe`,
+        strategy: {
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: { [OWNER_ADDRESS_MOCK]: ownerSafeMismatchIca },
+            fallbackSubmitter: { type: TxSubmitterType.JSON_RPC },
+          },
+        },
+        expectedMessages: [OWNER_SAFE_MISMATCH_MESSAGE],
+      },
+    ];
+
+    for (const { name, strategy, expectedMessages } of refineCases) {
+      it(`should ${name}`, () => {
+        const result = ChainSubmissionStrategySchema.safeParse({
+          [CHAIN_MOCK]: strategy,
+        });
+
+        const issues = result.success
+          ? []
+          : result.error.issues.map(({ message, path }) => ({
+              message,
+              path,
+            }));
+        expect(issues).to.deep.equal(
+          expectedMessages.map((message) => ({ message, path: [] })),
+        );
+      });
+    }
+  });
+
+  describe('buildSubmitterMetadataSchemas', () => {
+    const FileSubmitterMetadataSchema = z.object({
+      type: z.literal('file'),
+      chain: z.string(),
+      filepath: z.string(),
+    });
+    const fileSubmitter = {
+      type: 'file',
+      chain: CHAIN_MOCK,
+      filepath: './txs.json',
+    };
+
+    it('should accept an extra leaf submitter top-level and nested', () => {
+      const { topLevel } = buildSubmitterMetadataSchemas([
+        FileSubmitterMetadataSchema,
+      ]);
+      const routing = {
+        type: TxSubmitterType.ROUTING_SENDER,
+        chain: CHAIN_MOCK,
+        submitters: { [ADDRESS_MOCK]: fileSubmitter },
+        fallbackSubmitter: {
+          type: TxSubmitterType.TIMELOCK_CONTROLLER,
+          chain: CHAIN_MOCK,
+          timelockAddress: ADDRESS_MOCK,
+          proposerSubmitter: fileSubmitter,
+        },
+      };
+
+      expect(topLevel.parse(fileSubmitter)).to.deep.equal(fileSubmitter);
+      expect(topLevel.parse(routing)).to.deep.equal(routing);
+    });
+
+    it('should not accept an extra leaf submitter in the sdk schemas', () => {
+      const result = SubmitterMetadataSchema.safeParse({
+        type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+        chain: CHAIN_MOCK,
+        owner: OWNER_ADDRESS_MOCK,
+        destinationChain: DESTINATION_CHAIN_MOCK,
+        internalSubmitter: fileSubmitter,
+      });
+
+      assert(!result.success, 'Expected parsing to fail');
+      expect(
+        result.error.issues.map(({ message, path }) => ({ message, path })),
+      ).to.deep.equal([
+        {
+          message: `Invalid discriminator value. Expected '${TxSubmitterType.JSON_RPC}' | '${TxSubmitterType.IMPERSONATED_ACCOUNT}' | '${TxSubmitterType.GNOSIS_SAFE}' | '${TxSubmitterType.GNOSIS_TX_BUILDER}' | '${TxSubmitterType.INTERCHAIN_ACCOUNT}' | '${TxSubmitterType.TIMELOCK_CONTROLLER}' | '${TxSubmitterType.ACCESS_MANAGER}'`,
+          path: ['internalSubmitter', 'type'],
+        },
+      ]);
+    });
+
+    it('should not build schemas whose extra leaf submitter reuses an sdk type', () => {
+      const collidingSchema = z.object({
+        type: z.literal(TxSubmitterType.JSON_RPC),
+        chain: z.string(),
+      });
+      // @ts-expect-error the jsonRpc type is an sdk submitter type
+      const { topLevel } = buildSubmitterMetadataSchemas([collidingSchema]);
+
+      expect(() =>
+        topLevel.safeParse({
+          type: TxSubmitterType.JSON_RPC,
+          chain: CHAIN_MOCK,
+        }),
+      ).to.throw(`Duplicate discriminator value "${TxSubmitterType.JSON_RPC}"`);
+    });
+  });
+
+  describe('buildChainSubmissionStrategySchemas', () => {
+    const FileSubmitterMetadataSchema = z.object({
+      type: z.literal('file'),
+      chain: z.string(),
+      filepath: z.string(),
+    });
+
+    it('should accept an extra leaf submitter as feeSubmitter, defaulting its chain', () => {
+      const { chainSubmissionStrategy } = buildChainSubmissionStrategySchemas([
+        FileSubmitterMetadataSchema,
+      ]);
+
+      const result = chainSubmissionStrategy.safeParse({
+        [CHAIN_MOCK]: {
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: { type: 'file', filepath: './fees.json' },
+        },
+      });
+
+      assert(result.success, 'Expected parsing to succeed');
+      expect(result.data[CHAIN_MOCK]).to.deep.equal({
+        submitter: { type: TxSubmitterType.JSON_RPC, chain: CHAIN_MOCK },
+        feeSubmitter: {
+          type: 'file',
+          chain: CHAIN_MOCK,
+          filepath: './fees.json',
+        },
+      });
+    });
+
+    it('should not build schemas whose extra leaf submitter reuses an sdk type', () => {
+      const collidingSchema = z.object({
+        type: z.literal(TxSubmitterType.JSON_RPC),
+        chain: z.string(),
+      });
+      const { chainSubmissionStrategy } =
+        // @ts-expect-error the jsonRpc type is an sdk submitter type
+        buildChainSubmissionStrategySchemas([collidingSchema]);
+
+      expect(() =>
+        chainSubmissionStrategy.safeParse({
+          [CHAIN_MOCK]: { submitter: { type: TxSubmitterType.JSON_RPC } },
+        }),
+      ).to.throw(`Duplicate discriminator value "${TxSubmitterType.JSON_RPC}"`);
+    });
+  });
+
   describe('ChainSubmissionStrategySchema general behavior', () => {
     it('should handle multiple chains in strategy', () => {
       const multiChainStrategy: ChainSubmissionStrategy = {
@@ -917,6 +1410,73 @@ describe('ChainSubmissionStrategySchema', () => {
         ChainSubmissionStrategySchema.safeParse(invalidChainStrategy);
       expect(result.success).to.be.false;
     });
+
+    it('should reject unknown keys in a chain strategy', () => {
+      const result = ChainSubmissionStrategySchema.safeParse({
+        [CHAIN_MOCK]: {
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          unknownKey: true,
+        },
+      });
+
+      assert(!result.success, 'Expected parsing to fail');
+      expect(
+        result.error.issues.map(({ message, path }) => ({ message, path })),
+      ).to.deep.equal([
+        { message: 'Unrecognized key: "unknownKey"', path: [CHAIN_MOCK] },
+      ]);
+    });
+
+    it('should report a malformed chain strategy as a parsing issue', () => {
+      const result = ChainSubmissionStrategySchema.safeParse({
+        [CHAIN_MOCK]: TxSubmitterType.JSON_RPC,
+      });
+
+      assert(!result.success, 'Expected parsing to fail');
+      expect(
+        result.error.issues.map(({ message, path }) => ({ message, path })),
+      ).to.deep.equal([
+        {
+          message: 'Invalid input: expected object, received string',
+          path: [CHAIN_MOCK],
+        },
+      ]);
+    });
+
+    interface NonRecordStrategyCase {
+      name: string;
+      strategy: unknown;
+      expectedMessage: string;
+    }
+
+    const nonRecordStrategyCases: NonRecordStrategyCase[] = [
+      {
+        name: 'an array',
+        strategy: [],
+        expectedMessage: 'Invalid input: expected record, received array',
+      },
+      {
+        name: 'a number',
+        strategy: 5,
+        expectedMessage: 'Invalid input: expected record, received number',
+      },
+      {
+        name: 'null',
+        strategy: null,
+        expectedMessage: 'Invalid input: expected record, received null',
+      },
+    ];
+
+    for (const { name, strategy, expectedMessage } of nonRecordStrategyCases) {
+      it(`should reject ${name} as the strategy`, () => {
+        const result = ChainSubmissionStrategySchema.safeParse(strategy);
+
+        assert(!result.success, 'Expected parsing to fail');
+        expect(
+          result.error.issues.map(({ message, path }) => ({ message, path })),
+        ).to.deep.equal([{ message: expectedMessage, path: [] }]);
+      });
+    }
 
     it('should handle empty strategy object', () => {
       const emptyStrategy = {};
