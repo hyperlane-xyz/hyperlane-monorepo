@@ -15,6 +15,7 @@ import {
   MockSafe__factory,
   type TimelockController,
   TimelockController__factory,
+  TokenRouter__factory,
 } from '@hyperlane-xyz/core';
 import { type ChainAddresses } from '@hyperlane-xyz/registry';
 import {
@@ -45,6 +46,7 @@ import { runWarpRouteApply } from '../../../../deploy/warp.js';
 import {
   CustomTxSubmitterType,
   type ExtendedChainSubmissionStrategy,
+  type ExtendedNestedSubmitterMetadata,
   type ExtendedSubmissionStrategy,
 } from '../../../../submitters/types.js';
 import { readYamlOrJson, writeYamlOrJson } from '../../../../utils/files.js';
@@ -160,6 +162,12 @@ describe('hyperlane warp apply with submitters', async function () {
   const ACCESS_MANAGER_FILE_SUBMITTER_OUTPUT_PATH = `${TEMP_PATH}/access-manager-file-submitter-output.json`;
   const ACCESS_MANAGER_EXECUTE_TXS_PATH = `${TEMP_PATH}/access-manager-execute-txs.json`;
   const ACCESS_MANAGER_SUBMIT_RECEIPTS_DIR = `${TEMP_PATH}/access-manager-submit-receipts`;
+  const ROUTING_SENDER_STRATEGY_PATH = `${TEMP_PATH}/routing-sender-strategy.yaml`;
+  const ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH = `${TEMP_PATH}/routing-sender-router-owner-output.json`;
+  const ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH = `${TEMP_PATH}/routing-sender-fee-owner-output.json`;
+  const ROUTING_SENDER_FALLBACK_OUTPUT_PATH = `${TEMP_PATH}/routing-sender-fallback-output.json`;
+  const ROUTING_SENDER_MAIN_OUTPUT_PATH = `${TEMP_PATH}/routing-sender-main-output.json`;
+  const ROUTING_SENDER_FEE_OUTPUT_PATH = `${TEMP_PATH}/routing-sender-fee-output.json`;
 
   const evmChain2Core = new HyperlaneE2ECoreTestCommands(
     ProtocolType.Ethereum,
@@ -435,6 +443,11 @@ describe('hyperlane warp apply with submitters', async function () {
       FEE_BUCKET_SPLIT_FEE_OUTPUT_PATH,
       ACCESS_MANAGER_FILE_SUBMITTER_OUTPUT_PATH,
       ACCESS_MANAGER_EXECUTE_TXS_PATH,
+      ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+      ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+      ROUTING_SENDER_FALLBACK_OUTPUT_PATH,
+      ROUTING_SENDER_MAIN_OUTPUT_PATH,
+      ROUTING_SENDER_FEE_OUTPUT_PATH,
     ]) {
       if (existsSync(outputPath)) {
         rmSync(outputPath);
@@ -1542,14 +1555,15 @@ describe('hyperlane warp apply with submitters', async function () {
     }
 
     // Deploys a chain3 synthetic warp token (owned by `owner`, the chain3 ICA by
-    // default) carrying a
-    // RoutingFee whose CHAIN_NAME_2 sub-fee is a LinearFee, then stages a change
+    // default) carrying a RoutingFee (owned by `feeOwner`, `owner` by default)
+    // whose CHAIN_NAME_2 sub-fee is a LinearFee, then stages a change
     // that produces BOTH a router-owner tx (setDestinationGas, targets the warp
     // token) and a fee-contract-owner tx (setFeeContract, targets the routing
     // fee contract — the LinearFee sub-fee is immutable so a bps change forces a
     // redeploy + setFeeContract). Returns the chain3 warp token address.
     async function deployFeeRouteAndStageChange(
       owner: Address = chain3IcaAddress,
+      feeOwner: Address = owner,
     ): Promise<Address> {
       const warpDeployConfig = fixture.getDeployConfig();
       const chain3Config =
@@ -1557,7 +1571,7 @@ describe('hyperlane warp apply with submitters', async function () {
       chain3Config.owner = owner;
       chain3Config.tokenFee = {
         type: TokenFeeType.RoutingFee,
-        owner,
+        owner: feeOwner,
         feeContracts: {
           [TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2]: {
             type: TokenFeeType.LinearFee,
@@ -1570,7 +1584,7 @@ describe('hyperlane warp apply with submitters', async function () {
       chain3Config.destinationGas = { [chain2DomainId]: '46000' };
       chain3Config.tokenFee = {
         type: TokenFeeType.RoutingFee,
-        owner,
+        owner: feeOwner,
         feeContracts: {
           [TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2]: {
             type: TokenFeeType.LinearFee,
@@ -1781,6 +1795,331 @@ describe('hyperlane warp apply with submitters', async function () {
         ),
       ).to.be.true;
       expect(mainInnerCalls.some(isFeeContractOp)).to.be.false;
+    });
+
+    describe(TxSubmitterType.ROUTING_SENDER, () => {
+      const routerOwner = Wallet.createRandom().address;
+      const feeOwner = Wallet.createRandom().address;
+      const CHAIN_3 = TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_3;
+
+      function fileSubmitter(
+        filepath: string,
+      ): ExtendedNestedSubmitterMetadata {
+        return { type: CustomTxSubmitterType.FILE, chain: CHAIN_3, filepath };
+      }
+
+      function routingSenderSubmitter(
+        submitters: Record<Address, string>,
+      ): ExtendedSubmissionStrategy['submitter'] {
+        return {
+          type: TxSubmitterType.ROUTING_SENDER,
+          chain: CHAIN_3,
+          submitters: Object.fromEntries(
+            Object.entries(submitters).map(([sender, filepath]) => [
+              sender,
+              fileSubmitter(filepath),
+            ]),
+          ),
+          fallbackSubmitter: fileSubmitter(ROUTING_SENDER_FALLBACK_OUTPUT_PATH),
+        };
+      }
+
+      async function applyWithStrategy(
+        strategy: ExtendedChainSubmissionStrategy,
+      ): Promise<void> {
+        writeYamlOrJson(ROUTING_SENDER_STRATEGY_PATH, strategy);
+        const res = await evmWarpCommands.applyRaw({
+          warpRouteId: WARP_ROUTE_ID,
+          strategyUrl: ROUTING_SENDER_STRATEGY_PATH,
+          hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
+        });
+        expect(res.exitCode).to.equal(0);
+      }
+
+      async function readRoutingFeeAddress(
+        warpToken: Address,
+      ): Promise<Address> {
+        return TokenRouter__factory.connect(
+          warpToken,
+          chain3Signer,
+        ).feeRecipient();
+      }
+
+      // Every entry is a setFeeContract call on the RoutingFee sent by
+      // `sender`.
+      function expectOnlyRoutingFeeOps(
+        outputPath: string,
+        routingFee: Address,
+        sender: Address,
+      ): void {
+        const entries = readFileSubmitterEntries<CallData>(outputPath);
+        expect(entries).to.be.an('array').that.is.not.empty;
+        for (const { sender: entrySender, transaction } of entries) {
+          expect(entrySender).to.equal(sender);
+          expect(eqAddress(transaction.to, routingFee)).to.be.true;
+          expect(isFeeContractOp(transaction)).to.be.true;
+        }
+      }
+
+      // Every entry targets the warp token, none is a fee op, and the staged
+      // destination gas change is among them.
+      function expectOnlyRouterOps(
+        outputPath: string,
+        warpToken: Address,
+        sender: Address | undefined,
+      ): void {
+        const entries = readFileSubmitterEntries<CallData>(outputPath);
+        expect(entries).to.be.an('array').that.is.not.empty;
+        for (const { sender: entrySender, transaction } of entries) {
+          expect(entrySender).to.equal(sender);
+          expect(eqAddress(transaction.to, warpToken)).to.be.true;
+          expect(isFeeContractOp(transaction)).to.be.false;
+        }
+        const gasRouterInterface = GasRouter__factory.createInterface();
+        expect(
+          entries.some(
+            ({ transaction }) =>
+              gasRouterInterface.parseTransaction({ data: transaction.data })
+                .name === 'setDestinationGas',
+          ),
+        ).to.be.true;
+      }
+
+      it('routes router-owner and fee-owner txs to the submitter of their owner', async () => {
+        const warpToken = await deployFeeRouteAndStageChange(
+          routerOwner,
+          feeOwner,
+        );
+        const routingFee = await readRoutingFeeAddress(warpToken);
+
+        await applyWithStrategy({
+          [CHAIN_3]: {
+            submitter: routingSenderSubmitter({
+              [routerOwner]: ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+              [feeOwner]: ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+            }),
+          },
+        });
+
+        expectOnlyRoutingFeeOps(
+          ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+          routingFee,
+          feeOwner,
+        );
+        expectOnlyRouterOps(
+          ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+          warpToken,
+          routerOwner,
+        );
+        expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+      });
+
+      it('sends the fee-owner txs to the fallback submitter when their owner has no submitter', async () => {
+        const warpToken = await deployFeeRouteAndStageChange(
+          routerOwner,
+          feeOwner,
+        );
+        const routingFee = await readRoutingFeeAddress(warpToken);
+
+        await applyWithStrategy({
+          [CHAIN_3]: {
+            submitter: routingSenderSubmitter({
+              [routerOwner]: ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+            }),
+          },
+        });
+
+        expectOnlyRoutingFeeOps(
+          ROUTING_SENDER_FALLBACK_OUTPUT_PATH,
+          routingFee,
+          feeOwner,
+        );
+        expectOnlyRouterOps(
+          ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+          warpToken,
+          routerOwner,
+        );
+      });
+
+      it('sends fee txs to the feeSubmitter when the main submitter routes by sender', async () => {
+        const warpToken = await deployFeeRouteAndStageChange(
+          routerOwner,
+          feeOwner,
+        );
+        const routingFee = await readRoutingFeeAddress(warpToken);
+
+        await applyWithStrategy({
+          [CHAIN_3]: {
+            submitter: routingSenderSubmitter({
+              [routerOwner]: ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+              [feeOwner]: ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+            }),
+            feeSubmitter: fileSubmitter(ROUTING_SENDER_FEE_OUTPUT_PATH),
+          },
+        });
+
+        expectOnlyRoutingFeeOps(
+          ROUTING_SENDER_FEE_OUTPUT_PATH,
+          routingFee,
+          feeOwner,
+        );
+        expectOnlyRouterOps(
+          ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+          warpToken,
+          routerOwner,
+        );
+        expect(existsSync(ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH)).to.be.false;
+        expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+      });
+
+      it('routes fee txs by sender when the feeSubmitter is a routingSender', async () => {
+        const warpToken = await deployFeeRouteAndStageChange(
+          routerOwner,
+          feeOwner,
+        );
+        const routingFee = await readRoutingFeeAddress(warpToken);
+
+        await applyWithStrategy({
+          [CHAIN_3]: {
+            submitter: fileSubmitter(ROUTING_SENDER_MAIN_OUTPUT_PATH),
+            feeSubmitter: routingSenderSubmitter({
+              [routerOwner]: ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+              [feeOwner]: ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+            }),
+          },
+        });
+
+        expectOnlyRoutingFeeOps(
+          ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+          routingFee,
+          feeOwner,
+        );
+        expectOnlyRouterOps(
+          ROUTING_SENDER_MAIN_OUTPUT_PATH,
+          warpToken,
+          routerOwner,
+        );
+        expect(existsSync(ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH)).to.be.false;
+        expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+      });
+
+      it('routes main and fee txs by sender when both submitters are routingSenders', async () => {
+        const warpToken = await deployFeeRouteAndStageChange(
+          routerOwner,
+          feeOwner,
+        );
+        const routingFee = await readRoutingFeeAddress(warpToken);
+
+        await applyWithStrategy({
+          [CHAIN_3]: {
+            submitter: routingSenderSubmitter({
+              [routerOwner]: ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+            }),
+            feeSubmitter: routingSenderSubmitter({
+              [feeOwner]: ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+            }),
+          },
+        });
+
+        expectOnlyRoutingFeeOps(
+          ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+          routingFee,
+          feeOwner,
+        );
+        expectOnlyRouterOps(
+          ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+          warpToken,
+          routerOwner,
+        );
+        expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+      });
+
+      it('relays the message of an interchain account child with --relay', async () => {
+        const warpDeployConfig = fixture.getDeployConfig();
+        warpDeployConfig[CHAIN_3].owner = chain3IcaAddress;
+        await deployAndExportWarpRoute();
+
+        const expectedChain2Gas = '47000';
+        warpDeployConfig[CHAIN_3].destinationGas = {
+          [chain2DomainId]: expectedChain2Gas,
+        };
+        writeYamlOrJson(WARP_DEPLOY_CONFIG_PATH, warpDeployConfig);
+
+        const strategy: ExtendedChainSubmissionStrategy = {
+          [CHAIN_3]: {
+            submitter: {
+              type: TxSubmitterType.ROUTING_SENDER,
+              chain: CHAIN_3,
+              submitters: {
+                [chain3IcaAddress]: {
+                  type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+                  chain: TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2,
+                  destinationChain: CHAIN_3,
+                  owner: HYP_DEPLOYER_ADDRESS_BY_PROTOCOL.ethereum,
+                  internalSubmitter: {
+                    type: TxSubmitterType.JSON_RPC,
+                    chain: TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2,
+                  },
+                },
+              },
+              fallbackSubmitter: fileSubmitter(
+                ROUTING_SENDER_FALLBACK_OUTPUT_PATH,
+              ),
+            },
+          },
+        };
+        writeYamlOrJson(ROUTING_SENDER_STRATEGY_PATH, strategy);
+
+        const res = await evmWarpCommands.applyRaw({
+          warpRouteId: WARP_ROUTE_ID,
+          strategyUrl: ROUTING_SENDER_STRATEGY_PATH,
+          relay: true,
+          hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
+        });
+        expect(res.exitCode).to.equal(0);
+
+        // Only the relayed ICA message can have updated the chain3 router.
+        const updatedConfig = await evmWarpCommands.readConfig(
+          CHAIN_3,
+          WARP_CORE_CONFIG_PATH,
+        );
+        expect(
+          updatedConfig[CHAIN_3].destinationGas?.[chain2DomainId],
+        ).to.equal(expectedChain2Gas);
+        expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+      });
+
+      it('rejects submitters keyed by the same sender before planning or submitting anything', async () => {
+        await deployFeeRouteAndStageChange(routerOwner, feeOwner);
+        writeYamlOrJson(ROUTING_SENDER_STRATEGY_PATH, {
+          [CHAIN_3]: {
+            submitter: routingSenderSubmitter({
+              [routerOwner]: ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+              [routerOwner.toLowerCase()]: ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+            }),
+          },
+        });
+
+        const res = await evmWarpCommands
+          .applyRaw({
+            warpRouteId: WARP_ROUTE_ID,
+            strategyUrl: ROUTING_SENDER_STRATEGY_PATH,
+            hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
+          })
+          .nothrow();
+
+        expect(res.exitCode).to.not.equal(0);
+        expect(res.text()).to.include(
+          `routingSender submitter on ${CHAIN_3} has duplicate submitters for ${routerOwner} and ${routerOwner.toLowerCase()}`,
+        );
+        for (const outputPath of [
+          ROUTING_SENDER_ROUTER_OWNER_OUTPUT_PATH,
+          ROUTING_SENDER_FEE_OWNER_OUTPUT_PATH,
+          ROUTING_SENDER_FALLBACK_OUTPUT_PATH,
+        ]) {
+          expect(existsSync(outputPath), outputPath).to.be.false;
+        }
+      });
     });
   });
 
