@@ -2049,11 +2049,11 @@ export async function retryChainSubmission(
 }
 
 /**
- * Self-relays the message dispatched by the submitted receipts when `--relay`
+ * Self-relays the messages dispatched by the submitted receipts when `--relay`
  * is set and the strategy allows it. Relay errors are logged, not thrown, so a
  * failed relay does not re-run the already broadcast submission.
  *
- * @returns true when a self-relay was attempted and failed
+ * @returns true when a self-relay of any receipt was attempted and failed
  */
 async function selfRelayReceipts({
   params,
@@ -2069,20 +2069,26 @@ async function selfRelayReceipts({
     return false;
   }
 
-  try {
-    await retryAsync(() =>
-      runSelfRelay({
-        txReceipt: canRelay.txReceipt,
-        multiProvider: params.context.multiProvider,
-        registry: params.context.registry,
-        successMessage: WarpSendLogs.SUCCESS,
-      }),
-    );
-    return false;
-  } catch (error) {
-    warnYellow(`Error when self-relaying Warp transaction`, error);
-    return true;
+  let relayFailed = false;
+  for (const txReceipt of canRelay.txReceipts) {
+    try {
+      await retryAsync(() =>
+        runSelfRelay({
+          txReceipt,
+          multiProvider: params.context.multiProvider,
+          registry: params.context.registry,
+          successMessage: WarpSendLogs.SUCCESS,
+        }),
+      );
+    } catch (error) {
+      warnYellow(
+        `Error when self-relaying Warp transaction ${txReceipt.transactionHash}`,
+        error,
+      );
+      relayFailed = true;
+    }
   }
+  return relayFailed;
 }
 
 /**
