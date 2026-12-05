@@ -561,7 +561,10 @@
       "quotedCalls": "0xe38E2E3B4d9Aef4556e62e4D2B1e6Fc155bCc985",
       "universalRouter": "0x52dd779c1b5eeb54d5f218EfA72D52117ca04115",
       "interchainAccountRouterV3": "0xD61F078592CeD81449a7405d837Ff1B963b830EA",
-      "quotedCallsV3": "0x7411773a3Fe643CAc5F3af5794dF7D1BdC24a670"
+      "quotedCallsV3": "0x7411773a3Fe643CAc5F3af5794dF7D1BdC24a670",
+      "transactionOverrides": {
+        "minPriorityFeePerGas": 1000000000
+      }
     },
     "fraxtal": {
       "aggregationHook": "0xa37d61cda0De8096F03d08897Bb1c43E654bdc32",
