@@ -1,5 +1,10 @@
-import { logGreen } from '../logger.js';
-import { writeYamlOrJson } from '../utils/files.js';
+import { stringify as yamlStringify } from 'yaml';
+
+import { type ChainName } from '@hyperlane-xyz/sdk';
+import { isNullish } from '@hyperlane-xyz/utils';
+
+import { logGray, logGreen } from '../logger.js';
+import { indentYamlOrJson, writeYamlOrJson } from '../utils/files.js';
 
 import { isRecord } from './types.js';
 
@@ -85,4 +90,36 @@ export function writeCombinedBundles(
     );
   }
   return writtenPaths;
+}
+
+/**
+ * Writes the result of a submission: its Safe TX Builder payloads as combined
+ * bundles, one per Safe, and the rest to `<chain>-<label>-<ts>-receipts.json`.
+ * Returns the paths written.
+ */
+export function writeSubmitResults({
+  receiptsDir,
+  chain,
+  label,
+  result,
+}: {
+  receiptsDir: string;
+  chain: ChainName;
+  label: string;
+  result: unknown;
+}): string[] {
+  if (isNullish(result)) return [];
+
+  logGray(
+    '🧾 Transaction receipts:\n\n',
+    indentYamlOrJson(yamlStringify(result, null, 2), 4),
+  );
+  const { safePayloads, rest } = splitSafeTxBuilderPayloads(result);
+  const paths = writeCombinedBundles(receiptsDir, safePayloads);
+  if (!isNullish(rest)) {
+    const receiptPath = `${receiptsDir}/${chain}-${label}-${Date.now()}-receipts.json`;
+    writeYamlOrJson(receiptPath, rest, 'json');
+    paths.push(receiptPath);
+  }
+  return paths;
 }

@@ -5,7 +5,11 @@ import path from 'path';
 
 import { readYamlOrJson } from '../utils/files.js';
 
-import { splitSafeTxBuilderPayloads, writeCombinedBundles } from './results.js';
+import {
+  splitSafeTxBuilderPayloads,
+  writeCombinedBundles,
+  writeSubmitResults,
+} from './results.js';
 
 describe('splitSafeTxBuilderPayloads', () => {
   const SAFE_ADDRESS = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
@@ -214,4 +218,143 @@ describe('writeCombinedBundles', () => {
       safePayload(SAFE_A, '0x02'),
     ]);
   });
+});
+
+describe('writeSubmitResults', () => {
+  const CHAIN = 'anvil2';
+  const SAFE_A = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
+  const SAFE_B = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
+  const ACCESS_MANAGER = '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0';
+  let directory: string;
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'submit-results-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  function safePayload(createdFromSafeAddress: string, data: string) {
+    return {
+      version: '1.0',
+      chainId: '31337',
+      meta: { createdFromSafeAddress },
+      transactions: [{ to: ACCESS_MANAGER, value: '0', data }],
+    };
+  }
+
+  const receipt = {
+    transactionHash: `0x${'ab'.repeat(32)}`,
+    blockNumber: 12,
+    cumulativeGasUsed: '21000',
+  };
+  const executeTx = {
+    to: ACCESS_MANAGER,
+    data: '0x1cff79cd01',
+    chainId: 31337,
+  };
+
+  interface WrittenFile {
+    file: string;
+    content: unknown;
+  }
+
+  interface Case {
+    name: string;
+    label: string;
+    result: unknown;
+    expected: WrittenFile[];
+  }
+
+  const cases: Case[] = [
+    {
+      name: 'nothing for no result',
+      label: 'gnosisSafe',
+      result: undefined,
+      expected: [],
+    },
+    {
+      name: 'a bare Safe payload as a combined bundle of its Safe',
+      label: 'gnosisSafeTxBuilder',
+      result: safePayload(SAFE_A, '0x01'),
+      expected: [
+        {
+          file: `combined-chainId31337-safe${SAFE_A.slice(0, 8)}`,
+          content: safePayload(SAFE_A, '0x01'),
+        },
+      ],
+    },
+    {
+      name: 'receipts to the receipts file of the submitter',
+      label: 'jsonRpc',
+      result: [receipt],
+      expected: [{ file: `${CHAIN}-jsonRpc`, content: [receipt] }],
+    },
+    {
+      name: 'an empty result to the receipts file of the submitter',
+      label: 'file',
+      result: [],
+      expected: [{ file: `${CHAIN}-file`, content: [] }],
+    },
+    {
+      name: 'the payloads of a routed result as one bundle per Safe and its receipts apart',
+      label: 'routingSender',
+      result: [
+        receipt,
+        safePayload(SAFE_A, '0x01'),
+        safePayload(SAFE_B, '0x02'),
+        safePayload(SAFE_A, '0x03'),
+      ],
+      expected: [
+        {
+          file: `combined-chainId31337-safe${SAFE_A.slice(0, 8)}`,
+          content: {
+            version: '1.0',
+            chainId: '31337',
+            meta: { createdFromSafeAddress: SAFE_A },
+            transactions: [
+              { to: ACCESS_MANAGER, value: '0', data: '0x01' },
+              { to: ACCESS_MANAGER, value: '0', data: '0x03' },
+            ],
+          },
+        },
+        {
+          file: `combined-chainId31337-safe${SAFE_B.slice(0, 8)}`,
+          content: safePayload(SAFE_B, '0x02'),
+        },
+        { file: `${CHAIN}-routingSender`, content: [receipt] },
+      ],
+    },
+    {
+      name: 'the payload of a timelock apart from its deferred execute txs',
+      label: 'timelockController',
+      result: [safePayload(SAFE_A, '0x01'), executeTx],
+      expected: [
+        {
+          file: `combined-chainId31337-safe${SAFE_A.slice(0, 8)}`,
+          content: safePayload(SAFE_A, '0x01'),
+        },
+        { file: `${CHAIN}-timelockController`, content: [executeTx] },
+      ],
+    },
+  ];
+
+  for (const { name, label, result, expected } of cases) {
+    it(`writes ${name}`, () => {
+      const paths = writeSubmitResults({
+        receiptsDir: directory,
+        chain: CHAIN,
+        label,
+        result,
+      });
+
+      const written: WrittenFile[] = paths.map((filePath) => ({
+        file: path.basename(filePath).replace(/-\d+-receipts\.json$/, ''),
+        content: readYamlOrJson(filePath),
+      }));
+      expect(written).to.deep.equal(expected);
+      expect(fs.readdirSync(directory)).to.have.lengthOf(expected.length);
+    });
+  }
 });
