@@ -18,7 +18,6 @@ import {GasDepositView, IAxelarGatewayRouter, IAxelarGasService, IHyperlaneAxela
 import {AxelarMessage} from "./libs/AxelarMessage.sol";
 import {IMailbox} from "../../interfaces/IMailbox.sol";
 import {IPostDispatchHook} from "../../interfaces/hooks/IPostDispatchHook.sol";
-import {StandardHookMetadata} from "../../hooks/libs/StandardHookMetadata.sol";
 import {Message} from "../../libs/Message.sol";
 import {TypeCasts} from "../../libs/TypeCasts.sol";
 import {PackageVersioned} from "../../PackageVersioned.sol";
@@ -42,10 +41,13 @@ interface IMailboxView {
  *         optional sponsored native gas pools, resolves ERC-20 hook fee collectors, and isolates
  *         unconsumed ERC-20 deposits from hook allowances.
  * @dev Token support status:
- *      - **Fee-on-transfer / deflationary tokens**: Unsupported for settlement. Deposits record actual
- *        net tokens received, and `settleDeposit` reverts with `UnsupportedFeeOnTransferToken` if
- *        transferring `_requiredFee` delivers fewer than `_requiredFee` tokens to `AxelarGatewayRouter`
- *        (unconsumed deposits remain reclaimable via `reclaimGasDeposit`).
+ *      - **Fee-on-transfer / deflationary / sender-surcharge tokens**: Unsupported for settlement.
+ *        Deposits record actual net tokens received, and `settleDeposit` verifies both full
+ *        recipient receipts (on router fee transfers and excess refunds) and bounded escrow debits
+ *        (`<=` deposit amount removed), reverting with `UnsupportedFeeOnTransferToken` or
+ *        `ExcessiveTokenDebit` so unconsumed deposits remain reclaimable via `reclaimGasDeposit`.
+ *        Reclaims likewise reject any outbound escrow debit exceeding the reclaimed deposit record
+ *        so sender-surcharge tokens cannot spend another depositor's escrowed balance.
  *      - **Rebasing tokens**: Unsupported. Negative rebases can reduce escrowed balances below recorded
  *        deposit liabilities, and positive rebases are not distributed to depositors.
  *      - **ERC-777 / callback tokens**: Reentrant callbacks into `AxelarGasService` during deposit,
@@ -63,7 +65,7 @@ contract AxelarGasService is
     uint8 private constant MAILBOX_VERSION = 3;
     uint256 private constant MAX_HOOK_DEPTH = 4;
     uint256 private constant MAX_COLLECTORS = 16;
-    uint256 private constant MAX_THIRD_PARTY_TOKEN_SCAN = 16;
+    uint256 private constant MAX_THIRD_PARTY_TOKENS = 16;
 
     bytes4 private constant AGG_HOOKS_SELECTOR =
         bytes4(keccak256("hooks(bytes)"));
@@ -90,10 +92,7 @@ contract AxelarGasService is
 
     struct DispatchQuery {
         uint32 domain;
-        bytes32 remoteRouter;
         bytes body;
-        uint256 gasLimit;
-        address effectiveHook;
     }
 
     struct CollectorSet {
@@ -111,11 +110,12 @@ contract AxelarGasService is
         uint256 sponsoredNativeBalance;
         uint256 nextDepositId;
         mapping(uint256 depositId => GasDepositView deposit) deposits;
+        mapping(uint256 depositId => bytes32 callKey) depositCallKeys;
         mapping(bytes32 callKey => DepositQueue queue) selfDeposits;
         mapping(bytes32 callKey => uint256 depositId) nativeThirdPartyDeposit;
         mapping(bytes32 callKey => mapping(address gasToken => uint256 depositId) tokenSlots) tokenThirdPartyDeposits;
         mapping(bytes32 callKey => address[] gasTokens) thirdPartyTokens;
-        mapping(bytes32 callKey => mapping(address gasToken => bool tracked) seenTokens) hasThirdPartyToken;
+        mapping(bytes32 callKey => mapping(address gasToken => uint256 indexPlusOne) indices) thirdPartyTokenIndex;
         mapping(address recipient => uint256 amount) claimableNativeRefunds;
     }
 
@@ -273,18 +273,20 @@ contract AxelarGasService is
     function reclaimGasDeposit(
         uint256 _depositId
     ) external override nonReentrant {
-        GasDepositView storage dep = _storage().deposits[_depositId];
+        AxelarGasServiceStorage storage s = _storage();
+        GasDepositView storage dep = s.deposits[_depositId];
         _validateDepositReclaim(dep, _depositId);
 
         dep.consumed = true;
         uint256 amount = dep.amount;
         address token = dep.gasToken;
+        _releaseReclaimedSlot(s, _depositId, token);
         emit GasDepositReclaimed(_depositId, msg.sender, token, amount);
 
         if (token == address(0)) {
             _requireNativeTransfer(msg.sender, amount);
         } else {
-            IERC20(token).safeTransfer(msg.sender, amount);
+            _transferBoundedOut(token, msg.sender, amount, false);
         }
     }
 
@@ -334,10 +336,7 @@ contract AxelarGasService is
     function selectDeposit(
         bytes32 _callKey,
         uint32 _destinationDomain,
-        bytes32 _remoteRouter,
-        bytes calldata _body,
-        uint256 _gasLimit,
-        address _effectiveHook
+        bytes calldata _body
     )
         external
         view
@@ -352,10 +351,7 @@ contract AxelarGasService is
         }
         DispatchQuery memory q = DispatchQuery({
             domain: _destinationDomain,
-            remoteRouter: _remoteRouter,
-            body: _body,
-            gasLimit: _gasLimit,
-            effectiveHook: _effectiveHook
+            body: _body
         });
         return _selectThirdPartyOrSponsor(s, _callKey, q);
     }
@@ -528,6 +524,9 @@ contract AxelarGasService is
             _destinationAddress,
             payloadHash
         );
+        if (msg.sender != _in.sender) {
+            _ensureThirdPartyTokenCapacity(_storage(), callKey, _in.gasToken);
+        }
         uint256 received = _pullTokens(_in.gasToken, _in.gasFeeAmount);
         _storeDeposit(
             _in.sender,
@@ -653,9 +652,23 @@ contract AxelarGasService is
         if (msg.sender == _sender) {
             s.selfDeposits[_callKey].ids.push(id);
         } else {
+            s.depositCallKeys[id] = _callKey;
             _recordThirdPartySlot(s, _callKey, _gasToken, id);
         }
         emit GasDepositRecorded(id, msg.sender, _gasToken, _amount);
+    }
+
+    function _ensureThirdPartyTokenCapacity(
+        AxelarGasServiceStorage storage _s,
+        bytes32 _callKey,
+        address _gasToken
+    ) private view {
+        if (
+            _s.thirdPartyTokenIndex[_callKey][_gasToken] == 0 &&
+            _s.thirdPartyTokens[_callKey].length >= MAX_THIRD_PARTY_TOKENS
+        ) {
+            revert MaxThirdPartyTokensReached(MAX_THIRD_PARTY_TOKENS);
+        }
     }
 
     function _checkThirdPartySlot(
@@ -684,10 +697,49 @@ contract AxelarGasService is
             _s.nativeThirdPartyDeposit[_callKey] = _depositId;
             return;
         }
+        _ensureThirdPartyTokenCapacity(_s, _callKey, _gasToken);
         _s.tokenThirdPartyDeposits[_callKey][_gasToken] = _depositId;
-        if (!_s.hasThirdPartyToken[_callKey][_gasToken]) {
-            _s.hasThirdPartyToken[_callKey][_gasToken] = true;
+        if (_s.thirdPartyTokenIndex[_callKey][_gasToken] == 0) {
             _s.thirdPartyTokens[_callKey].push(_gasToken);
+            _s.thirdPartyTokenIndex[_callKey][_gasToken] = _s
+                .thirdPartyTokens[_callKey]
+                .length;
+        }
+    }
+
+    function _removeLiveThirdPartyToken(
+        AxelarGasServiceStorage storage _s,
+        bytes32 _callKey,
+        address _gasToken
+    ) private {
+        uint256 idxPlusOne = _s.thirdPartyTokenIndex[_callKey][_gasToken];
+        if (idxPlusOne == 0) {
+            return;
+        }
+        address[] storage tokens = _s.thirdPartyTokens[_callKey];
+        uint256 lastIdx = tokens.length - 1;
+        uint256 targetIdx = idxPlusOne - 1;
+        if (targetIdx != lastIdx) {
+            address moved = tokens[lastIdx];
+            tokens[targetIdx] = moved;
+            _s.thirdPartyTokenIndex[_callKey][moved] = idxPlusOne;
+        }
+        tokens.pop();
+        delete _s.thirdPartyTokenIndex[_callKey][_gasToken];
+    }
+
+    function _releaseReclaimedSlot(
+        AxelarGasServiceStorage storage _s,
+        uint256 _depositId,
+        address _token
+    ) private {
+        bytes32 callKey = _s.depositCallKeys[_depositId];
+        if (callKey == bytes32(0)) {
+            return;
+        }
+        delete _s.depositCallKeys[_depositId];
+        if (_getThirdPartySlot(_s, callKey, _token) == _depositId) {
+            _clearThirdPartySlot(_s, callKey, _token);
         }
     }
 
@@ -727,22 +779,18 @@ contract AxelarGasService is
     function _newestTokenThirdPartyId(
         AxelarGasServiceStorage storage _s,
         bytes32 _callKey
-    ) private view returns (uint256) {
+    ) private view returns (uint256 bestId) {
         address[] storage tokens = _s.thirdPartyTokens[_callKey];
-        uint256 idx = tokens.length;
-        uint256 scanned = 0;
-        while (idx > 0 && scanned < MAX_THIRD_PARTY_TOKEN_SCAN) {
-            idx -= 1;
-            scanned += 1;
+        uint256 len = tokens.length;
+        for (uint256 i = 0; i < len; i += 1) {
             uint256 candidate = _unconsumedOrZero(
                 _s,
-                _s.tokenThirdPartyDeposits[_callKey][tokens[idx]]
+                _s.tokenThirdPartyDeposits[_callKey][tokens[i]]
             );
-            if (candidate != 0) {
-                return candidate;
+            if (candidate > bestId) {
+                bestId = candidate;
             }
         }
-        return 0;
     }
 
     function _selectThirdPartyOrSponsor(
@@ -791,40 +839,18 @@ contract AxelarGasService is
         AxelarGasServiceStorage storage _s,
         bytes32 _callKey,
         DispatchQuery memory _q
-    ) private view returns (uint256) {
+    ) private view returns (uint256 bestId) {
         address[] storage tokens = _s.thirdPartyTokens[_callKey];
-        uint256 idx = tokens.length;
-        uint256 scanned = 0;
-        while (idx > 0 && scanned < MAX_THIRD_PARTY_TOKEN_SCAN) {
-            idx -= 1;
-            scanned += 1;
-            uint256 candidate = _fundedTokenSlotOrZero(
+        uint256 len = tokens.length;
+        for (uint256 i = 0; i < len; i += 1) {
+            uint256 candidate = _unconsumedOrZero(
                 _s,
-                _callKey,
-                tokens[idx],
-                _q
+                _s.tokenThirdPartyDeposits[_callKey][tokens[i]]
             );
-            if (candidate != 0) {
-                return candidate;
+            if (candidate > bestId && _depositCoversQuote(_s, candidate, _q)) {
+                bestId = candidate;
             }
         }
-        return 0;
-    }
-
-    function _fundedTokenSlotOrZero(
-        AxelarGasServiceStorage storage _s,
-        bytes32 _callKey,
-        address _token,
-        DispatchQuery memory _q
-    ) private view returns (uint256) {
-        uint256 candidate = _unconsumedOrZero(
-            _s,
-            _s.tokenThirdPartyDeposits[_callKey][_token]
-        );
-        if (candidate != 0 && _depositCoversQuote(_s, candidate, _q)) {
-            return candidate;
-        }
-        return 0;
     }
 
     function _depositCoversQuote(
@@ -852,9 +878,6 @@ contract AxelarGasService is
         DispatchQuery memory _q
     ) private view returns (bool) {
         uint256 sponsor = _sponsorAvailable(_s);
-        if (sponsor == 0) {
-            return false;
-        }
         (bool ok, uint256 fee) = _tryQuoteRouter(
             _s.gatewayRouter,
             _q,
@@ -874,56 +897,18 @@ contract AxelarGasService is
         DispatchQuery memory _q,
         address _feeToken
     ) private view returns (bool ok, uint256 fee) {
-        IMailbox mbox = IMailboxView(_router).mailbox();
-        bytes memory metadata = _buildMetadata(_q.gasLimit, _router, _feeToken);
         try
-            mbox.quoteDispatch(
+            IAxelarGatewayRouter(_router).quoteDispatchBody(
                 _q.domain,
-                _q.remoteRouter,
                 _q.body,
-                metadata,
-                IPostDispatchHook(_q.effectiveHook)
+                _router,
+                _feeToken
             )
         returns (uint256 quoted) {
-            fee = quoted;
+            return (true, quoted);
         } catch {
             return (false, 0);
         }
-        if (_feeToken == address(0)) {
-            return (true, fee);
-        }
-        CollectorSet memory set = _tryBuildTokenCollectorSet(
-            _router,
-            _q.domain,
-            _q.remoteRouter,
-            _q.body,
-            metadata,
-            _q.effectiveHook
-        );
-        return (set.ok && set.total == fee, fee);
-    }
-
-    function _buildMetadata(
-        uint256 _gasLimit,
-        address _refundAddress,
-        address _feeToken
-    ) private pure returns (bytes memory) {
-        if (_feeToken == address(0)) {
-            return
-                StandardHookMetadata.formatMetadata(
-                    0,
-                    _gasLimit,
-                    _refundAddress,
-                    ""
-                );
-        }
-        return
-            StandardHookMetadata.formatWithFeeToken(
-                0,
-                _gasLimit,
-                _refundAddress,
-                _feeToken
-            );
     }
 
     // ============ Hook Tree Fee-Token Resolution ============
@@ -971,6 +956,10 @@ contract AxelarGasService is
         set.amounts = new uint256[](MAX_COLLECTORS);
         set.ok = true;
 
+        address hookAddr = _effectiveHook == address(0)
+            ? address(mbox.defaultHook())
+            : _effectiveHook;
+
         _walkHook(
             address(mbox.requiredHook()),
             _domain,
@@ -979,7 +968,7 @@ contract AxelarGasService is
             0,
             set
         );
-        _walkHook(_effectiveHook, _domain, _metadata, message, 0, set);
+        _walkHook(hookAddr, _domain, _metadata, message, 0, set);
     }
 
     function _walkHook(
@@ -1077,11 +1066,14 @@ contract AxelarGasService is
         (bool ok, bytes memory ret) = _hook.staticcall(
             abi.encodeWithSelector(AGG_HOOKS_SELECTOR, _message)
         );
-        if (!ok) {
+        (bool decoded, address[] memory children) = _decodeAggregationChildren(
+            ok,
+            ret
+        );
+        if (!decoded) {
             _markCollectorFailure(_set, _hook);
             return;
         }
-        address[] memory children = abi.decode(ret, (address[]));
         for (uint256 i = 0; i < children.length; i += 1) {
             _walkHook(
                 children[i],
@@ -1092,6 +1084,58 @@ contract AxelarGasService is
                 _set
             );
         }
+    }
+
+    function _decodeAggregationChildren(
+        bool _callOk,
+        bytes memory _ret
+    ) private pure returns (bool ok, address[] memory arr) {
+        if (!_callOk) {
+            return (false, arr);
+        }
+        (bool headerOk, uint256 dataPtr, uint256 len) = _parseArrayHeader(_ret);
+        if (!headerOk) {
+            return (false, arr);
+        }
+        return _readAddressWords(dataPtr, len);
+    }
+
+    function _parseArrayHeader(
+        bytes memory _ret
+    ) private pure returns (bool ok, uint256 dataPtr, uint256 len) {
+        if (_ret.length < 64) {
+            return (false, 0, 0);
+        }
+        uint256 offset;
+        assembly {
+            offset := mload(add(_ret, 32))
+        }
+        if (offset > _ret.length - 32) {
+            return (false, 0, 0);
+        }
+        assembly {
+            dataPtr := add(add(_ret, 64), offset)
+            len := mload(sub(dataPtr, 32))
+        }
+        ok = len <= (_ret.length - offset - 32) / 32;
+    }
+
+    function _readAddressWords(
+        uint256 _dataPtr,
+        uint256 _len
+    ) private pure returns (bool ok, address[] memory arr) {
+        arr = new address[](_len);
+        for (uint256 i = 0; i < _len; i += 1) {
+            uint256 word;
+            assembly {
+                word := mload(add(_dataPtr, mul(i, 32)))
+            }
+            if (word > type(uint160).max) {
+                return (false, arr);
+            }
+            arr[i] = address(uint160(word));
+        }
+        return (true, arr);
     }
 
     function _walkRoutingHook(
@@ -1287,6 +1331,7 @@ contract AxelarGasService is
         if (_getThirdPartySlot(_s, _callKey, dep.gasToken) != _expectedId) {
             return false;
         }
+        delete _s.depositCallKeys[_expectedId];
         _clearThirdPartySlot(_s, _callKey, dep.gasToken);
         return true;
     }
@@ -1298,9 +1343,10 @@ contract AxelarGasService is
     ) private {
         if (_gasToken == address(0)) {
             delete _s.nativeThirdPartyDeposit[_callKey];
-        } else {
-            delete _s.tokenThirdPartyDeposits[_callKey][_gasToken];
+            return;
         }
+        delete _s.tokenThirdPartyDeposits[_callKey][_gasToken];
+        _removeLiveThirdPartyToken(_s, _callKey, _gasToken);
     }
 
     function _popFromQueue(
@@ -1335,29 +1381,95 @@ contract AxelarGasService is
         address refundTarget = _dep.refundAddress;
 
         if (_requiredFee > 0) {
-            _transferExactFeeToRouter(token, _requiredFee);
+            _transferBoundedOut(token, msg.sender, _requiredFee, true);
         }
         uint256 excess = deposited - _requiredFee;
         if (excess > 0) {
-            IERC20(token).safeTransfer(refundTarget, excess);
+            _transferBoundedOut(token, refundTarget, excess, true);
         }
         emit GasDepositConsumed(_depositId, _requiredFee, excess);
     }
 
-    function _transferExactFeeToRouter(
+    function _transferBoundedOut(
         address _token,
-        uint256 _requiredFee
+        address _to,
+        uint256 _amount,
+        bool _requireFullReceipt
     ) private {
-        uint256 beforeBal = IERC20(_token).balanceOf(msg.sender);
-        IERC20(_token).safeTransfer(msg.sender, _requiredFee);
-        uint256 received = IERC20(_token).balanceOf(msg.sender) - beforeBal;
-        if (received < _requiredFee) {
-            revert UnsupportedFeeOnTransferToken(
-                _token,
-                _requiredFee,
-                received
-            );
+        uint256 selfBefore = IERC20(_token).balanceOf(address(this));
+        uint256 toBefore = _snapshotRecipient(_token, _to, _requireFullReceipt);
+        IERC20(_token).safeTransfer(_to, _amount);
+
+        uint256 selfLoss = _balanceDrop(
+            selfBefore,
+            IERC20(_token).balanceOf(address(this))
+        );
+        if (_requireFullReceipt) {
+            _verifyFullReceipt(_token, _to, toBefore, _amount, selfLoss);
         }
+        _verifyMaxDebit(_token, _to, _amount, selfLoss);
+    }
+
+    function _snapshotRecipient(
+        address _token,
+        address _to,
+        bool _requireFullReceipt
+    ) private view returns (uint256) {
+        if (!_requireFullReceipt || _to == address(this)) {
+            return 0;
+        }
+        return IERC20(_token).balanceOf(_to);
+    }
+
+    function _verifyFullReceipt(
+        address _token,
+        address _to,
+        uint256 _toBefore,
+        uint256 _expected,
+        uint256 _selfLoss
+    ) private view {
+        uint256 received = _computeReceived(
+            _token,
+            _to,
+            _toBefore,
+            _expected,
+            _selfLoss
+        );
+        if (received < _expected) {
+            revert UnsupportedFeeOnTransferToken(_token, _expected, received);
+        }
+    }
+
+    function _computeReceived(
+        address _token,
+        address _to,
+        uint256 _toBefore,
+        uint256 _expected,
+        uint256 _selfLoss
+    ) private view returns (uint256) {
+        if (_to == address(this)) {
+            return _balanceDrop(_expected, _selfLoss);
+        }
+        return _balanceDrop(IERC20(_token).balanceOf(_to), _toBefore);
+    }
+
+    function _verifyMaxDebit(
+        address _token,
+        address _to,
+        uint256 _amount,
+        uint256 _selfLoss
+    ) private view {
+        uint256 maxLoss = _to == address(this) ? 0 : _amount;
+        if (_selfLoss > maxLoss) {
+            revert ExcessiveTokenDebit(_token, maxLoss, _selfLoss);
+        }
+    }
+
+    function _balanceDrop(
+        uint256 _high,
+        uint256 _low
+    ) private pure returns (uint256) {
+        return _high > _low ? _high - _low : 0;
     }
 
     function _settleNativeDeposit(

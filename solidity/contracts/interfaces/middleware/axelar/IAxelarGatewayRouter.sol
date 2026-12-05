@@ -236,6 +236,12 @@ interface IHyperlaneAxelarGasService is IAxelarGasService {
         uint256 expectedAmount,
         uint256 receivedAmount
     );
+    error ExcessiveTokenDebit(
+        address token,
+        uint256 maxDebit,
+        uint256 actualDebit
+    );
+    error MaxThirdPartyTokensReached(uint256 maxTokens);
 
     event GatewayRouterSet(address indexed gatewayRouter);
     event GasSponsoringUpdated(bool enabled);
@@ -292,10 +298,7 @@ interface IHyperlaneAxelarGasService is IAxelarGasService {
     function selectDeposit(
         bytes32 callKey,
         uint32 destinationDomain,
-        bytes32 remoteRouter,
-        bytes calldata body,
-        uint256 gasLimit,
-        address effectiveHook
+        bytes calldata body
     )
         external
         view
@@ -350,6 +353,10 @@ interface IAxelarGatewayRouter is IAxelarGateway {
     event ChainNameBound(uint32 indexed domain, string chainName);
     event ChainNameUnbound(uint32 indexed domain);
     event NonEvmDestinationUpdated(uint32 indexed domain, bool isNonEvm);
+    event GatewayOnlyFallbackAllowedUpdated(
+        address indexed receiver,
+        bool allowed
+    );
     event DestinationGasUpdated(uint32 indexed domain, uint256 gasLimit);
     event DefaultGasLimitUpdated(uint256 defaultGasLimit);
     event HyperlaneCallApproved(
@@ -379,6 +386,11 @@ interface IAxelarGatewayRouter is IAxelarGateway {
 
     function setNonEvmDestination(uint32 domain, bool isNonEvm) external;
 
+    function setGatewayOnlyFallbackAllowed(
+        address receiver,
+        bool allowed
+    ) external;
+
     function setDestinationGas(uint32 domain, uint256 gasLimit) external;
 
     function setDefaultGasLimit(uint256 gasLimit) external;
@@ -387,6 +399,13 @@ interface IAxelarGatewayRouter is IAxelarGateway {
         string calldata destinationChain,
         string calldata contractAddress,
         bytes calldata payload,
+        address feeToken
+    ) external view returns (uint256);
+
+    function quoteDispatchBody(
+        uint32 destinationDomain,
+        bytes calldata body,
+        address refundAddress,
         address feeToken
     ) external view returns (uint256);
 
@@ -399,4 +418,8 @@ interface IAxelarGatewayRouter is IAxelarGateway {
     ) external view returns (string memory);
 
     function nonEvmDestination(uint32 domain) external view returns (bool);
+
+    function gatewayOnlyFallbackAllowed(
+        address receiver
+    ) external view returns (bool);
 }

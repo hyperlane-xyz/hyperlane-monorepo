@@ -32,15 +32,20 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
  * @notice Hyperlane `Router` implementing `IAxelarGateway` so existing Axelar GMP applications
  *         (`IAxelarExecutable`) using prepaid, message-only `callContract` workflows can
  *         send and receive cross-chain contract calls over Hyperlane without modifying app code.
- * @dev Fee-denomination policy:
+ * @dev Fee-denomination and inbound receiver policies:
  *      - Native gas dispatches forward `_requiredFee` in `msg.value` to `Mailbox.dispatch`.
  *      - ERC-20 gas dispatches send `0` `msg.value` and scope per-dispatch `forceApprove`
  *        allowances to every leaf `INTERCHAIN_GAS_PAYMASTER` collector across both
  *        `mailbox.requiredHook()` and the selected hook (unwrapping `StaticAggregationHook`,
- *        `DomainRoutingHook`, and `FallbackDomainRoutingHook`). Mixing native and ERC-20 fee
- *        denominations is unsupported: any hook in the dispatch chain that charges a non-zero
- *        native fee (or leaves settled fee tokens uncollected) reverts with `UnsupportedFeeTokenHook`
- *        or `UncollectedFeeTokenBalance`.
+ *        `DomainRoutingHook`, and `FallbackDomainRoutingHook`). Both router balance spend and
+ *        per-collector receipt deltas are verified after dispatch; mixing native and ERC-20 fee
+ *        denominations or taxed collector pulls revert with `UnsupportedFeeTokenHook`,
+ *        `UncollectedFeeTokenBalance`, or `UnsupportedFeeOnTransferToken`.
+ *      - Inbound calls confirm execution when the receiver consumes its approval via
+ *        `validateContractCall`. Gateway-only receivers that omit `validateContractCall` must
+ *        return empty data from `execute`, expose `gateway() == address(this)`, and either
+ *        reject unknown selectors or be explicitly allowlisted by the owner via
+ *        `setGatewayOnlyFallbackAllowed`.
  */
 contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
     using EnumerableMapExtended for EnumerableMapExtended.UintToBytes32Map;
@@ -67,6 +72,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         mapping(bytes32 lowerNameHash => BoundDomain binding) lowerNameToDomain;
         mapping(uint32 domain => uint256 gasLimit) destinationGas;
         mapping(uint32 domain => bool isNonEvm) nonEvmDestination;
+        mapping(address receiver => bool allowed) gatewayOnlyFallbackAllowed;
         mapping(bytes32 commandId => bytes32 approvalHash) approvedCalls;
         mapping(bytes32 commandId => bool executed) commandExecuted;
     }
@@ -140,6 +146,18 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
     }
 
     /// @inheritdoc IAxelarGatewayRouter
+    function setGatewayOnlyFallbackAllowed(
+        address _receiver,
+        bool _allowed
+    ) external override onlyOwner {
+        if (_receiver == address(0)) {
+            revert InvalidDestinationContract(address(0));
+        }
+        _storage().gatewayOnlyFallbackAllowed[_receiver] = _allowed;
+        emit GatewayOnlyFallbackAllowedUpdated(_receiver, _allowed);
+    }
+
+    /// @inheritdoc IAxelarGatewayRouter
     function setDestinationGas(
         uint32 _domain,
         uint256 _gasLimit
@@ -163,7 +181,11 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         bytes calldata _payload
     ) external override {
         uint32 destinationDomain = _mustGetDomain(_destinationChain);
-        _validateDestinationAddress(destinationDomain, _contractAddress);
+        if (bytes(_contractAddress).length == 0) {
+            if (_storage().nonEvmDestination[destinationDomain]) {
+                revert EmptyDestinationAddress();
+            }
+        }
 
         bytes32 payloadHash = keccak256(_payload);
         _dispatchCallContract(
@@ -298,8 +320,29 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
             _contractAddress,
             _payload
         );
-        bytes memory metadata = _formatMetadata(domain, msg.sender, _feeToken);
-        return _quoteForToken(domain, body, metadata, _feeToken);
+        (uint256 fee, , , ) = _quoteAndResolve(
+            domain,
+            body,
+            msg.sender,
+            _feeToken
+        );
+        return fee;
+    }
+
+    /// @inheritdoc IAxelarGatewayRouter
+    function quoteDispatchBody(
+        uint32 _destinationDomain,
+        bytes calldata _body,
+        address _refundAddress,
+        address _feeToken
+    ) external view override returns (uint256) {
+        (uint256 fee, , , ) = _quoteAndResolve(
+            _destinationDomain,
+            _body,
+            _refundAddress,
+            _feeToken
+        );
+        return fee;
     }
 
     /// @inheritdoc IAxelarGatewayRouter
@@ -324,6 +367,13 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         uint32 _domain
     ) external view override returns (bool) {
         return _storage().nonEvmDestination[_domain];
+    }
+
+    /// @inheritdoc IAxelarGatewayRouter
+    function gatewayOnlyFallbackAllowed(
+        address _receiver
+    ) external view override returns (bool) {
+        return _storage().gatewayOnlyFallbackAllowed[_receiver];
     }
 
     function gasService() external view returns (address) {
@@ -492,6 +542,12 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         if (_returnLength != 0 || !_hasMatchingGateway(_target)) {
             revert InvalidDestinationContract(_target);
         }
+        if (!_storage().gatewayOnlyFallbackAllowed[_target]) {
+            _requireUnknownSelectorRejected(_target);
+        }
+    }
+
+    function _requireUnknownSelectorRejected(address _target) private {
         (bool probeOk, ) = _target.call(
             abi.encodeWithSelector(PHANTOM_FUNCTION_PROBE)
         );
@@ -523,8 +579,6 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         bytes32 _payloadHash
     ) private {
         AxelarGatewayRouterStorage storage s = _storage();
-        IHyperlaneAxelarGasService gs = _mustGetGasService();
-
         bytes32 callKey = AxelarMessage.computeCallKey(
             msg.sender,
             _destinationDomain,
@@ -532,6 +586,7 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
             _payloadHash,
             s.nonEvmDestination[_destinationDomain]
         );
+        IHyperlaneAxelarGasService gs = _mustGetGasService();
 
         uint64 seq = s.outboundSequence + 1;
         s.outboundSequence = seq;
@@ -551,39 +606,32 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         bytes32 _callKey,
         bytes memory _body
     ) private {
-        bytes32 remoteRouter = _mustHaveRemoteRouter(_destinationDomain);
-        IPostDispatchHook targetHook = _effectiveHook();
         (uint256 depositId, address gasToken, address refundAddress) = _gs
-            .selectDeposit(
-                _callKey,
-                _destinationDomain,
-                remoteRouter,
-                _body,
-                _effectiveGasLimit(_destinationDomain),
-                address(targetHook)
-            );
+            .selectDeposit(_callKey, _destinationDomain, _body);
 
-        bytes memory metadata = _formatMetadata(
-            _destinationDomain,
-            refundAddress,
-            gasToken
-        );
-        uint256 requiredFee = _quoteForToken(
-            _destinationDomain,
-            _body,
-            metadata,
-            gasToken
-        );
+        (
+            uint256 requiredFee,
+            bytes memory metadata,
+            address[] memory collectors,
+            uint256[] memory amounts
+        ) = _quoteAndResolve(
+                _destinationDomain,
+                _body,
+                refundAddress,
+                gasToken
+            );
 
         _gs.settleDeposit(_callKey, depositId, requiredFee);
         _executeDispatch(
             _destinationDomain,
-            remoteRouter,
+            _mustHaveRemoteRouter(_destinationDomain),
             _body,
             metadata,
-            targetHook,
+            _effectiveHook(),
             gasToken,
-            requiredFee
+            requiredFee,
+            collectors,
+            amounts
         );
     }
 
@@ -594,7 +642,9 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         bytes memory _metadata,
         IPostDispatchHook _targetHook,
         address _gasToken,
-        uint256 _requiredFee
+        uint256 _requiredFee,
+        address[] memory _collectors,
+        uint256[] memory _amounts
     ) private {
         if (_gasToken != address(0)) {
             _executeTokenDispatch(
@@ -604,7 +654,9 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
                 _metadata,
                 _targetHook,
                 _gasToken,
-                _requiredFee
+                _requiredFee,
+                _collectors,
+                _amounts
             );
             return;
         }
@@ -624,84 +676,141 @@ contract AxelarGatewayRouter is Router, IAxelarGatewayRouter {
         bytes memory _metadata,
         IPostDispatchHook _targetHook,
         address _gasToken,
-        uint256 _requiredFee
+        uint256 _requiredFee,
+        address[] memory _collectors,
+        uint256[] memory _amounts
     ) private {
-        (
-            address[] memory collectors,
-            uint256[] memory amounts,
-            uint256 totalFee
-        ) = _mustGetGasService().resolveTokenCollectors(
-                _domain,
-                _remoteRouter,
-                _body,
-                _metadata,
-                address(_targetHook)
-            );
-        if (totalFee != _requiredFee) {
-            revert UnsupportedFeeTokenHook(address(_targetHook));
-        }
-
         uint256 balBefore = IERC20(_gasToken).balanceOf(address(this));
-        _setCollectorAllowances(_gasToken, collectors, amounts, true);
+        uint256[] memory collectorBefore = new uint256[](_collectors.length);
+        _syncCollectors(
+            _gasToken,
+            _collectors,
+            _amounts,
+            collectorBefore,
+            true
+        );
         mailbox.dispatch(_domain, _remoteRouter, _body, _metadata, _targetHook);
-        _setCollectorAllowances(_gasToken, collectors, amounts, false);
+        _syncCollectors(
+            _gasToken,
+            _collectors,
+            _amounts,
+            collectorBefore,
+            false
+        );
 
-        uint256 spent = balBefore - IERC20(_gasToken).balanceOf(address(this));
+        uint256 balAfter = IERC20(_gasToken).balanceOf(address(this));
+        uint256 spent = balBefore > balAfter ? balBefore - balAfter : 0;
         if (spent != _requiredFee) {
             revert UncollectedFeeTokenBalance(_requiredFee, spent);
         }
     }
 
-    function _setCollectorAllowances(
+    function _syncCollectors(
         address _gasToken,
         address[] memory _collectors,
         uint256[] memory _amounts,
+        uint256[] memory _beforeBals,
         bool _grant
     ) private {
         uint256 len = _collectors.length;
         for (uint256 i = 0; i < len; i += 1) {
-            uint256 allowance = _grant ? _amounts[i] : 0;
-            IERC20(_gasToken).forceApprove(_collectors[i], allowance);
+            _syncSingleCollector(
+                _gasToken,
+                _collectors[i],
+                _amounts[i],
+                _beforeBals,
+                i,
+                _grant
+            );
         }
     }
 
-    function _quoteForToken(
+    function _syncSingleCollector(
+        address _gasToken,
+        address _collector,
+        uint256 _amount,
+        uint256[] memory _beforeBals,
+        uint256 _idx,
+        bool _grant
+    ) private {
+        if (_grant) {
+            _beforeBals[_idx] = IERC20(_gasToken).balanceOf(_collector);
+        }
+        IERC20(_gasToken).forceApprove(_collector, _grant ? _amount : 0);
+        if (!_grant) {
+            _requireCollectorReceipt(
+                _gasToken,
+                _collector,
+                _beforeBals[_idx],
+                _amount
+            );
+        }
+    }
+
+    function _requireCollectorReceipt(
+        address _gasToken,
+        address _collector,
+        uint256 _beforeBal,
+        uint256 _expectedAmount
+    ) private view {
+        uint256 afterBal = IERC20(_gasToken).balanceOf(_collector);
+        uint256 received = afterBal > _beforeBal ? afterBal - _beforeBal : 0;
+        if (received < _expectedAmount) {
+            revert IHyperlaneAxelarGasService.UnsupportedFeeOnTransferToken(
+                _gasToken,
+                _expectedAmount,
+                received
+            );
+        }
+    }
+
+    function _quoteAndResolve(
         uint32 _domain,
         bytes memory _body,
-        bytes memory _metadata,
+        address _refundAddress,
         address _feeToken
-    ) private view returns (uint256) {
+    )
+        private
+        view
+        returns (
+            uint256 fee,
+            bytes memory metadata,
+            address[] memory collectors,
+            uint256[] memory amounts
+        )
+    {
         bytes32 remoteRouter = _mustHaveRemoteRouter(_domain);
-        IPostDispatchHook targetHook = _effectiveHook();
+        address hookAddr = address(_effectiveHook());
+        metadata = _formatMetadata(_domain, _refundAddress, _feeToken);
         if (_feeToken == address(0)) {
-            return
-                _Router_quoteDispatch(
-                    _domain,
-                    remoteRouter,
-                    _body,
-                    _metadata,
-                    address(targetHook)
-                );
+            fee = _Router_quoteDispatch(
+                _domain,
+                remoteRouter,
+                _body,
+                metadata,
+                hookAddr
+            );
+            return (fee, metadata, collectors, amounts);
         }
-        (, , uint256 collectorTotal) = _mustGetGasService()
+        uint256 collectorTotal;
+        (collectors, amounts, collectorTotal) = _mustGetGasService()
             .resolveTokenCollectors(
                 _domain,
                 remoteRouter,
                 _body,
-                _metadata,
-                address(targetHook)
+                metadata,
+                hookAddr
             );
-        uint256 fee = _Router_quoteDispatch(
+        fee = _Router_quoteDispatch(
             _domain,
             remoteRouter,
             _body,
-            _metadata,
-            address(targetHook)
+            metadata,
+            hookAddr
         );
         if (collectorTotal != fee) {
-            revert UnsupportedFeeTokenHook(address(targetHook));
+            revert UnsupportedFeeTokenHook(hookAddr);
         }
-        return fee;
     }
 
     // ============ Internal Helpers ============
