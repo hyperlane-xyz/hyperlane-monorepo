@@ -653,6 +653,8 @@ export { deployTestAccessManager } from './test/accessManager.js';
 export { TxSubmitterInterface } from './providers/transactions/submitter/TxSubmitterInterface.js';
 export { TxSubmitterType } from './providers/transactions/submitter/TxSubmitterTypes.js';
 export {
+  NestedSubmitterMetadata,
+  NestedSubmitterMetadataSchema,
   SubmitterMetadata,
   SubmitterMetadataSchema,
 } from './providers/transactions/submitter/types.js';
@@ -665,10 +667,12 @@ export {
   EvmAccessManagerSubmitterProps,
   EvmAccessManagerSubmitterPropsSchema,
   EvmIcaTxSubmitterProps,
+  EvmNestedSubmitterMetadata,
+  EvmSubmitterMetadata,
   EvmTimelockControllerSubmitterProps,
-  buildEvmAccessManagerSubmitterPropsSchema,
-  buildEvmIcaTxSubmitterPropsSchema,
-  buildEvmTimelockControllerSubmitterPropsSchema,
+  RoutingSenderSubmitterProps,
+  RoutingSenderSubmitterPropsSchema,
+  buildSubmitterMetadataSchemas,
   isJsonRpcSubmitterConfig,
 } from './providers/transactions/submitter/ethersV5/types.js';
 
@@ -678,8 +682,7 @@ export {
   ChainSubmissionStrategySchema,
   SubmissionStrategy,
   SubmissionStrategySchema,
-  refineChainSubmissionStrategy,
-  preprocessChainSubmissionStrategy,
+  buildChainSubmissionStrategySchemas,
 } from './providers/transactions/submitter/builder/types.js';
 
 export { EV5GnosisSafeTxBuilder } from './providers/transactions/submitter/ethersV5/EV5GnosisSafeTxBuilder.js';

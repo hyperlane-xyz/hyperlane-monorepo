@@ -22,7 +22,7 @@ import {
   type ChainSubmissionStrategy,
   ChainSubmissionStrategySchema,
   type DerivedCoreConfig,
-  type SubmissionStrategy,
+  type NestedSubmitterMetadata,
   TokenFeeType,
   TokenType,
   TxSubmitterType,
@@ -184,7 +184,7 @@ describe('hyperlane warp apply with submitters', async function () {
   );
 
   function formatTimelockStrategyFile(
-    proposerSubmitter?: SubmissionStrategy['submitter'],
+    proposerSubmitter?: NestedSubmitterMetadata,
   ) {
     // Update the submitter config to use the deployed timelock address
     const timelockSubmitterConfig = ChainSubmissionStrategySchema.parse(

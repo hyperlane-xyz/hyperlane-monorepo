@@ -3,6 +3,7 @@ import {
   ChainName,
   ChainSubmissionStrategy,
   HypTokenRouterConfig,
+  NestedSubmitterMetadata,
   OwnableConfig,
   SubmitterMetadata,
   TokenType,
@@ -245,7 +246,7 @@ export const getCCTPV2FastStagingWarpConfig = async (
 
 const safeChain = 'ethereum';
 const icaOwner = awSafes[safeChain];
-const safeSubmitter: SubmitterMetadata = {
+const safeSubmitter: NestedSubmitterMetadata = {
   type: TxSubmitterType.GNOSIS_SAFE,
   chain: safeChain,
   safeAddress: icaOwner,
