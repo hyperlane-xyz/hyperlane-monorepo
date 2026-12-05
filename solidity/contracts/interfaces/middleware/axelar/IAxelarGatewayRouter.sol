@@ -24,6 +24,12 @@ struct GasDepositView {
 /**
  * @title IAxelarGateway
  * @notice Canonical Axelar GMP gateway interface invoked by `AxelarExecutable` applications.
+ * @dev `AxelarGatewayRouter` supports prepaid, message-only `callContract` workflows. Sufficient
+ *      gas funding (or enabled native gas sponsoring) must be provided prior to `callContract`.
+ *      Token-bridge calls (`callContractWithToken` and `sendToken`) revert, and Hyperlane-delivered
+ *      approvals emit `bytes32(0)` and `0` for `ContractCallApproved.sourceTxHash` and
+ *      `sourceEventIndex` because origin receipt metadata is unavailable on the destination chain
+ *      (see `IAxelarGatewayRouter.HyperlaneCallApproved` for origin router and sequence correlation).
  */
 interface IAxelarGateway {
     event ContractCall(
@@ -121,8 +127,14 @@ interface IAxelarExecutable {
 
 /**
  * @title IAxelarGasService
- * @notice Canonical Axelar gas service interface invoked by Axelar GMP applications
- *         prior to `IAxelarGateway.callContract`.
+ * @notice Supported prepayment subset of the canonical Axelar gas-service interface invoked by
+ *         Axelar GMP applications prior to `IAxelarGateway.callContract`.
+ * @dev Supported selectors are `payNativeGasForContractCall`, `payNativeGasForExpressCall`,
+ *      `payGasForContractCall`, and `payGasForExpressCall`. Sufficient funding must be deposited
+ *      before `IAxelarGateway.callContract` is called; post-dispatch top-up selectors such as
+ *      `addNativeGas` and `addGas` are not supported. Express payment selectors accept prepaid
+ *      funds for ABI compatibility and route messages over standard Hyperlane delivery without
+ *      providing Axelar Express execution guarantees.
  */
 interface IAxelarGasService {
     event NativeGasPaidForContractCall(
@@ -219,6 +231,11 @@ interface IHyperlaneAxelarGasService is IAxelarGasService {
     error InsufficientSponsorBalance(uint256 requested, uint256 available);
     error NoClaimableRefund();
     error NativeTransferFailed(address recipient, uint256 amount);
+    error UnsupportedFeeOnTransferToken(
+        address token,
+        uint256 expectedAmount,
+        uint256 receivedAmount
+    );
 
     event GatewayRouterSet(address indexed gatewayRouter);
     event GasSponsoringUpdated(bool enabled);
@@ -242,7 +259,11 @@ interface IHyperlaneAxelarGasService is IAxelarGasService {
         uint256 amount
     );
     event NativeRefundCredited(address indexed recipient, uint256 amount);
-    event NativeRefundClaimed(address indexed recipient, uint256 amount);
+    event NativeRefundClaimed(
+        address indexed claimant,
+        address indexed recipient,
+        uint256 amount
+    );
 
     function setGatewayRouter(address gatewayRouter) external;
 
@@ -254,7 +275,7 @@ interface IHyperlaneAxelarGasService is IAxelarGasService {
 
     function reclaimGasDeposit(uint256 depositId) external;
 
-    function claimNativeRefund() external;
+    function claimNativeRefund(address payable recipient) external;
 
     function peekDeposit(
         bytes32 callKey
@@ -266,6 +287,33 @@ interface IHyperlaneAxelarGasService is IAxelarGasService {
             address gasToken,
             address refundAddress,
             bool isSelfPaid
+        );
+
+    function selectDeposit(
+        bytes32 callKey,
+        uint32 destinationDomain,
+        bytes32 remoteRouter,
+        bytes calldata body,
+        uint256 gasLimit,
+        address effectiveHook
+    )
+        external
+        view
+        returns (uint256 depositId, address gasToken, address refundAddress);
+
+    function resolveTokenCollectors(
+        uint32 destinationDomain,
+        bytes32 remoteRouter,
+        bytes calldata body,
+        bytes calldata metadata,
+        address effectiveHook
+    )
+        external
+        view
+        returns (
+            address[] memory collectors,
+            uint256[] memory amounts,
+            uint256 totalFee
         );
 
     function settleDeposit(
@@ -292,6 +340,11 @@ interface IAxelarGatewayRouter is IAxelarGateway {
     error InvalidDestinationContract(address target);
     error CommandAlreadyExecuted(bytes32 commandId);
     error UnsupportedAxelarTokenCall();
+    error UnsupportedFeeTokenHook(address hook);
+    error UncollectedFeeTokenBalance(
+        uint256 expectedSpent,
+        uint256 actualSpent
+    );
 
     event GasServiceUpdated(address indexed gasService);
     event ChainNameBound(uint32 indexed domain, string chainName);
@@ -299,6 +352,14 @@ interface IAxelarGatewayRouter is IAxelarGateway {
     event NonEvmDestinationUpdated(uint32 indexed domain, bool isNonEvm);
     event DestinationGasUpdated(uint32 indexed domain, uint256 gasLimit);
     event DefaultGasLimitUpdated(uint256 defaultGasLimit);
+    event HyperlaneCallApproved(
+        bytes32 indexed commandId,
+        uint32 indexed originDomain,
+        bytes32 indexed originRouter,
+        uint64 sequence,
+        address contractAddress,
+        bytes32 payloadHash
+    );
 
     function setGasService(address gasService) external;
 
@@ -336,4 +397,6 @@ interface IAxelarGatewayRouter is IAxelarGateway {
     function domainToChainName(
         uint32 domain
     ) external view returns (string memory);
+
+    function nonEvmDestination(uint32 domain) external view returns (bool);
 }

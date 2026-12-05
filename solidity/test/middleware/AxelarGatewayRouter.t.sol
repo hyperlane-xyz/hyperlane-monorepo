@@ -2,15 +2,24 @@
 pragma solidity >=0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 
 import {AxelarGasService} from "../../contracts/middleware/axelar/AxelarGasService.sol";
 import {AxelarGatewayRouter} from "../../contracts/middleware/axelar/AxelarGatewayRouter.sol";
 import {AxelarMessage} from "../../contracts/middleware/axelar/libs/AxelarMessage.sol";
 import {GasDepositView, IAxelarExecutable, IAxelarGasService, IAxelarGateway, IAxelarGatewayRouter, IHyperlaneAxelarGasService} from "../../contracts/interfaces/middleware/axelar/IAxelarGatewayRouter.sol";
+import {IMailbox} from "../../contracts/interfaces/IMailbox.sol";
 import {IPostDispatchHook} from "../../contracts/interfaces/hooks/IPostDispatchHook.sol";
 import {StandardHookMetadata} from "../../contracts/hooks/libs/StandardHookMetadata.sol";
 import {AbstractPostDispatchHook} from "../../contracts/hooks/libs/AbstractPostDispatchHook.sol";
+import {StaticAggregationHookFactory} from "../../contracts/hooks/aggregation/StaticAggregationHookFactory.sol";
+import {DomainRoutingHook} from "../../contracts/hooks/routing/DomainRoutingHook.sol";
+import {FallbackDomainRoutingHook} from "../../contracts/hooks/routing/FallbackDomainRoutingHook.sol";
+import {InterchainGasPaymaster} from "../../contracts/hooks/igp/InterchainGasPaymaster.sol";
+import {StorageGasOracle} from "../../contracts/hooks/igp/StorageGasOracle.sol";
+import {ProtocolFee} from "../../contracts/hooks/ProtocolFee.sol";
+import {ReentrancyGuardTransient} from "../../contracts/libs/ReentrancyGuardTransient.sol";
 import {Message} from "../../contracts/libs/Message.sol";
 import {TypeCasts} from "../../contracts/libs/TypeCasts.sol";
 import {ERC20Test} from "../../contracts/test/ERC20Test.sol";
@@ -223,6 +232,8 @@ contract MinimalGatewayOnlyRecipient is IAxelarExecutable {
         gateway = IAxelarGateway(_gateway);
     }
 
+    receive() external payable {}
+
     function execute(
         bytes32 _commandId,
         string calldata,
@@ -236,6 +247,29 @@ contract MinimalGatewayOnlyRecipient is IAxelarExecutable {
 }
 
 /**
+ * @dev Bare fallback-only contract that does NOT implement `IAxelarExecutable.execute`.
+ */
+contract FallbackOnlyTarget {
+    fallback() external payable {}
+}
+
+/**
+ * @dev Contract exposing `gateway()` plus a stateful fallback without `execute(...)`.
+ */
+contract StatefulGatewayFallbackTarget {
+    address public immutable gateway;
+    uint256 public fallbackHits;
+
+    constructor(address _gateway) {
+        gateway = _gateway;
+    }
+
+    fallback() external payable {
+        fallbackHits += 1;
+    }
+}
+
+/**
  * @dev Recipient that rejects native ETH until unlocked, for testing pull-refund fallback.
  */
 contract ToggleableReceiver {
@@ -245,12 +279,27 @@ contract ToggleableReceiver {
         acceptEth = _accept;
     }
 
-    function claimFrom(AxelarGasService _gasService) external {
-        _gasService.claimNativeRefund();
+    function claimTo(
+        AxelarGasService _gasService,
+        address payable _recipient
+    ) external {
+        _gasService.claimNativeRefund(_recipient);
     }
 
     receive() external payable {
         require(acceptEth, "ETH rejected");
+    }
+}
+
+/**
+ * @dev Contract with no receive/fallback that permanently rejects ETH yet can sweep pull refunds.
+ */
+contract PermanentEthRejecter {
+    function sweepRefund(
+        AxelarGasService _gasService,
+        address payable _recipient
+    ) external {
+        _gasService.claimNativeRefund(_recipient);
     }
 }
 
@@ -275,18 +324,17 @@ contract MockERC20FeeHook is AbstractPostDispatchHook {
 
     function supportsMetadata(
         bytes calldata _metadata
-    ) public pure override returns (bool) {
-        return _metadata.variant() == StandardHookMetadata.VARIANT;
+    ) public view override returns (bool) {
+        address token = _metadata.feeToken(address(0));
+        return
+            _metadata.variant() == StandardHookMetadata.VARIANT &&
+            token == address(feeToken);
     }
 
     function _quoteDispatch(
         bytes calldata _metadata,
         bytes calldata
     ) internal view override returns (uint256) {
-        address token = _metadata.feeToken(address(0));
-        if (token != address(feeToken)) {
-            return 0;
-        }
         uint256 gasLimit = _metadata.gasLimit(50_000);
         return gasLimit * pricePerGas;
     }
@@ -299,6 +347,32 @@ contract MockERC20FeeHook is AbstractPostDispatchHook {
         if (fee > 0) {
             feeToken.transferFrom(_message.senderAddress(), address(this), fee);
         }
+    }
+}
+
+/**
+ * @dev Native-charging required hook that ignores `feeToken` in `supportsMetadata`.
+ */
+contract NativeChargingRequiredHook is AbstractPostDispatchHook {
+    uint256 public immutable fixedNativeFee;
+
+    constructor(uint256 _fixedNativeFee) {
+        fixedNativeFee = _fixedNativeFee;
+    }
+
+    function hookType() external pure override returns (uint8) {
+        return uint8(IPostDispatchHook.HookTypes.UNUSED);
+    }
+
+    function _quoteDispatch(
+        bytes calldata,
+        bytes calldata
+    ) internal view override returns (uint256) {
+        return fixedNativeFee;
+    }
+
+    function _postDispatch(bytes calldata, bytes calldata) internal override {
+        require(msg.value >= fixedNativeFee, "native fee missing");
     }
 }
 
@@ -319,8 +393,123 @@ contract ZeroNetTransferToken {
     }
 }
 
+/**
+ * @dev Fee-on-transfer ERC20 charging a 10% cut on every transfer / transferFrom.
+ */
+contract TenPercentFeeToken is ERC20Test {
+    constructor() ERC20Test("TenPct", "CUT", 0, 18) {}
+
+    function transfer(
+        address _to,
+        uint256 _amount
+    ) public override returns (bool) {
+        uint256 fee = _amount / 10;
+        _burn(msg.sender, fee);
+        return super.transfer(_to, _amount - fee);
+    }
+
+    function transferFrom(
+        address _from,
+        address _to,
+        uint256 _amount
+    ) public override returns (bool) {
+        uint256 currentAllowance = allowance(_from, msg.sender);
+        require(currentAllowance >= _amount, "insufficient allowance");
+        _approve(_from, msg.sender, currentAllowance - _amount);
+        uint256 fee = _amount / 10;
+        _burn(_from, fee);
+        _transfer(_from, _to, _amount - fee);
+        return true;
+    }
+}
+
+/**
+ * @dev Callback ERC20 that attempts reentrant deposit into `AxelarGasService` during `transferFrom`.
+ */
+contract ReentrantDepositToken is ERC20Test {
+    AxelarGasService public immutable gasService;
+    string public callbackChain;
+    string public callbackTarget;
+    bool public armCallback;
+    bool public useExpress;
+
+    constructor(
+        AxelarGasService _gasService
+    ) ERC20Test("Reentrant", "CBK", 0, 18) {
+        gasService = _gasService;
+    }
+
+    function arm(
+        string calldata _chain,
+        string calldata _target,
+        bool _express
+    ) external {
+        callbackChain = _chain;
+        callbackTarget = _target;
+        useExpress = _express;
+        armCallback = true;
+    }
+
+    function disarm() external {
+        armCallback = false;
+    }
+
+    function transferFrom(
+        address _from,
+        address _to,
+        uint256 _amount
+    ) public override returns (bool) {
+        if (armCallback && _to == address(gasService)) {
+            armCallback = false;
+            _approve(address(this), address(gasService), _amount);
+            if (useExpress) {
+                gasService.payGasForExpressCall(
+                    address(this),
+                    callbackChain,
+                    callbackTarget,
+                    "nested",
+                    address(this),
+                    _amount,
+                    address(this)
+                );
+            } else {
+                gasService.payGasForContractCall(
+                    address(this),
+                    callbackChain,
+                    callbackTarget,
+                    "nested",
+                    address(this),
+                    _amount,
+                    address(this)
+                );
+            }
+        }
+        return super.transferFrom(_from, _to, _amount);
+    }
+}
+
+/**
+ * @dev USDT-style ERC20 requiring allowance reset to 0 before setting a new non-zero allowance.
+ */
+contract ZeroResetRequiredERC20 is ERC20Test {
+    constructor() ERC20Test("ZeroReset", "ZRT", 0, 6) {}
+
+    function approve(
+        address _spender,
+        uint256 _amount
+    ) public override returns (bool) {
+        if (_amount != 0 && allowance(msg.sender, _spender) != 0) {
+            revert("must reset allowance to zero");
+        }
+        return super.approve(_spender, _amount);
+    }
+}
+
 contract AxelarGatewayRouterTest is Test {
     using TypeCasts for address;
+
+    bytes32 internal constant DISPATCH_TOPIC =
+        keccak256("Dispatch(address,uint32,bytes32,bytes)");
 
     uint32 internal constant ORIGIN_DOMAIN = 1;
     uint32 internal constant REMOTE_DOMAIN = 42161;
@@ -422,6 +611,22 @@ contract AxelarGatewayRouterTest is Test {
         vm.deal(bob, 100 ether);
     }
 
+    function _extractDispatchedMessage(
+        Vm.Log[] memory _logs,
+        address _mailbox
+    ) internal pure returns (bytes memory) {
+        for (uint256 i = 0; i < _logs.length; i += 1) {
+            if (
+                _logs[i].emitter == _mailbox &&
+                _logs[i].topics.length > 0 &&
+                _logs[i].topics[0] == DISPATCH_TOPIC
+            ) {
+                return abi.decode(_logs[i].data, (bytes));
+            }
+        }
+        revert("Dispatch log not found");
+    }
+
     function _deliverOriginToRemote(bytes memory _dispatchedBody) internal {
         vm.prank(address(remoteMailbox));
         remoteRouter.handle(
@@ -446,6 +651,20 @@ contract AxelarGatewayRouterTest is Test {
             );
     }
 
+    function _upperHexAddress(
+        address _addr
+    ) internal pure returns (string memory) {
+        bytes memory raw = bytes(AxelarMessage.formatEvmAddress(_addr));
+        raw[1] = "X";
+        for (uint256 i = 2; i < raw.length; i += 1) {
+            uint8 ch = uint8(raw[i]);
+            if (ch >= 0x61 && ch <= 0x66) {
+                raw[i] = bytes1(ch - 32);
+            }
+        }
+        return string(raw);
+    }
+
     function test_endToEnd_unmodifiedAxelarApp_nativeGasAndOverpaymentRefund()
         public
     {
@@ -467,6 +686,7 @@ contract AxelarGatewayRouterTest is Test {
         uint256 aliceBefore = alice.balance;
         uint256 igpBefore = address(originIgp).balance;
 
+        vm.recordLogs();
         vm.prank(alice);
         originApp.sendCrossChain{value: quote + overpay}(
             "arbitrum", // case-insensitive lookup!
@@ -474,17 +694,15 @@ contract AxelarGatewayRouterTest is Test {
             payload,
             alice
         );
+        bytes memory dispatchedMessage = _extractDispatchedMessage(
+            vm.getRecordedLogs(),
+            address(originMailbox)
+        );
 
         assertEq(address(originIgp).balance - igpBefore, quote);
         assertEq(aliceBefore - alice.balance, quote);
         assertEq(originRouter.outboundSequence(), 1);
 
-        bytes memory body = _buildOriginBody(
-            1,
-            address(originApp),
-            dstAddr,
-            payload
-        );
         bytes32 expectedCmdId = remoteRouter.computeCommandId(
             ORIGIN_DOMAIN,
             address(originRouter).addressToBytes32(),
@@ -492,7 +710,27 @@ contract AxelarGatewayRouterTest is Test {
             keccak256(payload)
         );
 
-        _deliverOriginToRemote(body);
+        vm.expectEmit(true, true, true, true, address(remoteRouter));
+        emit IAxelarGatewayRouter.HyperlaneCallApproved(
+            expectedCmdId,
+            ORIGIN_DOMAIN,
+            address(originRouter).addressToBytes32(),
+            1,
+            address(remoteApp),
+            keccak256(payload)
+        );
+        vm.expectEmit(true, true, true, true, address(remoteRouter));
+        emit IAxelarGateway.ContractCallApproved(
+            expectedCmdId,
+            ORIGIN_CHAIN,
+            Strings.toHexString(address(originApp)),
+            address(remoteApp),
+            keccak256(payload),
+            bytes32(0),
+            0
+        );
+
+        remoteMailbox.process("", dispatchedMessage);
 
         assertEq(remoteApp.executionCount(), 1);
         assertTrue(remoteApp.preValidateApproved());
@@ -542,6 +780,7 @@ contract AxelarGatewayRouterTest is Test {
             address(0)
         );
 
+        vm.recordLogs();
         vm.prank(alice);
         originApp.sendExpressCrossChain{value: pingQuote}(
             REMOTE_CHAIN,
@@ -549,30 +788,22 @@ contract AxelarGatewayRouterTest is Test {
             pingPayload,
             alice
         );
-
-        bytes memory pingBody = _buildOriginBody(
-            1,
-            address(originApp),
-            remoteAddrStr,
-            pingPayload
+        bytes memory pingMessage = _extractDispatchedMessage(
+            vm.getRecordedLogs(),
+            address(originMailbox)
         );
-        _deliverOriginToRemote(pingBody);
+
+        vm.recordLogs();
+        remoteMailbox.process("", pingMessage);
+        bytes memory pongMessage = _extractDispatchedMessage(
+            vm.getRecordedLogs(),
+            address(remoteMailbox)
+        );
 
         assertEq(remoteApp.executionCount(), 1);
         assertEq(remoteRouter.outboundSequence(), 1);
 
-        bytes memory pongBody = _buildOriginBody(
-            1,
-            address(remoteApp),
-            originAddrStr,
-            pongPayload
-        );
-        vm.prank(address(originMailbox));
-        originRouter.handle(
-            REMOTE_DOMAIN,
-            address(remoteRouter).addressToBytes32(),
-            pongBody
-        );
+        originMailbox.process("", pongMessage);
 
         assertEq(originApp.executionCount(), 1);
         assertEq(originApp.lastSourceChain(), REMOTE_CHAIN);
@@ -645,6 +876,173 @@ contract AxelarGatewayRouterTest is Test {
         assertEq(feeToken.balanceOf(bob), 0);
     }
 
+    function test_erc20FeeToken_approvesDistinctRequiredIgpAggregationAndRoutingChildren()
+        public
+    {
+        ZeroResetRequiredERC20 usdtLikeToken = new ZeroResetRequiredERC20();
+        MockERC20FeeHook reqFeeHook = new MockERC20FeeHook(usdtLikeToken, 10);
+        MockERC20FeeHook aggChild1 = new MockERC20FeeHook(usdtLikeToken, 25);
+        MockERC20FeeHook aggChild2 = new MockERC20FeeHook(usdtLikeToken, 40);
+
+        {
+            StaticAggregationHookFactory aggFactory = new StaticAggregationHookFactory();
+            address[] memory children = new address[](3);
+            children[0] = address(originRequiredHook); // zero-fee MerkleTreeHook
+            children[1] = address(aggChild1);
+            children[2] = address(aggChild2);
+            address aggHook = aggFactory.deploy(children);
+
+            DomainRoutingHook routingHook = new DomainRoutingHook(
+                address(originMailbox),
+                owner
+            );
+            vm.prank(owner);
+            routingHook.setHook(REMOTE_DOMAIN, aggHook);
+
+            FallbackDomainRoutingHook fallbackRouting = new FallbackDomainRoutingHook(
+                    address(originMailbox),
+                    owner,
+                    address(routingHook)
+                );
+
+            originMailbox.setRequiredHook(address(reqFeeHook));
+            vm.prank(owner);
+            originRouter.setHook(address(fallbackRouting));
+        }
+
+        // Pre-seed stale allowance to verify forceApprove handles zero-reset tokens
+        vm.prank(address(originRouter));
+        usdtLikeToken.approve(address(aggChild1), 7);
+
+        string memory dstAddr = Strings.toHexString(address(remoteApp));
+        bytes memory payload = abi.encode("multi-collector");
+        uint256 expectedTotal = 200_000 * (10 + 25 + 40);
+
+        assertEq(
+            originRouter.quoteCallContract(
+                REMOTE_CHAIN,
+                dstAddr,
+                payload,
+                address(usdtLikeToken)
+            ),
+            expectedTotal
+        );
+
+        usdtLikeToken.mintTo(alice, expectedTotal);
+        vm.startPrank(alice);
+        usdtLikeToken.approve(address(originGasService), expectedTotal);
+        originGasService.payGasForContractCall(
+            alice,
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(usdtLikeToken),
+            expectedTotal,
+            alice
+        );
+        originRouter.callContract(REMOTE_CHAIN, dstAddr, payload);
+        vm.stopPrank();
+
+        assertEq(usdtLikeToken.balanceOf(address(reqFeeHook)), 200_000 * 10);
+        assertEq(usdtLikeToken.balanceOf(address(aggChild1)), 200_000 * 25);
+        assertEq(usdtLikeToken.balanceOf(address(aggChild2)), 200_000 * 40);
+        assertEq(usdtLikeToken.balanceOf(address(originRouter)), 0);
+        assertEq(
+            usdtLikeToken.allowance(address(originRouter), address(reqFeeHook)),
+            0
+        );
+        assertEq(
+            usdtLikeToken.allowance(address(originRouter), address(aggChild1)),
+            0
+        );
+        assertEq(
+            usdtLikeToken.allowance(address(originRouter), address(aggChild2)),
+            0
+        );
+    }
+
+    function test_erc20FeeToken_revertsWhenRequiredHookChargesNativeFee()
+        public
+    {
+        MockERC20FeeHook tokenHook = new MockERC20FeeHook(feeToken, 100);
+        vm.prank(owner);
+        originRouter.setHook(address(tokenHook));
+
+        string memory dstAddr = Strings.toHexString(address(remoteApp));
+        bytes memory payload = abi.encode("mixed-denomination");
+
+        // 1. ProtocolFee with non-zero native protocolFee rejects ERC-20 feeToken
+        ProtocolFee protocolFeeHook = new ProtocolFee(
+            1 ether,
+            0.001 ether,
+            owner,
+            owner
+        );
+        originMailbox.setRequiredHook(address(protocolFeeHook));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAxelarGatewayRouter.UnsupportedFeeTokenHook.selector,
+                address(protocolFeeHook)
+            )
+        );
+        originRouter.quoteCallContract(
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(feeToken)
+        );
+
+        feeToken.mintTo(alice, 50_000_000);
+        vm.startPrank(alice);
+        feeToken.approve(address(originGasService), 50_000_000);
+        originGasService.payGasForContractCall(
+            alice,
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(feeToken),
+            50_000_000,
+            alice
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAxelarGatewayRouter.UnsupportedFeeTokenHook.selector,
+                address(protocolFeeHook)
+            )
+        );
+        originRouter.callContract(REMOTE_CHAIN, dstAddr, payload);
+        vm.stopPrank();
+
+        // 2. Custom native-charging required hook with supportsMetadata == true is also rejected
+        NativeChargingRequiredHook customNativeReq = new NativeChargingRequiredHook(
+                500
+            );
+        originMailbox.setRequiredHook(address(customNativeReq));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAxelarGatewayRouter.UnsupportedFeeTokenHook.selector,
+                address(customNativeReq)
+            )
+        );
+        originRouter.quoteCallContract(
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(feeToken)
+        );
+
+        vm.prank(alice);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAxelarGatewayRouter.UnsupportedFeeTokenHook.selector,
+                address(customNativeReq)
+            )
+        );
+        originRouter.callContract(REMOTE_CHAIN, dstAddr, payload);
+    }
+
     function test_validateContractCall_singleUseAndSpoofingProtection() public {
         remoteApp.configureDoubleValidate(true);
 
@@ -688,7 +1086,7 @@ contract AxelarGatewayRouterTest is Test {
         );
     }
 
-    function test_minimalRecipientWithoutValidateCall_cleansUpApproval()
+    function test_minimalRecipientWithoutValidateCall_and_fallbackTargetsRejected()
         public
     {
         MinimalGatewayOnlyRecipient minimalApp = new MinimalGatewayOnlyRecipient(
@@ -723,6 +1121,67 @@ contract AxelarGatewayRouterTest is Test {
                 keccak256(payload)
             )
         );
+
+        // Bare fallback-only target must revert and NOT mark command executed
+        FallbackOnlyTarget fallbackOnly = new FallbackOnlyTarget();
+        bytes memory fallbackBody = _buildOriginBody(
+            2,
+            address(originApp),
+            Strings.toHexString(address(fallbackOnly)),
+            payload
+        );
+        bytes32 fallbackCmdId = remoteRouter.computeCommandId(
+            ORIGIN_DOMAIN,
+            address(originRouter).addressToBytes32(),
+            2,
+            keccak256(payload)
+        );
+
+        vm.prank(address(remoteMailbox));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAxelarGatewayRouter.InvalidDestinationContract.selector,
+                address(fallbackOnly)
+            )
+        );
+        remoteRouter.handle(
+            ORIGIN_DOMAIN,
+            address(originRouter).addressToBytes32(),
+            fallbackBody
+        );
+        assertFalse(remoteRouter.isCommandExecuted(fallbackCmdId));
+
+        // Contract with matching gateway() PLUS stateful fallback (no execute) must also revert
+        StatefulGatewayFallbackTarget gatewayFallback = new StatefulGatewayFallbackTarget(
+                address(remoteRouter)
+            );
+        bytes memory gatewayFallbackBody = _buildOriginBody(
+            3,
+            address(originApp),
+            Strings.toHexString(address(gatewayFallback)),
+            payload
+        );
+        bytes32 gatewayFallbackCmdId = remoteRouter.computeCommandId(
+            ORIGIN_DOMAIN,
+            address(originRouter).addressToBytes32(),
+            3,
+            keccak256(payload)
+        );
+
+        vm.prank(address(remoteMailbox));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAxelarGatewayRouter.InvalidDestinationContract.selector,
+                address(gatewayFallback)
+            )
+        );
+        remoteRouter.handle(
+            ORIGIN_DOMAIN,
+            address(originRouter).addressToBytes32(),
+            gatewayFallbackBody
+        );
+        assertFalse(remoteRouter.isCommandExecuted(gatewayFallbackCmdId));
+        assertEq(gatewayFallback.fallbackHits(), 0);
     }
 
     function test_gasSponsoring_thirdPartyDeposits_reclaims_and_pullRefund()
@@ -792,7 +1251,7 @@ contract AxelarGatewayRouterTest is Test {
             address(toggleRefund)
         );
 
-        // Underbidding an active third-party deposit reverts InsufficientGasPayment
+        // Underbidding an active third-party deposit in the SAME asset reverts InsufficientGasPayment
         vm.prank(alice);
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -820,7 +1279,11 @@ contract AxelarGatewayRouterTest is Test {
             overpay
         );
 
-        // Claiming while still rejecting ETH reverts NativeTransferFailed
+        // Zero recipient is rejected on claimNativeRefund
+        vm.expectRevert(IHyperlaneAxelarGasService.ZeroRecipient.selector);
+        toggleRefund.claimTo(originGasService, payable(address(0)));
+
+        // Claiming to itself while still rejecting ETH reverts NativeTransferFailed
         vm.expectRevert(
             abi.encodeWithSelector(
                 IHyperlaneAxelarGasService.NativeTransferFailed.selector,
@@ -828,16 +1291,41 @@ contract AxelarGatewayRouterTest is Test {
                 overpay
             )
         );
-        toggleRefund.claimFrom(originGasService);
+        toggleRefund.claimTo(originGasService, payable(address(toggleRefund)));
 
-        // Enable receiving ETH and claim refund
-        toggleRefund.setAcceptEth(true);
-        toggleRefund.claimFrom(originGasService);
-        assertEq(address(toggleRefund).balance, overpay);
+        // Even while rejecting ETH itself, claimant can sweep pull refund to a payable recipient!
+        address payable treasury = payable(makeAddr("treasury"));
+        vm.expectEmit(true, true, false, true, address(originGasService));
+        emit IHyperlaneAxelarGasService.NativeRefundClaimed(
+            address(toggleRefund),
+            treasury,
+            overpay
+        );
+        toggleRefund.claimTo(originGasService, treasury);
+        assertEq(treasury.balance, overpay);
         assertEq(
             originGasService.claimableNativeRefunds(address(toggleRefund)),
             0
         );
+
+        // Permanently ETH-rejecting contract (no receive/fallback) can also sweep pull refunds
+        PermanentEthRejecter permRejecter = new PermanentEthRejecter();
+        vm.prank(bob);
+        originGasService.payNativeGasForContractCall{value: quote + overpay}(
+            address(originApp),
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(permRejecter)
+        );
+        originApp.sendCrossChain(
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(permRejecter)
+        );
+        permRejecter.sweepRefund(originGasService, treasury);
+        assertEq(treasury.balance, overpay * 2);
 
         // Deposit reclaim for unconsumed native & ERC20 deposits
         vm.prank(alice);
@@ -896,6 +1384,359 @@ contract AxelarGatewayRouterTest is Test {
         originGasService.reclaimGasDeposit(erc20DepId);
         vm.stopPrank();
         assertEq(feeToken.balanceOf(alice), 777);
+    }
+
+    function test_thirdPartyDeposits_isolatedByAsset_noCrossAssetBlockOrSponsorGrief()
+        public
+    {
+        // Configure a real InterchainGasPaymaster that supports ONLY native ETH (not arbitrary ERC-20s)
+        {
+            InterchainGasPaymaster realIgp = new InterchainGasPaymaster();
+            realIgp.initialize(owner, owner);
+            StorageGasOracle gasOracle = new StorageGasOracle();
+            gasOracle.setRemoteGasData(
+                StorageGasOracle.RemoteGasDataConfig({
+                    remoteDomain: REMOTE_DOMAIN,
+                    tokenExchangeRate: 1e10,
+                    gasPrice: 10
+                })
+            );
+            InterchainGasPaymaster.TokenGasOracleConfig[]
+                memory oracleCfgs = new InterchainGasPaymaster.TokenGasOracleConfig[](
+                    1
+                );
+            oracleCfgs[0] = InterchainGasPaymaster.TokenGasOracleConfig({
+                feeToken: address(0),
+                remoteDomain: REMOTE_DOMAIN,
+                gasOracle: gasOracle
+            });
+            vm.startPrank(owner);
+            realIgp.setTokenGasOracles(oracleCfgs);
+            originRouter.setHook(address(realIgp));
+            vm.stopPrank();
+        }
+
+        string memory dstAddr = Strings.toHexString(address(remoteApp));
+        bytes memory payload = abi.encode("cross-asset-third-party");
+        uint256 nativeQuote = originRouter.quoteCallContract(
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(0)
+        );
+
+        ERC20Test otherToken = new ERC20Test("Other", "ALT", 0, 18);
+        uint256 hugeTokenUnits = 1_000_000 ether;
+        assertGt(hugeTokenUnits, nativeQuote);
+
+        // 1. Third party deposits huge ERC-20 base units; later third party funds smaller wei quote
+        otherToken.mintTo(bob, hugeTokenUnits * 2);
+        vm.startPrank(bob);
+        otherToken.approve(address(originGasService), hugeTokenUnits * 2);
+        originGasService.payGasForContractCall(
+            address(originApp),
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(otherToken),
+            hugeTokenUnits,
+            bob
+        );
+        uint256 bobTokenDepId = originGasService.nextDepositId();
+        vm.stopPrank();
+
+        vm.prank(alice);
+        originGasService.payNativeGasForContractCall{value: nativeQuote}(
+            address(originApp),
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            alice
+        );
+
+        // Even if another unsupported ERC-20 deposit arrives AFTER alice's native deposit, native still settles!
+        {
+            ERC20Test secondJunk = new ERC20Test("Junk2", "JUNK", 0, 18);
+            secondJunk.mintTo(bob, hugeTokenUnits);
+            vm.startPrank(bob);
+            secondJunk.approve(address(originGasService), hugeTokenUnits);
+            originGasService.payGasForContractCall(
+                address(originApp),
+                REMOTE_CHAIN,
+                dstAddr,
+                payload,
+                address(secondJunk),
+                hugeTokenUnits,
+                bob
+            );
+            uint256 bobSecondJunkId = originGasService.nextDepositId();
+            vm.stopPrank();
+
+            originApp.sendCrossChain(REMOTE_CHAIN, dstAddr, payload, alice);
+
+            // Bob can still reclaim both unconsumed ERC-20 deposits
+            vm.startPrank(bob);
+            originGasService.reclaimGasDeposit(bobTokenDepId);
+            originGasService.reclaimGasDeposit(bobSecondJunkId);
+            vm.stopPrank();
+            assertEq(otherToken.balanceOf(bob), hugeTokenUnits * 2);
+            assertEq(secondJunk.balanceOf(bob), hugeTokenUnits);
+        }
+
+        // 2. Unquotable third-party ERC-20 deposit cannot grief active native gas sponsoring
+        bytes memory sponsoredPayload = abi.encode("sponsored-despite-junk");
+        originGasService.depositSponsorGas{value: nativeQuote}();
+        vm.prank(owner);
+        originGasService.setGasSponsoringEnabled(true);
+
+        vm.startPrank(bob);
+        otherToken.approve(address(originGasService), hugeTokenUnits);
+        originGasService.payGasForContractCall(
+            address(originApp),
+            REMOTE_CHAIN,
+            dstAddr,
+            sponsoredPayload,
+            address(otherToken),
+            hugeTokenUnits,
+            bob
+        );
+        uint256 junkDepId = originGasService.nextDepositId();
+        vm.stopPrank();
+
+        originApp.sendCrossChain(
+            REMOTE_CHAIN,
+            dstAddr,
+            sponsoredPayload,
+            alice
+        );
+        assertEq(originGasService.sponsoredNativeBalance(), 0);
+
+        vm.prank(bob);
+        originGasService.reclaimGasDeposit(junkDepId);
+
+        // 3. Reverse direction: underfunded native third-party deposit followed by funded ERC-20 deposit
+        vm.prank(owner);
+        originGasService.setGasSponsoringEnabled(false);
+        MockERC20FeeHook tokenHook = new MockERC20FeeHook(feeToken, 100);
+        vm.prank(owner);
+        originRouter.setHook(address(tokenHook));
+
+        bytes memory tokenPayload = abi.encode("erc20-third-party");
+        uint256 tokenQuote = originRouter.quoteCallContract(
+            REMOTE_CHAIN,
+            dstAddr,
+            tokenPayload,
+            address(feeToken)
+        );
+
+        vm.prank(bob);
+        originGasService.payNativeGasForContractCall{value: 1 wei}(
+            address(originApp),
+            REMOTE_CHAIN,
+            dstAddr,
+            tokenPayload,
+            bob
+        );
+
+        feeToken.mintTo(alice, tokenQuote);
+        vm.startPrank(alice);
+        feeToken.approve(address(originGasService), tokenQuote);
+        originGasService.payGasForContractCall(
+            address(originApp),
+            REMOTE_CHAIN,
+            dstAddr,
+            tokenPayload,
+            address(feeToken),
+            tokenQuote,
+            alice
+        );
+        vm.stopPrank();
+
+        originApp.sendCrossChain(REMOTE_CHAIN, dstAddr, tokenPayload, alice);
+        assertEq(feeToken.balanceOf(address(tokenHook)), tokenQuote);
+    }
+
+    function test_computeCallKey_normalizesEvmRecipientCaseAndPreservesNonEvm()
+        public
+    {
+        address target = address(remoteApp);
+        string memory lowerAddr = AxelarMessage.formatEvmAddress(target);
+        string memory upperAddr = _upperHexAddress(target);
+        bytes memory payload = abi.encode("case-mismatch");
+
+        assertEq(
+            originGasService.computeCallKey(
+                address(originApp),
+                REMOTE_DOMAIN,
+                lowerAddr,
+                keccak256(payload)
+            ),
+            originGasService.computeCallKey(
+                address(originApp),
+                REMOTE_DOMAIN,
+                upperAddr,
+                keccak256(payload)
+            )
+        );
+
+        uint256 quote = originRouter.quoteCallContract(
+            REMOTE_CHAIN,
+            upperAddr,
+            payload,
+            address(0)
+        );
+
+        // Pay gas using uppercase/mixed-case EVM recipient, dispatch using lowercase EVM recipient
+        vm.prank(alice);
+        originGasService.payNativeGasForContractCall{value: quote}(
+            address(originApp),
+            REMOTE_CHAIN,
+            upperAddr,
+            payload,
+            alice
+        );
+
+        originApp.sendCrossChain(REMOTE_CHAIN, lowerAddr, payload, alice);
+        assertEq(originRouter.outboundSequence(), 1);
+
+        // Non-EVM destination strings remain case-sensitive
+        vm.startPrank(owner);
+        originRouter.enrollRemoteAxelarRouter(
+            COSMOS_DOMAIN,
+            COSMOS_CHAIN,
+            bytes32(uint256(77))
+        );
+        originRouter.setNonEvmDestination(COSMOS_DOMAIN, true);
+        vm.stopPrank();
+
+        bytes32 nonEvmLower = originGasService.computeCallKey(
+            alice,
+            COSMOS_DOMAIN,
+            "SolanaAddrabc",
+            keccak256(payload)
+        );
+        bytes32 nonEvmUpper = originGasService.computeCallKey(
+            alice,
+            COSMOS_DOMAIN,
+            "SolanaAddrABC",
+            keccak256(payload)
+        );
+        assertTrue(nonEvmLower != nonEvmUpper);
+    }
+
+    function test_reentrancyGuard_blocksNestedCallbackTokenDeposits() public {
+        ReentrantDepositToken callbackToken = new ReentrantDepositToken(
+            originGasService
+        );
+        string memory dstAddr = Strings.toHexString(address(remoteApp));
+
+        callbackToken.mintTo(alice, 1_000);
+        callbackToken.mintTo(address(callbackToken), 1_000);
+
+        // Nested payGasForContractCall during transferFrom reverts
+        callbackToken.arm(REMOTE_CHAIN, dstAddr, false);
+        vm.startPrank(alice);
+        callbackToken.approve(address(originGasService), 1_000);
+        vm.expectRevert(
+            ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector
+        );
+        originGasService.payGasForContractCall(
+            alice,
+            REMOTE_CHAIN,
+            dstAddr,
+            "outer",
+            address(callbackToken),
+            500,
+            alice
+        );
+
+        // Nested payGasForExpressCall during transferFrom also reverts
+        callbackToken.arm(REMOTE_CHAIN, dstAddr, true);
+        vm.expectRevert(
+            ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector
+        );
+        originGasService.payGasForExpressCall(
+            alice,
+            REMOTE_CHAIN,
+            dstAddr,
+            "outer-express",
+            address(callbackToken),
+            500,
+            alice
+        );
+
+        // Normal non-reentrant transfer succeeds with exact balance-delta measurement
+        callbackToken.disarm();
+        originGasService.payGasForContractCall(
+            alice,
+            REMOTE_CHAIN,
+            dstAddr,
+            "clean",
+            address(callbackToken),
+            500,
+            alice
+        );
+        vm.stopPrank();
+
+        GasDepositView memory dep = originGasService.getDeposit(1);
+        assertEq(dep.amount, 500);
+        assertEq(callbackToken.balanceOf(address(originGasService)), 500);
+    }
+
+    function test_feeOnTransferToken_revertsOnShortSettlementReceiptAndAllowsReclaim()
+        public
+    {
+        TenPercentFeeToken feeCutToken = new TenPercentFeeToken();
+        MockERC20FeeHook feeCutHook = new MockERC20FeeHook(feeCutToken, 10);
+        vm.prank(owner);
+        originRouter.setHook(address(feeCutHook));
+
+        string memory dstAddr = Strings.toHexString(address(remoteApp));
+        bytes memory payload = abi.encode("fee-cut-settlement");
+        uint256 quote = originRouter.quoteCallContract(
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(feeCutToken)
+        );
+        assertEq(quote, 2_000_000);
+
+        // Pre-fund router with stray tokens to prove settlement explicitly checks receipt delta
+        feeCutToken.mintTo(address(originRouter), quote);
+
+        // Deposit gross amount so net escrowed receipt >= quote
+        uint256 grossDeposit = 3_000_000; // net received = 2_700_000 >= 2_000_000
+        feeCutToken.mintTo(alice, grossDeposit);
+        vm.startPrank(alice);
+        feeCutToken.approve(address(originGasService), grossDeposit);
+        originGasService.payGasForContractCall(
+            alice,
+            REMOTE_CHAIN,
+            dstAddr,
+            payload,
+            address(feeCutToken),
+            grossDeposit,
+            alice
+        );
+        uint256 depId = originGasService.nextDepositId();
+
+        // Settlement sends 2_000_000 -> router receives 1_800_000 -> reverts UnsupportedFeeOnTransferToken
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHyperlaneAxelarGasService
+                    .UnsupportedFeeOnTransferToken
+                    .selector,
+                address(feeCutToken),
+                quote,
+                (quote * 9) / 10
+            )
+        );
+        originRouter.callContract(REMOTE_CHAIN, dstAddr, payload);
+
+        // Depositor can still reclaim unconsumed net deposit
+        originGasService.reclaimGasDeposit(depId);
+        vm.stopPrank();
+        assertGt(feeCutToken.balanceOf(alice), 0);
     }
 
     function test_domainManagement_nonEvmDestinations_and_errorGuards() public {
@@ -1196,7 +2037,7 @@ contract AxelarGatewayRouterTest is Test {
         // Claiming with zero refund balance reverts
         vm.prank(alice);
         vm.expectRevert(IHyperlaneAxelarGasService.NoClaimableRefund.selector);
-        originGasService.claimNativeRefund();
+        originGasService.claimNativeRefund(payable(alice));
 
         // Unknown deposit ID reverts
         vm.expectRevert(
@@ -1370,6 +2211,7 @@ contract AxelarGatewayRouterTest is Test {
         uint256 aliceBefore = alice.balance;
         uint256 igpBefore = address(originIgp).balance;
 
+        vm.recordLogs();
         vm.prank(alice);
         originApp.sendCrossChain{value: quote + extraTip}(
             REMOTE_CHAIN,
@@ -1377,18 +2219,15 @@ contract AxelarGatewayRouterTest is Test {
             _payload,
             alice
         );
+        bytes memory dispatchedMsg = _extractDispatchedMessage(
+            vm.getRecordedLogs(),
+            address(originMailbox)
+        );
 
         assertEq(address(originIgp).balance - igpBefore, quote);
         assertEq(aliceBefore - alice.balance, quote);
 
-        uint64 seq = originRouter.outboundSequence();
-        bytes memory body = _buildOriginBody(
-            seq,
-            address(originApp),
-            dstAddr,
-            _payload
-        );
-        _deliverOriginToRemote(body);
+        remoteMailbox.process("", dispatchedMsg);
 
         assertEq(remoteApp.lastPayload(), _payload);
     }
@@ -1429,6 +2268,7 @@ contract AxelarGatewayRouterTest is Test {
         );
 
         for (uint256 i = 1; i <= count; i += 1) {
+            vm.recordLogs();
             vm.prank(alice);
             originApp.sendCrossChain{value: quote}(
                 REMOTE_CHAIN,
@@ -1436,14 +2276,11 @@ contract AxelarGatewayRouterTest is Test {
                 _payload,
                 alice
             );
-
-            bytes memory body = _buildOriginBody(
-                uint64(i),
-                address(originApp),
-                dstAddr,
-                _payload
+            bytes memory dispatchedMsg = _extractDispatchedMessage(
+                vm.getRecordedLogs(),
+                address(originMailbox)
             );
-            _deliverOriginToRemote(body);
+            remoteMailbox.process("", dispatchedMsg);
         }
 
         assertEq(remoteApp.executionCount(), count);

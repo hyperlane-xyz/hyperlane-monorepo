@@ -15,7 +15,8 @@ pragma solidity >=0.8.24;
 
 /**
  * @title AxelarMessage
- * @notice Wire codec and hex-address helpers for `AxelarGatewayRouter`.
+ * @notice Wire codec, recipient normalization, and hex-address helpers for `AxelarGatewayRouter`
+ *         and `AxelarGasService`.
  */
 library AxelarMessage {
     error InvalidAddressLength(uint256 length);
@@ -65,6 +66,33 @@ library AxelarMessage {
             revert InvalidEncodedMessage();
         }
         return abi.decode(_message, (uint64, string, string, bytes));
+    }
+
+    /**
+     * @notice Computes the shared gas-deposit lookup key for `(sender, domain, recipient, payload)`.
+     *         EVM recipient strings are normalized to canonical 42-char lowercase hex before hashing;
+     *         non-EVM recipient strings are hashed verbatim.
+     */
+    function computeCallKey(
+        address _sender,
+        uint32 _destinationDomain,
+        string memory _destinationAddress,
+        bytes32 _payloadHash,
+        bool _isNonEvm
+    ) internal pure returns (bytes32) {
+        bytes32 recipientHash = _recipientIdentityHash(
+            _destinationAddress,
+            _isNonEvm
+        );
+        return
+            keccak256(
+                abi.encode(
+                    _sender,
+                    _destinationDomain,
+                    recipientHash,
+                    _payloadHash
+                )
+            );
     }
 
     /**
@@ -130,6 +158,17 @@ library AxelarMessage {
             lowered[i] = _toLowerAsciiByte(raw[i]);
         }
         return keccak256(lowered);
+    }
+
+    function _recipientIdentityHash(
+        string memory _destinationAddress,
+        bool _isNonEvm
+    ) private pure returns (bytes32) {
+        if (_isNonEvm) {
+            return keccak256(bytes(_destinationAddress));
+        }
+        address parsed = parseNonZeroEvmAddress(_destinationAddress);
+        return keccak256(bytes(formatEvmAddress(parsed)));
     }
 
     function _toLowerAsciiByte(bytes1 _ch) private pure returns (bytes1) {
