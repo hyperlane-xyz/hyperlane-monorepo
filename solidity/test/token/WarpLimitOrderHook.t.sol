@@ -265,9 +265,41 @@ contract MockUniswapV4PoolManager is IPoolManager {
         unlockCaller = address(0);
     }
 
+    function swapInSession(
+        PoolKey calldata key,
+        int24 newTick,
+        int128 swapperDelta0,
+        int128 swapperDelta1
+    ) external {
+        require(isUnlocked, "not unlocked");
+        bytes32 poolId = keccak256(abi.encode(key));
+        (, int24 oldTick) = _readSlot0(poolId);
+        uint160 newSqrtPriceX96 = TestTickMath.getSqrtRatioAtTick(newTick);
+        _writeSlot0(poolId, newSqrtPriceX96, newTick, key.fee);
+
+        _recordDelta(msg.sender, Currency.unwrap(key.currency0), swapperDelta0);
+        _recordDelta(msg.sender, Currency.unwrap(key.currency1), swapperDelta1);
+
+        SwapParams memory params = SwapParams({
+            zeroForOne: newTick < oldTick,
+            amountSpecified: -1e18,
+            sqrtPriceLimitX96: newSqrtPriceX96
+        });
+        if ((uint160(address(key.hooks)) & AFTER_SWAP_FLAG) != 0) {
+            (bytes4 sel, ) = key.hooks.afterSwap(
+                msg.sender,
+                key,
+                params,
+                toBalanceDelta(swapperDelta0, swapperDelta1),
+                ""
+            );
+            require(sel == IHooks.afterSwap.selector, "invalid afterSwap");
+        }
+    }
+
     function unlock(
         bytes calldata data
-    ) external override returns (bytes memory result) {
+    ) external virtual override returns (bytes memory result) {
         require(!isUnlocked, "already unlocked");
         isUnlocked = true;
         unlockCaller = msg.sender;
@@ -392,6 +424,9 @@ contract MockUniswapV4PoolManager is IPoolManager {
         hasSynced = false;
     }
 
+    mapping(address owner => mapping(uint256 id => uint256 balance))
+        public claimBalances;
+
     function take(
         Currency currency,
         address to,
@@ -405,6 +440,21 @@ contract MockUniswapV4PoolManager is IPoolManager {
         } else {
             IERC20(token).safeTransfer(to, amount);
         }
+    }
+
+    function mint(address to, uint256 id, uint256 amount) external override {
+        require(isUnlocked, "not unlocked");
+        address token = address(uint160(id));
+        _recordDelta(msg.sender, token, -int256(amount));
+        claimBalances[to][id] += amount;
+    }
+
+    function burn(address from, uint256 id, uint256 amount) external override {
+        require(isUnlocked, "not unlocked");
+        require(msg.sender == from, "unauthorized burn");
+        address token = address(uint160(id));
+        claimBalances[from][id] -= amount;
+        _recordDelta(msg.sender, token, int256(amount));
     }
 
     function _recordDelta(address caller, address token, int256 diff) internal {
@@ -635,10 +685,200 @@ contract MinimalUnscaledNativeBridge is ITokenBridge {
     }
 }
 
+contract FlashSwapperHarness is IUnlockCallback {
+    using SafeERC20 for IERC20;
+
+    MockUniswapV4PoolManager public immutable manager;
+
+    constructor(MockUniswapV4PoolManager _manager) {
+        manager = _manager;
+    }
+
+    function swapAndSettleAfterHook(
+        PoolKey calldata key,
+        int24 newTick,
+        uint256 payInAmount,
+        uint256 takeOutAmount
+    ) external {
+        manager.unlock(abi.encode(key, newTick, payInAmount, takeOutAmount));
+    }
+
+    function unlockCallback(
+        bytes calldata data
+    ) external override returns (bytes memory) {
+        (
+            PoolKey memory key,
+            int24 newTick,
+            uint256 payInAmount,
+            uint256 takeOutAmount
+        ) = abi.decode(data, (PoolKey, int24, uint256, uint256));
+        (, int24 oldTick) = _currentSlot0(key);
+        bool zeroForOne = newTick < oldTick;
+        int128 d0 = zeroForOne
+            ? -int128(uint128(payInAmount))
+            : int128(uint128(takeOutAmount));
+        int128 d1 = zeroForOne
+            ? int128(uint128(takeOutAmount))
+            : -int128(uint128(payInAmount));
+
+        // 1. Trigger swap + hook.afterSwap BEFORE paying input currency into PoolManager!
+        manager.swapInSession(key, newTick, d0, d1);
+
+        // 2. Take output currency and settle input currency AFTER afterSwap has completed
+        Currency inCurr = zeroForOne ? key.currency0 : key.currency1;
+        Currency outCurr = zeroForOne ? key.currency1 : key.currency0;
+        if (takeOutAmount > 0) {
+            manager.take(outCurr, address(this), takeOutAmount);
+        }
+        if (payInAmount > 0) {
+            manager.sync(inCurr);
+            IERC20(Currency.unwrap(inCurr)).safeTransfer(
+                address(manager),
+                payInAmount
+            );
+            manager.settle();
+        }
+        return "";
+    }
+
+    function _currentSlot0(
+        PoolKey memory key
+    ) internal view returns (uint160 sqrtPriceX96, int24 tick) {
+        bytes32 poolId = keccak256(abi.encode(key));
+        bytes32 stateSlot = keccak256(
+            abi.encodePacked(poolId, bytes32(uint256(6)))
+        );
+        uint256 packed = uint256(manager.extsload(stateSlot));
+        sqrtPriceX96 = uint160(packed);
+        tick = int24(uint24(packed >> 160));
+    }
+}
+
+contract SingleEntryNativeBridge is ITokenBridge {
+    uint256 public extraNativeAmount;
+    address public extraToken;
+    uint256 public extraTokenAmount;
+    bool public underQuote;
+    uint256 public lastAmount;
+    uint256 public lastValue;
+
+    function configure(
+        uint256 _extraNative,
+        address _extraToken,
+        uint256 _extraTokenAmt,
+        bool _underQuote
+    ) external {
+        extraNativeAmount = _extraNative;
+        extraToken = _extraToken;
+        extraTokenAmount = _extraTokenAmt;
+        underQuote = _underQuote;
+    }
+
+    function quoteTransferRemote(
+        uint32,
+        bytes32,
+        uint256 _amount
+    ) external view override returns (Quote[] memory quotes) {
+        uint256 nativeAmt = underQuote
+            ? (_amount > 0 ? _amount - 1 : 0)
+            : _amount + extraNativeAmount;
+        if (extraTokenAmount > 0) {
+            quotes = new Quote[](2);
+            quotes[0] = Quote({token: extraToken, amount: extraTokenAmount});
+            quotes[1] = Quote({token: address(0), amount: nativeAmt});
+            return quotes;
+        }
+        quotes = new Quote[](1);
+        quotes[0] = Quote({token: address(0), amount: nativeAmt});
+    }
+
+    function transferRemote(
+        uint32,
+        bytes32,
+        uint256 _amount
+    ) external payable override returns (bytes32) {
+        require(msg.value >= _amount, "insufficient principal");
+        lastAmount = _amount;
+        lastValue = msg.value;
+        return keccak256(abi.encode(_amount, msg.value));
+    }
+}
+
+contract ReorderedNativeGasRouterBridge is ITokenBridge {
+    uint256 public immutable fixedGas;
+    uint256 public immutable routeFee;
+    uint256 public lastAmount;
+    uint256 public lastValue;
+
+    constructor(uint256 _fixedGas, uint256 _routeFee) {
+        fixedGas = _fixedGas;
+        routeFee = _routeFee;
+    }
+
+    function quoteGasPayment(uint32) external view returns (uint256) {
+        return fixedGas;
+    }
+
+    function quoteTransferRemote(
+        uint32,
+        bytes32,
+        uint256 _amount
+    ) external view override returns (Quote[] memory quotes) {
+        // Reordered: principal+fee FIRST, gas SECOND (opposite of first-entry convention)
+        quotes = new Quote[](2);
+        quotes[0] = Quote({token: address(0), amount: _amount + routeFee});
+        quotes[1] = Quote({token: address(0), amount: fixedGas});
+    }
+
+    function transferRemote(
+        uint32,
+        bytes32,
+        uint256 _amount
+    ) external payable override returns (bytes32) {
+        require(
+            msg.value == _amount + routeFee + fixedGas,
+            "unexpected native value"
+        );
+        lastAmount = _amount;
+        lastValue = msg.value;
+        return keccak256(abi.encode(_amount, msg.value));
+    }
+}
+
 contract MalformedDeltaPoolManager is MockUniswapV4PoolManager {
     bool public injectOverride;
     BalanceDelta public overrideCallerDelta;
     BalanceDelta public overrideFeesAccrued;
+    bool public useCustomCallbackPayload;
+    bytes public customCallbackPayload;
+
+    function setCustomCallbackPayload(
+        bool _enable,
+        bytes calldata _payload
+    ) external {
+        useCustomCallbackPayload = _enable;
+        customCallbackPayload = _payload;
+    }
+
+    function unlock(
+        bytes calldata data
+    ) external override returns (bytes memory result) {
+        require(!isUnlocked, "already unlocked");
+        isUnlocked = true;
+        unlockCaller = msg.sender;
+
+        if (useCustomCallbackPayload) {
+            result = IUnlockCallback(msg.sender).unlockCallback(
+                customCallbackPayload
+            );
+        } else {
+            result = IUnlockCallback(msg.sender).unlockCallback(data);
+        }
+
+        _assertAndClearSessionDeltas();
+        isUnlocked = false;
+        unlockCaller = address(0);
+    }
 
     function setDeltaOverride(
         bool _enable,
@@ -2306,6 +2546,8 @@ contract WarpLimitOrderHookTest is Test {
                 preFee0,
                 0
             );
+            uint256 growth0 = Math.mulDiv(preFee0, 1 << 128, ctx.liqA);
+            ctx.realizedPreFee0 = Math.mulDiv(growth0, ctx.liqA, 1 << 128);
         }
 
         vm.startPrank(CAROL);
@@ -2325,8 +2567,8 @@ contract WarpLimitOrderHookTest is Test {
         );
         vm.stopPrank();
 
-        // Pre-join currency0 fees realized into the epoch when CAROL joined
-        ctx.realizedPreFee0 = hook.epochBonusInTotal(ctx.epochId);
+        // Verify hook's counter against the independently calculated pre-join fee
+        assertEq(hook.epochBonusInTotal(ctx.epochId), ctx.realizedPreFee0);
 
         if (postFee1 > 0) {
             poolManager.accruePositionFees(
@@ -3306,10 +3548,59 @@ contract WarpLimitOrderHookTest is Test {
         );
         badPm.executeSwapToTick(badKey, 20);
 
-        // 4. Invalid unlockCallback payload length when LOCK_UNLOCK is active
+        // 4a. Inactive-unlock control: direct callback without LOCK_UNLOCK reverts UnauthorizedPoolManager
         vm.prank(address(badPm));
         vm.expectRevert(WarpLimitOrderHook.UnauthorizedPoolManager.selector);
         guardedHook.unlockCallback(hex"1234");
+
+        // 4b. Active-unlock length check: short callback payload during an actual unlock reverts InvalidOrderParameters
+        badPm.setDeltaOverride(
+            false,
+            toBalanceDelta(0, 0),
+            toBalanceDelta(0, 0)
+        );
+        badPm.setCustomCallbackPayload(true, hex"1234");
+        vm.prank(ALICE);
+        vm.expectRevert(WarpLimitOrderHook.InvalidOrderParameters.selector);
+        guardedHook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: badKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: 1e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+
+        // 4c. Active-unlock unknown action byte (128-byte payload with action = 99) reverts InvalidOrderParameters
+        badPm.setCustomCallbackPayload(
+            true,
+            abi.encode(
+                (uint256(99) << 160) | uint256(uint160(ALICE)),
+                uint256(1),
+                uint256(1),
+                uint256(0)
+            )
+        );
+        vm.prank(ALICE);
+        vm.expectRevert(WarpLimitOrderHook.InvalidOrderParameters.selector);
+        guardedHook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: badKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: 1e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
     }
 
     function test_hookAddressFlags_validFlaggedHookFillsAndMissingAfterSwapReverts()
@@ -3757,5 +4048,227 @@ contract WarpLimitOrderHookTest is Test {
         assertEq(relayerClaimed, 0.07 ether);
         assertEq(BOB.balance - bobBefore, 0.07 ether);
         assertEq(hook.claimableNative(address(rejectingRelayer)), 0);
+    }
+
+    function test_unseededPoolManager_crossingBeforeSwapperSettlesInputSucceeds()
+        public
+    {
+        // Fresh PoolManager with ZERO initial token0 and ZERO initial token1 reserves!
+        MockUniswapV4PoolManager freshPm = new MockUniswapV4PoolManager();
+        WarpLimitOrderHook freshHook = _deployHook(freshPm, address(this));
+        freshHook.setAllowedWarpRouter(
+            address(token0),
+            address(originRouter0),
+            true
+        );
+        freshHook.setAllowedWarpRouter(
+            address(token1),
+            address(originRouter1),
+            true
+        );
+
+        assertEq(token0.balanceOf(address(freshPm)), 0);
+        assertEq(token1.balanceOf(address(freshPm)), 0);
+
+        PoolKey memory freshKey = PoolKey({
+            currency0: Currency.wrap(address(token0)),
+            currency1: Currency.wrap(address(token1)),
+            fee: 3000,
+            tickSpacing: TICK_SPACING,
+            hooks: IHooks(address(freshHook))
+        });
+        freshPm.initializePool(freshKey, 0);
+
+        // ALICE places a single-sided token1 order (zeroForOne = false) at [-20, -10].
+        // freshPm still holds ZERO token0 when the crossing swap begins!
+        vm.startPrank(ALICE);
+        token1.approve(address(freshHook), type(uint256).max);
+        (uint256 orderId, uint256 token1In) = freshHook.placeOrder{
+            value: _expectedGasPayment()
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: freshKey,
+                tickLower: -20,
+                zeroForOne: false,
+                liquidity: 10e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter0),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        assertEq(token0.balanceOf(address(freshPm)), 0);
+        assertEq(token1.balanceOf(address(freshPm)), token1In);
+
+        uint256 matchedToken0 = TestTickMath.getAmount0Delta(
+            TestTickMath.getSqrtRatioAtTick(-20),
+            TestTickMath.getSqrtRatioAtTick(-10),
+            10e18,
+            false
+        );
+
+        // Swapper triggers afterSwap BEFORE transferring token0 into freshPm, then settles token0!
+        FlashSwapperHarness swapper = new FlashSwapperHarness(freshPm);
+        token0.mintTo(address(swapper), matchedToken0);
+        swapper.swapAndSettleAfterHook(freshKey, -25, matchedToken0, token1In);
+
+        // Hook holds ERC-6909 claims in freshPm, NOT immediate ERC-20 balance
+        assertEq(
+            freshPm.claimBalances(
+                address(freshHook),
+                uint256(uint160(address(token0)))
+            ),
+            matchedToken0
+        );
+
+        // Relayer fulfills cross-chain: hook burns ERC-6909 claim, takes settled token0, and dispatches!
+        vm.prank(RELAYER);
+        (, uint256 bridged0) = freshHook.fulfillOrder(orderId);
+        destMailbox.processNextInboundMessage();
+
+        assertEq(bridged0, matchedToken0);
+        assertEq(destRouter0.balanceOf(BOB), matchedToken0);
+        assertEq(
+            freshPm.claimBalances(
+                address(freshHook),
+                uint256(uint160(address(token0)))
+            ),
+            0
+        );
+    }
+
+    function test_nativeQuoteClassification_singlePrincipalReorderedAndAmbiguousRejection()
+        public
+    {
+        SingleEntryNativeBridge singleBridge = new SingleEntryNativeBridge();
+        ReorderedNativeGasRouterBridge reorderedBridge = new ReorderedNativeGasRouterBridge(
+                0.01 ether,
+                0.0002 ether
+            );
+        hook.setAllowedWarpRouter(address(0), address(singleBridge), true);
+        hook.setAllowedWarpRouter(address(0), address(reorderedBridge), true);
+        vm.deal(address(poolManager), 100 ether);
+
+        PoolKey memory ethKey = PoolKey({
+            currency0: Currency.wrap(address(0)),
+            currency1: Currency.wrap(address(token1)),
+            fee: 3000,
+            tickSpacing: TICK_SPACING,
+            hooks: IHooks(address(hook))
+        });
+        poolManager.initializePool(ethKey, 10);
+
+        vm.startPrank(ALICE);
+        token1.approve(address(hook), type(uint256).max);
+        (uint256 singleOrderId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: ethKey,
+                tickLower: 0,
+                zeroForOne: false,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(singleBridge),
+                refundAddress: ALICE
+            })
+        );
+        (uint256 reorderedOrderId, ) = hook.placeOrder{value: 0.01 ether}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: ethKey,
+                tickLower: -10,
+                zeroForOne: false,
+                liquidity: 2e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(reorderedBridge),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(ethKey, -15);
+
+        // 1. Ambiguous single-entry native quote (extra > 0 without quoteGasPayment) -> rejected
+        singleBridge.configure(10, address(0), 0, false);
+        {
+            (bool ambReady, , , , ) = hook.quoteFulfillOrder(singleOrderId);
+            assertFalse(ambReady);
+            vm.prank(RELAYER);
+            vm.expectRevert(WarpLimitOrderHook.InvalidBridgeQuote.selector);
+            hook.fulfillOrder{value: 1 ether}(singleOrderId);
+        }
+
+        // Nonzero ERC-20 fee entry on native output -> rejected
+        singleBridge.configure(0, address(token0), 5, false);
+        {
+            (bool ercReady, , , , ) = hook.quoteFulfillOrder(singleOrderId);
+            assertFalse(ercReady);
+            vm.prank(RELAYER);
+            vm.expectRevert(WarpLimitOrderHook.InvalidBridgeQuote.selector);
+            hook.fulfillOrder(singleOrderId);
+        }
+
+        // Under-quoting native bridge (totalNative < amount) -> rejected
+        singleBridge.configure(0, address(0), 0, true);
+        {
+            (bool underReady, , , , ) = hook.quoteFulfillOrder(singleOrderId);
+            assertFalse(underReady);
+            vm.prank(RELAYER);
+            vm.expectRevert(WarpLimitOrderHook.InvalidBridgeQuote.selector);
+            hook.fulfillOrder(singleOrderId);
+        }
+
+        // 2. Clean single-entry principal-only quote [Quote(address(0), amount)]:
+        //    nativeGasRequired == 0, relayer does NOT fund principal, maker does NOT keep grossOut!
+        singleBridge.configure(0, address(0), 0, false);
+        {
+            (
+                bool ready,
+                uint256 grossOut,
+                uint256 bridgeAmt,
+                uint256 gasReq,
+                uint256 topUp
+            ) = hook.quoteFulfillOrder(singleOrderId);
+            assertTrue(ready);
+            assertEq(bridgeAmt, grossOut);
+            assertEq(gasReq, 0);
+            assertEq(topUp, 0);
+
+            uint256 relayerBefore = RELAYER.balance;
+            uint256 aliceBefore = ALICE.balance;
+            vm.prank(RELAYER);
+            hook.fulfillOrder{value: 0.05 ether}(singleOrderId);
+
+            // Relayer receives 100% of 0.05 ether back; maker receives 0 extra residual!
+            assertEq(RELAYER.balance, relayerBefore);
+            assertEq(ALICE.balance, aliceBefore);
+            assertEq(singleBridge.lastAmount(), grossOut);
+            assertEq(singleBridge.lastValue(), grossOut);
+        }
+
+        // 3. Reordered GasRouter native bridge [Quote(0, amount + fee), Quote(0, gas)]:
+        //    identifies gas via quoteGasPayment(destination) without relying on _quotes[0]!
+        {
+            (
+                bool rReady,
+                uint256 rGross,
+                uint256 rBridge,
+                uint256 rGas,
+
+            ) = hook.quoteFulfillOrder(reorderedOrderId);
+            assertTrue(rReady);
+            assertEq(rGas, 0.01 ether);
+            assertEq(rBridge, rGross - 0.0002 ether);
+
+            vm.prank(RELAYER);
+            hook.fulfillOrder(reorderedOrderId);
+            assertEq(reorderedBridge.lastAmount(), rBridge);
+            assertEq(reorderedBridge.lastValue(), rGross + 0.01 ether);
+        }
     }
 }
