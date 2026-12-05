@@ -25,7 +25,7 @@ use super::{
         buffer_ordered_bounded, call_until_success_or_nonretryable_error,
         read_transaction_status_batch, FinalizedStatusRead,
     },
-    DispatcherState,
+    DispatcherState, DropTransactionOutcome,
 };
 
 #[cfg(test)]
@@ -34,6 +34,8 @@ pub mod tests;
 pub type InclusionStagePool = Arc<Mutex<HashMap<TransactionUuid, Transaction>>>;
 
 pub const STAGE_NAME: &str = "InclusionStage";
+
+const OPERATOR_DROP_REASON: &str = "Dropped on operator request";
 
 const MIN_TX_STATUS_CHECK_DELAY: Duration = Duration::from_millis(100);
 // Upper bound on how rarely a long-pending tx is re-checked. Caps the
@@ -164,6 +166,8 @@ impl InclusionStage {
         state
             .metrics
             .update_liveness_metric(format!("{STAGE_NAME}::process_txs").as_str(), domain);
+
+        Self::apply_drop_requests(pool, state).await;
 
         let scan_started = Instant::now();
         let pool_snapshot = {
@@ -692,6 +696,81 @@ impl InclusionStage {
         update_tx_status(state, tx, new_tx_status.clone()).await?;
         pool.lock().await.remove(&tx.uuid);
         Ok(())
+    }
+
+    /// Apply queued operator drop requests. This runs in the task that resubmits
+    /// transactions, so no in-flight submission can restore a dropped transaction.
+    async fn apply_drop_requests(pool: &InclusionStagePool, state: &DispatcherState) {
+        for request in state.take_drop_requests().await {
+            let outcome = Self::drop_on_request(&request.tx_uuid, pool, state).await;
+            info!(tx_uuid = ?request.tx_uuid, ?outcome, "Applied transaction drop request");
+            // The requester may have stopped waiting; the outcome stands regardless.
+            let _ = request.respond_to.send(outcome);
+        }
+    }
+
+    async fn drop_on_request(
+        tx_uuid: &TransactionUuid,
+        pool: &InclusionStagePool,
+        state: &DispatcherState,
+    ) -> Result<DropTransactionOutcome, LanderError> {
+        let pooled = pool.lock().await.get(tx_uuid).cloned();
+        let Some(mut tx) = pooled else {
+            // Only the inclusion pool can be dropped safely. A stored transaction outside
+            // it is either terminal or owned by another stage.
+            return Ok(
+                match state.tx_db.retrieve_transaction_by_uuid(tx_uuid).await? {
+                    Some(tx) => DropTransactionOutcome::NotDroppable(tx.status),
+                    None => DropTransactionOutcome::NotFound,
+                },
+            );
+        };
+        if !Self::awaiting_inclusion(&tx.status) {
+            return Ok(DropTransactionOutcome::NotDroppable(tx.status));
+        }
+        // The pooled status can be a scan old, so check the chain before dropping.
+        // Delivery is the reliable guard: a transaction that landed successfully has
+        // delivered its payloads. Keep the transaction if delivery cannot be read.
+        for payload in &tx.payload_details {
+            let delivered = with_rpc_operation(
+                RpcOperation::TransactionLifecycle,
+                state.adapter.payload_delivered(payload),
+            )
+            .await?;
+            if delivered {
+                return Ok(DropTransactionOutcome::PayloadDelivered);
+            }
+        }
+        // Best effort: some adapters, EVM included, report failed receipt reads as
+        // pending. Use the adapter's bounded batch read, since a long-pending
+        // transaction can carry many replacement hashes.
+        let chain_status = with_rpc_operation(
+            RpcOperation::TransactionLifecycle,
+            state.adapter.tx_statuses(std::slice::from_ref(&tx)),
+        )
+        .await
+        .into_iter()
+        .next()
+        .ok_or_else(|| eyre!("No status returned for transaction {tx_uuid}"))??;
+        if !Self::awaiting_inclusion(&chain_status) {
+            return Ok(DropTransactionOutcome::NotDroppable(chain_status));
+        }
+        warn!(?tx, "Dropping transaction on operator request");
+        Self::drop_tx(
+            state,
+            &mut tx,
+            TxDropReason::Other(OPERATOR_DROP_REASON.to_owned()),
+            pool,
+        )
+        .await?;
+        Ok(DropTransactionOutcome::Dropped)
+    }
+
+    fn awaiting_inclusion(status: &TransactionStatus) -> bool {
+        matches!(
+            status,
+            TransactionStatus::PendingInclusion | TransactionStatus::Mempool
+        )
     }
 
     fn update_inclusion_stage_metric(state: &DispatcherState, domain: &str, err: &LanderError) {

@@ -10,7 +10,7 @@ use chrono::format;
 use derive_new::new;
 use eyre::Result;
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{oneshot, Mutex, Notify},
     task::JoinHandle,
 };
 use tracing::{error, info, instrument, instrument::Instrumented, warn};
@@ -29,9 +29,30 @@ use crate::{
         PayloadDb, TransactionDb,
     },
     payload::{DropReason, PayloadDetails, PayloadStatus},
-    transaction::Transaction,
-    TransactionStatus,
+    transaction::{Transaction, TransactionUuid},
+    LanderError, TransactionStatus,
 };
+
+/// Outcome of an operator request to drop a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropTransactionOutcome {
+    /// The transaction was awaiting inclusion and is now dropped, releasing its
+    /// payloads and, on nonce-based chains, its nonce.
+    Dropped,
+    /// No transaction with this UUID is stored.
+    NotFound,
+    /// The transaction is not awaiting inclusion, so it was left unchanged.
+    NotDroppable(TransactionStatus),
+    /// A payload of the transaction is already delivered on chain, so the transaction
+    /// may have landed. It was left unchanged for Lander to confirm.
+    PayloadDelivered,
+}
+
+/// An operator request to drop a transaction, answered by the inclusion stage.
+pub(crate) struct DropRequest {
+    pub(crate) tx_uuid: TransactionUuid,
+    pub(crate) respond_to: oneshot::Sender<Result<DropTransactionOutcome, LanderError>>,
+}
 
 /// State that is common to all components of the `PayloadDispatcher`
 #[derive(Clone)]
@@ -44,6 +65,9 @@ pub struct DispatcherState {
     pub(crate) building_stage_queue: BuildingStageQueue,
     recovery_gate: Arc<RecoveryGate>,
     reprocess_txs_wakeup: Arc<Notify>,
+    // The inclusion stage applies these between status scans, so a drop never
+    // races a concurrent resubmission of the same transaction.
+    drop_requests: Arc<Mutex<Vec<DropRequest>>>,
 }
 
 struct RecoveryGate {
@@ -103,6 +127,7 @@ impl DispatcherState {
             building_stage_queue: BuildingStageQueue::new(),
             recovery_gate: Arc::new(RecoveryGate::new(recovery_complete)),
             reprocess_txs_wakeup: Arc::new(Notify::new()),
+            drop_requests: Default::default(),
         }
     }
 
@@ -130,6 +155,24 @@ impl DispatcherState {
 
     pub(crate) async fn wait_for_reprocess_txs_activity(&self) {
         self.reprocess_txs_wakeup.notified().await;
+    }
+
+    /// Queue a drop request for the inclusion stage. The request is applied even if
+    /// the returned receiver is dropped before the inclusion stage answers.
+    pub(crate) async fn request_tx_drop(
+        &self,
+        tx_uuid: TransactionUuid,
+    ) -> oneshot::Receiver<Result<DropTransactionOutcome, LanderError>> {
+        let (respond_to, response) = oneshot::channel();
+        self.drop_requests.lock().await.push(DropRequest {
+            tx_uuid,
+            respond_to,
+        });
+        response
+    }
+
+    pub(crate) async fn take_drop_requests(&self) -> Vec<DropRequest> {
+        std::mem::take(&mut *self.drop_requests.lock().await)
     }
 
     pub async fn try_from_settings(
