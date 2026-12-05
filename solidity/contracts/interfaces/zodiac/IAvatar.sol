@@ -6,13 +6,16 @@ import {ISafe} from "../ISafe.sol";
 
 /**
  * @title IAvatar
- * @notice Minimal Gnosis Safe / Zodiac Avatar interface for module-driven execution.
- * @dev Compatible with Safe `ModuleManager` (v1.1.1+) and Zodiac `Modifier` pipelines
- *      (`Delay`, `Roles`, `Bouncer`) where `target` may sit upstream of `avatar`.
+ * @notice Minimal Gnosis Safe / Zodiac Avatar execution interface for module-driven calls.
+ * @dev Function selectors and `ExecutionFromModule*` events are identical across Safe
+ *      `ModuleManager` v1.1.1–v1.4.x and synchronous Zodiac `Modifier` pipelines
+ *      (`Roles`, `Bouncer`) where `target` sits upstream of `avatar`.
+ *      Because Safe v1.4.0+ changed `EnabledModule` and `DisabledModule` to index `module`,
+ *      version-specific log layouts are declared separately in `IAvatarV130` and `IAvatarV141`.
+ *      Asynchronous queueing modifiers (such as Zodiac `Delay`) are not supported by
+ *      `ZodiacHyperlaneModule` because queue acceptance returns `true` before Safe execution.
  */
 interface IAvatar {
-    event EnabledModule(address module);
-    event DisabledModule(address module);
     event ExecutionFromModuleSuccess(address indexed module);
     event ExecutionFromModuleFailure(address indexed module);
 
@@ -78,6 +81,40 @@ interface IAvatar {
         address _start,
         uint256 _pageSize
     ) external view returns (address[] memory _array, address _next);
+}
+
+/**
+ * @title IAvatarV130
+ * @notice Safe v1.1.1–v1.3.0 and Zodiac `Modifier` module event layout (`module` unindexed).
+ */
+interface IAvatarV130 is IAvatar {
+    event EnabledModule(address module);
+    event DisabledModule(address module);
+}
+
+/**
+ * @title IAvatarV141
+ * @notice Safe v1.4.0+ `ModuleManager` module event layout (`module` indexed).
+ */
+interface IAvatarV141 is IAvatar {
+    event EnabledModule(address indexed module);
+    event DisabledModule(address indexed module);
+}
+
+/**
+ * @title IZodiacModifier
+ * @notice Read-only view interface for synchronous Zodiac `Modifier` contracts (`Roles`, `Bouncer`).
+ */
+interface IZodiacModifier is IAvatar {
+    /**
+     * @notice Ultimate Safe / Avatar address guarded by this modifier.
+     */
+    function avatar() external view returns (address);
+
+    /**
+     * @notice Immediate downstream `IAvatar` invoked by this modifier.
+     */
+    function target() external view returns (address);
 }
 
 /**

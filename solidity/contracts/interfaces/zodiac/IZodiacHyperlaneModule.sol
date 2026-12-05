@@ -60,12 +60,21 @@ interface IZodiacHyperlaneModule is IMessageRecipient {
 
     // ============ Errors ============
 
+    error UnauthorizedInitializer(address caller);
     error InvalidOwner();
     error InvalidAvatar();
     error InvalidTarget();
+    error AsyncModifierNotSupported(address modifierAddress);
+    error TargetAvatarMismatch(
+        address target,
+        address expectedAvatar,
+        address actualAvatar
+    );
     error InvalidController();
     error InvalidIsm(address ism);
     error InvalidModuleGuard(address guard);
+    error UnsupportedFeeTokenHook(address hook);
+    error FeeTokenTransferFailed(address token);
     error ControllerAlreadyAuthorized(uint32 domain, bytes32 controller);
     error ControllerNotAuthorized(uint32 domain, bytes32 controller);
     error UnauthorizedController(uint32 origin, bytes32 sender);

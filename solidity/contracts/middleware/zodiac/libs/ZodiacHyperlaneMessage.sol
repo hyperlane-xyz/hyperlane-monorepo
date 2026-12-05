@@ -29,7 +29,7 @@ library ZodiacHyperlaneMessage {
     ) internal pure returns (bytes memory) {
         _validateAvatarBytes(_targetAvatar);
         _validateCalldataBatch(_txs);
-        return bytes.concat(bytes1(VERSION), _targetAvatar, abi.encode(_txs));
+        return _packBody(_targetAvatar, abi.encode(_txs));
     }
 
     /**
@@ -44,7 +44,7 @@ library ZodiacHyperlaneMessage {
     ) internal pure returns (bytes memory) {
         _validateAvatarBytes(_targetAvatar);
         _validateMemoryBatch(_txs);
-        return bytes.concat(bytes1(VERSION), _targetAvatar, abi.encode(_txs));
+        return _packBody(_targetAvatar, abi.encode(_txs));
     }
 
     /**
@@ -63,15 +63,28 @@ library ZodiacHyperlaneMessage {
         bytes calldata _data,
         ISafe.Operation _operation
     ) internal pure returns (bytes memory) {
-        IZodiacHyperlaneModule.Tx[]
-            memory _txs = new IZodiacHyperlaneModule.Tx[](1);
-        _txs[0] = IZodiacHyperlaneModule.Tx({
-            to: _to,
-            value: _value,
-            data: _data,
-            operation: _operation
-        });
-        return encodeMemory(_targetAvatar, _txs);
+        _validateAvatarBytes(_targetAvatar);
+        if (_to == address(0)) {
+            revert IZodiacHyperlaneModule.InvalidTransactionTarget(0);
+        }
+        uint256 _dataLen = _data.length;
+        uint256 _padded = (_dataLen + 31) & ~uint256(31);
+        bytes memory _out = new bytes(33 + 0x100 + _padded);
+        assembly {
+            let p := add(_out, 0x20)
+            mstore8(p, VERSION)
+            mstore(add(p, 1), _targetAvatar)
+            mstore(add(p, 33), 0x20)
+            mstore(add(p, 65), 1)
+            mstore(add(p, 97), 0x20)
+            mstore(add(p, 129), _to)
+            mstore(add(p, 161), _value)
+            mstore(add(p, 193), 0x80)
+            mstore(add(p, 225), _operation)
+            mstore(add(p, 257), _dataLen)
+            calldatacopy(add(p, 289), _data.offset, _dataLen)
+        }
+        return _out;
     }
 
     /**
@@ -109,6 +122,20 @@ library ZodiacHyperlaneMessage {
     function _validateAvatarBytes(bytes32 _targetAvatar) private pure {
         if (uint96(uint256(_targetAvatar) >> 160) != 0) {
             revert IZodiacHyperlaneModule.InvalidTargetAvatar(_targetAvatar);
+        }
+    }
+
+    function _packBody(
+        bytes32 _targetAvatar,
+        bytes memory _encodedTxs
+    ) private pure returns (bytes memory _out) {
+        uint256 _len = _encodedTxs.length;
+        _out = new bytes(AVATAR_END_OFFSET + _len);
+        assembly {
+            let p := add(_out, 0x20)
+            mstore8(p, VERSION)
+            mstore(add(p, 1), _targetAvatar)
+            mcopy(add(p, 33), add(_encodedTxs, 0x20), _len)
         }
     }
 
