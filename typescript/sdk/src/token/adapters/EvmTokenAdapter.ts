@@ -49,11 +49,13 @@ import {
   assert,
   bytes32ToAddress,
   convertToProtocolAddress,
+  concurrentMap,
   eqAddress,
   isNullish,
   isZeroishAddress,
   normalizeAddress,
   strip0x,
+  stringifyObject,
 } from '@hyperlane-xyz/utils';
 
 import { BaseEvmAdapter } from '../../app/MultiProtocolApp.js';
@@ -67,9 +69,16 @@ import {
   isValidContractVersion,
   throwIfNotMissingSelector,
 } from '../../utils/contract.js';
-import { TokenMetadata } from '../types.js';
+import {
+  TokenMetadata,
+  XERC20AevoCapConfig,
+  XERC20AevoCapType,
+  XERC20AevoLimitConfig,
+} from '../types.js';
+import { AEVO_OUTSTANDING_SELECTOR, XERC20_AEVO_ABI } from '../xerc20-abi.js';
 
 import {
+  AevoMintAuthority,
   IHypCollateralFiatAdapter,
   IHypTokenAdapter,
   IHypVSXERC20Adapter,
@@ -85,6 +94,7 @@ import {
   RateLimitMidPoint,
   TransferParams,
   TransferRemoteParams,
+  toAevoLimits,
   xERC20Limits,
 } from './ITokenAdapter.js';
 import { buildBlockTagOverrides } from './utils.js';
@@ -1171,8 +1181,14 @@ abstract class BaseEvmHypXERC20LockboxAdapter<X extends IXERC20 | IXERC20VS>
   override async getBridgedSupply(options?: {
     blockTag?: number | EthJsonRpcBlockParameterTag;
   }): Promise<bigint> {
-    const lockboxAddress = await this.hypXERC20Lockbox.lockbox();
-    const wrappedTokenAddress = await this.getWrappedTokenAddress();
+    const [lockboxAddress, wrappedTokenAddress] = await concurrentMap(
+      2,
+      [
+        () => this.hypXERC20Lockbox.lockbox(),
+        () => this.getWrappedTokenAddress(),
+      ],
+      (read) => read(),
+    );
     const wrappedContract = ERC20__factory.connect(
       wrappedTokenAddress,
       this.getProvider(),
@@ -1336,6 +1352,224 @@ export class EvmHypVSXERC20Adapter
   }
 }
 
+// The number of the latest block, which the reads of what an Aevo token holds
+// are pinned to. Not getBlockNumber, which a provider never reports below the
+// highest block it has seen, so that a node that reverted to an earlier block is
+// not asked for one it no longer has.
+async function getLatestBlockNumber(adapter: BaseEvmAdapter): Promise<number> {
+  const block = await adapter.getProvider().getBlock('latest');
+  assert(block, `Missing the latest block of ${adapter.chainName}`);
+  return block.number;
+}
+
+// What a cap bounds the count of a router to, undefined where it bounds none.
+function aevoCapBound(cap: XERC20AevoCapConfig): bigint | undefined {
+  switch (cap.type) {
+    case XERC20AevoCapType.Unlimited:
+      return undefined;
+    case XERC20AevoCapType.Raw:
+      return BigInt(cap.value);
+    default: {
+      const exhaustiveCheck: never = cap;
+      throw new Error(
+        `Unknown Aevo cap: ${stringifyObject(exhaustiveCheck, 'json')}`,
+      );
+    }
+  }
+}
+
+// The most a router may mint at once, which its authority and its cap alone
+// decide.
+function aevoMintMaxLimit(limits: XERC20AevoLimitConfig): bigint {
+  if (!limits.authorized) return 0n;
+
+  return aevoCapBound(limits.cap) ?? UIN256_MAX_VALUE;
+}
+
+// What is left of its cap for a router to mint, which needs the count of what it
+// has minted only where it has a cap.
+async function aevoMintLimit(
+  limits: XERC20AevoLimitConfig,
+  outstanding: () => Promise<bigint>,
+): Promise<bigint> {
+  if (!limits.authorized) return 0n;
+
+  const cap = aevoCapBound(limits.cap);
+  if (cap === undefined) return UIN256_MAX_VALUE;
+
+  const minted = await outstanding();
+  return cap > minted ? cap - minted : 0n;
+}
+
+// What a router may burn is what it has minted and not burned, if it may.
+async function aevoBurnLimit(
+  limits: XERC20AevoLimitConfig,
+  outstanding: () => Promise<bigint>,
+): Promise<bigint> {
+  return limits.authorized ? outstanding() : 0n;
+}
+
+// The most a router may burn at once: its cap, or what it has minted and not
+// burned where that is beyond it, as a burn is bound by the count and not by the
+// cap. The count is needed only where there is a cap.
+async function aevoBurnMaxLimit(
+  limits: XERC20AevoLimitConfig,
+  outstanding: () => Promise<bigint>,
+): Promise<bigint> {
+  if (!limits.authorized) return 0n;
+
+  const cap = aevoCapBound(limits.cap);
+  if (cap === undefined) return UIN256_MAX_VALUE;
+
+  const minted = await outstanding();
+  return cap > minted ? cap : minted;
+}
+
+/**
+ * Adapter for a HypXERC20 router over an Aevo token, which keeps for each minter
+ * an authority, a cap and a count of what the minter has minted and not burned.
+ * A mint raises the count and is refused beyond the cap, unless the cap is zero,
+ * a burn lowers it and is refused beyond it, and both are refused for a minter
+ * without authority. The limits of the router are what that comes to:
+ * - Not authorized: 0 for the four.
+ * - Authorized without a cap: the largest uint256 for the mint limit and for
+ *   both maximums, and the count for the burn limit.
+ * - Authorized with a cap: the cap for the mint maximum, what is left of it, 0
+ *   once the count is beyond it, for the mint limit, the count for the burn
+ *   limit, and the cap for the burn maximum, or the count where it is beyond the
+ *   cap, as the token bounds a burn by the count and not by the cap.
+ *
+ * What the authority, the cap and the count hold at one block is what a limit is
+ * read from, so that a block that changes them while they are read is not seen
+ * in part. The count is read only where the limit needs it: the mint maximum
+ * never needs it, and neither do the mint limit and the burn maximum without a
+ * cap.
+ *
+ * What the router has bridged is its count, not the supply of the token: the
+ * minters other than the router have minted the rest of it. The count is read
+ * through the getter whose selector the token carries, which answers its
+ * mapping at storage slot 11. It is no documented interface, so a token that
+ * changes it breaks this.
+ */
+export class EvmHypAevoXERC20Adapter
+  extends EvmHypCollateralAdapter
+  implements IHypXERC20Adapter<PopulatedTransaction>
+{
+  constructor(
+    public readonly chainName: ChainName,
+    public readonly multiProvider: MultiProviderAdapter,
+    public readonly addresses: { token: Address },
+  ) {
+    super(chainName, multiProvider, addresses);
+  }
+
+  // The burn of the token takes no allowance, which is how the router takes
+  // what it bridges, so the router needs none from the sender, unless a
+  // predicate wrapper takes the tokens first. Any other spender is checked as
+  // an allowance of the token, as a collateral router does.
+  override async isApproveRequired(
+    owner: Address,
+    spender: Address,
+    weiAmountOrId: Numberish,
+  ): Promise<boolean> {
+    if (await this.takesNoAllowance(spender)) return false;
+
+    return super.isApproveRequired(owner, spender, weiAmountOrId);
+  }
+
+  override async isRevokeApprovalRequired(
+    owner: Address,
+    spender: Address,
+  ): Promise<boolean> {
+    if (await this.takesNoAllowance(spender)) return false;
+
+    return super.isRevokeApprovalRequired(owner, spender);
+  }
+
+  async getMintLimit(): Promise<bigint> {
+    const { limits, outstanding } = await this.pinned();
+
+    return aevoMintLimit(limits, outstanding);
+  }
+
+  async getMintMaxLimit(): Promise<bigint> {
+    return aevoMintMaxLimit((await this.pinned()).limits);
+  }
+
+  async getBurnLimit(): Promise<bigint> {
+    const { limits, outstanding } = await this.pinned();
+
+    return aevoBurnLimit(limits, outstanding);
+  }
+
+  async getBurnMaxLimit(): Promise<bigint> {
+    const { limits, outstanding } = await this.pinned();
+
+    return aevoBurnMaxLimit(limits, outstanding);
+  }
+
+  /**
+   * The four limits of the router, read at one block.
+   */
+  async getLimits(): Promise<{
+    mint: bigint;
+    mintMax: bigint;
+    burn: bigint;
+    burnMax: bigint;
+  }> {
+    const { limits, outstanding } = await this.pinned();
+    const [mint, burn, burnMax] = await Promise.all([
+      aevoMintLimit(limits, outstanding),
+      aevoBurnLimit(limits, outstanding),
+      aevoBurnMaxLimit(limits, outstanding),
+    ]);
+
+    return { mint, mintMax: aevoMintMaxLimit(limits), burn, burnMax };
+  }
+
+  override async getBridgedSupply(options?: {
+    blockTag?: number | EthJsonRpcBlockParameterTag;
+  }): Promise<bigint> {
+    const token = await this.getAevoToken();
+
+    return token.getOutstanding(this.addresses.token, options?.blockTag);
+  }
+
+  private async takesNoAllowance(spender: Address): Promise<boolean> {
+    return (
+      eqAddress(spender, this.addresses.token) &&
+      !(await this.getPredicateWrapperAddress())
+    );
+  }
+
+  private async getAevoToken(): Promise<EvmXERC20AevoAdapter> {
+    return new EvmXERC20AevoAdapter(this.chainName, this.multiProvider, {
+      token: await this.getWrappedTokenAddress(),
+    });
+  }
+
+  // What the token holds for the router at the latest block, as one block: its
+  // authority and cap are read, and what it has minted is read, at most once,
+  // by whoever needs it.
+  private async pinned(): Promise<{
+    limits: XERC20AevoLimitConfig;
+    outstanding: () => Promise<bigint>;
+  }> {
+    const token = await this.getAevoToken();
+    const block = await getLatestBlockNumber(this);
+    const limits = toAevoLimits(
+      await token.getMintAuthority(this.addresses.token, block),
+    );
+    let outstanding: Promise<bigint> | undefined;
+
+    return {
+      limits,
+      outstanding: () =>
+        (outstanding ??= token.getOutstanding(this.addresses.token, block)),
+    };
+  }
+}
+
 // Interacts HypNative contracts
 export class EvmHypNativeAdapter
   extends EvmMovableCollateralAdapter
@@ -1439,8 +1673,15 @@ export class EvmXERC20Adapter
   }
 
   async getLimits(bridge: Address): Promise<xERC20Limits> {
-    const mint = await this.xERC20.mintingMaxLimitOf(toEvmAddress(bridge));
-    const burn = await this.xERC20.burningMaxLimitOf(toEvmAddress(bridge));
+    const bridgeAddress = toEvmAddress(bridge);
+    const [mint, burn] = await concurrentMap(
+      2,
+      [
+        () => this.xERC20.mintingMaxLimitOf(bridgeAddress),
+        () => this.xERC20.burningMaxLimitOf(bridgeAddress),
+      ],
+      (read) => read(),
+    );
 
     return {
       mint: BigInt(mint.toString()),
@@ -1529,5 +1770,147 @@ export class EvmXERC20VSAdapter
       rateLimitPerSecond: rateLimitPerSecond.toString(),
       bridge: toEvmAddress(bridge),
     });
+  }
+}
+
+// Reads and writes through ethers' Interface rather than viem's decoder: it is
+// what turns revert data into a CALL_EXCEPTION, which a viem decoder would take
+// for a uint256 whenever the revert data happens to be word sized.
+const AEVO_INTERFACE = new utils.Interface(XERC20_AEVO_ABI);
+
+// Only decodes the answer of the getter of what a minter has outstanding, for
+// the same reason. The name is not the token's, which is not known: its call
+// data is built from its selector.
+const AEVO_OUTSTANDING_INTERFACE = new utils.Interface([
+  'function outstanding(address minter) view returns (uint256)',
+]);
+
+// Interacts with Aevo tokens, which hold a mint authority and a cap for each
+// minter in place of the Standard or Velodrome xERC20 limits
+export class EvmXERC20AevoAdapter extends EvmTokenAdapter {
+  constructor(
+    public readonly chainName: ChainName,
+    public readonly multiProvider: MultiProviderAdapter,
+    public readonly addresses: { token: Address },
+  ) {
+    super(chainName, multiProvider, addresses);
+  }
+
+  /**
+   * What the token holds for the minter, its authority and its cap read at one
+   * block: the block asked for, or the latest one when none is. Two reads of the
+   * latest state may straddle the block that sets the cap and authorizes the
+   * minter, and pair the old cap with the new authority. A named tag that moves,
+   * latest or pending, pins nothing.
+   */
+  async getMintAuthority(
+    minter: Address,
+    blockTag?: number | EthJsonRpcBlockParameterTag,
+  ): Promise<AevoMintAuthority> {
+    const block = blockTag ?? (await getLatestBlockNumber(this));
+    const [authorized, cap] = await Promise.all([
+      this.readAuthority(toEvmAddress(minter), block),
+      this.readCap(toEvmAddress(minter), block),
+    ]);
+
+    return { authorized, cap };
+  }
+
+  async populateUpdateAuthorityTx(
+    minter: Address,
+    authorized: boolean,
+  ): Promise<PopulatedTransaction> {
+    return {
+      to: this.addresses.token,
+      data: AEVO_INTERFACE.encodeFunctionData('updateAuthority', [
+        toEvmAddress(minter),
+        authorized,
+      ]),
+    };
+  }
+
+  async populateSetCapTx(
+    minter: Address,
+    cap: bigint,
+  ): Promise<PopulatedTransaction> {
+    return {
+      to: this.addresses.token,
+      data: AEVO_INTERFACE.encodeFunctionData('setCap', [
+        toEvmAddress(minter),
+        cap,
+      ]),
+    };
+  }
+
+  /**
+   * What the minter has minted and not burned: a mint is refused beyond the cap
+   * by it, and a burn beyond it.
+   */
+  async getOutstanding(
+    minter: Address,
+    blockTag?: number | EthJsonRpcBlockParameterTag,
+  ): Promise<bigint> {
+    const [outstanding]: readonly unknown[] =
+      AEVO_OUTSTANDING_INTERFACE.decodeFunctionResult(
+        'outstanding',
+        await this.call(
+          `${AEVO_OUTSTANDING_SELECTOR}${strip0x(
+            utils.defaultAbiCoder.encode(['address'], [toEvmAddress(minter)]),
+          )}`,
+          blockTag,
+        ),
+      );
+    assert(
+      BigNumber.isBigNumber(outstanding),
+      `Expected a uint256 outstanding of ${minter} from ${this.addresses.token} on chain ${this.chainName}`,
+    );
+    return outstanding.toBigInt();
+  }
+
+  private async readAuthority(
+    minter: Address,
+    blockTag: number | EthJsonRpcBlockParameterTag,
+  ): Promise<boolean> {
+    const [authorized]: readonly unknown[] =
+      AEVO_INTERFACE.decodeFunctionResult(
+        'authorities',
+        await this.call(
+          AEVO_INTERFACE.encodeFunctionData('authorities', [minter]),
+          blockTag,
+        ),
+      );
+    assert(
+      typeof authorized === 'boolean',
+      `Expected a bool authority of ${minter} from ${this.addresses.token} on chain ${this.chainName}`,
+    );
+    return authorized;
+  }
+
+  private async readCap(
+    minter: Address,
+    blockTag: number | EthJsonRpcBlockParameterTag,
+  ): Promise<bigint> {
+    const [cap]: readonly unknown[] = AEVO_INTERFACE.decodeFunctionResult(
+      'caps',
+      await this.call(
+        AEVO_INTERFACE.encodeFunctionData('caps', [minter]),
+        blockTag,
+      ),
+    );
+    assert(
+      BigNumber.isBigNumber(cap),
+      `Expected a uint256 cap of ${minter} from ${this.addresses.token} on chain ${this.chainName}`,
+    );
+    return cap.toBigInt();
+  }
+
+  private call(
+    data: string,
+    blockTag?: number | EthJsonRpcBlockParameterTag,
+  ): Promise<string> {
+    return this.getProvider().call(
+      { to: this.addresses.token, data },
+      blockTag,
+    );
   }
 }

@@ -325,6 +325,9 @@ jobs:
     needs: [change-detection]
     timeout-minutes: 20
     if: needs.change-detection.outputs.skip_ts != 'true'
+    # The job token is exposed to the unit tests below, so keep it read-only.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -339,6 +342,10 @@ jobs:
 
       - name: Unit Tests
         run: pnpm run test:ci
+        env:
+          # Registry reads in infra tests use the authenticated GitHub API
+          # rate limit instead of the shared unauthenticated one.
+          GITHUB_TOKEN: ${{ github.token }}
 
   pnpm-test:
     runs-on: ubuntu-latest
@@ -395,6 +402,9 @@ jobs:
       - name: GitLeaks Tests
         if: steps.gitleaks-install.outcome != 'skipped'
         run: pnpm -C typescript/infra test:gitleaks
+
+      - name: Staged Private Key Check Tests
+        run: node --test scripts/tests/check-staged-private-keys.test.mjs
 
       - name: Balance Tests
         if: env.BALANCE_CHANGES == 'true'

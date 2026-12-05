@@ -1,5 +1,178 @@
 # @hyperlane-xyz/sdk
 
+## 46.0.0
+
+### Major Changes
+
+- ee9486d: Added the `accessManager` transaction submitter for contracts governed by an OpenZeppelin v5 AccessManager:
+  - Each transaction is wrapped in an AccessManager `schedule` or `execute` call and sent through the configured `proposerSubmitter`.
+  - With the optional `caller` set, immediate calls are executed and delayed ones are scheduled; without it, every call is scheduled.
+  - Once a call is scheduled, later immediate calls are also returned as `execute` transactions, including in later `submit()` calls, so the original order is kept.
+  - The `execute` transactions are returned after the proposer output and must be submitted in that order once the delay has passed.
+  - Calls whose operation is already scheduled are not scheduled again or executed right away, even when the caller no longer needs a delay; only their `execute` is returned.
+  - Strategy validation checks `caller` against the proposer's Safe, timelock, jsonRpc `userAddress` or nested AccessManager address when the config has one.
+
+  Added an optional `refundAddress` to the interchain account submitter, required when the ICA is owned by an AccessManager.
+
+- 9ca9eaa: Aevo xERC20 tokens, which hold a mint authority and a cap for each minter instead of the Standard or Velodrome limits, were supported as `XERC20Type.Aevo`. `deriveXERC20TokenType` returned it for a token, or the EIP-1967 implementation behind it, that carries `updateAuthority`, `setCap`, `authorities` and `caps` and neither the Standard nor the Velodrome setters, and `UnknownXERC20TypeError` still reported any other token.
+
+  `xERC20.warpRouteLimits` accepted `{ type: 'aevo', authorized: false }`, for a minter that has no authority, and `{ type: 'aevo', authorized: true, cap }`, where `cap` is `{ type: 'unlimited' }`, for the cap of zero on which the token mints without bound, or `{ type: 'raw', value }`, where `value` is a positive integer that fits a uint256, accepted as a bigint, a safe integer or a decimal string and parsed as a decimal string. A `value` of zero was rejected as not positive, as `{ type: 'unlimited' }` is how a config leaves a minter without a bound, and `warp apply` set a cap of zero for it. The cap the token keeps for a minter whose authority is revoked is not reported, and revoking a minter left it alone, so `warp apply` set the cap along with the authority whenever it authorized a minter, the cap first. A cap bounded what the minter had outstanding, what it had minted and not burned, which the token counted for each minter and lowered with a burn. A raw cap was written to registry files as a quoted string, so a cap above 2^53 read back exactly. `EvmXERC20Module.fromWarpRouteConfig` wrote a raw cap as the decimal string of its value where the config entered the module, so a config the schema did not parse, with a cap spelled with leading zeros, was compared to what the token held as the cap it declared and not as another one. `EvmXERC20Module.update` also compared raw caps by value, so a config handed to it directly did not plan a `setCap` on every apply for a cap the token already held.
+
+  `EvmXERC20AevoAdapter.getMintAuthority` took an optional `blockTag` and read the authority and the cap of a minter at that block or, without one, at the latest block as `getBlock('latest')` reported it, instead of each at the latest state of its own. Two such reads could straddle the block that sets the cap of a minter and authorizes it, and pair the cap before it with the authority after it. A read at that block that failed was not made again at the latest state.
+
+  The `limits` of `xERC20.extraBridges` rejected Aevo limits, as which other contracts may mint an Aevo token is not modelled, and a non-empty `xERC20.extraBridges` was rejected as a whole when `warpRouteLimits` was Aevo, as nothing was derived for it and Standard or Velodrome limits could not be applied to a token without their setters. The schema rejected Aevo `xERC20.warpRouteLimits` on an `xERC20Lockbox` config as well, as the limits of an Aevo token applied to the router of an `xERC20` route, and the router of a lockbox reads limits through getters an Aevo token does not have. The readers derived what the token holds for a router, `warp check` compared it to the deploy config, and `warp apply` set it with `setCap` and `updateAuthority` on the token. The other minters of an Aevo token, such as the L2 bridge the token authorizes when it is initialized, were neither derived nor managed: `warp check` reported no drift for them and `warp apply` left them alone. A deploy config that omitted `xERC20.warpRouteLimits` for an Aevo route reported the derived limits of its router as drift, as it does for a Standard route.
+
+  The owner of an Aevo token was read through its `owner()` and, when `xerc20 apply` expected another owner, handed over with the token's own `setOwner`, in a transaction that follows the limit transactions, as the ownership transfer does for the other token types. `warp deploy` and `warp apply` left the owner of the token alone, as they do for every type. `setOwner` takes effect at once and the new owner accepts nothing, so a transfer to an address that cannot act as owner cannot be undone. The token reverts `setOwner` for the zero address, so an expected owner of the zero address was refused instead of emitting a transaction that fails. `EvmXERC20Reader.readOwner` read no owner only for a token without an `owner()`, such as one that uses AccessControl, and rethrew any other error, for every token type, where it read no owner for any failure, so an owner that could not be read dropped an ownership change without a trace. `EvmXERC20Module.update` with `includeOwnership` refused to hand over an Aevo token whose owner it could not read, and left another type without an `owner()` alone, as before.
+
+  `EvmXERC20Module` no longer emitted a transaction for a limit the token already held, a zero limit included. `EvmWarpRouteReader.deriveTokenType` read a HypXERC20 router as `xERC20`, instead of `collateral` or `collateralFiat`, when its token exposed no `mintingCurrentLimitOf`; it recognized the router by the `burn(address,uint256)` call in its code.
+
+  `EvmXERC20AevoAdapter`, `AevoXERC20Limits`, `AevoMintAuthority`, `XERC20AevoCapType`, `XERC20AevoCapConfig` and `XERC20_AEVO_ABI` were exported.
+
+  `deployAevoXERC20Token` and its result type `DeployedAevoXERC20Token` were exported. They put the recorded Aevo token, its code etched at the addresses it has on the aevo chain, on a Hardhat or Anvil node, the one the provider of the `deployer` is connected to, so that tests of other packages ran against the real token code. They also put a stand-in for the contract the token deposits to when it mints, which accepts the deposit and credits nothing, on the node where its address held no code. A node that kept its state could run them again, and a token another account owned was taken back for the `deployer`, funding that account only when it held too little to pay for it, and setting its balance back only then.
+
+  `XERC20Type`, `XERC20Limits` and the `xERC20.warpRouteLimits` union gained a member, `aevo`, which broke consumers that assumed two. A config literal that declares `type: XERC20Type.Standard` or `type: XERC20Type.Velo` outside a position that fixes its type was widened to the enum and needed a type annotation, such as `XERC20VSLimitConfig`. An exhaustive `switch` over `XERC20Type` or `XERC20Limits` needed an `Aevo` case, and an `else` branch that assumed Velodrome also received Aevo.
+
+- 1f31dfc: Routers over Aevo xERC20 tokens were given a `TokenStandard` of their own, `EvmHypAevoXERC20`, which broke an exhaustive `Record<TokenStandard, ...>` or `switch` over it, and an SDK without it did not parse a route config that carries it. `EvmHypAevoXERC20Adapter` reported the limits of such a router like those of any other xERC20 router, from its authority, its cap and the amount it had minted and not burned, which it read through the undocumented getter behind the exported `AEVO_OUTSTANDING_SELECTOR`. What the router had bridged was that amount, not the supply of the token. The authority, the cap and that amount were read at one block, the latest one as `getBlock('latest')` reported it, so that a block that changes them while they are read was not seen in part, and `getLimits()` returned the four limits of the router from them. The burn maximum of a router with a cap was its cap, or the amount minted and not burned where that was beyond the cap, as the token bounds a burn by that amount and not by the cap, so the burn limit never exceeded it. The amount minted and not burned was read only where a limit needed it: the mint maximum, which the authority and the cap alone decide, and the mint limit and the burn maximum of a router without a cap did not read it, so a failure to read it did not fail them. An Aevo router needed no approval of its token for itself from the sender, as the burn of the token took no allowance.
+
+  `warp deploy` and a `warp apply` that adds a chain wrote the standard of each EVM xERC20 router from its token, as the exported `deriveEvmXERC20Standard` gave it: `EvmHypAevoXERC20` for an Aevo token, and `EvmHypVSXERC20` for a Velodrome token, which was written as `EvmHypXERC20` before. For a re-exported Velodrome route, `WarpCore` and the rebalancer then limited a transfer to half of the buffer cap of its router, and its balance and limits metrics were labelled `EvmHypVSXERC20` where they were labelled `xERC20` and `EvmHypXERC20`, with the router as the `wallet_address` of its balance metric in place of the xERC20 token. `warp deploy` resolved the standards of all its routers before it deployed any, and reused them for the registry config. A `warp apply` that adds a chain resolved the standards of the chains that already existed before it deployed any token router, and where the token of one could not be read it kept the standard of its registry token, with a warning, if that token was still the configured token and of its token type, and aborted if it was not. It resolved the standard of each new chain before deploying its router, so that a chain whose token could not be read, such as an Aevo token without the outstanding getter, failed alone: the other new chains were deployed and saved to the registry, and the command then reported the failed chain. A route that deployed all its new chains together, with a hybrid hook and ISM, resolved the standards of all of them before it deployed any.
+
+  `warp read` logged the limits of an Aevo router in the same table as the other xERC20 routers, read through `getLimits()`. It warned of an xERC20 router whose limits it could not read and left it out of the table, instead of failing before it derived any config. `getXERC20Info` of `@hyperlane-xyz/metrics` read an Aevo token through `getLimits()`, so that its four limits came from one block.
+
+  `deriveXERC20TokenType` and `deriveEvmXERC20Standard` threw an `Error`, not an `UnknownXERC20TypeError`, for a token behind an EIP-1967 proxy whose implementation had no bytecode, as they did for a token address without any, instead of reading it as a token of no known type. `warp read` and `warp check` failed for a route whose xERC20 proxy had an implementation without bytecode, where they had warned and skipped its xERC20 config. `deriveEvmXERC20Standard` threw an `Error` naming the token and the selector for an Aevo token without the getter behind `AEVO_OUTSTANDING_SELECTOR`, instead of answering `EvmHypAevoXERC20` for a router whose limits and bridged supply could not be read, so that `warp deploy` failed for such a token before deploying any router, and a `warp apply` that adds a chain failed the new chain of such a token alone.
+
+  `contractDouble`, the typed partial test double of a contract, was exported from `@hyperlane-xyz/sdk` for the tests of other packages.
+
+- 8509874: Removed `websocketAuthorityEnabled` from relayer configuration and made `websocketUrl` enable canonical live websocket indexing, with RPC responsible for history recovery and fallback. For RPC-only indexing, omit `websocketUrl`.
+- d5e4e91: Removed lightweight validator mode and its `lightweight` and `leightweigt` configuration fields. Validators now require RPC indexing for historical recovery before handing off to optional live WebSocket insertions. Existing configurations must remove either field, including when set to `false`.
+
+  Deferred RPC-free indexing until a supported bootstrap and recovery solution is available, potentially through a future snapshot service.
+
+### Minor Changes
+
+- 5ad5b80: Added the initial Abacus Works validator configuration for Aevo mainnet.
+- 27a97af: Aggregation hook updates were changed to update the members in place and keep the aggregation address when every member keeps its address, instead of redeploying every member and the aggregation. Changing only a member's owner, paused state, capacity or other mutable field no longer replaces the aggregation, so `warp apply` and `core apply` do not set a new hook, and members that did not change are not orphaned. The aggregation is still redeployed when a member cannot be updated in place, for example when the duration of a rate limited member, the max fee of a protocol fee member, the fallback of a fallback routing member or the oracle key of an IGP member changes, when an IGP member loses a remote from its overhead or oracle config, when a routing member loses a destination, when the members or their types do not match, when a member that is given as an address is not a member of the aggregation, when a default or merkle tree member that is kept is bound to another mailbox than the one of the module, when the fallback of a fallback routing member that is not given as an address is bound to another mailbox than the one of the module, when the fallback of a fallback routing member is given as an address other than the deployed one, or when the token has a hybrid hook and ISM. The transactions of an update are now signed by the owners of the members that change.
+- e4d30ea: The legacy BlacklistIsm reader now falls back to scanning MessageBlacklisted logs from genesis when the block explorer cannot supply the contract deployment block, so blacklist ISMs stay readable on chains without a getcontractcreation-capable explorer. The scan itself still runs through the existing EvmEventLogsReader strategies (explorer log queries first, RPC range pagination as the fallback); only the start block changes to genesis. The explorer-derived deployment block remains the authoritative lower bound when available; the reader no longer bisects historical eth_getCode to derive one, which could converge above the true deployment block on pruned nodes and silently drop earlier blacklisted IDs. A genesis start only adds empty ranges, never omits an entry. The replay still depends on the provider retaining the historical logs it is asked for, and a wide pagination range plus fail-closed behaviour on any range it cannot complete keep it from returning a partial set.
+- cdeacee: Added the initial Abacus Works validator configuration for Collect mainnet.
+- d61a29e: The xERC20 extra-bridge type was made explicit, and legacy entries were identified on-chain, so CCIP token pools were excluded from managed-lockbox metrics without hiding RPC failures.
+- f32ac07: Added transaction submission observers and typed failures that retained known identities across delegated sends, ambiguous broadcast responses, and later failures.
+
+  Solana sends were limited to one signed identity per invocation. Automatic blockhash resubmission was disabled by default, and the deprecated `enableBlockhashResubmit: true` setting was rejected before signing; callers using that setting must remove it or set it to `false`. Unresolved sends retained their original signature rather than risking duplicate execution with a fresh blockhash.
+
+  Tron receipt waits gained per-call deadlines covering requests, retries, confirmation checks, and receipt construction. Timed-out HTTP requests were cancelled without changing other waits or shared transport settings.
+
+### Patch Changes
+
+- bb87f05: Expanded Aevo's default validator set to 3-of-4 Abacus Works, Enigma, Luganodes, and Mitosis, and Elysium's to 2-of-3 Abacus Works, Luganodes, and Mitosis.
+- ce47020: Fixed the docs link in the SmartProvider RPC error message, which pointed at a page that no longer exists.
+- 45001f9: ICA message bodies for routers predating `@hyperlane-xyz/core@8.0.0` are now encoded as `abi.encode(owner, ism, calls)` in `InterchainAccount.estimateIcaHandleGas` and in the `getCallRemote` mailbox quote fallback, so handle gas estimation no longer reverts on those routers. The `handle()` simulation in `estimateIcaHandleGas` was moved onto a provider-connected router, because a signer-connected router rejected the `from: mailbox` override and silently dropped every estimate without a `routerOverride` to the per-call fallback. The router format is determined by probing the `bytecodeHash()` getter, which first shipped alongside the packed body in 8.0.0, rather than from quote failures, which downstream hooks can also cause. The configured `userSalt` is now encoded into the estimated and quoted message bodies, and `getCallRemote` now dispatches a non-empty `userSalt` through the salted `callRemoteWithOverrides` overload; an empty or unset salt still uses the 5-argument overload, and a user salt on a pre-8.0.0 origin router is rejected. When the destination interchain account is not yet deployed, the per-call gas fallback now adds the simulated `getDeployedInterchainAccount` cost; when that simulation fails, or the deployment status cannot be read, a conservative 150,000 deployment gas allowance is added instead.
+
+  `TestLegacyInterchainAccountRouter` and `TestLegacyInterchainAccountMessage` were added as test fixtures reproducing the core 7.1.10 router and message library; only the names and relative import paths differ from the released source.
+
+- 5e9627d: Added Luganodes and Enigma to the default validator sets for Robinhood, Arc, and Collect. Robinhood and Arc moved to 3-of-4, and Collect moved to 2-of-3.
+- 9808703: Added `ccipReadAllowedDomains` to relayer configuration. CCIP reads now require an explicitly allowed HTTPS hostname. The relayer drops a message when the allowlist blocks every way to satisfy its ISM.
+- c640d1f: Removed default multisig configurations for nine retired mainnet chains so new core deployments exclude these origins. Kept the active Nesachain deployment supported.
+- a300484: Restored Mantra's default multisig configuration so core deployments support Mantra as an origin again.
+- e3b9c16: RoutingFee warp-apply updates now clear destinations removed from the target config instead of leaving them wired. The plain RoutingFee branch of `EvmTokenFeeModule.update` prunes orphan sub-fee entries and emits `setFeeContract(domain, 0)` for on-chain destinations absent from the target, mirroring the existing CrossCollateralRoutingFee removal logic. `EvmTokenFeeReader` now enumerates the RoutingFee contract's own `domains()` set so every configured destination is discovered independently of router enrollment, which also keeps existing sub-fee pointers from being needlessly redeployed when a destination is omitted from the caller's read hints. Removal and pointer transactions now carry the chain's EVM chain ID rather than its Hyperlane domain ID so the JSON-RPC submitter accepts them on chains where the two differ. For legacy pre-11.0.0 RoutingFee contracts that lack the `domains()` selector, `createTokenFeeUpdateTxs` forwards the already-observed on-chain destinations as read hints (unioned with the target and caller destinations) so the fallback reread still discovers and clears orphan destinations rather than returning early.
+- 94917ea: Migrated Safe-hosted governance proposals and pending transaction operations to the Safe Queue Service before the legacy endpoints retire. Preserved support for custom Safe Transaction Services.
+- b88e58c: Updated the scraper configuration schema description to document WebSocket endpoints for finalized Solana events.
+- 78deaf4: Aligned validator WebSocket configuration validation with the Rust agent: URLs must use `/validators` without query parameters. Updated the schema description to reflect RPC-verified live-start handoff and checkpoint verification, so invalid configurations are rejected before startup.
+- b60bcbb: Updated warp send to confirm delivery directly on each destination chain through the SDK. Added CosmWasm delivery polling and Starknet RPC failover for delivery reads, and fixed Aleo RPC encoding for structured delivery keys.
+- e927ec6: The minimum zod version was raised to 4.6.7, which bounds memory use when validating oversized constrained collections (GHSA-mrhx-c7xc-m3w5).
+- Updated dependencies [ee9486d]
+- Updated dependencies [e40bf51]
+- Updated dependencies [ce47020]
+- Updated dependencies [45001f9]
+- Updated dependencies [4ce76cb]
+- Updated dependencies [f32ac07]
+- Updated dependencies [e40bf51]
+- Updated dependencies [e40bf51]
+- Updated dependencies [b60bcbb]
+- Updated dependencies [e927ec6]
+- Updated dependencies [e927ec6]
+  - @hyperlane-xyz/core@12.4.0
+  - @hyperlane-xyz/tron-sdk@26.1.0
+  - @hyperlane-xyz/utils@46.0.0
+  - @hyperlane-xyz/aleo-sdk@46.0.0
+  - @hyperlane-xyz/deploy-sdk@11.0.4
+  - @hyperlane-xyz/provider-sdk@11.0.4
+  - @hyperlane-xyz/cosmos-sdk@46.0.0
+  - @hyperlane-xyz/radix-sdk@46.0.0
+  - @hyperlane-xyz/starknet-core@46.0.0
+
+## 45.2.0
+
+### Minor Changes
+
+- bdeb314: An optional `blockTag` parameter was added to `readBlacklistedIds` to read a Blacklist ISM's blacklisted IDs as of that block rather than the latest one. It was passed to `values()`, and the log replay for deployments that predate on-chain enumeration stopped at that block, with a named tag such as `finalized` resolved to its block number first. A deployment the explorer reported as made after that block read as an empty set.
+- fe5dfda: Added the initial 1-of-1 Abacus Works Elysium validator set for deployment testing.
+- d0ec60c: Support for the combined `LayerZeroV2HookIsm` hook/ISM router was added:
+
+  - The SDK gained `EvmLayerZeroV2HookIsmModule` and `EvmLayerZeroV2HookIsmReader`, the `layerZeroV2Hook` and `layerZeroV2Ism` config types, and Warp helpers that paired the hook and ISM leaves of a route into one mesh. One router was deployed per chain with its offchain lookup URLs, and every other chain was enrolled with its LayerZero endpoint ID, send and receive libraries, Executor config and send and receive ULN configs.
+  - Pathway configs were typed: each Executor and ULN config was either `default`, which inherited the library's mutable default, or `override`, whose fields replaced the default individually. Every enrollment wrote the complete policy, encoding defaults as all-zero configs, so a reset to `default` or a library change never left an old override active. Reads reported the app configs and, separately, the effective configs after LayerZero applied the defaults.
+  - The `expandNonDeployableHookIsms` reader option covered LayerZero hooks and ISMs, so LayerZero ISMs nested in aggregation and routing ISMs were derived as typed configs for Warp reads and relayer metadata.
+  - `warp deploy` deployed and enrolled the mesh before the Warp routers, and `warp apply` reused compatible routers and added the enrollment and URL updates for reused routers to the apply transactions. `warp check` compared the enrolled LayerZero peers and endpoint IDs with the deployed counterparts, in addition to the pathway libraries and policy.
+  - The relayer built CCIP-read metadata, `(receiveLibrary, packet)`, for the LayerZero router.
+  - The pairing and materialization of combined hook/ISM leaves were shared between Wormhole and LayerZero. `pairCombinedHookIsmConfigs` and `materializeCombinedHookIsmWarpConfig` took the protocol's leaf matcher, `WORMHOLE_LEAF_MATCHER` or `LAYER_ZERO_V2_LEAF_MATCHER`, and `collectHookAddresses` and `collectIsmAddresses` collected the addresses of derived hook and ISM trees.
+  - `EvmLayerZeroV2HookIsmModule.reconcileMesh` logged a warning naming every replaced router. Packets of messages dispatched through a replaced router named it as their sender or receiver, so they could not be verified once its replacement was installed, and transfers had to be paused and pending messages delivered before the returned transactions were submitted.
+  - `EvmLayerZeroV2HookIsmModule` unenrolled remote routers whose domain was not in the registry by their numeric domain ID.
+  - `EvmLayerZeroV2HookIsmModule.deployMesh` and `reconcileMesh` checked, before deploying anything, that the LayerZero domain ID of every pathway matched the ID reported by the remote chain's Endpoint.
+  - LayerZero ISMs read by `EvmIsmReader`, and so by `warp read`, included the effective send and receive configs of every pathway, showing the DVNs, confirmations and Executor that secured a `default` pathway. `warp check` ignored these read-only values and compared the configured pathway policy.
+  - The CLI examples gained `examples/layerzero/layerzero-warp-route.yaml`, a two-chain Warp route secured by the LayerZero hook/ISM. Its comments described the pathway fields, the configured and effective configs reported by `warp read`, and that `confirmations: 0` in a ULN override required zero confirmations instead of inheriting the library default.
+
+- 48cd574: Support for the combined `WormholeVaaHookIsm` hook/ISM router was added:
+
+  - The SDK gained `EvmWormholeHookIsmModule` and `EvmWormholeHookIsmReader`, the `wormholeHook` and `wormholeIsm` config types, and Warp helpers that paired the hook and ISM leaves of a route into one mesh. One router was deployed per chain, every other chain was enrolled with its Wormhole chain ID and the consistency level, custom base level and additional blocks it published with, and both leaves were replaced with the same local address before generic Warp processing.
+  - `EvmHookReader` and `EvmIsmReader` gained an `expandNonDeployableHookIsms` option. Warp route reads enabled it on both readers, so Wormhole hooks nested in aggregation, routing, fallback-routing and amount-routing hooks, and Wormhole ISMs nested in aggregation, routing and amount-routing ISMs, were derived as typed configs. The relayer enabled it on its ISM reader to build metadata for nested Wormhole ISMs; other readers kept them as addresses.
+  - Custom consistency levels were required to use a standard base level and at least one additional block.
+  - Wormhole consistency levels matched the values the router accepted. A router published at `zeroFinalized` (0), `instant` (200), `safe` (201), `finalized` (202) or `custom` (203). An enrolled remote router was expected at any of those levels or at the Solana VAA levels 1 (confirmed) and 32 (finalized), listed in `WormholeVaaConsistencyLevel` and validated by `WormholeVaaConsistencyLevelSchema`. Custom base levels stayed limited to `instant`, `safe` and `finalized`. Every level was read back and re-encoded to the same value.
+  - `warp deploy` deployed and enrolled the mesh before the Warp routers. `warp apply` reused compatible routers, redeployed routers whose immutable settings changed, and added the enrollment and URL updates for reused routers to the apply transactions. `warp check` reported drift in the enrolled remote routers, and reported each chain whose Wormhole hook and ISM were missing, duplicated or not the same router while still checking the enrollments between the remaining chains.
+  - The relayer built CCIP-read metadata for the Wormhole router and included `origin_tx_hash` in CCIP-read POST requests, so a lookup service could find the origin transaction without the Explorer.
+  - The final ownership pass of `warp deploy` described only the Wormhole router nodes of a route's hook and ISM by address, so a flow-control hybrid sharing an aggregation with the Wormhole router was handed to the route owner while the Wormhole router kept its own owner.
+  - `EvmWormholeHookIsmModule.reconcileMesh` logged a warning naming every replaced router, since messages dispatched through a replaced router could not be verified once its replacement was installed, so transfers had to be paused and pending messages delivered before the returned transactions were submitted.
+  - `warp deploy` and `warp apply` passed a `ContractVerifier` to the Wormhole mesh deployment, so newly deployed Wormhole routers were verified on the block explorer like the rest of the route.
+  - `EvmWormholeHookIsmModule` unenrolled remote routers whose domain was not in the registry by their numeric domain ID.
+  - The CLI examples gained `examples/wormhole/wormhole-warp-route.yaml`, a two-chain Warp route secured by the Wormhole hook/ISM.
+
+### Patch Changes
+
+- d2ea605: Included custom hooks in automatic Aleo remote-transfer quotes so transactions used the correct hook fee instead of failing with an insufficient maximum fee.
+- f265d2f: Token fee support was disabled for ERC4626, fiat token, xERC20, and xERC20 lockbox routers. Configured token fees caused quotes and outbound transfers to revert until the fee recipient was removed. The SDK rejected unsupported token fee deployments and fee hooks on incompatible router types, including when fee hook update transactions were built directly, rejected adding token fees to xERC20 and xERC20 lockbox routers without an existing fee regardless of the requested contract version, allowed existing fees on those routers to be updated or removed, and required fee removal before upgrading them.
+- 8b65668: Updated the default Elysium validator set to require signatures from both Abacus Works and Luganodes.
+- aa84958: Removed batch barriers from bounded async maps, parallelized independent gas simulation and fee reads, and bounded concurrent rebalancer monitor reads to reduce polling latency. Failed maps stopped scheduling new work and drained active calls before rejecting, preserving backpressure across retries.
+
+  Failed inventory or confirmed-block supply reads prevented the monitor from emitting a partial polling cycle, avoiding fabricated zero balances or latest-state supplies in confirmed-block events.
+
+  Failed numeric Tron block lookups also prevented latest-state supply from being emitted, while intentional optional named tags remained supported.
+
+- 63fa540: Added support for fractional-second polling intervals in chain indexing and validator checkpoint configuration, allowing operators to poll fast chains more frequently. Intervals must be at least 0.01 seconds (10 ms). Existing whole-second settings and defaults were preserved.
+- c520224: Invariant regular expressions were reused across calls, redundant URL parsing was removed from RPC-header and explorer helpers, and independent token reads were overlapped with bounded concurrency and failure draining. URL normalization, validation, and dependent read ordering were preserved.
+- d770c3b: Preserved exact Radix local-transfer amounts when converting atomic units to decimal strings, preventing rounding and scientific notation in transaction requests.
+- 1baa78e: Added an optional PostgreSQL URL to enable shared relayer diagnostics storage.
+- 6e5db5f: Normalized Cairo token metadata and domains to the SDK's numeric types and remote router identifiers to 32-byte buffers, fixing Starknet route enumeration and metadata validation.
+
+  Added a reusable `ZUint32` schema for converting uint32 numbers, bigints, and decimal strings to validated numbers.
+
+- 7be44b5: Restored automatic interchain gas quotes for Starknet native and fee-token transfers, preventing omitted quotes from silently producing unfunded transactions while preserving explicitly supplied fees.
+- 9ef15ff: Added scraper WebSocket wake-ups configured through a single Secret Manager JSON map, retaining five-second HTTP polling for recovery, batching proxy head updates, and keeping endpoint credentials out of Helm values.
+- Updated dependencies [048d1f3]
+- Updated dependencies [f265d2f]
+- Updated dependencies [aa84958]
+- Updated dependencies [e48ffe7]
+- Updated dependencies [4623acb]
+- Updated dependencies [c520224]
+- Updated dependencies [8868234]
+- Updated dependencies [02c6ef4]
+- Updated dependencies [2bc0b3e]
+  - @hyperlane-xyz/core@12.3.0
+  - @hyperlane-xyz/utils@45.2.0
+  - @hyperlane-xyz/aleo-sdk@45.2.0
+  - @hyperlane-xyz/cosmos-sdk@45.2.0
+  - @hyperlane-xyz/radix-sdk@45.2.0
+  - @hyperlane-xyz/tron-sdk@26.0.3
+  - @hyperlane-xyz/deploy-sdk@11.0.3
+  - @hyperlane-xyz/provider-sdk@11.0.3
+  - @hyperlane-xyz/starknet-core@45.2.0
+
 ## 45.1.0
 
 ### Minor Changes

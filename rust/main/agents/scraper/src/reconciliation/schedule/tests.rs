@@ -1,19 +1,22 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn raw_dispatch_scan_advances_only_after_a_full_page() {
+async fn raw_dispatch_scan_advances_past_backoff_candidates() {
     let started_at = Instant::now();
     let mut scan =
         Scan::new(10, 250, started_at).expect("frontier beyond the cursor should start a scan");
     let full_page = PageResult {
         candidate_count: BATCH_SIZE as usize,
-        next_after_id: 110,
+        next_after_id: Some(110),
         ..Default::default()
     };
 
     assert!(!scan.complete_page(&full_page, started_at));
     assert_eq!(scan.after_id, 110);
-    assert_eq!(scan.next_page_at, instant_after(started_at, PAGE_DELAY));
+    assert_eq!(
+        scan.next_page_at,
+        instant_after(started_at, EMPTY_PAGE_DELAY)
+    );
 
     let final_page = PageResult {
         candidate_count: 0,
@@ -71,7 +74,8 @@ async fn multi_page_full_sweep_yields_to_overdue_discovery() {
         .expect("full sweep should own scan slot");
     let full_page = PageResult {
         candidate_count: BATCH_SIZE as usize,
-        next_after_id: 100,
+        attempted_count: BATCH_SIZE as usize,
+        next_after_id: Some(100),
         ..Default::default()
     };
     schedule.complete_full_sweep_page(sweep, &full_page, now);
@@ -88,7 +92,8 @@ async fn multi_page_full_sweep_yields_to_overdue_discovery() {
         .expect("discovery should preempt the parked sweep");
     let discovery_page = PageResult {
         candidate_count: BATCH_SIZE as usize,
-        next_after_id: 150,
+        attempted_count: BATCH_SIZE as usize,
+        next_after_id: Some(150),
         ..Default::default()
     };
     schedule.complete_discovery_page(discovery, &discovery_page, now);
@@ -151,4 +156,58 @@ async fn reconciliation_schedule_preserves_progress_and_yields_failed_lanes() {
     assert!(schedule.full_sweep.is_none());
     assert_eq!(schedule.discovery_watermark, 100);
     assert!(schedule.scan_slot_available());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_wakeup_is_immediate_retained_during_scans_and_has_polling_fallback() {
+    let now = Instant::now();
+    let wakeup = Notify::new();
+    let liveness = IntGauge::new("wakeup_test", "test").expect("liveness metric");
+    let mut schedule = Schedule::new(0, now, now);
+    schedule.next_full_sweep_at = now + FULL_SWEEP_INTERVAL;
+    schedule.start_discovery(0, now);
+
+    wakeup.notify_one(); // Arrival before the reconciler starts waiting is retained.
+    schedule.wait(&wakeup, Duration::MAX, &liveness).await;
+    assert_eq!(Instant::now(), now);
+    assert_eq!(schedule.next_discovery_at, now);
+
+    schedule.start_discovery(200, now);
+    let scan = schedule.discovery_scan.expect("active discovery");
+    schedule.complete_discovery_page(
+        scan,
+        &PageResult {
+            candidate_count: 100,
+            attempted_count: 100,
+            next_after_id: Some(100),
+            ..Default::default()
+        },
+        now,
+    );
+    wakeup.notify_one();
+    schedule.wait(&wakeup, Duration::MAX, &liveness).await;
+    assert_eq!(Instant::now(), now + PAGE_DELAY);
+    let scan = schedule.discovery_scan.expect("active discovery");
+    schedule.complete_discovery_page(scan, &PageResult::default(), Instant::now());
+    schedule.wait(&wakeup, Duration::MAX, &liveness).await;
+    assert_eq!(Instant::now(), now + PAGE_DELAY);
+    assert_eq!(schedule.next_discovery_at, Instant::now());
+
+    schedule.start_discovery(200, Instant::now());
+    schedule.wait(&wakeup, Duration::MAX, &liveness).await;
+    assert_eq!(Instant::now(), now + PAGE_DELAY + DISCOVERY_INTERVAL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_wakeup_respects_discovery_failure_backoff() {
+    let now = Instant::now();
+    let wakeup = Notify::new();
+    let liveness = IntGauge::new("wakeup_backoff_test", "test").expect("liveness metric");
+    let mut schedule = Schedule::new(0, now, now);
+    schedule.next_full_sweep_at = now + FULL_SWEEP_INTERVAL;
+    schedule.defer_discovery_frontier(now);
+    wakeup.notify_one();
+    schedule.wait(&wakeup, Duration::MAX, &liveness).await;
+    assert_eq!(Instant::now(), failed_lane_retry_at(now));
+    assert_eq!(schedule.next_discovery_at, failed_lane_retry_at(now));
 }

@@ -1,5 +1,24 @@
 # @hyperlane-xyz/provider-sdk
 
+## 11.0.4
+
+### Patch Changes
+
+- e927ec6: The minimum zod version was raised to 4.6.7, which bounds memory use when validating oversized constrained collections (GHSA-mrhx-c7xc-m3w5).
+- Updated dependencies [ce47020]
+- Updated dependencies [4ce76cb]
+- Updated dependencies [f32ac07]
+- Updated dependencies [e927ec6]
+  - @hyperlane-xyz/utils@46.0.0
+
+## 11.0.3
+
+### Patch Changes
+
+- Updated dependencies [aa84958]
+- Updated dependencies [c520224]
+  - @hyperlane-xyz/utils@45.2.0
+
 ## 11.0.2
 
 ### Patch Changes

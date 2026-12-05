@@ -1,4 +1,7 @@
 import { expect } from 'chai';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 import { TxSubmitterType } from '@hyperlane-xyz/sdk';
 
@@ -58,6 +61,48 @@ describe('getSubmitterChains', () => {
     expect(result).to.deep.equal(['optimism', 'optimism']);
   });
 
+  it('should return chain and proposer submitter chains for an AccessManager submitter', () => {
+    const submitter: Submitter = {
+      type: TxSubmitterType.ACCESS_MANAGER,
+      chain: 'optimism',
+      accessManagerAddress: '0x0000000000000000000000000000000000000002',
+      proposerSubmitter: {
+        type: TxSubmitterType.GNOSIS_TX_BUILDER,
+        chain: 'optimism',
+        safeAddress: '0x0000000000000000000000000000000000000003',
+        version: '1.0',
+      },
+    };
+    expect(getSubmitterChains(submitter)).to.deep.equal([
+      'optimism',
+      'optimism',
+    ]);
+  });
+
+  it('should include the ICA origin chain for an AccessManager with an ICA proposer', () => {
+    const submitter: Submitter = {
+      type: TxSubmitterType.ACCESS_MANAGER,
+      chain: 'arbitrum',
+      accessManagerAddress: '0x0000000000000000000000000000000000000002',
+      proposerSubmitter: {
+        type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+        chain: 'ethereum',
+        owner: '0x0000000000000000000000000000000000000001',
+        destinationChain: 'arbitrum',
+        internalSubmitter: {
+          type: TxSubmitterType.JSON_RPC,
+          chain: 'ethereum',
+        },
+      },
+    };
+    expect(getSubmitterChains(submitter)).to.deep.equal([
+      'arbitrum',
+      'ethereum',
+      'arbitrum',
+      'ethereum',
+    ]);
+  });
+
   it('should handle nested ICA with Gnosis Safe internal submitter', () => {
     const submitter: Submitter = {
       type: TxSubmitterType.INTERCHAIN_ACCOUNT,
@@ -92,5 +137,86 @@ describe('resolveChains — STATUS command', () => {
   it('returns empty array when origin not provided', async () => {
     const result = await resolveChains(statusArgv());
     expect(result).to.deep.equal([]);
+  });
+});
+
+describe('resolveChains — HOOK_APPLY command', () => {
+  let temporaryDirectory: string;
+
+  beforeEach(() => {
+    temporaryDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'hook-apply-chains-'),
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  });
+
+  function writeStrategy(
+    strategy: Record<string, ExtendedSubmissionStrategy>,
+  ): string {
+    const filepath = path.join(temporaryDirectory, 'strategy.json');
+    fs.writeFileSync(filepath, JSON.stringify(strategy));
+    return filepath;
+  }
+
+  it('includes the ICA origin needed by its internal submitter', async () => {
+    const strategy = writeStrategy({
+      arbitrum: {
+        submitter: {
+          type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+          chain: 'ethereum',
+          destinationChain: 'arbitrum',
+          owner: '0x0000000000000000000000000000000000000001',
+          internalSubmitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: 'ethereum',
+          },
+        },
+      },
+    });
+
+    expect(
+      await resolveChains({
+        _: ['hook', 'apply'],
+        chain: 'arbitrum',
+        strategy,
+      }),
+    ).to.deep.equal(['arbitrum', 'ethereum']);
+  });
+
+  it('does not provision chains from unrelated strategy entries', async () => {
+    const strategy = writeStrategy({
+      arbitrum: {
+        submitter: { type: TxSubmitterType.JSON_RPC, chain: 'arbitrum' },
+      },
+      optimism: {
+        submitter: {
+          type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+          chain: 'ethereum',
+          destinationChain: 'optimism',
+          owner: '0x0000000000000000000000000000000000000001',
+          internalSubmitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: 'ethereum',
+          },
+        },
+      },
+    });
+
+    expect(
+      await resolveChains({
+        _: ['hook', 'apply'],
+        chain: 'arbitrum',
+        strategy,
+      }),
+    ).to.deep.equal(['arbitrum']);
+  });
+
+  it('preserves direct submission without a strategy', async () => {
+    expect(
+      await resolveChains({ _: ['hook', 'apply'], chain: 'arbitrum' }),
+    ).to.deep.equal(['arbitrum']);
   });
 });

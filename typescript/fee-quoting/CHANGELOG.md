@@ -1,5 +1,66 @@
 # @hyperlane-xyz/fee-quoting
 
+## 27.3.19
+
+### Patch Changes
+
+- Updated dependencies [ee9486d]
+- Updated dependencies [5ad5b80]
+- Updated dependencies [bb87f05]
+- Updated dependencies [9ca9eaa]
+- Updated dependencies [1f31dfc]
+- Updated dependencies [27a97af]
+- Updated dependencies [e4d30ea]
+- Updated dependencies [cdeacee]
+- Updated dependencies [d61a29e]
+- Updated dependencies [ce47020]
+- Updated dependencies [ce47020]
+- Updated dependencies [45001f9]
+- Updated dependencies [5e9627d]
+- Updated dependencies [4ce76cb]
+- Updated dependencies [f32ac07]
+- Updated dependencies [9808703]
+- Updated dependencies [8509874]
+- Updated dependencies [c640d1f]
+- Updated dependencies [a300484]
+- Updated dependencies [e3b9c16]
+- Updated dependencies [94917ea]
+- Updated dependencies [b88e58c]
+- Updated dependencies [d5e4e91]
+- Updated dependencies [78deaf4]
+- Updated dependencies [b60bcbb]
+- Updated dependencies [e927ec6]
+- Updated dependencies [e927ec6]
+  - @hyperlane-xyz/sdk@46.0.0
+  - @hyperlane-xyz/utils@46.0.0
+  - @hyperlane-xyz/provider-sdk@11.0.4
+  - @hyperlane-xyz/sealevel-sdk@46.0.0
+
+## 27.3.18
+
+### Patch Changes
+
+- Updated dependencies [d2ea605]
+- Updated dependencies [bdeb314]
+- Updated dependencies [f265d2f]
+- Updated dependencies [fe5dfda]
+- Updated dependencies [8b65668]
+- Updated dependencies [aa84958]
+- Updated dependencies [d0ec60c]
+- Updated dependencies [63fa540]
+- Updated dependencies [c520224]
+- Updated dependencies [d770c3b]
+- Updated dependencies [1baa78e]
+- Updated dependencies [a72f027]
+- Updated dependencies [6e5db5f]
+- Updated dependencies [7be44b5]
+- Updated dependencies [9ef15ff]
+- Updated dependencies [48cd574]
+  - @hyperlane-xyz/sdk@45.2.0
+  - @hyperlane-xyz/utils@45.2.0
+  - @hyperlane-xyz/sealevel-sdk@45.2.0
+  - @hyperlane-xyz/provider-sdk@11.0.3
+
 ## 27.3.17
 
 ### Patch Changes

@@ -317,6 +317,8 @@ export {
   IgpHookConfig,
   IgpSchema,
   IgpVersion,
+  LayerZeroV2HookConfig,
+  LayerZeroV2HookSchema,
   MerkleTreeHookConfig,
   MerkleTreeSchema,
   NetFlowRateLimitedHookConfig,
@@ -332,6 +334,8 @@ export {
   RateLimitedHookConfig,
   RateLimitedHookSchema,
   SafeParseHookConfigSchema,
+  WormholeHookConfig,
+  WormholeHookSchema,
 } from './hook/types.js';
 export {
   collectHybridHookNodes,
@@ -400,6 +404,8 @@ export {
   IsmConfig,
   IsmConfigSchema,
   IsmType,
+  LayerZeroV2IsmConfig,
+  LayerZeroV2IsmConfigSchema,
   MailboxDefaultIsmConfig,
   MailboxDefaultIsmConfigSchema,
   ModuleType,
@@ -423,6 +429,8 @@ export {
   SafeParseIsmConfigSchema,
   RateLimitedIsmConfig,
   RateLimitedIsmConfigSchema,
+  WormholeIsmConfig,
+  WormholeIsmConfigSchema,
   BlacklistIsmConfig,
   BlacklistIsmConfigSchema,
   TrustedRelayerIsmConfig,
@@ -499,7 +507,12 @@ export {
   RpcUrl,
   RpcUrlSchema,
 } from './metadata/chainMetadataTypes.js';
-export { ZBigNumberish, ZChainName, ZHash } from './metadata/customZodTypes.js';
+export {
+  ZBigNumberish,
+  ZChainName,
+  ZHash,
+  ZUint32,
+} from './metadata/customZodTypes.js';
 export {
   HyperlaneDeploymentArtifacts,
   HyperlaneDeploymentArtifactsSchema,
@@ -630,6 +643,12 @@ export {
   randomIsmConfig,
   randomDeployableIsmConfig,
 } from './test/testUtils.js';
+export { contractDouble } from './test/contractDouble.js';
+export {
+  DeployedAevoXERC20Token,
+  deployAevoXERC20Token,
+} from './test/aevoToken.js';
+export { deployTestAccessManager } from './test/accessManager.js';
 
 export { TxSubmitterInterface } from './providers/transactions/submitter/TxSubmitterInterface.js';
 export { TxSubmitterType } from './providers/transactions/submitter/TxSubmitterTypes.js';
@@ -643,8 +662,11 @@ export {
   EV5GnosisSafeTxSubmitterPropsSchema,
   EV5ImpersonatedAccountTxSubmitterProps,
   EV5ImpersonatedAccountTxSubmitterPropsSchema,
+  EvmAccessManagerSubmitterProps,
+  EvmAccessManagerSubmitterPropsSchema,
   EvmIcaTxSubmitterProps,
   EvmTimelockControllerSubmitterProps,
+  buildEvmAccessManagerSubmitterPropsSchema,
   buildEvmIcaTxSubmitterPropsSchema,
   buildEvmTimelockControllerSubmitterPropsSchema,
   isJsonRpcSubmitterConfig,
@@ -670,6 +692,7 @@ export {
 } from './providers/transactions/submitter/ethersV5/EV5JsonRpcTxSubmitter.js';
 export { EV5TxSubmitterInterface } from './providers/transactions/submitter/ethersV5/EV5TxSubmitterInterface.js';
 export { EvmIcaTxSubmitter } from './providers/transactions/submitter/IcaTxSubmitter.js';
+export { EV5AccessManagerSubmitter } from './providers/transactions/submitter/ethersV5/EV5AccessManagerSubmitter.js';
 export {
   SubmitterBuilderSettings,
   SubmitterFactory,
@@ -797,6 +820,7 @@ export {
   CwTokenAdapter,
 } from './token/adapters/CosmWasmTokenAdapter.js';
 export {
+  EvmHypAevoXERC20Adapter,
   EvmHypCollateralAdapter,
   EvmMovableCollateralAdapter,
   EvmHypNativeAdapter,
@@ -810,8 +834,10 @@ export {
   EvmTokenAdapter,
   EvmXERC20VSAdapter,
   EvmXERC20Adapter,
+  EvmXERC20AevoAdapter,
 } from './token/adapters/EvmTokenAdapter.js';
 export {
+  AevoMintAuthority,
   IHypTokenAdapter,
   IHypVSXERC20Adapter,
   IHypXERC20Adapter,
@@ -897,6 +923,7 @@ export type {
   WarpRouteCheckViolation,
 } from './token/warpCheck.js';
 export {
+  AevoXERC20Limits,
   EvmXERC20Reader,
   StandardXERC20Limits,
   VeloXERC20Limits,
@@ -999,8 +1026,11 @@ export {
   WarpRouteDeployConfigMailboxRequiredSchema,
   WarpRouteDeployConfigSchema,
   WarpRouteDeployConfigSchemaErrors,
+  XERC20AevoCapConfig,
+  XERC20AevoCapType,
   XERC20VSLimitConfig,
   XERC20Type,
+  XERC20ExtraBridgeType,
   XERC20TokenExtraBridgesLimits,
   XERC20TokenMetadata,
   PredicateWrapperConfig,
@@ -1010,12 +1040,15 @@ export {
 export {
   UnknownXERC20TypeError,
   deriveBridgesConfig,
+  deriveEvmXERC20Standard,
   deriveStandardBridgesConfig,
   deriveXERC20TokenType,
   getExtraLockBoxConfigs,
 } from './token/xerc20.js';
 export {
+  AEVO_OUTSTANDING_SELECTOR,
   CONFIGURATION_CHANGED_EVENT_SELECTOR,
+  XERC20_AEVO_ABI,
   XERC20_VS_ABI,
 } from './token/xerc20-abi.js';
 export {
@@ -1046,6 +1079,7 @@ export {
   TypedSigner,
   IMultiProtocolSignerManager,
 } from './types.js';
+export { throwIfNotMissingSelector } from './utils/contract.js';
 export { getCosmosRegistryChain } from './utils/cosmos.js';
 export {
   alignLocalAmountToMessage,
@@ -1082,10 +1116,16 @@ export {
   canProposeSafeTransactions,
   getSafe,
   getSafeDelegates,
+  getSafeQueueService,
   getSafeService,
   normalizeSafeTxServiceUrl,
   safeApiKeyRequired,
 } from './utils/gnosisSafe.js';
+export {
+  SafeQueueService,
+  SafeQueueServiceError,
+  type SafeQueueTransaction,
+} from './utils/safeQueueService.js';
 export { HyperlaneReader } from './utils/HyperlaneReader.js';
 export {
   extractIsmAndHookFactoryAddresses,
@@ -1177,3 +1217,75 @@ export {
 export { TurnkeyEvmSigner } from './signers/evm/turnkey.js';
 export { TurnkeySealevelSigner } from './signers/svm/turnkey.js';
 export { IMultiProtocolSigner } from './signers/types.js';
+
+export {
+  EvmWormholeHookIsmModule,
+  WormholeMeshReconciliation,
+} from './wormhole/EvmWormholeHookIsmModule.js';
+export { EvmWormholeHookIsmReader } from './wormhole/EvmWormholeHookIsmReader.js';
+export {
+  CombinedHookIsmConfigPair,
+  CombinedHookIsmLeafMatcher,
+  collectHookAddresses,
+  collectIsmAddresses,
+  materializeCombinedHookIsmWarpConfig,
+  pairCombinedHookIsmConfigs,
+} from './combinedHookIsm/config.js';
+export {
+  WORMHOLE_LEAF_MATCHER,
+  buildWormholeMeshConfig,
+} from './wormhole/config.js';
+export {
+  DerivedWormholeHookIsmConfig,
+  WormholeConsistencyLevel,
+  WormholeConsistencyLevelConfigSchema,
+  WormholeConsistencyLevelSchema,
+  WormholeConsistencyType,
+  WormholeStandardConsistencyTypeSchema,
+  WormholeVaaConsistencyLevel,
+  WormholeVaaConsistencyLevelSchema,
+  consistencyLevelConfigFromOnchain,
+  consistencyLevelForConfig,
+  standardConsistencyType,
+  WormholeHookIsmAddresses,
+  WormholeHookIsmConfig,
+  WormholeHookIsmSchema,
+  WormholeMeshConfig,
+  WormholeMeshSchema,
+  WormholeRemoteRouterConfig,
+  WormholeRemoteRouterSchema,
+  findAsymmetricWormholeRoutes,
+} from './wormhole/types.js';
+export type {
+  WormholeConsistencyLevelConfig,
+  WormholeStandardConsistencyType,
+} from './wormhole/types.js';
+export {
+  EvmLayerZeroV2HookIsmModule,
+  LayerZeroV2MeshReconciliation,
+} from './layerzero/EvmLayerZeroV2HookIsmModule.js';
+export { EvmLayerZeroV2HookIsmReader } from './layerzero/EvmLayerZeroV2HookIsmReader.js';
+export {
+  LAYER_ZERO_V2_LEAF_MATCHER,
+  buildLayerZeroV2MeshConfig,
+} from './layerzero/config.js';
+export {
+  DerivedLayerZeroV2HookIsmConfig,
+  LayerZeroV2ConfigMode,
+  LayerZeroV2ExecutorConfig,
+  LayerZeroV2ExecutorConfigSchema,
+  LayerZeroV2HookIsmConfig,
+  LayerZeroV2HookIsmSchema,
+  LayerZeroV2MeshConfig,
+  LayerZeroV2PathwaySchema,
+  LayerZeroV2ReceiveConfig,
+  LayerZeroV2ReceiveConfigSchema,
+  LayerZeroV2RemoteRouterConfig,
+  LayerZeroV2RemoteRouterSchema,
+  LayerZeroV2SendConfig,
+  LayerZeroV2SendConfigSchema,
+  LayerZeroV2UlnConfig,
+  LayerZeroV2UlnConfigSchema,
+  findAsymmetricLayerZeroV2Routes,
+} from './layerzero/types.js';
+export { submitEvmLikeTransaction } from './signers/evm/transaction.js';

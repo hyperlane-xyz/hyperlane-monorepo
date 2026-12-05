@@ -39,9 +39,47 @@ const DEFAULT_POPS_VALIDATOR: ValidatorConfig = {
   address: '0xa6c998f0db2b56d7a63faf30a9b677c8b9b6faab',
   alias: 'P-OPS Team',
 };
+const DEFAULT_ENIGMA_VALIDATOR: ValidatorConfig = {
+  address: '0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee',
+  alias: 'Enigma',
+};
 
 // TODO: consider migrating these to the registry too
 export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
+  aevo: {
+    threshold: 3,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      DEFAULT_ENIGMA_VALIDATOR,
+      {
+        address: '0x71645a74b8a9dc8ee98ada9cef64c55423a663e0',
+        alias: 'Luganodes',
+      },
+      DEFAULT_MITOSIS_VALIDATOR,
+    ],
+  },
+  collect: {
+    threshold: 2,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      {
+        address: '0x774ac679b8ccd9781213432ba19e8226301732f6',
+        alias: 'Luganodes',
+      },
+      DEFAULT_ENIGMA_VALIDATOR,
+    ],
+  },
+  elysium: {
+    threshold: 2,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      {
+        address: '0x49ed767e8e971cf77413e3114f8de0b3c34205f9',
+        alias: 'Luganodes',
+      },
+      DEFAULT_MITOSIS_VALIDATOR,
+    ],
+  },
   tempo: {
     threshold: 2,
     validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
@@ -109,8 +147,16 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
   },
 
   arc: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
+    threshold: 3,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      DEFAULT_MITOSIS_VALIDATOR,
+      {
+        address: '0xad5f240f0187d16281f407ed8f019569a5ae6c48',
+        alias: 'Luganodes',
+      },
+      DEFAULT_ENIGMA_VALIDATOR,
+    ],
   },
 
   avalanche: {
@@ -152,32 +198,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
   basesepolia: {
     threshold: 1,
     validators: [DEFAULT_AW_TESTNET_VALIDATOR],
-  },
-
-  blast: {
-    threshold: 2,
-    validators: [
-      DEFAULT_AW_VALIDATOR,
-      DEFAULT_MITOSIS_VALIDATOR,
-      { address: '0x54bb0036f777202371429e062fe6aee0d59442f9', alias: 'Renzo' },
-    ],
-  },
-
-  bob: {
-    threshold: 3,
-    validators: [
-      DEFAULT_AW_VALIDATOR,
-      DEFAULT_MERKLY_VALIDATOR,
-      DEFAULT_MITOSIS_VALIDATOR,
-      {
-        address: '0x53d2738453c222e49c556d937bcef3f80f1c2eec',
-        alias: 'Substance Labs',
-      },
-      {
-        address: '0xb574b2b5822a8cb9ca071e7d43865694f23b0bde',
-        alias: 'Enigma',
-      },
-    ],
   },
 
   bsc: {
@@ -354,24 +374,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
     ],
   },
 
-  forma: {
-    threshold: 2,
-    validators: [
-      {
-        address: '0xE74c7632aF1De54D208f1b9e18B22988dDc8C4CE',
-        alias: 'Imperator',
-      },
-      {
-        address: '0x1734abc14f0e68cdaf64f072831f6a6c8f622c37',
-        alias: 'DSRV',
-      },
-      {
-        address: '0xb6536d1b52969d6c66bb85533b9ab04d886b3401',
-        alias: 'Enigma',
-      },
-    ],
-  },
-
   fraxtal: {
     threshold: 3,
     validators: [
@@ -478,27 +480,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
         address: '0x6fbceb2680c8181acf3d1b5f0189e3beaa985338',
         alias: 'Enigma',
       },
-    ],
-  },
-
-  lisk: {
-    threshold: 4,
-    validators: [
-      DEFAULT_AW_VALIDATOR,
-      DEFAULT_TESSELLATED_VALIDATOR,
-      {
-        address: '0x3DA4ee2801Ec6CC5faD73DBb94B10A203ADb3d9e',
-        alias: 'Enigma',
-      },
-      {
-        address: '0xf0da628f3fb71652d48260bad4691054045832ce',
-        alias: 'Luganodes',
-      },
-      {
-        address: '0xead4141b6ea149901ce4f4b556953f66d04b1d0c',
-        alias: 'Lisk',
-      },
-      DEFAULT_ZEE_PRIME_VALIDATOR,
     ],
   },
 
@@ -616,17 +597,7 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
     validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
   },
 
-  nesa: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
-  },
-
   nesachain: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
-  },
-
-  nexus: {
     threshold: 2,
     validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
   },
@@ -707,8 +678,16 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
   },
 
   robinhood: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
+    threshold: 3,
+    validators: [
+      DEFAULT_AW_VALIDATOR,
+      DEFAULT_MITOSIS_VALIDATOR,
+      {
+        address: '0xc9ec22da8648563a42882dfe3dcfc004e2d1e842',
+        alias: 'Luganodes',
+      },
+      DEFAULT_ENIGMA_VALIDATOR,
+    ],
   },
 
   seismictestnet: {
@@ -748,11 +727,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
   },
 
   solaxy: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
-  },
-
-  somnia: {
     threshold: 2,
     validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
   },
@@ -832,11 +806,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
       DEFAULT_MITOSIS_VALIDATOR,
       DEFAULT_ZEE_PRIME_VALIDATOR,
     ],
-  },
-
-  tea: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
   },
 
   tron: {

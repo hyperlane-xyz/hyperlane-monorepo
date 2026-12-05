@@ -64,7 +64,10 @@ import {
 import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { EvmTokenFeeModule } from '../fee/EvmTokenFeeModule.js';
 import { TokenFeeReaderParams } from '../fee/EvmTokenFeeReader.js';
-import { mergeCrossCollateralRouters } from '../fee/crossCollateralUtils.js';
+import {
+  getConfiguredRoutingDestinations,
+  mergeCrossCollateralRouters,
+} from '../fee/crossCollateralUtils.js';
 import { TokenFeeType } from '../fee/types.js';
 import { getEvmHookUpdateTransactions } from '../hook/updates.js';
 import {
@@ -2177,7 +2180,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async createIsmUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-    opaqueHybridAddress?: Address,
+    opaqueCombinedHookIsmAddress?: Address,
   ): Promise<AnnotatedEV5Transaction[]> {
     const updateTransactions: AnnotatedEV5Transaction[] = [];
     if (!expectedConfig.interchainSecurityModule) {
@@ -2193,7 +2196,7 @@ export class EvmWarpModule extends HyperlaneModule<
     } = await this.deployOrUpdateIsm(
       actualConfig,
       expectedConfig,
-      opaqueHybridAddress,
+      opaqueCombinedHookIsmAddress,
     );
 
     // If an ISM is updated in-place, push the update txs
@@ -2234,7 +2237,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async createHookAndPredicateUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-    opaqueHybridAddress?: Address,
+    opaqueCombinedHookIsmAddress?: Address,
   ): Promise<AnnotatedEV5Transaction[]> {
     let hookTransactions: AnnotatedEV5Transaction[] = [];
     let newHookAddress: Address | undefined;
@@ -2324,8 +2327,8 @@ export class EvmWarpModule extends HyperlaneModule<
           multiProvider: this.multiProvider,
           proxyAdminAddress,
           rateLimitedSender: this.args.addresses.deployedTokenRoute,
-          opaqueHybridAddresses: opaqueHybridAddress
-            ? [opaqueHybridAddress]
+          opaqueCombinedHookIsmAddresses: opaqueCombinedHookIsmAddress
+            ? [opaqueCombinedHookIsmAddress]
             : undefined,
         },
       );
@@ -2663,6 +2666,12 @@ export class EvmWarpModule extends HyperlaneModule<
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
   ): AnnotatedEV5Transaction[] {
+    // Keep the public helper safe when called outside updatePhases.
+    assertFeeHookSupported(
+      expectedConfig,
+      this.chainName,
+      actualConfig.feeHook,
+    );
     if (isOftTokenConfig(expectedConfig)) return [];
 
     const expectedFeeHook = expectedConfig.feeHook;
@@ -2826,8 +2835,37 @@ export class EvmWarpModule extends HyperlaneModule<
           onchainRoutersByDomain,
         ),
       };
+    } else if (
+      currentTokenFee.type === TokenFeeType.RoutingFee &&
+      resolvedTokenFee.type === TokenFeeType.RoutingFee
+    ) {
+      // Forward the already-observed on-chain destinations as read hints. Modern
+      // RoutingFee contracts enumerate their own domains() during the reread, but
+      // legacy pre-11.0.0 contracts lack that selector and fall back to hints
+      // derived from the target config alone (deriveReadParams). Without the
+      // observed keys, an orphan destination dropped from the target is never
+      // reread, so update() returns early and never clears its pointer. Union the
+      // observed, target, and caller destinations so the reread sees every one
+      // (target keys kept to avoid needlessly redeploying an existing sub-fee).
+      const getDomainId = (chainName: ChainName): number =>
+        this.multiProvider.getDomainId(chainName);
+      effectiveTokenReaderParams = {
+        ...tokenReaderParams,
+        routingDestinations: Array.from(
+          new Set<number>([
+            ...(tokenReaderParams?.routingDestinations ?? []),
+            ...getConfiguredRoutingDestinations(
+              currentTokenFee.feeContracts,
+              getDomainId,
+            ),
+            ...getConfiguredRoutingDestinations(
+              resolvedTokenFee.feeContracts,
+              getDomainId,
+            ),
+          ]),
+        ),
+      };
     }
-
     const updateTransactions = await tokenFeeModule.update(
       resolvedTokenFee,
       effectiveTokenReaderParams,
@@ -2877,7 +2915,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async deployOrUpdateIsm(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-    opaqueHybridAddress?: Address,
+    opaqueCombinedHookIsmAddress?: Address,
   ): Promise<{
     deployedIsm: Address;
     updateTransactions: AnnotatedEV5Transaction[];
@@ -2960,7 +2998,7 @@ export class EvmWarpModule extends HyperlaneModule<
     );
     const updateTransactions = await ismModule.update(
       expectedIsm,
-      opaqueHybridAddress ? [opaqueHybridAddress] : [],
+      opaqueCombinedHookIsmAddress ? [opaqueCombinedHookIsmAddress] : [],
     );
     const { deployedIsm } = ismModule.serialize();
 

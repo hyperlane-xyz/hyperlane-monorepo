@@ -1,4 +1,4 @@
-# Table fields are the source for SQL allowlists and generated filter/order/cursor types.
+# Row fields define the result projection. History filters are explicitly allowlisted.
 directive @cached(ttl: Int, refresh: Boolean) on QUERY
 
 extend type query_root {
@@ -6,8 +6,6 @@ extend type query_root {
     where: message_view_bool_exp
     order_by: [message_view_order_by!]
     limit: Int
-    offset: Int
-    distinct_on: [message_view_select_column!]
   ): message_view_aggregate!
 }
 
@@ -17,7 +15,7 @@ type message_view_aggregate {
 }
 
 type message_view_aggregate_fields {
-  count(columns: [message_view_select_column!], distinct: Boolean): Int!
+  count: Int!
 }
 
 schema {
@@ -62,10 +60,6 @@ type query_root {
     limit: Int
     "cursor to continue an ordered query"
     cursor: [message_view_stream_cursor_input!]
-    "skip the first n rows. Use only with order_by"
-    offset: Int
-    "distinct select on columns"
-    distinct_on: [message_view_select_column!]
   ): [message_view!]
   "fetch data from the table: \"raw_message_dispatch\""
   raw_message_dispatch(
@@ -75,13 +69,50 @@ type query_root {
     order_by: [raw_message_dispatch_order_by!]
     "limit the number of rows returned"
     limit: Int
-    "skip the first n rows. Use only with order_by"
-    offset: Int
-    "distinct select on columns"
-    distinct_on: [raw_message_dispatch_select_column!]
   ): [raw_message_dispatch!]!
   "fetch data from the table: \"raw_message_dispatch\" using primary key columns"
   raw_message_dispatch_by_pk(id: bigint!): raw_message_dispatch
+  "page confirmed insertions in ascending leaf order for one Merkle tree"
+  merkle_tree_insertions(
+    domain: bigint!
+    merkle_tree_hook: bytea!
+    from_index: bigint! = 0
+    limit: Int! = 1000
+  ): merkle_tree_insertion_page!
+  "fetch one confirmed insertion by tree and leaf index"
+  merkle_tree_insertion(
+    domain: bigint!
+    merkle_tree_hook: bytea!
+    leaf_index: bigint!
+  ): merkle_tree_insertion
+  "fetch the latest confirmed frontier for one Merkle tree"
+  merkle_tree_snapshot(domain: bigint!, merkle_tree_hook: bytea!): merkle_tree_snapshot
+}
+
+type merkle_tree_snapshot {
+  domain: bigint!
+  merkle_tree_hook: bytea!
+  confirmed_height: bigint!
+  block_hash: bytea!
+  root: bytea!
+  leaf_count: bigint!
+  leaf_index: bigint
+  "32 branch hashes in tree-level order, starting at level zero"
+  branch: [bytea!]!
+}
+
+type merkle_tree_insertion {
+  domain: bigint!
+  merkle_tree_hook: bytea!
+  leaf_index: bigint!
+  message_id: bytea!
+  block_number: bigint!
+}
+
+type merkle_tree_insertion_page {
+  insertions: [merkle_tree_insertion!]!
+  "pass as from_index for the next page; null at the current end of history"
+  next_index: bigint
 }
 
 "columns and relationships of \"domain\""
@@ -174,6 +205,47 @@ type raw_message_dispatch {
   time_created: timestamp!
 }
 
+# These inputs are independent of the projection. Adding a response field
+# must never implicitly expose it as a history filter, sort or cursor.
+input history_id { _eq: bigint }
+input history_bytes { _eq: bytea, _in: [bytea!] }
+input history_domain { _eq: Int, _in: [Int!] }
+input history_timestamp { _gte: timestamp, _lte: timestamp, _is_null: Boolean }
+input history_flag { _eq: Boolean }
+
+input message_view_bool_exp {
+  _and: [message_view_bool_exp!]
+  _or: [message_view_bool_exp!]
+  id: history_id
+  msg_id: history_bytes
+  origin_tx_hash: history_bytes
+  destination_tx_hash: history_bytes
+  sender: history_bytes
+  recipient: history_bytes
+  origin_tx_sender: history_bytes
+  destination_tx_sender: history_bytes
+  origin_domain_id: history_domain
+  destination_domain_id: history_domain
+  send_occurred_at: history_timestamp
+  is_provisional: history_flag
+  is_delivered: history_flag
+}
+
+input message_view_order_by { id: order_by, nonce: order_by, send_occurred_at: order_by }
+input message_view_stream_cursor_value_input { id: bigint }
+input message_view_stream_cursor_input {
+  initial_value: message_view_stream_cursor_value_input!
+  ordering: cursor_ordering
+}
+
+input raw_message_dispatch_bool_exp {
+  _and: [raw_message_dispatch_bool_exp!]
+  _or: [raw_message_dispatch_bool_exp!]
+  id: history_id
+  msg_id: history_bytes
+}
+input raw_message_dispatch_order_by { id: order_by }
+
 "column ordering options"
 enum order_by {
   "in ascending order, nulls first"
@@ -196,4 +268,153 @@ enum cursor_ordering {
   ASC
   "descending ordering of the cursor"
   DESC
+}
+
+# Optional relayer observations, separate from authoritative scraper delivery state.
+scalar DiagnosticsJSON
+
+extend type query_root {
+  message_activity(
+    message_id: String!
+    before_id: String
+    limit: Int! = 100
+  ): MessageActivityPage!
+  message_diagnostics(message_id: String!): MessageDiagnostics!
+}
+
+type MessageActivity {
+  id: String!
+  message_id: String!
+  relayer: String!
+  origin: bigint!
+  destination: bigint!
+  observed_at: String!
+  received_at: String!
+  version: Int!
+  activity: DiagnosticsJSON!
+}
+
+type MessageActivityPage {
+  message_id: String!
+  activities: [MessageActivity!]!
+  has_more: Boolean!
+  next_before_id: String
+}
+
+type MessageDiagnostics {
+  version: Int!
+  message_id: String!
+  partial: Boolean!
+  activities: [MessageActivity!]!
+  relayers: [RelayerProgress!]!
+}
+
+"Last observed relayer phase; delivered is not authoritative scraper delivery."
+enum RelayerPhase {
+  unknown
+  preparing
+  ready_to_submit
+  awaiting_signatures
+  retrying
+  submitting
+  confirming
+  delivered
+  dropped
+}
+
+enum VerificationOutcome {
+  unknown
+  started
+  succeeded
+  failed
+  no_estimate
+  unavailable
+}
+
+type RelayerProgress {
+  relayer: String!
+  phase: RelayerPhase!
+  observed_at: String!
+  tree_root: String
+  failure: RelayFailure
+  retry: RelayRetry
+  modules: [IsmProgress!]!
+}
+
+type RelayFailure {
+  stage: String!
+  reason: String!
+}
+
+type RelayRetry {
+  "Stable reason code, e.g. AwaitingValidatorSignatures or ApplicationReport.ZeroAmount."
+  reason: String!
+  count: bigint!
+  next_attempt_at_millis: Float
+}
+
+type IsmProgress {
+  node_id: String
+  children: [IsmChild!]
+  selected_children: [String!]
+  ism: String!
+  observed_at: String!
+  module_type: String
+  validators: [String!]
+  threshold: Int
+  modules: [String!]
+  routed_module: String
+  verified: Int
+  verification: VerificationOutcome
+  metadata_error: String
+  signatures: SignatureProgress
+  reorg_checks: [ValidatorReorgCheck!]
+  offchain_read: OffchainReadProgress
+}
+
+type ValidatorReorgCheck {
+  validator: String!
+  states: [String!]!
+}
+
+type IsmChild {
+  node_id: String!
+  ism: String!
+}
+
+type SignatureProgress {
+  collection_id: String
+  index: bigint
+  root: String
+  collected: Int
+  signers: [CheckpointSigner!]
+  "Signatures required for this ISM, not the total number of validators."
+  threshold: Int!
+  unavailable: [UnavailableSignature!]!
+}
+
+type CheckpointSigner {
+  validator: String!
+  location: String
+}
+
+type UnavailableSignature {
+  validator: String!
+  reason: String!
+}
+
+type OffchainReadProgress {
+  state: String!
+  observed_at_millis: Float
+  attempt: bigint
+  endpoint: Int
+  http_status: Int
+  hostname: String
+  url_template: String
+  result: OffchainReadResult
+}
+
+type OffchainReadResult {
+  bytes: Int!
+  keccak256: String!
 }

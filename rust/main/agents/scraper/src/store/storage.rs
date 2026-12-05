@@ -17,6 +17,8 @@ use crate::db::{BasicBlock, ScraperDb, StorableTxn};
 /// lot of data to query from the node provider between points when we would
 /// actually save it to the database.
 const CHUNK_SIZE: usize = 50;
+/// Bound provider pressure independently of the database write batch size.
+const ENRICHMENT_RPC_CONCURRENCY: usize = 8;
 
 /// Database and provider context for enriching one chain’s events.
 #[derive(Clone, Debug)]
@@ -42,7 +44,7 @@ impl HyperlaneDbStore {
         }
     }
 
-    /// Enrich a confirmed near-head page whose block headers are already retained.
+    /// Enrich a near-head page whose block headers are already retained.
     /// Look up the page's cache entries together, then persist missing receipts
     /// independently so one failed or timed-out fetch cannot discard successes.
     pub(crate) async fn ensure_transactions_for_known_blocks(
@@ -66,7 +68,7 @@ impl HyperlaneDbStore {
         let blocks: HashMap<_, _> = blocks.into_iter().map(|b| (b.hash, b.id)).collect();
         eyre::ensure!(
             requested.values().all(|hash| blocks.contains_key(hash)),
-            "Confirmed receipt page is missing retained block headers"
+            "Receipt page is missing retained block headers"
         );
         let missing = requested
             .into_iter()
@@ -82,6 +84,14 @@ impl HyperlaneDbStore {
                         let domain_rpc_permit = domain_rpc_permits.acquire().await?;
                         let rpc_permit = rpc_permits.acquire().await?;
                         let info = self.provider.get_txn_by_hash(&hash).await?;
+                        eyre::ensure!(
+                            info.receipt
+                                .as_ref()
+                                .and_then(|receipt| receipt.block_hash)
+                                .is_none_or(|received| received == block_hash),
+                            "Receipt for transaction {hash:?} belongs to another block: expected {block_hash:?}, received {:?}",
+                            info.receipt.as_ref().and_then(|receipt| receipt.block_hash)
+                        );
                         drop(rpc_permit);
                         drop(domain_rpc_permit);
                         let _db_permit = db_permits.acquire().await?;
@@ -102,7 +112,7 @@ impl HyperlaneDbStore {
                     result.is_ok()
                 }
             })
-            .buffer_unordered(8);
+            .buffer_unordered(ENRICHMENT_RPC_CONCURRENCY);
         let mut complete = true;
         while let Some(success) = results.next().await {
             complete &= success;
@@ -164,15 +174,25 @@ impl HyperlaneDbStore {
             .filter(|(hash, _)| !stored.contains_key(hash) && !hash.is_zero())
             .collect();
         for chunk in missing.chunks(CHUNK_SIZE) {
-            let mut rows = Vec::with_capacity(chunk.len());
-            for &(hash, block_id) in chunk {
-                match self.provider.get_txn_by_hash(&hash).await {
-                    Ok(info) if info.hash == hash => rows.push(StorableTxn { info, block_id }),
-                    Ok(info) => warn!(requested_hash = ?hash, returned_hash = ?info.hash,
-                        "transaction enrichment returned a different hash"),
-                    Err(error) => warn!(?hash, ?error, "error fetching and parsing transaction"),
-                }
-            }
+            let rows: Vec<_> = stream::iter(chunk.iter().copied())
+                .map(|(hash, block_id)| async move {
+                    match self.provider.get_txn_by_hash(&hash).await {
+                        Ok(info) if info.hash == hash => Some(StorableTxn { info, block_id }),
+                        Ok(info) => {
+                            warn!(requested_hash = ?hash, returned_hash = ?info.hash,
+                                "transaction enrichment returned a different hash");
+                            None
+                        }
+                        Err(error) => {
+                            warn!(?hash, ?error, "error fetching and parsing transaction");
+                            None
+                        }
+                    }
+                })
+                .buffer_unordered(ENRICHMENT_RPC_CONCURRENCY)
+                .filter_map(futures::future::ready)
+                .collect()
+                .await;
             if rows.is_empty() {
                 continue;
             }
@@ -208,18 +228,26 @@ impl HyperlaneDbStore {
             .filter(|(hash, _)| !stored.contains_key(hash))
             .collect();
         for chunk in missing.chunks(CHUNK_SIZE) {
-            let mut rows = Vec::with_capacity(chunk.len());
-            for &(hash, height) in chunk {
-                match self.provider.get_block_by_height(height).await {
-                    Ok(info) if info.hash == hash && info.number == height => rows.push(info),
-                    Ok(info) => {
-                        warn!(requested_hash = ?hash, requested_height = height, returned_block = ?info,
-                        "block enrichment returned a different block")
+            let rows: Vec<_> = stream::iter(chunk.iter().copied())
+                .map(|(hash, height)| async move {
+                    match self.provider.get_block_by_height(height).await {
+                        Ok(info) if info.hash == hash && info.number == height => Some(info),
+                        Ok(info) => {
+                            warn!(requested_hash = ?hash, requested_height = height, returned_block = ?info,
+                                "block enrichment returned a different block");
+                            None
+                        }
+                        Err(error) => {
+                            warn!(block_hash = ?hash, block_height = height, ?error,
+                                "error fetching and parsing block");
+                            None
+                        }
                     }
-                    Err(error) => warn!(block_hash = ?hash, block_height = height, ?error,
-                        "error fetching and parsing block"),
-                }
-            }
+                })
+                .buffer_unordered(ENRICHMENT_RPC_CONCURRENCY)
+                .filter_map(futures::future::ready)
+                .collect()
+                .await;
             if rows.is_empty() {
                 continue;
             }
@@ -285,3 +313,6 @@ mod returning_tests;
 
 #[cfg(test)]
 mod event_loss_tests;
+
+#[cfg(test)]
+mod concurrency_tests;

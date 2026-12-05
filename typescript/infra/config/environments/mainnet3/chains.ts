@@ -44,6 +44,15 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
       maxPriorityFeePerGas: 15 * 10 ** 9, // 15 gwei tip
     },
   },
+  ethereum: {
+    transactionOverrides: {
+      // The node's eth_maxPriorityFeePerGas can return ~0.0001 gwei (100000 wei).
+      // Without a floor the relayer builds txs with a near-zero tip that validators
+      // never include, which starves the signer and freezes its nonce (stalling all
+      // mainnet3 EVM relaying). Enforce a sane minimum tip so txs get mined.
+      minPriorityFeePerGas: 1 * 10 ** 9, // 1 gwei tip
+    },
+  },
   fluent: {
     transactionOverrides: {
       minGasPrice: 1 * 10 ** 6, // 0.001 gwei
@@ -70,8 +79,6 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
 export const tokenPriceOverrides: ChainMap<string> = {
   tempo: '1', // pathUSD peg
   krown: '0.0015',
-  tea: '10',
-  nexus: '10',
 };
 
 export const chainMetadataOverrides: ChainMap<Partial<ChainMetadata>> = {
@@ -94,11 +101,6 @@ export const chainMetadataOverrides: ChainMap<Partial<ChainMetadata>> = {
       gasPrice: 101 * 10 ** 9, // 101 gwei
     },
   },
-  // nexus: {
-  //   transactionOverrides: {
-  //     gasPrice: 2 * 10 ** 9, // 2 gwei
-  //   },
-  // },
   // Deploy-only overrides, set when deploying contracts
   // xlayer: {
   //   blocks: {
