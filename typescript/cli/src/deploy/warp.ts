@@ -57,10 +57,12 @@ import {
   type OpStackIsmConfig,
   type PausableIsmConfig,
   type HypTokenRouterConfig,
+  type ProtocolMap,
   type ProtocolTransactionWithMetadata,
   type RoutingIsmConfig,
   type RoutingMessageIdMultisigIsmConfig,
   type SubmissionStrategy,
+  type SubmitterFactory,
   type SubmitterMetadata,
   type TokenMetadataMap,
   type TokenStandard,
@@ -1937,6 +1939,42 @@ function buildAltVmSubmitterFactories({
 }
 
 /**
+ * The CLI-only submitter factories: `file` for EVM chains, and the AltVM
+ * submitters of the chain's protocol when it is not EVM.
+ */
+function buildAdditionalSubmitterFactories(
+  chain: ChainName,
+  context: WriteCommandContext,
+): ProtocolMap<Record<string, SubmitterFactory>> {
+  const { multiProvider, altVmSigners } = context;
+  const protocol = multiProvider.getProtocol(chain);
+
+  const additionalSubmitterFactories: any = {
+    [ProtocolType.Tron]: {
+      file: (_multiProvider: MultiProvider, metadata: any) =>
+        new EV5FileSubmitter(metadata),
+    },
+    [ProtocolType.Ethereum]: {
+      file: (_multiProvider: MultiProvider, metadata: any) =>
+        new EV5FileSubmitter(metadata),
+    },
+  };
+
+  // Only add non-Ethereum protocol factories if we have an alt VM signer
+  if (!isEVMLike(protocol)) {
+    const signer = mustGet(altVmSigners, chain);
+    additionalSubmitterFactories[protocol] = buildAltVmSubmitterFactories({
+      protocol,
+      chain,
+      multiProvider,
+      signer,
+    });
+  }
+
+  return additionalSubmitterFactories;
+}
+
+/**
  * Builds the submitter for fee transactions. Returns undefined when no
  * dedicated fee submitter is configured, so callers fall back to the main
  * submitter.
@@ -1950,7 +1988,7 @@ async function getFeeSubmitterByStrategy<T extends ProtocolType>({
   context: WriteCommandContext;
   strategyUrl?: string;
 }): Promise<TxSubmitterBuilder<T> | undefined> {
-  const { multiProvider, altVmSigners, registry } = context;
+  const { multiProvider, registry } = context;
 
   if (!strategyUrl) return undefined;
 
@@ -1961,33 +1999,14 @@ async function getFeeSubmitterByStrategy<T extends ProtocolType>({
     submitter: submissionStrategy.feeSubmitter,
   };
 
-  const protocol = multiProvider.getProtocol(chain);
-  const additionalSubmitterFactories: any = {
-    [ProtocolType.Tron]: {
-      file: (_multiProvider: MultiProvider, metadata: any) =>
-        new EV5FileSubmitter(metadata),
-    },
-    [ProtocolType.Ethereum]: {
-      file: (_multiProvider: MultiProvider, metadata: any) =>
-        new EV5FileSubmitter(metadata),
-    },
-  };
-
-  if (!isEVMLike(protocol)) {
-    const signer = mustGet(altVmSigners, chain);
-    additionalSubmitterFactories[protocol] = buildAltVmSubmitterFactories({
-      protocol,
-      chain,
-      multiProvider,
-      signer,
-    });
-  }
-
   return getSubmitterBuilder<T>({
     submissionStrategy: auxiliaryStrategy as SubmissionStrategy,
     multiProvider,
     coreAddressesByChain: await registry.getAddresses(),
-    additionalSubmitterFactories,
+    additionalSubmitterFactories: buildAdditionalSubmitterFactories(
+      chain,
+      context,
+    ),
   });
 }
 
@@ -2452,7 +2471,7 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
   submitter: TxSubmitterBuilder<T>;
   config: ExtendedSubmissionStrategy;
 }> {
-  const { multiProvider, altVmSigners, registry } = context;
+  const { multiProvider, registry } = context;
 
   const defaultSubmitter: ExtendedSubmissionStrategy = {
     submitter: {
@@ -2468,38 +2487,16 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
       : defaultSubmitter;
 
   const strategyToUse = submissionStrategy ?? defaultSubmitter;
-  const protocol = multiProvider.getProtocol(chain);
-
-  const additionalSubmitterFactories: any = {
-    [ProtocolType.Tron]: {
-      file: (_multiProvider: MultiProvider, metadata: any) => {
-        return new EV5FileSubmitter(metadata);
-      },
-    },
-    [ProtocolType.Ethereum]: {
-      file: (_multiProvider: MultiProvider, metadata: any) => {
-        return new EV5FileSubmitter(metadata);
-      },
-    },
-  };
-
-  // Only add non-Ethereum protocol factories if we have an alt VM signer
-  if (!isEVMLike(protocol)) {
-    const signer = mustGet(altVmSigners, chain);
-    additionalSubmitterFactories[protocol] = buildAltVmSubmitterFactories({
-      protocol,
-      chain,
-      multiProvider,
-      signer,
-    });
-  }
 
   return {
     submitter: await getSubmitterBuilder<T>({
       submissionStrategy: strategyToUse as SubmissionStrategy, // TODO: fix this
       multiProvider,
       coreAddressesByChain: await registry.getAddresses(),
-      additionalSubmitterFactories,
+      additionalSubmitterFactories: buildAdditionalSubmitterFactories(
+        chain,
+        context,
+      ),
     }),
     config: strategyToUse,
   };
