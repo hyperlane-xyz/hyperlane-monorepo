@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import {
   type ChainName,
+  ChainTechnicalStack,
   type MultiProvider,
   type NormalizedScale,
   TOKEN_HYP_STANDARDS,
@@ -231,6 +232,19 @@ export interface DustCycleSummary {
   totalCheckpointErrors: number;
 }
 
+export const PendingDustSubmissionSchema = z.object({
+  recipient: EvmAddressSchema,
+  funder: EvmAddressSchema,
+  nonce: z.number().int().nonnegative(),
+  valueWei: z.string().regex(DIGITS_ONLY_REGEX),
+  blockNumber: z.number().int().nonnegative(),
+  submittedHeadBlock: z.number().int().nonnegative(),
+  submittedAtMs: z.number().int().nonnegative(),
+  txHash: z.string().optional(),
+});
+
+export type PendingDustSubmission = z.infer<typeof PendingDustSubmissionSchema>;
+
 export const DusterPersistedStateSchema = z.object({
   lastProcessedBlocks: z
     .record(z.string(), z.number().int().nonnegative())
@@ -246,6 +260,9 @@ export const DusterPersistedStateSchema = z.object({
     .default({}),
   transferFailureCounts: z
     .record(z.string(), z.record(z.string(), z.number().int().nonnegative()))
+    .default({}),
+  pendingSubmissions: z
+    .record(z.string(), z.record(z.string(), PendingDustSubmissionSchema))
     .default({}),
 });
 
@@ -358,10 +375,21 @@ function resolveOriginDomains(
   return domains;
 }
 
+function isReserveFeeModelSupported(
+  technicalStack: ChainTechnicalStack | undefined,
+): boolean {
+  return (
+    technicalStack === undefined ||
+    technicalStack === ChainTechnicalStack.Unknown ||
+    technicalStack === ChainTechnicalStack.ArbitrumNitro ||
+    technicalStack === ChainTechnicalStack.OpStack
+  );
+}
+
 interface RawMonitoredRouterInfo {
   address: Address;
   symbol: string;
-  decimals: number;
+  decimals?: number;
   scale?: NormalizedScale;
   standard?: TokenStandard;
   routerMinTransfer?: string;
@@ -462,7 +490,6 @@ function collectRawRoutersByChain(params: {
             chainRouters.set(lower, {
               address: checksumAddress,
               symbol: 'WARP',
-              decimals: 18,
             });
           }
         } else {
@@ -471,7 +498,7 @@ function collectRawRoutersByChain(params: {
           chainRouters.set(lower, {
             address: routerEntry.address,
             symbol: routerEntry.symbol ?? existing?.symbol ?? 'WARP',
-            decimals: routerEntry.decimals ?? existing?.decimals ?? 18,
+            decimals: routerEntry.decimals ?? existing?.decimals,
             scale:
               routerEntry.scale !== undefined
                 ? normalizeScale(routerEntry.scale)
@@ -572,44 +599,56 @@ export function buildDusterChainTargets(
       chainCfg?.dustAmount ??
       configFile?.dustAmount ??
       DEFAULT_DUST_AMOUNT;
-    PositiveDecimalStringSchema.parse(resolvedDustAmount);
+    const parsedDustAmount =
+      PositiveDecimalStringSchema.parse(resolvedDustAmount);
 
     const resolvedMaxRecipientBalance =
       params.maxRecipientBalance ??
       chainCfg?.maxRecipientBalance ??
       configFile?.maxRecipientBalance ??
       '0';
-    NonNegativeDecimalStringSchema.parse(resolvedMaxRecipientBalance);
+    const parsedMaxRecipientBalance = NonNegativeDecimalStringSchema.parse(
+      resolvedMaxRecipientBalance,
+    );
 
     const resolvedMinFunderBalance =
       params.minFunderBalance ??
       chainCfg?.minFunderBalance ??
       configFile?.minFunderBalance ??
       '0';
-    NonNegativeDecimalStringSchema.parse(resolvedMinFunderBalance);
+    const parsedMinFunderBalance = NonNegativeDecimalStringSchema.parse(
+      resolvedMinFunderBalance,
+    );
 
     const chainMinTransfer =
       params.minTransferAmount ??
       chainCfg?.minTransferAmount ??
       configFile?.minTransferAmount;
-    if (chainMinTransfer !== undefined) {
-      NonNegativeDecimalStringSchema.parse(chainMinTransfer);
-    }
+    const parsedChainMinTransfer =
+      chainMinTransfer !== undefined
+        ? NonNegativeDecimalStringSchema.parse(chainMinTransfer)
+        : undefined;
 
-    const dustAmountWei = parseUnitsBigInt(resolvedDustAmount, nativeDecimals);
+    const dustAmountWei = parseUnitsBigInt(parsedDustAmount, nativeDecimals);
     assert(
       dustAmountWei > 0n,
-      `Dust amount "${resolvedDustAmount}" rounds down to 0 base units on ${chainName} (${nativeDecimals} decimals)`,
+      `Dust amount "${parsedDustAmount}" rounds down to 0 base units on ${chainName} (${nativeDecimals} decimals)`,
     );
 
     const maxRecipientBalanceWei = parseUnitsBigInt(
-      resolvedMaxRecipientBalance,
+      parsedMaxRecipientBalance,
       nativeDecimals,
     );
     const minFunderBalanceWei = parseUnitsBigInt(
-      resolvedMinFunderBalance,
+      parsedMinFunderBalance,
       nativeDecimals,
     );
+    if (minFunderBalanceWei > 0n) {
+      assert(
+        isReserveFeeModelSupported(metadata.technicalStack),
+        `minFunderBalance reserve guarantee is not supported on chain "${chainName}" with technicalStack "${metadata.technicalStack}" because additional non-execution fees are not bounded`,
+      );
+    }
 
     const originSelectors =
       originsFilter && originsFilter.length > 0
@@ -623,17 +662,32 @@ export function buildDusterChainTargets(
 
     const routers: MonitoredRouter[] = [];
     for (const routerInfo of chainRouters.values()) {
-      const effectiveMinTransfer =
+      const rawEffectiveMinTransfer =
         params.minTransferAmount ??
         routerInfo.routerMinTransfer ??
-        chainMinTransfer;
-      const minTransferAmountBaseUnits = effectiveMinTransfer
-        ? parseUnitsBigInt(effectiveMinTransfer, routerInfo.decimals)
-        : 0n;
+        parsedChainMinTransfer;
+      const parsedEffectiveMinTransfer =
+        rawEffectiveMinTransfer !== undefined
+          ? NonNegativeDecimalStringSchema.parse(rawEffectiveMinTransfer)
+          : undefined;
+      const hasNonZeroMinTransfer =
+        parsedEffectiveMinTransfer !== undefined &&
+        hasNonZeroDigit(parsedEffectiveMinTransfer);
+      if (hasNonZeroMinTransfer) {
+        assert(
+          routerInfo.decimals !== undefined,
+          `Router ${routerInfo.address} on chain "${chainName}" requires explicit \`decimals\` in config when a nonzero minTransferAmount ("${parsedEffectiveMinTransfer}") is configured without a matching Warp Route token entry`,
+        );
+      }
+      const resolvedDecimals = routerInfo.decimals ?? 18;
+      const minTransferAmountBaseUnits =
+        hasNonZeroMinTransfer && parsedEffectiveMinTransfer !== undefined
+          ? parseUnitsBigInt(parsedEffectiveMinTransfer, resolvedDecimals)
+          : 0n;
       routers.push({
         address: routerInfo.address,
         symbol: routerInfo.symbol,
-        decimals: routerInfo.decimals,
+        decimals: resolvedDecimals,
         minTransferAmountBaseUnits,
         scale: routerInfo.scale,
         standard: routerInfo.standard,

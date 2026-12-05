@@ -972,9 +972,12 @@ export const duster: CommandModuleWithContext<
         once: args.once,
         dryRun: args.dryRun,
       });
-      if (summary && summary.totalFailed > 0) {
+      if (
+        summary &&
+        (summary.totalFailed > 0 || summary.totalCheckpointErrors > 0)
+      ) {
         errorRed(
-          `Warp duster cycle completed with ${summary.totalFailed} failed dust transfer(s)`,
+          `Warp duster cycle completed with ${summary.totalFailed} failed dust transfer(s) and ${summary.totalCheckpointErrors} checkpoint error(s)`,
         );
         process.exit(1);
       }

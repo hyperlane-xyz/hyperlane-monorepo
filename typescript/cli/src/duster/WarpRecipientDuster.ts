@@ -12,12 +12,14 @@ import { type Logger } from 'pino';
 import { TokenRouter__factory } from '@hyperlane-xyz/core';
 import {
   type ChainName,
+  ChainTechnicalStack,
   DEFAULT_SCALE,
   type MultiProvider,
   type NormalizedScale,
   TokenStandard,
   localAmountFromMessage,
 } from '@hyperlane-xyz/sdk';
+import { isMissingSelectorCallException } from '@hyperlane-xyz/sdk/utils/contract';
 import { type Address, rootLogger } from '@hyperlane-xyz/utils';
 
 import {
@@ -30,12 +32,17 @@ import {
   DusterPersistedStateSchema,
   MAX_TIMER_DELAY_MS,
   type MonitoredRouter,
+  type PendingDustSubmission,
 } from './types.js';
 
 const BYTES32_HEX_REGEX = /^0x[0-9a-fA-F]{64}$/;
 const ZERO_UPPER_12_BYTES = '0'.repeat(24);
 const DEFAULT_FALLBACK_REORG_BLOCKS = 32;
 const STANDARD_ETH_TRANSFER_GAS = 21_000n;
+const MAX_RECONCILE_BLOCK_SCAN = 2_000;
+const OP_STACK_GAS_PRICE_ORACLE = '0x420000000000000000000000000000000000000F';
+const EXECUTION_REVERT_MESSAGE_REGEX =
+  /\brevert(ed)?\b|\bout of gas\b|\binvalid opcode\b/i;
 
 const LEGACY_SCALE_ABI = ['function scale() view returns (uint256)'];
 const SYNTHETIC_REBASE_ABI = [
@@ -45,6 +52,56 @@ const COLLATERAL_VAULT_ROUTER_ABI = ['function vault() view returns (address)'];
 const ERC4626_VAULT_ABI = [
   'function convertToAssets(uint256 shares) view returns (uint256)',
 ];
+const OP_STACK_ORACLE_ABI = [
+  'function getL1Fee(bytes _data) view returns (uint256)',
+  'function getOperatorFee(uint256 _gasLimit) view returns (uint256)',
+];
+
+class DefiniteDustTxFailureError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DefiniteDustTxFailureError';
+  }
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isTransactionReceiptLike(
+  value: unknown,
+): value is providers.TransactionReceipt {
+  return (
+    isObjectRecord(value) &&
+    typeof value.transactionHash === 'string' &&
+    typeof value.blockNumber === 'number'
+  );
+}
+
+function isRecipientExecutionRevert(error: unknown): boolean {
+  if (!isObjectRecord(error)) {
+    return false;
+  }
+  const nested = isObjectRecord(error.error)
+    ? error.error
+    : isObjectRecord(error.cause)
+      ? error.cause
+      : undefined;
+  if (nested && (nested.code === 3 || nested.code === -32015)) {
+    return true;
+  }
+  const candidateTexts = [
+    error.reason,
+    error.message,
+    nested?.reason,
+    nested?.message,
+    nested?.data,
+  ];
+  return candidateTexts.some(
+    (entry) =>
+      typeof entry === 'string' && EXECUTION_REVERT_MESSAGE_REGEX.test(entry),
+  );
+}
 
 /**
  * Decodes a 32-byte Hyperlane message recipient into a checksummed EVM address.
@@ -328,6 +385,38 @@ export class WarpRecipientDuster {
     }
   }
 
+  private getPendingSubmission(
+    chainName: ChainName,
+    workItemId: string,
+  ): PendingDustSubmission | undefined {
+    return this.state.pendingSubmissions[chainName]?.[workItemId];
+  }
+
+  private setPendingSubmission(
+    chainName: ChainName,
+    workItemId: string,
+    submission: PendingDustSubmission,
+  ): void {
+    if (!this.state.pendingSubmissions[chainName]) {
+      this.state.pendingSubmissions[chainName] = {};
+    }
+    this.state.pendingSubmissions[chainName][workItemId] = submission;
+  }
+
+  private clearPendingSubmission(
+    chainName: ChainName,
+    workItemId: string,
+  ): void {
+    const chainMap = this.state.pendingSubmissions[chainName];
+    if (!chainMap) {
+      return;
+    }
+    delete chainMap[workItemId];
+    if (Object.keys(chainMap).length === 0) {
+      delete this.state.pendingSubmissions[chainName];
+    }
+  }
+
   private getKnownResumeBlock(chainName: ChainName): number {
     const cursor = this.state.lastProcessedBlocks[chainName];
     if (cursor !== undefined) {
@@ -350,7 +439,7 @@ export class WarpRecipientDuster {
       return cached;
     }
 
-    let resolved: NormalizedScale = DEFAULT_SCALE;
+    let resolved: NormalizedScale;
     const routerContract = TokenRouter__factory.connect(
       routerInfo.address,
       provider,
@@ -362,10 +451,16 @@ export class WarpRecipientDuster {
       ]);
       const numerator = numeratorBn.toBigInt();
       const denominator = denominatorBn.toBigInt();
-      if (numerator > 0n && denominator > 0n) {
-        resolved = { numerator, denominator };
+      if (numerator <= 0n || denominator <= 0n) {
+        throw new Error(
+          `Router ${routerInfo.address} on ${chainName} returned non-positive scale ${numerator}/${denominator}`,
+        );
       }
+      resolved = { numerator, denominator };
     } catch (fractionError) {
+      if (!isMissingSelectorCallException(fractionError)) {
+        throw fractionError;
+      }
       try {
         const legacyRouter = new Contract(
           routerInfo.address,
@@ -373,22 +468,30 @@ export class WarpRecipientDuster {
           provider,
         );
         const legacyScaleValue: unknown = await legacyRouter.scale();
-        if (BigNumber.isBigNumber(legacyScaleValue)) {
-          const numerator = legacyScaleValue.toBigInt();
-          if (numerator > 0n) {
-            resolved = { numerator, denominator: 1n };
-          }
+        if (!BigNumber.isBigNumber(legacyScaleValue)) {
+          throw new Error(
+            `Unexpected scale() return value from router ${routerInfo.address} on ${chainName}`,
+          );
         }
+        const numerator = legacyScaleValue.toBigInt();
+        if (numerator <= 0n) {
+          throw new Error(
+            `Router ${routerInfo.address} on ${chainName} returned non-positive legacy scale ${numerator}`,
+          );
+        }
+        resolved = { numerator, denominator: 1n };
       } catch (legacyError) {
+        if (!isMissingSelectorCallException(legacyError)) {
+          throw legacyError;
+        }
         this.logger.debug(
           {
             chain: chainName,
             router: routerInfo.address,
-            fractionError,
-            legacyError,
           },
-          'Router scale getters unavailable; using 1:1 inbound scale',
+          'Router does not implement scale getters; caching 1:1 inbound scale',
         );
+        resolved = DEFAULT_SCALE;
       }
     }
 
@@ -423,48 +526,48 @@ export class WarpRecipientDuster {
     }
 
     if (routerInfo.standard === TokenStandard.EvmHypSyntheticRebase) {
-      try {
-        const rebaseRouter = new Contract(
-          routerInfo.address,
-          SYNTHETIC_REBASE_ABI,
-          provider,
-        );
-        const assetsValue: unknown =
-          await rebaseRouter.sharesToAssets(inboundAmount);
-        if (BigNumber.isBigNumber(assetsValue)) {
-          return assetsValue.toBigInt();
-        }
-      } catch (error) {
-        this.logger.debug(
-          { chain: chainName, router: routerInfo.address, error },
-          'Failed reading sharesToAssets on synthetic rebase router; using scaled inbound amount',
+      const rebaseRouter = new Contract(
+        routerInfo.address,
+        SYNTHETIC_REBASE_ABI,
+        provider,
+      );
+      const assetsValue: unknown =
+        await rebaseRouter.sharesToAssets(inboundAmount);
+      if (!BigNumber.isBigNumber(assetsValue)) {
+        throw new Error(
+          `Unexpected sharesToAssets return value from rebase router ${routerInfo.address} on ${chainName}`,
         );
       }
-    } else if (
+      return assetsValue.toBigInt();
+    }
+
+    if (
       routerInfo.standard === TokenStandard.EvmHypRebaseCollateral ||
       routerInfo.standard === TokenStandard.EvmHypOwnerCollateral
     ) {
-      try {
-        const vaultRouter = new Contract(
-          routerInfo.address,
-          COLLATERAL_VAULT_ROUTER_ABI,
-          provider,
-        );
-        const vaultAddr: unknown = await vaultRouter.vault();
-        if (typeof vaultAddr === 'string' && ethersUtils.isAddress(vaultAddr)) {
-          const vault = new Contract(vaultAddr, ERC4626_VAULT_ABI, provider);
-          const assetsValue: unknown =
-            await vault.convertToAssets(inboundAmount);
-          if (BigNumber.isBigNumber(assetsValue)) {
-            return assetsValue.toBigInt();
-          }
-        }
-      } catch (error) {
-        this.logger.debug(
-          { chain: chainName, router: routerInfo.address, error },
-          'Failed reading vault convertToAssets on collateral vault router; using scaled inbound amount',
+      const vaultRouter = new Contract(
+        routerInfo.address,
+        COLLATERAL_VAULT_ROUTER_ABI,
+        provider,
+      );
+      const vaultAddr: unknown = await vaultRouter.vault();
+      if (
+        typeof vaultAddr !== 'string' ||
+        !ethersUtils.isAddress(vaultAddr) ||
+        vaultAddr === constants.AddressZero
+      ) {
+        throw new Error(
+          `Invalid vault address returned by collateral vault router ${routerInfo.address} on ${chainName}`,
         );
       }
+      const vault = new Contract(vaultAddr, ERC4626_VAULT_ABI, provider);
+      const assetsValue: unknown = await vault.convertToAssets(inboundAmount);
+      if (!BigNumber.isBigNumber(assetsValue)) {
+        throw new Error(
+          `Unexpected convertToAssets return value from vault ${vaultAddr} on ${chainName}`,
+        );
+      }
+      return assetsValue.toBigInt();
     }
 
     return inboundAmount;
@@ -689,6 +792,7 @@ export class WarpRecipientDuster {
     let eventsObserved = 0;
     let eligibleTransfers = 0;
     let dustedCount = 0;
+    let broadcastCount = 0;
     let dryRunCount = 0;
     let skippedCount = 0;
     let failedCount = 0;
@@ -845,7 +949,6 @@ export class WarpRecipientDuster {
           this.options.recipientCooldownMs > 0 &&
           nowMs - lastDustedAt < this.options.recipientCooldownMs
         ) {
-          seenRecipientsInCycle.add(recipientLower);
           skippedCount += 1;
           actions.push({
             chainName,
@@ -865,6 +968,160 @@ export class WarpRecipientDuster {
       let chunkHalted = false;
 
       for (const candidate of pendingCandidates) {
+        if (!this.options.dryRun) {
+          const existingPending = this.getPendingSubmission(
+            chainName,
+            candidate.workItemId,
+          );
+          if (existingPending) {
+            try {
+              const reconciled = await this.reconcilePendingSubmission(
+                provider,
+                existingPending,
+              );
+              if (reconciled.outcome === 'confirmed') {
+                dustedCount += 1;
+                const confirmedAtMs = this.now();
+                this.recordDustedTimestamp(
+                  chainName,
+                  candidate.recipient,
+                  confirmedAtMs,
+                );
+                this.markTransferCompleted(
+                  chainName,
+                  candidate.workItemId,
+                  candidate.blockNumber,
+                );
+                this.clearPendingSubmission(chainName, candidate.workItemId);
+                this.clearTransferFailureCount(chainName, candidate.workItemId);
+                const persistReconciled = this.tryPersistState(
+                  chainName,
+                  checkpointErrors,
+                  'Failed to persist reconciled dust transfer checkpoint; keeping chunk cursor recoverable',
+                );
+                if (!persistReconciled.ok) {
+                  chunkHalted = true;
+                }
+                actions.push({
+                  chainName,
+                  routerAddress: candidate.router.address,
+                  recipient: candidate.recipient,
+                  originDomain: candidate.originDomain,
+                  transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+                  transferTxHash: candidate.transferTxHash,
+                  blockNumber: candidate.blockNumber,
+                  recipientBalanceWei: 0n,
+                  dustAmountWei: target.dustAmountWei,
+                  status: 'dusted',
+                  dustTxHash: reconciled.txHash,
+                  ...(!persistReconciled.ok
+                    ? { checkpointError: persistReconciled.message }
+                    : {}),
+                });
+                continue;
+              }
+              if (reconciled.outcome === 'still-pending') {
+                failedCount += 1;
+                chunkHalted = true;
+                chainError = reconciled.reason;
+                actions.push({
+                  chainName,
+                  routerAddress: candidate.router.address,
+                  recipient: candidate.recipient,
+                  originDomain: candidate.originDomain,
+                  transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+                  transferTxHash: candidate.transferTxHash,
+                  blockNumber: candidate.blockNumber,
+                  recipientBalanceWei: 0n,
+                  dustAmountWei: target.dustAmountWei,
+                  status: 'failed',
+                  error: reconciled.reason,
+                });
+                continue;
+              }
+              if (reconciled.outcome === 'reverted') {
+                this.clearPendingSubmission(chainName, candidate.workItemId);
+                this.handleRecipientSendFailure({
+                  chainName,
+                  target,
+                  candidate,
+                  recipientBalanceWei: 0n,
+                  error: new Error(
+                    `Previously submitted dust transaction ${reconciled.txHash} reverted on ${chainName}`,
+                  ),
+                  actions,
+                  checkpointErrors,
+                  onCounts: (isTerminal, checkpointFailed) => {
+                    failedCount += 1;
+                    if (isTerminal) {
+                      terminalFailedCount += 1;
+                    }
+                    if (!isTerminal || checkpointFailed) {
+                      chunkHalted = true;
+                    }
+                  },
+                });
+                continue;
+              }
+              this.clearPendingSubmission(chainName, candidate.workItemId);
+              const persistCleared = this.tryPersistState(
+                chainName,
+                checkpointErrors,
+                'Failed to clear abandoned pending dust submission',
+              );
+              if (!persistCleared.ok) {
+                chunkHalted = true;
+                failedCount += 1;
+                actions.push({
+                  chainName,
+                  routerAddress: candidate.router.address,
+                  recipient: candidate.recipient,
+                  originDomain: candidate.originDomain,
+                  transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+                  transferTxHash: candidate.transferTxHash,
+                  blockNumber: candidate.blockNumber,
+                  recipientBalanceWei: 0n,
+                  dustAmountWei: target.dustAmountWei,
+                  status: 'failed',
+                  error: persistCleared.message,
+                  checkpointError: persistCleared.message,
+                });
+                continue;
+              }
+            } catch (reconcileError) {
+              const message =
+                reconcileError instanceof Error
+                  ? reconcileError.message
+                  : String(reconcileError);
+              failedCount += 1;
+              chunkHalted = true;
+              chainError = message;
+              this.logger.error(
+                {
+                  chain: chainName,
+                  recipient: candidate.recipient,
+                  error: message,
+                },
+                'Failed reconciling pending dust submission; preserving chunk cursor for retry',
+              );
+              actions.push({
+                chainName,
+                routerAddress: candidate.router.address,
+                recipient: candidate.recipient,
+                originDomain: candidate.originDomain,
+                transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+                transferTxHash: candidate.transferTxHash,
+                blockNumber: candidate.blockNumber,
+                recipientBalanceWei: 0n,
+                dustAmountWei: target.dustAmountWei,
+                status: 'failed',
+                error: message,
+              });
+              continue;
+            }
+          }
+        }
+
         const nowMs = this.now();
         const lastDustedAt = this.getLastDustedTimestamp(
           chainName,
@@ -976,7 +1233,7 @@ export class WarpRecipientDuster {
           continue;
         }
 
-        if (dustedCount >= target.maxDustsPerCycle) {
+        if (broadcastCount >= target.maxDustsPerCycle) {
           skippedCount += 1;
           chunkHalted = true;
           this.logger.warn(
@@ -1006,13 +1263,42 @@ export class WarpRecipientDuster {
           throw new Error(`Missing EVM signer for chain "${chainName}"`);
         }
 
-        const funderBalanceWei = (
-          await provider.getBalance(funderAddress)
-        ).toBigInt();
         const baseRequiredWei =
           target.minFunderBalanceWei + target.dustAmountWei;
+        let initialFunderBalanceWei: bigint;
+        try {
+          initialFunderBalanceWei = (
+            await provider.getBalance(funderAddress)
+          ).toBigInt();
+        } catch (funderBalanceErr) {
+          const message =
+            funderBalanceErr instanceof Error
+              ? funderBalanceErr.message
+              : String(funderBalanceErr);
+          failedCount += 1;
+          chunkHalted = true;
+          chainError = message;
+          this.logger.error(
+            { chain: chainName, funderAddress, error: message },
+            'Failed querying funder balance; preserving chunk cursor for retry',
+          );
+          actions.push({
+            chainName,
+            routerAddress: candidate.router.address,
+            recipient: candidate.recipient,
+            originDomain: candidate.originDomain,
+            transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+            transferTxHash: candidate.transferTxHash,
+            blockNumber: candidate.blockNumber,
+            recipientBalanceWei,
+            dustAmountWei: target.dustAmountWei,
+            status: 'failed',
+            error: message,
+          });
+          break;
+        }
 
-        if (funderBalanceWei < baseRequiredWei) {
+        if (initialFunderBalanceWei < baseRequiredWei) {
           skippedCount += 1;
           chunkHalted = true;
           this.logger.warn(
@@ -1020,7 +1306,7 @@ export class WarpRecipientDuster {
               chain: chainName,
               funderAddress,
               funderBalance: ethersUtils.formatUnits(
-                funderBalanceWei,
+                initialFunderBalanceWei,
                 target.nativeDecimals,
               ),
               requiredBalance: ethersUtils.formatUnits(
@@ -1047,13 +1333,6 @@ export class WarpRecipientDuster {
         }
 
         let txGasLimit: bigint;
-        let feeBoundWei: bigint;
-        let txFeeOverrides: {
-          maxFeePerGas?: BigNumber;
-          maxPriorityFeePerGas?: BigNumber;
-          gasPrice?: BigNumber;
-        } = {};
-
         try {
           const estimatedGas = (
             await provider.estimateGas({
@@ -1066,8 +1345,79 @@ export class WarpRecipientDuster {
             estimatedGas > STANDARD_ETH_TRANSFER_GAS
               ? (estimatedGas * 120n + 99n) / 100n
               : STANDARD_ETH_TRANSFER_GAS;
+        } catch (estimateError) {
+          if (isRecipientExecutionRevert(estimateError)) {
+            this.handleRecipientSendFailure({
+              chainName,
+              target,
+              candidate,
+              recipientBalanceWei,
+              error: estimateError,
+              actions,
+              checkpointErrors,
+              onCounts: (isTerminal, checkpointFailed) => {
+                failedCount += 1;
+                if (isTerminal) {
+                  terminalFailedCount += 1;
+                }
+                if (!isTerminal || checkpointFailed) {
+                  chunkHalted = true;
+                }
+              },
+            });
+            continue;
+          }
+          const message =
+            estimateError instanceof Error
+              ? estimateError.message
+              : String(estimateError);
+          failedCount += 1;
+          chunkHalted = true;
+          chainError = message;
+          this.logger.error(
+            {
+              chain: chainName,
+              recipient: candidate.recipient,
+              error: message,
+            },
+            'Failed estimating gas due to RPC error; preserving chunk cursor without consuming recipient retries',
+          );
+          actions.push({
+            chainName,
+            routerAddress: candidate.router.address,
+            recipient: candidate.recipient,
+            originDomain: candidate.originDomain,
+            transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+            transferTxHash: candidate.transferTxHash,
+            blockNumber: candidate.blockNumber,
+            recipientBalanceWei,
+            dustAmountWei: target.dustAmountWei,
+            status: 'failed',
+            error: message,
+          });
+          break;
+        }
 
-          const feeData = await provider.getFeeData();
+        let feeBoundWei: bigint;
+        let txNonce: number;
+        let submittedHeadBlock: number;
+        let refreshedFunderBalanceWei: bigint;
+        let txFeeOverrides: {
+          maxFeePerGas?: BigNumber;
+          maxPriorityFeePerGas?: BigNumber;
+          gasPrice?: BigNumber;
+        } = {};
+
+        try {
+          const [feeData, pendingNonce, latestHeadBlock] = await Promise.all([
+            provider.getFeeData(),
+            provider.getTransactionCount(funderAddress, 'pending'),
+            provider.getBlockNumber(),
+          ]);
+          txNonce = pendingNonce;
+          submittedHeadBlock = latestHeadBlock;
+
+          let executionFeeBoundWei: bigint;
           if (feeData.maxFeePerGas != null) {
             const rawMaxFeeWei = feeData.maxFeePerGas.toBigInt();
             const priorityFeeWei =
@@ -1082,7 +1432,7 @@ export class WarpRecipientDuster {
                 ? { maxPriorityFeePerGas: BigNumber.from(priorityFeeWei) }
                 : {}),
             };
-            feeBoundWei = txGasLimit * boundedMaxFeeWei;
+            executionFeeBoundWei = txGasLimit * boundedMaxFeeWei;
           } else {
             const rawGasPriceWei =
               feeData.gasPrice != null
@@ -1092,32 +1442,56 @@ export class WarpRecipientDuster {
             txFeeOverrides = {
               gasPrice: BigNumber.from(rawGasPriceWei),
             };
-            feeBoundWei = txGasLimit * bufferedGasPriceWei;
+            executionFeeBoundWei = txGasLimit * bufferedGasPriceWei;
           }
-        } catch (estimateError) {
-          this.handleRecipientSendFailure({
+
+          const additionalChainFeeWei = await this.quoteAdditionalChainFees({
             chainName,
-            target,
-            candidate,
-            recipientBalanceWei,
-            error: estimateError,
-            actions,
-            checkpointErrors,
-            onCounts: (isTerminal, checkpointFailed) => {
-              failedCount += 1;
-              if (isTerminal) {
-                terminalFailedCount += 1;
-              }
-              if (!isTerminal || checkpointFailed) {
-                chunkHalted = true;
-              }
-            },
+            provider,
+            recipient: candidate.recipient,
+            dustAmountWei: target.dustAmountWei,
+            txGasLimit,
+            nonce: txNonce,
+            txFeeOverrides,
           });
-          continue;
+          feeBoundWei = executionFeeBoundWei + additionalChainFeeWei;
+          refreshedFunderBalanceWei = (
+            await provider.getBalance(funderAddress)
+          ).toBigInt();
+        } catch (feeError) {
+          const message =
+            feeError instanceof Error ? feeError.message : String(feeError);
+          failedCount += 1;
+          chunkHalted = true;
+          chainError = message;
+          this.logger.error(
+            {
+              chain: chainName,
+              recipient: candidate.recipient,
+              error: message,
+            },
+            'Failed quoting chain fee data or refreshing funder balance; preserving chunk cursor without consuming recipient retries',
+          );
+          actions.push({
+            chainName,
+            routerAddress: candidate.router.address,
+            recipient: candidate.recipient,
+            originDomain: candidate.originDomain,
+            transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+            transferTxHash: candidate.transferTxHash,
+            blockNumber: candidate.blockNumber,
+            recipientBalanceWei,
+            dustAmountWei: target.dustAmountWei,
+            status: 'failed',
+            error: message,
+          });
+          break;
         }
 
+        // Note: client-side reserve checks require a dedicated funder key or
+        // serialized spending across writers on the funder account.
         const requiredFunderWei = baseRequiredWei + feeBoundWei;
-        if (funderBalanceWei < requiredFunderWei) {
+        if (refreshedFunderBalanceWei < requiredFunderWei) {
           skippedCount += 1;
           chunkHalted = true;
           this.logger.warn(
@@ -1125,7 +1499,7 @@ export class WarpRecipientDuster {
               chain: chainName,
               funderAddress,
               funderBalance: ethersUtils.formatUnits(
-                funderBalanceWei,
+                refreshedFunderBalanceWei,
                 target.nativeDecimals,
               ),
               requiredBalance: ethersUtils.formatUnits(
@@ -1155,39 +1529,192 @@ export class WarpRecipientDuster {
           continue;
         }
 
-        let receipt: providers.TransactionReceipt;
+        const pendingSubmission: PendingDustSubmission = {
+          recipient: candidate.recipient,
+          funder: funderAddress,
+          nonce: txNonce,
+          valueWei: target.dustAmountWei.toString(),
+          blockNumber: candidate.blockNumber,
+          submittedHeadBlock,
+          submittedAtMs: this.now(),
+        };
+        this.setPendingSubmission(
+          chainName,
+          candidate.workItemId,
+          pendingSubmission,
+        );
+        const preSendPersist = this.tryPersistState(
+          chainName,
+          checkpointErrors,
+          'Failed to persist pending dust submission before sending; aborting send',
+        );
+        if (!preSendPersist.ok) {
+          this.clearPendingSubmission(chainName, candidate.workItemId);
+          failedCount += 1;
+          chunkHalted = true;
+          chainError = preSendPersist.message;
+          actions.push({
+            chainName,
+            routerAddress: candidate.router.address,
+            recipient: candidate.recipient,
+            originDomain: candidate.originDomain,
+            transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+            transferTxHash: candidate.transferTxHash,
+            blockNumber: candidate.blockNumber,
+            recipientBalanceWei,
+            dustAmountWei: target.dustAmountWei,
+            status: 'failed',
+            error: preSendPersist.message,
+            checkpointError: preSendPersist.message,
+          });
+          break;
+        }
+
+        let txResponse: providers.TransactionResponse;
         try {
-          const txResponse = await signer.sendTransaction({
+          txResponse = await signer.sendTransaction({
             to: candidate.recipient,
             value: BigNumber.from(target.dustAmountWei),
             gasLimit: BigNumber.from(txGasLimit),
+            nonce: txNonce,
             ...txFeeOverrides,
           });
-          receipt = await txResponse.wait();
-          if (receipt.status === 0) {
-            throw new Error(
-              `Dust transaction ${receipt.transactionHash} reverted on ${chainName}`,
+        } catch (broadcastError) {
+          let confirmedNotBroadcast = false;
+          try {
+            const currentPendingNonce = await provider.getTransactionCount(
+              funderAddress,
+              'pending',
+            );
+            confirmedNotBroadcast = currentPendingNonce <= txNonce;
+          } catch (nonceCheckError) {
+            this.logger.debug(
+              { chain: chainName, funderAddress, error: nonceCheckError },
+              'Unable to verify pending nonce after sendTransaction failure; retaining pending submission record for replay reconciliation',
             );
           }
-        } catch (sendError) {
-          this.handleRecipientSendFailure({
+
+          if (confirmedNotBroadcast) {
+            this.clearPendingSubmission(chainName, candidate.workItemId);
+            this.handleRecipientSendFailure({
+              chainName,
+              target,
+              candidate,
+              recipientBalanceWei,
+              error: broadcastError,
+              actions,
+              checkpointErrors,
+              onCounts: (isTerminal, checkpointFailed) => {
+                failedCount += 1;
+                if (isTerminal) {
+                  terminalFailedCount += 1;
+                }
+                if (!isTerminal || checkpointFailed) {
+                  chunkHalted = true;
+                }
+              },
+            });
+          } else {
+            const message =
+              broadcastError instanceof Error
+                ? broadcastError.message
+                : String(broadcastError);
+            failedCount += 1;
+            chunkHalted = true;
+            chainError = message;
+            actions.push({
+              chainName,
+              routerAddress: candidate.router.address,
+              recipient: candidate.recipient,
+              originDomain: candidate.originDomain,
+              transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+              transferTxHash: candidate.transferTxHash,
+              blockNumber: candidate.blockNumber,
+              recipientBalanceWei,
+              dustAmountWei: target.dustAmountWei,
+              status: 'failed',
+              error: message,
+            });
+          }
+          continue;
+        }
+
+        broadcastCount += 1;
+        pendingSubmission.txHash = txResponse.hash;
+        const preWaitPersist = this.tryPersistState(
+          chainName,
+          checkpointErrors,
+          'Failed to persist broadcast dust transaction hash before waiting for confirmation',
+        );
+        if (!preWaitPersist.ok) {
+          chunkHalted = true;
+        }
+
+        let receipt: providers.TransactionReceipt;
+        try {
+          receipt = await this.waitForDustReceipt({
             chainName,
-            target,
-            candidate,
-            recipientBalanceWei,
-            error: sendError,
-            actions,
-            checkpointErrors,
-            onCounts: (isTerminal, checkpointFailed) => {
-              failedCount += 1;
-              if (isTerminal) {
-                terminalFailedCount += 1;
-              }
-              if (!isTerminal || checkpointFailed) {
-                chunkHalted = true;
-              }
-            },
+            provider,
+            txResponse,
+            expectedFunder: funderAddress,
+            expectedRecipient: candidate.recipient,
+            expectedValueWei: target.dustAmountWei,
           });
+        } catch (waitError) {
+          if (waitError instanceof DefiniteDustTxFailureError) {
+            this.clearPendingSubmission(chainName, candidate.workItemId);
+            this.handleRecipientSendFailure({
+              chainName,
+              target,
+              candidate,
+              recipientBalanceWei,
+              error: waitError,
+              actions,
+              checkpointErrors,
+              onCounts: (isTerminal, checkpointFailed) => {
+                failedCount += 1;
+                if (isTerminal) {
+                  terminalFailedCount += 1;
+                }
+                if (!isTerminal || checkpointFailed) {
+                  chunkHalted = true;
+                }
+              },
+            });
+          } else {
+            const message =
+              waitError instanceof Error
+                ? waitError.message
+                : String(waitError);
+            failedCount += 1;
+            chunkHalted = true;
+            chainError = message;
+            this.logger.error(
+              {
+                chain: chainName,
+                recipient: candidate.recipient,
+                txHash: txResponse.hash,
+                error: message,
+              },
+              'Failed waiting for dust transaction confirmation; retaining pending submission for replay reconciliation',
+            );
+            actions.push({
+              chainName,
+              routerAddress: candidate.router.address,
+              recipient: candidate.recipient,
+              originDomain: candidate.originDomain,
+              transferAmountBaseUnits: candidate.transferAmountBaseUnits,
+              transferTxHash: candidate.transferTxHash,
+              blockNumber: candidate.blockNumber,
+              recipientBalanceWei,
+              dustAmountWei: target.dustAmountWei,
+              status: 'failed',
+              error: message,
+              ...(!preWaitPersist.ok
+                ? { checkpointError: preWaitPersist.message }
+                : {}),
+            });
+          }
           continue;
         }
 
@@ -1203,6 +1730,7 @@ export class WarpRecipientDuster {
           candidate.workItemId,
           candidate.blockNumber,
         );
+        this.clearPendingSubmission(chainName, candidate.workItemId);
         this.clearTransferFailureCount(chainName, candidate.workItemId);
 
         const persistResult = this.tryPersistState(
@@ -1213,6 +1741,11 @@ export class WarpRecipientDuster {
         if (!persistResult.ok) {
           chunkHalted = true;
         }
+        const effectiveCheckpointError = !persistResult.ok
+          ? persistResult.message
+          : !preWaitPersist.ok
+            ? preWaitPersist.message
+            : undefined;
 
         this.logger.info(
           {
@@ -1241,8 +1774,8 @@ export class WarpRecipientDuster {
           dustAmountWei: target.dustAmountWei,
           status: 'dusted',
           dustTxHash: receipt.transactionHash,
-          ...(!persistResult.ok
-            ? { checkpointError: persistResult.message }
+          ...(effectiveCheckpointError !== undefined
+            ? { checkpointError: effectiveCheckpointError }
             : {}),
         });
       }
@@ -1292,6 +1825,314 @@ export class WarpRecipientDuster {
       ...(chainError !== undefined ? { chainError } : {}),
       actions,
     };
+  }
+
+  private async quoteAdditionalChainFees(params: {
+    chainName: ChainName;
+    provider: providers.Provider;
+    recipient: Address;
+    dustAmountWei: bigint;
+    txGasLimit: bigint;
+    nonce: number;
+    txFeeOverrides: {
+      maxFeePerGas?: BigNumber;
+      maxPriorityFeePerGas?: BigNumber;
+      gasPrice?: BigNumber;
+    };
+  }): Promise<bigint> {
+    const {
+      chainName,
+      provider,
+      recipient,
+      dustAmountWei,
+      txGasLimit,
+      nonce,
+      txFeeOverrides,
+    } = params;
+    const metadata = this.multiProvider.tryGetChainMetadata(chainName);
+    const isOpStack =
+      metadata?.technicalStack === ChainTechnicalStack.OpStack ||
+      metadata?.chainId === 10 ||
+      chainName === 'optimism';
+    if (!isOpStack) {
+      return 0n;
+    }
+
+    const rawChainId =
+      typeof metadata?.chainId === 'number'
+        ? metadata.chainId
+        : (await provider.getNetwork()).chainId;
+    const unsignedTx: ethersUtils.UnsignedTransaction =
+      txFeeOverrides.maxFeePerGas !== undefined
+        ? {
+            type: 2,
+            chainId: rawChainId,
+            nonce,
+            to: recipient,
+            value: BigNumber.from(dustAmountWei),
+            gasLimit: BigNumber.from(txGasLimit),
+            maxFeePerGas: txFeeOverrides.maxFeePerGas,
+            maxPriorityFeePerGas:
+              txFeeOverrides.maxPriorityFeePerGas ?? BigNumber.from(0),
+            data: '0x',
+          }
+        : {
+            chainId: rawChainId,
+            nonce,
+            to: recipient,
+            value: BigNumber.from(dustAmountWei),
+            gasLimit: BigNumber.from(txGasLimit),
+            gasPrice: txFeeOverrides.gasPrice,
+            data: '0x',
+          };
+
+    const dummySigWord = '0x' + '7f'.repeat(32);
+    const serializedTx = ethersUtils.serializeTransaction(unsignedTx, {
+      r: dummySigWord,
+      s: dummySigWord,
+      v: 27,
+    });
+
+    const oracle = new Contract(
+      OP_STACK_GAS_PRICE_ORACLE,
+      OP_STACK_ORACLE_ABI,
+      provider,
+    );
+    const l1FeeValue: unknown = await oracle.getL1Fee(serializedTx);
+    if (!BigNumber.isBigNumber(l1FeeValue)) {
+      throw new Error(
+        `Unexpected getL1Fee return value from OP Stack GasPriceOracle on ${chainName}`,
+      );
+    }
+    const bufferedL1FeeWei = (l1FeeValue.toBigInt() * 120n + 99n) / 100n;
+
+    let operatorFeeWei = 0n;
+    try {
+      const opFeeValue: unknown = await oracle.getOperatorFee(
+        BigNumber.from(txGasLimit),
+      );
+      if (!BigNumber.isBigNumber(opFeeValue)) {
+        throw new Error(
+          `Unexpected getOperatorFee return value from OP Stack GasPriceOracle on ${chainName}`,
+        );
+      }
+      operatorFeeWei = opFeeValue.toBigInt();
+    } catch (opFeeError) {
+      if (!isMissingSelectorCallException(opFeeError)) {
+        throw opFeeError;
+      }
+    }
+
+    return bufferedL1FeeWei + operatorFeeWei;
+  }
+
+  private async waitForDustReceipt(params: {
+    chainName: ChainName;
+    provider: providers.Provider;
+    txResponse: providers.TransactionResponse;
+    expectedFunder: Address;
+    expectedRecipient: Address;
+    expectedValueWei: bigint;
+  }): Promise<providers.TransactionReceipt> {
+    const {
+      chainName,
+      provider,
+      txResponse,
+      expectedFunder,
+      expectedRecipient,
+      expectedValueWei,
+    } = params;
+    try {
+      const receipt = await txResponse.wait();
+      if (receipt.status === 0) {
+        throw new DefiniteDustTxFailureError(
+          `Dust transaction ${receipt.transactionHash} reverted on ${chainName}`,
+        );
+      }
+      return receipt;
+    } catch (waitError) {
+      if (waitError instanceof DefiniteDustTxFailureError) {
+        throw waitError;
+      }
+      if (
+        isObjectRecord(waitError) &&
+        waitError.code === 'TRANSACTION_REPLACED'
+      ) {
+        if (waitError.cancelled === true || waitError.reason === 'cancelled') {
+          throw new DefiniteDustTxFailureError(
+            `Dust transaction ${txResponse.hash} was cancelled on ${chainName}`,
+          );
+        }
+        const replacementReceipt = waitError.receipt;
+        if (!isTransactionReceiptLike(replacementReceipt)) {
+          throw waitError;
+        }
+        if (replacementReceipt.status === 0) {
+          throw new DefiniteDustTxFailureError(
+            `Replacement dust transaction ${replacementReceipt.transactionHash} reverted on ${chainName}`,
+          );
+        }
+        if (replacementReceipt.status === 1) {
+          const inlineReplacement = isObjectRecord(waitError.replacement)
+            ? waitError.replacement
+            : undefined;
+          let txTo =
+            typeof inlineReplacement?.to === 'string'
+              ? inlineReplacement.to
+              : undefined;
+          let txFrom =
+            typeof inlineReplacement?.from === 'string'
+              ? inlineReplacement.from
+              : undefined;
+          let txValue = BigNumber.isBigNumber(inlineReplacement?.value)
+            ? inlineReplacement.value
+            : undefined;
+          let txData =
+            typeof inlineReplacement?.data === 'string'
+              ? inlineReplacement.data
+              : undefined;
+
+          if (txTo === undefined || txValue === undefined) {
+            const fetchedTx = await provider.getTransaction(
+              replacementReceipt.transactionHash,
+            );
+            if (fetchedTx) {
+              txTo = txTo ?? fetchedTx.to;
+              txFrom = txFrom ?? fetchedTx.from;
+              txValue = txValue ?? fetchedTx.value;
+              txData = txData ?? fetchedTx.data;
+            }
+          }
+
+          const preservesRecipient =
+            typeof txTo === 'string' &&
+            txTo.toLowerCase() === expectedRecipient.toLowerCase();
+          const preservesFunder =
+            typeof txFrom !== 'string' ||
+            txFrom.toLowerCase() === expectedFunder.toLowerCase();
+          const preservesValue =
+            txValue !== undefined && txValue.toBigInt() === expectedValueWei;
+          const preservesEmptyCalldata =
+            txData === undefined || txData === '0x' || txData === '';
+
+          if (
+            preservesRecipient &&
+            preservesFunder &&
+            preservesValue &&
+            preservesEmptyCalldata
+          ) {
+            return replacementReceipt;
+          }
+          throw new DefiniteDustTxFailureError(
+            `Replacement transaction ${replacementReceipt.transactionHash} on ${chainName} did not preserve intended dust payment to ${expectedRecipient}`,
+          );
+        }
+      }
+      throw waitError;
+    }
+  }
+
+  private async reconcilePendingSubmission(
+    provider: providers.Provider,
+    pending: PendingDustSubmission,
+  ): Promise<
+    | { outcome: 'confirmed'; txHash: string }
+    | { outcome: 'reverted'; txHash: string }
+    | { outcome: 'still-pending'; reason: string }
+    | { outcome: 'not-sent-or-abandoned' }
+  > {
+    if (pending.txHash) {
+      const directReceipt = await provider.getTransactionReceipt(
+        pending.txHash,
+      );
+      if (directReceipt) {
+        if (directReceipt.status === 1) {
+          return {
+            outcome: 'confirmed',
+            txHash: directReceipt.transactionHash,
+          };
+        }
+        if (directReceipt.status === 0) {
+          return { outcome: 'reverted', txHash: directReceipt.transactionHash };
+        }
+      }
+    }
+
+    const minedNonce = await provider.getTransactionCount(
+      pending.funder,
+      'latest',
+    );
+    if (minedNonce > pending.nonce) {
+      const latestBlock = await provider.getBlockNumber();
+      if (latestBlock - pending.submittedHeadBlock > MAX_RECONCILE_BLOCK_SCAN) {
+        return {
+          outcome: 'still-pending',
+          reason: `Cannot safely verify unindexed dust submission at nonce ${pending.nonce} across ${latestBlock - pending.submittedHeadBlock} blocks`,
+        };
+      }
+      const expectedValueWei = BigInt(pending.valueWei);
+      const funderLower = pending.funder.toLowerCase();
+      const recipientLower = pending.recipient.toLowerCase();
+
+      for (
+        let blockNum = pending.submittedHeadBlock;
+        blockNum <= latestBlock;
+        blockNum += 1
+      ) {
+        const block = await provider.getBlockWithTransactions(blockNum);
+        if (!block) {
+          continue;
+        }
+        const matchedTx = block.transactions.find(
+          (tx) =>
+            tx.from.toLowerCase() === funderLower && tx.nonce === pending.nonce,
+        );
+        if (!matchedTx) {
+          continue;
+        }
+        const isIntendedPayment =
+          typeof matchedTx.to === 'string' &&
+          matchedTx.to.toLowerCase() === recipientLower &&
+          matchedTx.value.toBigInt() === expectedValueWei &&
+          (matchedTx.data === undefined ||
+            matchedTx.data === '0x' ||
+            matchedTx.data === '');
+        if (!isIntendedPayment) {
+          return { outcome: 'not-sent-or-abandoned' };
+        }
+        const matchedReceipt = await provider.getTransactionReceipt(
+          matchedTx.hash,
+        );
+        if (matchedReceipt?.status === 1) {
+          return { outcome: 'confirmed', txHash: matchedTx.hash };
+        }
+        if (matchedReceipt?.status === 0) {
+          return { outcome: 'reverted', txHash: matchedTx.hash };
+        }
+        return {
+          outcome: 'still-pending',
+          reason: `Mined transaction ${matchedTx.hash} at nonce ${pending.nonce} has no finalized receipt status yet`,
+        };
+      }
+
+      return { outcome: 'not-sent-or-abandoned' };
+    }
+
+    const pendingNonce = await provider.getTransactionCount(
+      pending.funder,
+      'pending',
+    );
+    const mempoolTx = pending.txHash
+      ? await provider.getTransaction(pending.txHash)
+      : null;
+    if (pendingNonce > pending.nonce || mempoolTx) {
+      return {
+        outcome: 'still-pending',
+        reason: `Pending dust submission for ${pending.recipient} (nonce ${pending.nonce}) has not mined yet`,
+      };
+    }
+
+    return { outcome: 'not-sent-or-abandoned' };
   }
 
   private handleRecipientSendFailure(params: {

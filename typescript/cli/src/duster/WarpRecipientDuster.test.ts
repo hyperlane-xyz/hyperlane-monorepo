@@ -10,13 +10,18 @@ import { PartialRegistry } from '@hyperlane-xyz/registry';
 import {
   type ChainMap,
   type ChainMetadata,
+  ChainTechnicalStack,
   MultiProtocolProvider,
   MultiProvider,
   type NormalizedScale,
   TokenStandard,
   type WarpCoreConfig,
 } from '@hyperlane-xyz/sdk';
-import { ProtocolType, addressToBytes32 } from '@hyperlane-xyz/utils';
+import {
+  ProtocolType,
+  addressToBytes32,
+  rootLogger,
+} from '@hyperlane-xyz/utils';
 
 import { resolveChains } from '../context/strategies/chain/chainResolver.js';
 import { duster as dusterCommand } from '../commands/warp.js';
@@ -37,6 +42,22 @@ import {
 const ROUTER_IFACE = TokenRouter__factory.createInterface();
 const SCALE_NUMERATOR_SIGHASH = ROUTER_IFACE.getSighash('scaleNumerator');
 const SCALE_DENOMINATOR_SIGHASH = ROUTER_IFACE.getSighash('scaleDenominator');
+const LEGACY_SCALE_SIGHASH = new utils.Interface([
+  'function scale() view returns (uint256)',
+]).getSighash('scale');
+const SHARES_TO_ASSETS_IFACE = new utils.Interface([
+  'function sharesToAssets(uint256 _shares) view returns (uint256)',
+]);
+const SHARES_TO_ASSETS_SIGHASH =
+  SHARES_TO_ASSETS_IFACE.getSighash('sharesToAssets');
+const OP_STACK_ORACLE_ADDR = '0x420000000000000000000000000000000000000f';
+const OP_STACK_ORACLE_IFACE = new utils.Interface([
+  'function getL1Fee(bytes _data) view returns (uint256)',
+  'function getOperatorFee(uint256 _gasLimit) view returns (uint256)',
+]);
+const GET_L1_FEE_SIGHASH = OP_STACK_ORACLE_IFACE.getSighash('getL1Fee');
+const GET_OPERATOR_FEE_SIGHASH =
+  OP_STACK_ORACLE_IFACE.getSighash('getOperatorFee');
 
 const ROUTER_ADDR_A = '0x1111111111111111111111111111111111111111';
 const ROUTER_ADDR_B = '0x2222222222222222222222222222222222222222';
@@ -86,17 +107,32 @@ class MockDusterProvider extends providers.BaseProvider {
   public finalizedBlockNumber: number | null = null;
   public throwOnFinalizedTag = false;
   public throwOnGetLogs = false;
+  public throwOnScaleCall = false;
+  public throwOnRebaseConversion = false;
+  public throwOnGetFeeData = false;
   public gasPriceWei = 1_000_000_000n;
   public estimatedGasLimit = 21_000n;
+  public opStackL1FeeWei = 0n;
+  public opStackOperatorFeeWei: bigint | null = null;
+  public rebaseAssetsNumerator = 1n;
+  public rebaseAssetsDenominator = 1n;
   public logs: providers.Log[] = [];
   public routerScales = new Map<string, NormalizedScale>();
   public onGetLogsHook?: () => Promise<void>;
+  public onAfterFeeDataHook?: () => void | Promise<void>;
   public getLogsCalls: Array<{
     fromBlock: number;
     toBlock: number;
     address: string;
   }> = [];
   public balances = new Map<string, bigint>();
+  public minedNonces = new Map<string, number>();
+  public pendingNonces = new Map<string, number>();
+  public receipts = new Map<string, providers.TransactionReceipt>();
+  public transactions = new Map<
+    string,
+    providers.TransactionResponse & { minedBlockNumber?: number }
+  >();
 
   constructor(initialBlock = 100) {
     super({ name: 'mock', chainId: 1337 });
@@ -119,12 +155,109 @@ class MockDusterProvider extends providers.BaseProvider {
     this.routerScales.set(address.toLowerCase(), scale);
   }
 
+  getMinedNonce(address: string): number {
+    return this.minedNonces.get(address.toLowerCase()) ?? 0;
+  }
+
+  setMinedNonce(address: string, nonce: number): void {
+    this.minedNonces.set(address.toLowerCase(), nonce);
+  }
+
+  getPendingNonce(address: string): number {
+    const key = address.toLowerCase();
+    return this.pendingNonces.get(key) ?? this.getMinedNonce(address);
+  }
+
+  setPendingNonce(address: string, nonce: number): void {
+    this.pendingNonces.set(address.toLowerCase(), nonce);
+  }
+
   override async getBlockNumber(): Promise<number> {
     return this.currentBlockNumber;
   }
 
   override async getGasPrice(): Promise<BigNumber> {
     return BigNumber.from(this.gasPriceWei);
+  }
+
+  override async getFeeData(): Promise<providers.FeeData> {
+    if (this.throwOnGetFeeData) {
+      throw new Error('Simulated RPC getFeeData outage');
+    }
+    const gasPrice = BigNumber.from(this.gasPriceWei);
+    const feeData: providers.FeeData = {
+      lastBaseFeePerGas: null,
+      maxFeePerGas: null,
+      maxPriorityFeePerGas: null,
+      gasPrice,
+    };
+    if (this.onAfterFeeDataHook) {
+      await this.onAfterFeeDataHook();
+    }
+    return feeData;
+  }
+
+  override async getTransactionCount(
+    addressOrName: string | Promise<string>,
+    blockTag?: providers.BlockTag | Promise<providers.BlockTag>,
+  ): Promise<number> {
+    const resolvedAddr = await addressOrName;
+    const resolvedTag = await blockTag;
+    if (resolvedTag === 'pending') {
+      return this.getPendingNonce(resolvedAddr);
+    }
+    return this.getMinedNonce(resolvedAddr);
+  }
+
+  override async getTransactionReceipt(
+    transactionHash: string | Promise<string>,
+  ): Promise<providers.TransactionReceipt> {
+    const hash = (await transactionHash).toLowerCase();
+    const found = this.receipts.get(hash);
+    if (!found) {
+      // BaseProvider returns null at runtime despite strict return signature; emulate via JSON-RPC perform path when absent
+      return super.getTransactionReceipt(hash);
+    }
+    return found;
+  }
+
+  override async getTransaction(
+    transactionHash: string | Promise<string>,
+  ): Promise<providers.TransactionResponse> {
+    const hash = (await transactionHash).toLowerCase();
+    const found = this.transactions.get(hash);
+    if (!found) {
+      return super.getTransaction(hash);
+    }
+    return found;
+  }
+
+  override async getBlockWithTransactions(
+    blockHashOrBlockTag: providers.BlockTag | Promise<providers.BlockTag>,
+  ): Promise<
+    Omit<providers.Block, 'transactions'> & {
+      transactions: providers.TransactionResponse[];
+    }
+  > {
+    const tag = await blockHashOrBlockTag;
+    const num = typeof tag === 'number' ? tag : this.currentBlockNumber;
+    const txs = Array.from(this.transactions.values()).filter(
+      (tx) => tx.minedBlockNumber === num,
+    );
+    return {
+      hash: makeHash('dd'),
+      parentHash: makeHash('ee'),
+      number: num,
+      timestamp: 1_700_000_000,
+      nonce: '0x0000000000000000',
+      difficulty: 0,
+      _difficulty: BigNumber.from(0),
+      gasLimit: BigNumber.from(30_000_000),
+      gasUsed: BigNumber.from(0),
+      miner: constants.AddressZero,
+      extraData: '0x',
+      transactions: txs,
+    };
   }
 
   override async estimateGas(
@@ -138,15 +271,61 @@ class MockDusterProvider extends providers.BaseProvider {
   ): Promise<string> {
     const resolvedTo = String((await transaction.to) ?? '').toLowerCase();
     const resolvedData = String((await transaction.data) ?? '');
-    const scale = this.routerScales.get(resolvedTo) ?? {
-      numerator: 1n,
-      denominator: 1n,
-    };
-    if (resolvedData.startsWith(SCALE_NUMERATOR_SIGHASH)) {
-      return utils.defaultAbiCoder.encode(['uint256'], [scale.numerator]);
+    if (resolvedTo === OP_STACK_ORACLE_ADDR) {
+      if (resolvedData.startsWith(GET_L1_FEE_SIGHASH)) {
+        return utils.defaultAbiCoder.encode(
+          ['uint256'],
+          [this.opStackL1FeeWei],
+        );
+      }
+      if (resolvedData.startsWith(GET_OPERATOR_FEE_SIGHASH)) {
+        if (this.opStackOperatorFeeWei === null) {
+          const missingErr = Object.assign(
+            new Error('call revert exception; data="0x"'),
+            {
+              code: 'CALL_EXCEPTION',
+              data: '0x',
+            },
+          );
+          throw missingErr;
+        }
+        return utils.defaultAbiCoder.encode(
+          ['uint256'],
+          [this.opStackOperatorFeeWei],
+        );
+      }
     }
-    if (resolvedData.startsWith(SCALE_DENOMINATOR_SIGHASH)) {
-      return utils.defaultAbiCoder.encode(['uint256'], [scale.denominator]);
+    if (resolvedData.startsWith(SHARES_TO_ASSETS_SIGHASH)) {
+      if (this.throwOnRebaseConversion) {
+        throw new Error('Simulated RPC sharesToAssets failure');
+      }
+      const decoded = SHARES_TO_ASSETS_IFACE.decodeFunctionData(
+        'sharesToAssets',
+        resolvedData,
+      );
+      const shares = BigNumber.from(decoded[0]).toBigInt();
+      const assets =
+        (shares * this.rebaseAssetsNumerator) / this.rebaseAssetsDenominator;
+      return utils.defaultAbiCoder.encode(['uint256'], [assets]);
+    }
+    if (
+      resolvedData.startsWith(SCALE_NUMERATOR_SIGHASH) ||
+      resolvedData.startsWith(SCALE_DENOMINATOR_SIGHASH) ||
+      resolvedData.startsWith(LEGACY_SCALE_SIGHASH)
+    ) {
+      if (this.throwOnScaleCall) {
+        throw new Error('Simulated RPC scale lookup outage');
+      }
+      const scale = this.routerScales.get(resolvedTo) ?? {
+        numerator: 1n,
+        denominator: 1n,
+      };
+      if (resolvedData.startsWith(SCALE_NUMERATOR_SIGHASH)) {
+        return utils.defaultAbiCoder.encode(['uint256'], [scale.numerator]);
+      }
+      if (resolvedData.startsWith(SCALE_DENOMINATOR_SIGHASH)) {
+        return utils.defaultAbiCoder.encode(['uint256'], [scale.denominator]);
+      }
     }
     throw new Error(`Unexpected eth_call data ${resolvedData} in unit test`);
   }
@@ -225,6 +404,9 @@ class MockDusterProvider extends providers.BaseProvider {
     method: string,
     _params: Record<string, unknown>,
   ): Promise<unknown> {
+    if (method === 'getTransactionReceipt' || method === 'getTransaction') {
+      return null;
+    }
     throw new Error(`Unexpected BaseProvider.perform(${method}) in unit test`);
   }
 }
@@ -233,18 +415,31 @@ interface SentDustTx {
   to: string;
   value: bigint;
   txHash: string;
+  nonce: number;
+}
+
+interface ReplacementBehavior {
+  reason: 'repriced' | 'cancelled' | 'replaced';
+  cancelled: boolean;
+  replacementTo?: string;
+  replacementValueWei?: bigint;
+  replacementData?: string;
+  replacementStatus?: number;
+  replacementHashByte?: string;
 }
 
 class MockDusterSigner extends Wallet {
   public readonly sentTxs: SentDustTx[] = [];
-  private nonceCounter = 1;
+  public readonly broadcastTxs: SentDustTx[] = [];
+  private hashCounter = 1;
 
   constructor(
     private readonly mockProvider: MockDusterProvider,
     private readonly options?: {
       failForRecipients?: Set<string>;
       revertForRecipients?: Set<string>;
-      onBeforeConfirm?: () => void | Promise<void>;
+      replaceForRecipients?: Map<string, ReplacementBehavior>;
+      onBeforeConfirm?: (tx: SentDustTx) => void | Promise<void>;
     },
   ) {
     super(Wallet.createRandom().privateKey, mockProvider);
@@ -260,38 +455,137 @@ class MockDusterSigner extends Wallet {
     const resolvedTo = await tx.to;
     const resolvedVal = await tx.value;
     const resolvedGasPrice = await tx.gasPrice;
+    const resolvedNonce = await tx.nonce;
     const to = utils.getAddress(String(resolvedTo));
     const value = BigNumber.from(resolvedVal ?? 0).toBigInt();
+    const nonce =
+      resolvedNonce !== undefined
+        ? BigNumber.from(resolvedNonce).toNumber()
+        : this.mockProvider.getPendingNonce(FUNDER_ADDRESS);
 
     if (this.options?.failForRecipients?.has(to.toLowerCase())) {
       throw new Error(`Simulated RPC sendTransaction failure for ${to}`);
     }
 
-    const txHash = makeHash((this.nonceCounter++).toString(16));
+    const txHash = makeHash((this.hashCounter++).toString(16));
+    const broadcastRecord: SentDustTx = { to, value, txHash, nonce };
+    this.broadcastTxs.push(broadcastRecord);
+    this.mockProvider.setPendingNonce(
+      FUNDER_ADDRESS,
+      Math.max(this.mockProvider.getPendingNonce(FUNDER_ADDRESS), nonce + 1),
+    );
+
     const shouldRevert =
       this.options?.revertForRecipients?.has(to.toLowerCase()) ?? false;
+    const replacementSpec = this.options?.replaceForRecipients?.get(
+      to.toLowerCase(),
+    );
     const effectiveGasPriceWei =
       resolvedGasPrice != null
         ? BigNumber.from(resolvedGasPrice).toBigInt()
         : this.mockProvider.gasPriceWei;
     const gasFeeWei = 21_000n * effectiveGasPriceWei;
 
-    if (!shouldRevert) {
-      const funderBal = this.mockProvider.getStoredBalance(FUNDER_ADDRESS);
-      this.mockProvider.setBalance(
+    const finalizeOnChain = (
+      finalHash: string,
+      finalTo: string,
+      finalValue: bigint,
+      finalData: string,
+      status: number,
+    ): providers.TransactionReceipt => {
+      this.mockProvider.setMinedNonce(
         FUNDER_ADDRESS,
-        funderBal - value - gasFeeWei,
+        Math.max(this.mockProvider.getMinedNonce(FUNDER_ADDRESS), nonce + 1),
       );
-      const recipBal = this.mockProvider.getStoredBalance(to);
-      this.mockProvider.setBalance(to, recipBal + value);
-      this.sentTxs.push({ to, value, txHash });
+      if (status === 1) {
+        const funderBal = this.mockProvider.getStoredBalance(FUNDER_ADDRESS);
+        this.mockProvider.setBalance(
+          FUNDER_ADDRESS,
+          funderBal - finalValue - gasFeeWei,
+        );
+        const recipBal = this.mockProvider.getStoredBalance(finalTo);
+        this.mockProvider.setBalance(finalTo, recipBal + finalValue);
+        this.sentTxs.push({
+          to: finalTo,
+          value: finalValue,
+          txHash: finalHash,
+          nonce,
+        });
+      }
+      const minedBlock = this.mockProvider.currentBlockNumber;
+      const receiptObj: providers.TransactionReceipt = {
+        to: finalTo,
+        from: FUNDER_ADDRESS,
+        contractAddress: '',
+        transactionIndex: 0,
+        gasUsed: BigNumber.from(21_000),
+        logsBloom: '0x',
+        blockHash: makeHash('cc'),
+        transactionHash: finalHash,
+        logs: [],
+        blockNumber: minedBlock,
+        confirmations: 1,
+        cumulativeGasUsed: BigNumber.from(21_000),
+        effectiveGasPrice: BigNumber.from(effectiveGasPriceWei),
+        byzantium: true,
+        type: 2,
+        status,
+      };
+      this.mockProvider.receipts.set(finalHash.toLowerCase(), receiptObj);
+      this.mockProvider.transactions.set(finalHash.toLowerCase(), {
+        hash: finalHash,
+        to: finalTo,
+        from: FUNDER_ADDRESS,
+        nonce,
+        gasLimit: BigNumber.from(21_000),
+        data: finalData,
+        value: BigNumber.from(finalValue),
+        chainId: 1337,
+        confirmations: 1,
+        minedBlockNumber: minedBlock,
+        wait: async () => receiptObj,
+      });
+      return receiptObj;
+    };
+
+    if (!replacementSpec) {
+      const receiptObj = finalizeOnChain(
+        txHash,
+        to,
+        value,
+        '0x',
+        shouldRevert ? 0 : 1,
+      );
+      return {
+        hash: txHash,
+        to,
+        from: FUNDER_ADDRESS,
+        nonce,
+        gasLimit: BigNumber.from(21_000),
+        data: '0x',
+        value: BigNumber.from(value),
+        chainId: 1337,
+        confirmations: 1,
+        wait: async () => {
+          if (this.options?.onBeforeConfirm) {
+            await this.options.onBeforeConfirm(broadcastRecord);
+          }
+          return receiptObj;
+        },
+      };
     }
+
+    const repHash = makeHash(replacementSpec.replacementHashByte ?? 'ef');
+    const repTo = utils.getAddress(replacementSpec.replacementTo ?? to);
+    const repVal = replacementSpec.replacementValueWei ?? value;
+    const repData = replacementSpec.replacementData ?? '0x';
+    const repStatus = replacementSpec.replacementStatus ?? 1;
 
     return {
       hash: txHash,
       to,
       from: FUNDER_ADDRESS,
-      nonce: this.nonceCounter,
+      nonce,
       gasLimit: BigNumber.from(21_000),
       data: '0x',
       value: BigNumber.from(value),
@@ -299,26 +593,23 @@ class MockDusterSigner extends Wallet {
       confirmations: 1,
       wait: async () => {
         if (this.options?.onBeforeConfirm) {
-          await this.options.onBeforeConfirm();
+          await this.options.onBeforeConfirm(broadcastRecord);
         }
-        return {
-          to,
-          from: FUNDER_ADDRESS,
-          contractAddress: '',
-          transactionIndex: 0,
-          gasUsed: BigNumber.from(21_000),
-          logsBloom: '0x',
-          blockHash: makeHash('cc'),
-          transactionHash: txHash,
-          logs: [],
-          blockNumber: this.mockProvider.currentBlockNumber,
-          confirmations: 1,
-          cumulativeGasUsed: BigNumber.from(21_000),
-          effectiveGasPrice: BigNumber.from(effectiveGasPriceWei),
-          byzantium: true,
-          type: 2,
-          status: shouldRevert ? 0 : 1,
-        } satisfies providers.TransactionReceipt;
+        const repReceipt = finalizeOnChain(
+          repHash,
+          repTo,
+          repVal,
+          repData,
+          repStatus,
+        );
+        const repTx = this.mockProvider.transactions.get(repHash.toLowerCase());
+        throw Object.assign(new Error('transaction was replaced'), {
+          code: 'TRANSACTION_REPLACED',
+          reason: replacementSpec.reason,
+          cancelled: replacementSpec.cancelled,
+          receipt: repReceipt,
+          replacement: repTx,
+        });
       },
     };
   }
@@ -329,14 +620,20 @@ function createMockSigner(
   options?: {
     failForRecipients?: Set<string>;
     revertForRecipients?: Set<string>;
-    onBeforeConfirm?: () => void | Promise<void>;
+    replaceForRecipients?: Map<string, ReplacementBehavior>;
+    onBeforeConfirm?: (tx: SentDustTx) => void | Promise<void>;
   },
 ): {
   signer: Wallet;
   sentTxs: SentDustTx[];
+  broadcastTxs: SentDustTx[];
 } {
   const signer = new MockDusterSigner(mockProvider, options);
-  return { signer, sentTxs: signer.sentTxs };
+  return {
+    signer,
+    sentTxs: signer.sentTxs,
+    broadcastTxs: signer.broadcastTxs,
+  };
 }
 
 function createTestMultiProvider(
@@ -535,7 +832,14 @@ describe('WarpRecipientDuster', () => {
             destchain: {
               routers: [
                 ROUTER_ADDR_A,
-                '0x7777777777777777777777777777777777777777',
+                {
+                  address: '0x7777777777777777777777777777777777777777',
+                  decimals: 8,
+                },
+                {
+                  address: '0x8888888888888888888888888888888888888888',
+                  minTransferAmount: '0',
+                },
               ],
             },
           },
@@ -554,21 +858,29 @@ describe('WarpRecipientDuster', () => {
       const knownRouter = targets[0].routers.find(
         (r) => r.address.toLowerCase() === ROUTER_ADDR_A.toLowerCase(),
       );
-      const unknownRouter = targets[0].routers.find(
+      const explicitDecimalsRouter = targets[0].routers.find(
         (r) =>
           r.address.toLowerCase() ===
           '0x7777777777777777777777777777777777777777',
+      );
+      const zeroMinRouter = targets[0].routers.find(
+        (r) =>
+          r.address.toLowerCase() ===
+          '0x8888888888888888888888888888888888888888',
       );
 
       expect(knownRouter?.symbol).to.equal('USDC');
       expect(knownRouter?.decimals).to.equal(6);
       expect(knownRouter?.minTransferAmountBaseUnits).to.equal(1_000_000n);
 
-      expect(unknownRouter?.symbol).to.equal('WARP');
-      expect(unknownRouter?.decimals).to.equal(18);
-      expect(unknownRouter?.minTransferAmountBaseUnits).to.equal(
-        utils.parseEther('1').toBigInt(),
+      expect(explicitDecimalsRouter?.symbol).to.equal('WARP');
+      expect(explicitDecimalsRouter?.decimals).to.equal(8);
+      expect(explicitDecimalsRouter?.minTransferAmountBaseUnits).to.equal(
+        100_000_000n,
       );
+
+      expect(zeroMinRouter?.symbol).to.equal('WARP');
+      expect(zeroMinRouter?.minTransferAmountBaseUnits).to.equal(0n);
     });
   });
 
@@ -928,6 +1240,15 @@ describe('WarpRecipientDuster', () => {
           amountOrId: 2_000_000n,
           blockNumber: 10,
           logIndex: 0,
+          txHashByte: '56',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_BOB),
+          amountOrId: 15_000_000n,
+          blockNumber: 10,
+          logIndex: 1,
+          txHashByte: '57',
         }),
       );
 
@@ -946,8 +1267,21 @@ describe('WarpRecipientDuster', () => {
       });
 
       const summary = await duster.runCycle();
-      expect(summary.totalDusted).to.equal(0);
-      expect(sentTxs).to.have.lengthOf(0);
+      expect(summary.totalFailed).to.equal(0);
+      expect(summary.chains[0].chainError).to.be.undefined;
+      expect(summary.totalEventsObserved).to.equal(2);
+      expect(summary.chains[0].eligibleTransfers).to.equal(1);
+      expect(summary.totalDusted).to.equal(1);
+      expect(summary.chains[0].actions).to.have.lengthOf(1);
+      expect(summary.chains[0].actions[0].recipient).to.equal(
+        utils.getAddress(RECIPIENT_BOB),
+      );
+      expect(summary.chains[0].actions[0].transferAmountBaseUnits).to.equal(
+        1_500_000n,
+      );
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_BOB),
+      ]);
     });
 
     it('chunks log queries by maxBlockRange, persists durable state across restarts, and retries failed recipients without double-dusting', async () => {
@@ -998,7 +1332,9 @@ describe('WarpRecipientDuster', () => {
         maxBlockRange: 3,
       });
 
+      const openSpy = sinon.spy(fs, 'openSync');
       const fsyncSpy = sinon.spy(fs, 'fsyncSync');
+      const closeSpy = sinon.spy(fs, 'closeSync');
       const renameSpy = sinon.spy(fs, 'renameSync');
 
       const firstDuster = new WarpRecipientDuster(mp, targets, {
@@ -1022,9 +1358,77 @@ describe('WarpRecipientDuster', () => {
         utils.getAddress(RECIPIENT_CAROL),
       ]);
 
-      // Verify durable checkpointing: fsyncSync called before and after each renameSync
+      // Verify durable checkpointing: for each renameSync, the temporary file fd is fsynced
+      // before renameSync and the parent directory fd is fsynced after renameSync.
       expect(renameSpy.called).to.be.true;
-      expect(fsyncSpy.callCount).to.be.at.least(renameSpy.callCount * 2);
+      const openCalls = openSpy.getCalls();
+      const fsyncCalls = fsyncSpy.getCalls();
+      const closeCalls = closeSpy.getCalls();
+      const renameCalls = renameSpy.getCalls();
+
+      for (let i = 0; i < renameCalls.length; i += 1) {
+        const renameCall = renameCalls[i];
+        const prevRenameCall = i > 0 ? renameCalls[i - 1] : undefined;
+        const nextRenameCall =
+          i + 1 < renameCalls.length ? renameCalls[i + 1] : undefined;
+        const tmpPathArg = String(renameCall.args[0]);
+        const expectedDir = path.dirname(String(renameCall.args[1]));
+
+        const openTmpCall = openCalls.find(
+          (call) =>
+            String(call.args[0]) === tmpPathArg &&
+            call.calledBefore(renameCall) &&
+            (!prevRenameCall || call.calledAfter(prevRenameCall)),
+        );
+        expect(openTmpCall, `missing openSync(tmpPath) before rename #${i}`).to
+          .not.be.undefined;
+        const tmpFd = openTmpCall?.returnValue;
+        const closeTmpCall = closeCalls.find(
+          (call) =>
+            openTmpCall !== undefined &&
+            call.args[0] === tmpFd &&
+            call.calledAfter(openTmpCall) &&
+            call.calledBefore(renameCall),
+        );
+        const fsyncTmpCall = fsyncCalls.find(
+          (call) =>
+            openTmpCall !== undefined &&
+            call.args[0] === tmpFd &&
+            call.calledAfter(openTmpCall) &&
+            call.calledBefore(renameCall) &&
+            (!closeTmpCall || call.calledBefore(closeTmpCall)),
+        );
+        expect(fsyncTmpCall, `missing fsyncSync(tmpFd) before rename #${i}`).to
+          .not.be.undefined;
+
+        const openDirCall = openCalls.find(
+          (call) =>
+            String(call.args[0]) === expectedDir &&
+            call.calledAfter(renameCall) &&
+            (!nextRenameCall || call.calledBefore(nextRenameCall)),
+        );
+        expect(openDirCall, `missing openSync(dir) after rename #${i}`).to.not
+          .be.undefined;
+        const dirFd = openDirCall?.returnValue;
+        const closeDirCall = closeCalls.find(
+          (call) =>
+            openDirCall !== undefined &&
+            call.args[0] === dirFd &&
+            call.calledAfter(openDirCall) &&
+            (!nextRenameCall || call.calledBefore(nextRenameCall)),
+        );
+        const fsyncDirCall = fsyncCalls.find(
+          (call) =>
+            openDirCall !== undefined &&
+            call.args[0] === dirFd &&
+            call.calledAfter(openDirCall) &&
+            call.calledAfter(renameCall) &&
+            (!closeDirCall || call.calledBefore(closeDirCall)) &&
+            (!nextRenameCall || call.calledBefore(nextRenameCall)),
+        );
+        expect(fsyncDirCall, `missing fsyncSync(dirFd) after rename #${i}`).to
+          .not.be.undefined;
+      }
 
       // Reset Carol's balance to 0 before restarting so her balance cannot mask a lost cooldown record
       provider.setBalance(RECIPIENT_CAROL, 0n);
@@ -1355,9 +1759,11 @@ describe('WarpRecipientDuster', () => {
         stateFile,
       });
 
+      // Call 0: pendingStartBlocks, Call 1: pre-send pendingSubmission,
+      // Call 2: pre-wait txHash, Call 3: post-confirmation checkpoint write
       const renameStub = sinon
         .stub(fs, 'renameSync')
-        .onSecondCall()
+        .onCall(3)
         .throws(new Error('Simulated disk EIO on rename'));
       renameStub.callThrough();
 
@@ -1624,7 +2030,10 @@ describe('WarpRecipientDuster', () => {
       expect(summary?.totalFailed).to.equal(1);
 
       // One-shot CLI command handler exits with status 1 when summary reports failed transfers
+      // and logs the cycle failure summary (not a setup exception).
+      provider.setBalance(RECIPIENT_ALICE, 0n);
       const exitStub = sinon.stub(process, 'exit');
+      const errorSpy = sinon.spy(rootLogger, 'error');
       await dusterCommand.handler({
         _: ['warp', 'duster'],
         $0: 'hyperlane',
@@ -1636,7 +2045,72 @@ describe('WarpRecipientDuster', () => {
         once: true,
       });
       expect(exitStub.calledWith(1)).to.be.true;
+      const loggedErrorLines = errorSpy
+        .getCalls()
+        .map((c) => c.args.map((a) => String(a)).join(' '));
+      expect(
+        loggedErrorLines.some((line) =>
+          line.includes(
+            'Warp duster cycle completed with 1 failed dust transfer(s) and 0 checkpoint error(s)',
+          ),
+        ),
+      ).to.be.true;
+      errorSpy.restore();
       exitStub.restore();
+
+      // One-shot CLI command handler also exits with status 1 when a checkpoint write fails
+      const cpProvider = new MockDusterProvider(40);
+      const { signer: cpSigner } = createMockSigner(cpProvider);
+      const cpMp = createTestMultiProvider();
+      cpMp.setProvider('destchain', cpProvider);
+      cpMp.setSigner('destchain', cpSigner);
+      cpProvider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 3_000_000n,
+          blockNumber: 40,
+          logIndex: 0,
+          txHashByte: 'a3',
+        }),
+      );
+      const cpStateFile = path.join(tempDir, 'cli-cp-error-state.json');
+      const cpContext = {
+        ...context,
+        multiProvider: cpMp,
+      };
+      const cpRenameStub = sinon
+        .stub(fs, 'renameSync')
+        .onCall(3)
+        .throws(new Error('Simulated post-send rename failure'));
+      cpRenameStub.callThrough();
+      const cpExitStub = sinon.stub(process, 'exit');
+      const cpErrorSpy = sinon.spy(rootLogger, 'error');
+      await dusterCommand.handler({
+        _: ['warp', 'duster'],
+        $0: 'hyperlane',
+        context: cpContext,
+        config: configPath,
+        chains: ['destchain'],
+        dustAmount: '0.0015',
+        lookbackBlocks: 0,
+        stateFile: cpStateFile,
+        once: true,
+      });
+      expect(cpExitStub.calledWith(1)).to.be.true;
+      const cpLoggedLines = cpErrorSpy
+        .getCalls()
+        .map((c) => c.args.map((a) => String(a)).join(' '));
+      expect(
+        cpLoggedLines.some((line) =>
+          line.includes(
+            'Warp duster cycle completed with 0 failed dust transfer(s) and 1 checkpoint error(s)',
+          ),
+        ),
+      ).to.be.true;
+      cpErrorSpy.restore();
+      cpExitStub.restore();
+      cpRenameStub.restore();
 
       // Rejects pollInterval exceeding Node's 32-bit timer limit
       let timerErr: unknown;
@@ -1652,6 +2126,655 @@ describe('WarpRecipientDuster', () => {
         timerErr = err;
       }
       expect(timerErr).to.be.instanceOf(Error);
+    });
+
+    it('requires explicit decimals for unindexed routers with nonzero minTransferAmount and trims padded CLI decimal inputs', () => {
+      const mp = createTestMultiProvider();
+      const unindexedRouter = '0x7777777777777777777777777777777777777777';
+
+      // Bare router address remains valid when no nonzero minimum applies, and padded CLI amounts parse cleanly
+      const noMinTargets = buildDusterChainTargets({
+        multiProvider: mp,
+        configFile: {
+          pollIntervalMs: 10_000,
+          lookbackBlocks: 0,
+          maxBlockRange: 2_000,
+          recipientCooldownMs: 60_000,
+          maxDustsPerCycle: 50,
+          maxTransferAttempts: 3,
+          maxRecipientBalance: '0',
+          dryRun: false,
+          chains: {
+            destchain: {
+              routers: [unindexedRouter],
+            },
+          },
+        },
+        dustAmount: '  0.0025  ',
+        maxRecipientBalance: ' 0.0005 ',
+        minFunderBalance: ' 0.1 ',
+        minTransferAmount: ' 0 ',
+      });
+      expect(noMinTargets[0].dustAmountWei).to.equal(
+        utils.parseEther('0.0025').toBigInt(),
+      );
+      expect(noMinTargets[0].maxRecipientBalanceWei).to.equal(
+        utils.parseEther('0.0005').toBigInt(),
+      );
+      expect(noMinTargets[0].minFunderBalanceWei).to.equal(
+        utils.parseEther('0.1').toBigInt(),
+      );
+      expect(noMinTargets[0].routers[0].minTransferAmountBaseUnits).to.equal(
+        0n,
+      );
+
+      // Unindexed router with nonzero minTransferAmount and no decimals must throw
+      expect(() =>
+        buildDusterChainTargets({
+          multiProvider: mp,
+          configFile: {
+            pollIntervalMs: 10_000,
+            lookbackBlocks: 0,
+            maxBlockRange: 2_000,
+            recipientCooldownMs: 60_000,
+            maxDustsPerCycle: 50,
+            maxTransferAttempts: 3,
+            maxRecipientBalance: '0',
+            dryRun: false,
+            chains: {
+              destchain: {
+                routers: [unindexedRouter],
+              },
+            },
+          },
+          minTransferAmount: ' 1 ',
+        }),
+      ).to.throw(/requires explicit `decimals`/);
+
+      // Registry-matched router inherits its 6 decimals even when repeated without decimals
+      const inheritedTargets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        configFile: {
+          pollIntervalMs: 10_000,
+          lookbackBlocks: 0,
+          maxBlockRange: 2_000,
+          recipientCooldownMs: 60_000,
+          maxDustsPerCycle: 50,
+          maxTransferAttempts: 3,
+          maxRecipientBalance: '0',
+          dryRun: false,
+          chains: {
+            destchain: {
+              routers: [{ address: utils.getAddress(ROUTER_ADDR_A) }],
+            },
+          },
+        },
+        chainsFilter: ['destchain'],
+        minTransferAmount: ' 1.5 ',
+      });
+      expect(inheritedTargets[0].routers[0].decimals).to.equal(6);
+      expect(
+        inheritedTargets[0].routers[0].minTransferAmountBaseUnits,
+      ).to.equal(1_500_000n);
+    });
+
+    it('does not cache 1:1 scale or fallback to share counts on RPC failures during scale or rebase conversion', async () => {
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(10);
+      const { signer, sentTxs } = createMockSigner(provider);
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.setRouterScale(ROUTER_ADDR_A, {
+        numerator: 10n,
+        denominator: 1n,
+      });
+      provider.throwOnScaleCall = true;
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 2_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: 'b1',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_BOB),
+          amountOrId: 15_000_000n,
+          blockNumber: 10,
+          logIndex: 1,
+          txHashByte: 'b2',
+        }),
+      );
+
+      const scaleTargets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        minTransferAmount: '1',
+        lookbackBlocks: 0,
+      });
+      const scaleDuster = new WarpRecipientDuster(mp, scaleTargets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+      });
+
+      // Poll 1: scale RPC fails -> chunk fails and stays retryable, 1:1 is NOT cached or applied
+      const failedScaleCycle = await scaleDuster.runCycle();
+      expect(failedScaleCycle.totalFailed).to.equal(1);
+      expect(failedScaleCycle.totalDusted).to.equal(0);
+      expect(sentTxs).to.have.lengthOf(0);
+
+      // Poll 2: RPC recovers -> 10:1 scale resolves and caches; Alice (200_000 < 1_000_000) is filtered, Bob (1_500_000) is paid
+      provider.throwOnScaleCall = false;
+      const recoveredScaleCycle = await scaleDuster.runCycle();
+      expect(recoveredScaleCycle.totalFailed).to.equal(0);
+      expect(recoveredScaleCycle.totalDusted).to.equal(1);
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_BOB),
+      ]);
+
+      // Rebase router: sharesToAssets RPC failure rejects chunk instead of returning raw share count
+      const rebaseProvider = new MockDusterProvider(20);
+      rebaseProvider.rebaseAssetsNumerator = 1n;
+      rebaseProvider.rebaseAssetsDenominator = 2n;
+      rebaseProvider.throwOnRebaseConversion = true;
+      const { signer: rebaseSigner, sentTxs: rebaseSentTxs } =
+        createMockSigner(rebaseProvider);
+      const rebaseMp = createTestMultiProvider();
+      rebaseMp.setProvider('destchain', rebaseProvider);
+      rebaseMp.setSigner('destchain', rebaseSigner);
+
+      rebaseProvider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 20,
+          logIndex: 0,
+          txHashByte: 'b3',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_CAROL),
+          amountOrId: 3_000_000n,
+          blockNumber: 20,
+          logIndex: 1,
+          txHashByte: 'b4',
+        }),
+      );
+
+      const rebaseTargets = buildDusterChainTargets({
+        multiProvider: rebaseMp,
+        warpCoreConfigs: [
+          {
+            tokens: [
+              SAMPLE_WARP_CORE_CONFIG.tokens[0],
+              {
+                ...SAMPLE_WARP_CORE_CONFIG.tokens[1],
+                standard: TokenStandard.EvmHypSyntheticRebase,
+              },
+            ],
+          },
+        ],
+        chainsFilter: ['destchain'],
+        minTransferAmount: '1',
+        lookbackBlocks: 0,
+      });
+
+      const rebaseDuster = new WarpRecipientDuster(rebaseMp, rebaseTargets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+      });
+
+      const failedRebaseCycle = await rebaseDuster.runCycle();
+      expect(failedRebaseCycle.totalFailed).to.equal(1);
+      expect(failedRebaseCycle.totalDusted).to.equal(0);
+      expect(rebaseSentTxs).to.have.lengthOf(0);
+
+      rebaseProvider.throwOnRebaseConversion = false;
+      const recoveredRebaseCycle = await rebaseDuster.runCycle();
+      expect(recoveredRebaseCycle.totalFailed).to.equal(0);
+      expect(recoveredRebaseCycle.totalDusted).to.equal(1);
+      expect(rebaseSentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_CAROL),
+      ]);
+    });
+
+    it('does not let a completed replay suppress a new transfer in a later chunk after cooldown expires', async () => {
+      let fakeNow = 1_700_000_000_000;
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(15);
+      const failBob = new Set([RECIPIENT_BOB.toLowerCase()]);
+      const { signer, sentTxs } = createMockSigner(provider, {
+        failForRecipients: failBob,
+        onBeforeConfirm: (tx) => {
+          if (tx.to === utils.getAddress(RECIPIENT_BOB)) {
+            fakeNow += 2_000;
+          }
+        },
+      });
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      // Chunk 1 (10..12): Alice succeeds at t=0, Bob fails so chunk 1 stays uncommitted.
+      // Chunk 2 (13..15): distinct transfer to Alice at block 14.
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: 'c1',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_BOB),
+          amountOrId: 1_000_000n,
+          blockNumber: 11,
+          logIndex: 0,
+          txHashByte: 'c2',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 14,
+          logIndex: 0,
+          txHashByte: 'c3',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        lookbackBlocks: 5,
+        maxBlockRange: 3,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 5_000,
+        dryRun: false,
+        now: () => fakeNow,
+      });
+
+      // Cycle 1 at t=0: Alice paid in chunk 1, Bob fails in chunk 1
+      const cycle1 = await duster.runCycle();
+      expect(cycle1.totalDusted).to.equal(1);
+      expect(cycle1.totalFailed).to.equal(1);
+
+      // Alice spends her dust; advance clock to t=4_000 (1s of cooldown remaining when chunk 1 replays)
+      provider.setBalance(RECIPIENT_ALICE, 0n);
+      fakeNow += 4_000;
+      failBob.clear();
+
+      // Cycle 2: chunk 1 replays Alice's completed transfer (1s cooldown left -> skipped-cooldown),
+      // then Bob's payment takes 2s (advancing fakeNow to t=6_000 > 5_000 cooldown),
+      // so Alice's distinct transfer in chunk 2 (block 14) is NOT suppressed and gets dusted!
+      const cycle2 = await duster.runCycle();
+      expect(cycle2.totalDusted).to.equal(2);
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_ALICE),
+        utils.getAddress(RECIPIENT_BOB),
+        utils.getAddress(RECIPIENT_ALICE),
+      ]);
+    });
+
+    it('applies maxDustsPerCycle cap to broadcasts even when a broadcast reverts on-chain', async () => {
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(12);
+      const revertSet = new Set([RECIPIENT_ALICE.toLowerCase()]);
+      const { signer, sentTxs, broadcastTxs } = createMockSigner(provider, {
+        revertForRecipients: revertSet,
+      });
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: 'c4',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_BOB),
+          amountOrId: 1_000_000n,
+          blockNumber: 11,
+          logIndex: 0,
+          txHashByte: 'c5',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        lookbackBlocks: 2,
+        maxDustsPerCycle: 1,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        maxTransferAttempts: 1,
+      });
+
+      // Cycle 1: Alice broadcasts and reverts -> counts toward maxDustsPerCycle=1, so Bob hits skipped-cap!
+      const cycle1 = await duster.runCycle();
+      expect(broadcastTxs).to.have.lengthOf(1);
+      expect(sentTxs).to.have.lengthOf(0);
+      expect(cycle1.totalDusted).to.equal(0);
+      expect(cycle1.chains[0].actions.map((a) => a.status)).to.deep.equal([
+        'failed-terminal',
+        'skipped-cap',
+      ]);
+
+      // Cycle 2: Bob is dusted in the next cycle
+      const cycle2 = await duster.runCycle();
+      expect(broadcastTxs).to.have.lengthOf(2);
+      expect(sentTxs.map((t) => t.to)).to.deep.equal([
+        utils.getAddress(RECIPIENT_BOB),
+      ]);
+      expect(cycle2.totalDusted).to.equal(1);
+    });
+
+    it('includes OP Stack L1 data and operator fees in funder reserve check, refreshes funder balance after fee quote, and keeps fee RPC outages retryable', async () => {
+      const mp = createTestMultiProvider({
+        destchain: {
+          chainId: 10,
+          technicalStack: ChainTechnicalStack.OpStack,
+        },
+      });
+      const provider = new MockDusterProvider(10);
+      // L2 execution fee bound = 21_000 * 1.2 gwei = 0.0000252 ETH
+      // L1 data fee = 0.001 ETH (buffered 1.2x = 0.0012 ETH), operator fee = 0.0003 ETH
+      provider.opStackL1FeeWei = utils.parseEther('0.001').toBigInt();
+      provider.opStackOperatorFeeWei = utils.parseEther('0.0003').toBigInt();
+      const { signer, broadcastTxs } = createMockSigner(provider);
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: 'd1',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.005',
+        minFunderBalance: '1',
+        lookbackBlocks: 0,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        maxTransferAttempts: 2,
+      });
+
+      // 1) Repeated getFeeData() outages (> maxTransferAttempts=2) do NOT spend Alice's retry budget
+      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('2').toBigInt());
+      provider.throwOnGetFeeData = true;
+      for (let i = 0; i < 3; i += 1) {
+        const feeOutageCycle = await duster.runCycle();
+        expect(feeOutageCycle.totalFailed).to.equal(1);
+        expect(feeOutageCycle.totalTerminalFailed).to.equal(0);
+      }
+      provider.throwOnGetFeeData = false;
+
+      // 2) Wallet covers reserve (1) + dust (0.005) + L2 execution fee (0.0000252),
+      //    e.g. 1.0055 ETH, which would pass without OP Stack L1/operator fees, but is rejected once they are included!
+      provider.setBalance(
+        FUNDER_ADDRESS,
+        utils.parseEther('1.0055').toBigInt(),
+      );
+      const opShortfallCycle = await duster.runCycle();
+      expect(opShortfallCycle.totalDusted).to.equal(0);
+      expect(opShortfallCycle.chains[0].actions[0].status).to.equal(
+        'skipped-funder-balance',
+      );
+      expect(broadcastTxs).to.have.lengthOf(0);
+
+      // 3) Concurrent debit during getFeeData() drops balance from 2 ETH to 1.005 ETH -> caught by post-quote refresh
+      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('2').toBigInt());
+      provider.onAfterFeeDataHook = () => {
+        provider.setBalance(
+          FUNDER_ADDRESS,
+          utils.parseEther('1.005').toBigInt(),
+        );
+      };
+      const concurrentDebitCycle = await duster.runCycle();
+      expect(concurrentDebitCycle.totalDusted).to.equal(0);
+      expect(concurrentDebitCycle.chains[0].actions[0].status).to.equal(
+        'skipped-funder-balance',
+      );
+      expect(broadcastTxs).to.have.lengthOf(0);
+      provider.onAfterFeeDataHook = undefined;
+
+      // 4) Sufficient balance (1.01 ETH) covering reserve + dust + L2 + L1 + operator fees now succeeds!
+      provider.setBalance(FUNDER_ADDRESS, utils.parseEther('1.01').toBigInt());
+      const opSuccessCycle = await duster.runCycle();
+      expect(opSuccessCycle.totalDusted).to.equal(1);
+      expect(broadcastTxs).to.have.lengthOf(1);
+
+      // 5) Uncovered technicalStack (ZkSync) rejects nonzero minFunderBalance upfront
+      const zkMp = createTestMultiProvider({
+        destchain: {
+          technicalStack: ChainTechnicalStack.ZkSync,
+        },
+      });
+      expect(() =>
+        buildDusterChainTargets({
+          multiProvider: zkMp,
+          warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+          chainsFilter: ['destchain'],
+          minFunderBalance: '0.5',
+        }),
+      ).to.throw(/minFunderBalance reserve guarantee is not supported/);
+    });
+
+    it('records repriced TRANSACTION_REPLACED payments as confirmed while keeping cancelled or unrelated replacements on the failure path', async () => {
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(10);
+      const replacements = new Map<string, ReplacementBehavior>([
+        [
+          RECIPIENT_ALICE.toLowerCase(),
+          {
+            reason: 'repriced',
+            cancelled: false,
+            replacementHashByte: 'e1',
+          },
+        ],
+        [
+          RECIPIENT_BOB.toLowerCase(),
+          {
+            reason: 'cancelled',
+            cancelled: true,
+            replacementTo: FUNDER_ADDRESS,
+            replacementValueWei: 0n,
+            replacementHashByte: 'e2',
+          },
+        ],
+        [
+          RECIPIENT_CAROL.toLowerCase(),
+          {
+            reason: 'replaced',
+            cancelled: false,
+            replacementTo: FUNDER_ADDRESS,
+            replacementHashByte: 'e3',
+          },
+        ],
+      ]);
+      const { signer } = createMockSigner(provider, {
+        replaceForRecipients: replacements,
+      });
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: 'd2',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_BOB),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 1,
+          txHashByte: 'd3',
+        }),
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_CAROL),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 2,
+          txHashByte: 'd4',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        lookbackBlocks: 0,
+      });
+
+      const duster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+      });
+
+      const cycle = await duster.runCycle();
+      expect(cycle.totalDusted).to.equal(1);
+      expect(cycle.totalFailed).to.equal(2);
+      const aliceAction = cycle.chains[0].actions.find(
+        (a) => a.recipient === utils.getAddress(RECIPIENT_ALICE),
+      );
+      const bobAction = cycle.chains[0].actions.find(
+        (a) => a.recipient === utils.getAddress(RECIPIENT_BOB),
+      );
+      const carolAction = cycle.chains[0].actions.find(
+        (a) => a.recipient === utils.getAddress(RECIPIENT_CAROL),
+      );
+      expect(aliceAction?.status).to.equal('dusted');
+      expect(aliceAction?.dustTxHash).to.equal(makeHash('e1'));
+      expect(bobAction?.status).to.equal('failed');
+      expect(carolAction?.status).to.equal('failed');
+    });
+
+    it('reconciles durably recorded pending submissions on restart without paying the same recipient twice', async () => {
+      const stateFile = path.join(tempDir, 'reconcile-restart-state.json');
+      const mp = createTestMultiProvider();
+      const provider = new MockDusterProvider(10);
+      let simulateWaitCrash = true;
+      const { signer, broadcastTxs, sentTxs } = createMockSigner(provider, {
+        onBeforeConfirm: () => {
+          if (simulateWaitCrash) {
+            throw new Error('Simulated RPC disconnect before wait resolved');
+          }
+        },
+      });
+      mp.setProvider('destchain', provider);
+      mp.setSigner('destchain', signer);
+
+      provider.logs.push(
+        encodeReceivedTransferLog({
+          originDomain: 100,
+          recipientBytes32: addressToBytes32(RECIPIENT_ALICE),
+          amountOrId: 1_000_000n,
+          blockNumber: 10,
+          logIndex: 0,
+          txHashByte: 'f1',
+        }),
+      );
+
+      const targets = buildDusterChainTargets({
+        multiProvider: mp,
+        warpCoreConfigs: [SAMPLE_WARP_CORE_CONFIG],
+        chainsFilter: ['destchain'],
+        dustAmount: '0.001',
+        lookbackBlocks: 0,
+      });
+
+      const firstDuster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        stateFile,
+      });
+
+      // Cycle 1: broadcast mines on-chain, then wait() fails before post-confirmation checkpoint write
+      const crashedSummary = await firstDuster.runCycle();
+      expect(crashedSummary.totalDusted).to.equal(0);
+      expect(crashedSummary.totalFailed).to.equal(1);
+      expect(broadcastTxs).to.have.lengthOf(1);
+      expect(sentTxs).to.have.lengthOf(1);
+
+      // Even if Alice spends all her dust (balance == 0 <= maxRecipientBalance) and txHash was stripped
+      // (simulating crash before sendTransaction HTTP response returned), nonce/block reconciliation finds
+      // the mined payment on restart and NEVER broadcasts a second dust transaction!
+      provider.setBalance(RECIPIENT_ALICE, 0n);
+      const diskState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const workItemKey = Object.keys(
+        diskState.pendingSubmissions.destchain,
+      )[0];
+      delete diskState.pendingSubmissions.destchain[workItemKey].txHash;
+      fs.writeFileSync(stateFile, JSON.stringify(diskState, null, 2));
+
+      simulateWaitCrash = false;
+      const restartedDuster = new WarpRecipientDuster(mp, targets, {
+        pollIntervalMs: 1000,
+        recipientCooldownMs: 60_000,
+        dryRun: false,
+        stateFile,
+      });
+
+      const reconciledSummary = await restartedDuster.runCycle();
+      expect(reconciledSummary.totalDusted).to.equal(1);
+      expect(reconciledSummary.totalFailed).to.equal(0);
+      expect(reconciledSummary.chains[0].actions[0].dustTxHash).to.equal(
+        sentTxs[0].txHash,
+      );
+      // Still only 1 broadcast and 1 sent payment!
+      expect(broadcastTxs).to.have.lengthOf(1);
+      expect(sentTxs).to.have.lengthOf(1);
+
+      const finalState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      expect(finalState.pendingSubmissions).to.deep.equal({});
+      expect(finalState.lastProcessedBlocks.destchain).to.equal(10);
     });
   });
 });
