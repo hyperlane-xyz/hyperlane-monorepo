@@ -15,6 +15,10 @@ import type {
   KeyFunderConfig,
   ResolvedKeyConfig,
 } from '../config/types.js';
+import {
+  isCosmosProtocol,
+  type CosmosChainClient,
+} from '../cosmos/CosmosChainClient.js';
 import type { KeyFunderMetrics } from '../metrics/Metrics.js';
 
 const MIN_DELTA_NUMERATOR = BigNumber.from(6);
@@ -27,6 +31,8 @@ export interface KeyFunderOptions {
   metrics?: KeyFunderMetrics;
   skipIgpClaim?: boolean;
   igp?: HyperlaneIgp;
+  cosmosClients?: Record<string, CosmosChainClient>;
+  cosmosClientErrors?: Record<string, Error>;
 }
 
 export class KeyFunder {
@@ -109,6 +115,7 @@ export class KeyFunder {
     const logger = this.options.logger.child({ chain });
 
     await this.validateGasTokenDecimals(chain);
+    this.validateChainAmounts(chain, chainConfig);
 
     if (!this.options.skipIgpClaim && chainConfig.igp) {
       await this.claimFromIgp(chain, chainConfig);
@@ -141,9 +148,74 @@ export class KeyFunder {
     logger.info({ durationSeconds }, 'Chain funding completed');
   }
 
+  private getCosmosClient(chain: string): CosmosChainClient | undefined {
+    const connectionError = this.options.cosmosClientErrors?.[chain];
+    if (connectionError) {
+      throw connectionError;
+    }
+    const configuredClient = this.options.cosmosClients?.[chain];
+    const metadata = this.multiProvider.tryGetChainMetadata(chain);
+    if (isCosmosProtocol(metadata?.protocol)) {
+      assert(
+        configuredClient,
+        `Missing CosmosChainClient for Cosmos chain: ${chain}`,
+      );
+      return configuredClient;
+    }
+    return configuredClient;
+  }
+
+  private validateChainAmounts(chain: string, chainConfig: ChainConfig): void {
+    const decimals = this.getNativeDecimals(chain);
+
+    if (chainConfig.igp) {
+      parseAmountForDecimals(
+        chainConfig.igp.claimThreshold,
+        decimals,
+        'igp.claimThreshold',
+        chain,
+      );
+    }
+
+    if (chainConfig.balances) {
+      for (const [roleName, desiredBalance] of Object.entries(
+        chainConfig.balances,
+      )) {
+        parseAmountForDecimals(
+          desiredBalance,
+          decimals,
+          `balances.${roleName}`,
+          chain,
+        );
+      }
+    }
+
+    if (chainConfig.sweep?.enabled) {
+      const sweepConfig = chainConfig.sweep;
+      if (!sweepConfig.address || !sweepConfig.threshold) {
+        throw new Error(
+          `Sweep config is invalid for chain ${chain}: address and threshold are required when sweep is enabled`,
+        );
+      }
+      const threshold = parseAmountForDecimals(
+        sweepConfig.threshold,
+        decimals,
+        'sweep.threshold',
+        chain,
+      );
+      calculateMultipliedBalance(threshold, sweepConfig.targetMultiplier);
+      calculateMultipliedBalance(threshold, sweepConfig.triggerMultiplier);
+    }
+  }
+
   private async validateGasTokenDecimals(chain: string): Promise<void> {
     const token = this.config.chains[chain].erc20GasToken;
     if (!token || this.validatedGasTokens.has(chain)) return;
+
+    assert(
+      !this.getCosmosClient(chain),
+      `erc20GasToken is not supported on Cosmos chain ${chain}`,
+    );
 
     const decimals = await ERC20__factory.connect(
       token.address,
@@ -157,14 +229,27 @@ export class KeyFunder {
   }
 
   private getNativeDecimals(chain: string): number {
+    const cosmosClient = this.getCosmosClient(chain);
+    const metadata = this.multiProvider.tryGetChainMetadata(chain);
+    const nativeToken =
+      metadata?.nativeToken ??
+      (
+        this.multiProvider.getChainMetadata(chain) as
+          | { nativeToken?: { decimals?: number } }
+          | undefined
+      )?.nativeToken;
     return (
       this.config.chains[chain].erc20GasToken?.decimals ??
-      this.multiProvider.getChainMetadata(chain).nativeToken?.decimals ??
-      18
+      nativeToken?.decimals ??
+      (cosmosClient ? 6 : 18)
     );
   }
 
   private async getBalance(chain: string, address: string): Promise<BigNumber> {
+    const cosmosClient = this.getCosmosClient(chain);
+    if (cosmosClient) {
+      return cosmosClient.getBalance(address);
+    }
     const token = this.config.chains[chain].erc20GasToken;
     const provider = this.multiProvider.getProvider(chain);
     return token
@@ -172,7 +257,19 @@ export class KeyFunder {
       : provider.getBalance(address);
   }
 
+  private async getFunderAddress(chain: string): Promise<string> {
+    const cosmosClient = this.getCosmosClient(chain);
+    if (cosmosClient) {
+      return cosmosClient.getFunderAddress();
+    }
+    return this.multiProvider.getSignerAddress(chain);
+  }
+
   private async getFunderBalance(chain: string): Promise<BigNumber> {
+    const cosmosClient = this.getCosmosClient(chain);
+    if (cosmosClient) {
+      return cosmosClient.getBalance(cosmosClient.getFunderAddress());
+    }
     const signer = this.multiProvider.getSigner(chain);
     return this.config.chains[chain].erc20GasToken
       ? this.getBalance(chain, await signer.getAddress())
@@ -210,8 +307,10 @@ export class KeyFunder {
   }
 
   private async recordFunderBalance(chain: string): Promise<void> {
-    const signer = this.multiProvider.getSigner(chain);
-    const funderAddress = await signer.getAddress();
+    const cosmosClient = this.getCosmosClient(chain);
+    const funderAddress = cosmosClient
+      ? cosmosClient.getFunderAddress()
+      : await this.multiProvider.getSigner(chain).getAddress();
     const funderBalance = await this.getFunderBalance(chain);
     const balance = parseFloat(
       ethers.utils.formatUnits(funderBalance, this.getNativeDecimals(chain)),
@@ -244,9 +343,17 @@ export class KeyFunder {
         continue;
       }
       const roleConfig = this.config.roles[roleName];
+      const address = roleConfig.chainAddresses?.[chain] ?? roleConfig.address;
+      if (!address) {
+        this.options.logger.warn(
+          { chain, role: roleName },
+          'Role has no address configured for chain, skipping',
+        );
+        continue;
+      }
 
       resolvedKeys.push({
-        address: roleConfig.address,
+        address,
         role: roleName,
         desiredBalance,
       });
@@ -260,19 +367,59 @@ export class KeyFunder {
     chainConfig: ChainConfig,
   ): Promise<void> {
     const igpConfig = chainConfig.igp;
-    if (!igpConfig || !this.options.igp) {
+    if (!igpConfig) {
+      return;
+    }
+
+    const cosmosClient = this.getCosmosClient(chain);
+    if (!cosmosClient && !this.options.igp) {
       return;
     }
 
     const logger = this.options.logger.child({ chain, operation: 'igp-claim' });
-    const igpContract =
-      this.options.igp.getContracts(chain).interchainGasPaymaster;
     const decimals = this.getNativeDecimals(chain);
-    const igpBalance = await this.getBalance(chain, igpContract.address);
-    const claimThreshold = ethers.utils.parseUnits(
+    const claimThreshold = parseAmountForDecimals(
       igpConfig.claimThreshold,
       decimals,
+      'igp.claimThreshold',
+      chain,
     );
+
+    if (cosmosClient) {
+      const igpBalance = await cosmosClient.getIgpClaimableBalance(
+        igpConfig.address,
+      );
+      this.options.metrics?.recordIgpBalance(
+        chain,
+        parseFloat(ethers.utils.formatUnits(igpBalance, decimals)),
+      );
+      logger.info(
+        {
+          igpBalance: ethers.utils.formatUnits(igpBalance, decimals),
+          claimThreshold: ethers.utils.formatUnits(claimThreshold, decimals),
+        },
+        'Checking IGP balance',
+      );
+      if (igpBalance.gt(claimThreshold)) {
+        logger.info('IGP balance exceeds threshold, claiming');
+        const tx = await cosmosClient.claimIgp(igpConfig.address);
+        logger.info(
+          {
+            txHash: tx.transactionHash,
+            txUrl: this.multiProvider.tryGetExplorerTxUrl(chain, {
+              hash: tx.transactionHash,
+            }),
+          },
+          'IGP claim completed',
+        );
+      }
+      return;
+    }
+
+    assert(this.options.igp, `Missing HyperlaneIgp instance for ${chain}`);
+    const igpContract =
+      this.options.igp.getContracts(chain).interchainGasPaymaster;
+    const igpBalance = await this.getBalance(chain, igpContract.address);
 
     this.options.metrics?.recordIgpBalance(
       chain,
@@ -318,9 +465,11 @@ export class KeyFunder {
     });
 
     const decimals = this.getNativeDecimals(chain);
-    const desiredBalance = ethers.utils.parseUnits(
+    const desiredBalance = parseAmountForDecimals(
       key.desiredBalance,
       decimals,
+      `balances.${key.role}`,
+      chain,
     );
     const currentBalance = await this.getBalance(chain, key.address);
     const fundingAmount = this.calculateFundingAmount(
@@ -343,7 +492,7 @@ export class KeyFunder {
       return;
     }
 
-    const funderAddress = await this.multiProvider.getSignerAddress(chain);
+    const funderAddress = await this.getFunderAddress(chain);
     const funderBalance = await this.getFunderBalance(chain);
 
     if (funderBalance.lt(fundingAmount)) {
@@ -370,10 +519,13 @@ export class KeyFunder {
       'Funding key',
     );
 
-    const tx = await this.multiProvider.sendTransaction(
-      chain,
-      await this.prepareTransfer(chain, key.address, fundingAmount),
-    );
+    const cosmosClient = this.getCosmosClient(chain);
+    const tx = cosmosClient
+      ? await cosmosClient.sendNativeTokens(key.address, fundingAmount)
+      : await this.multiProvider.sendTransaction(
+          chain,
+          await this.prepareTransfer(chain, key.address, fundingAmount),
+        );
 
     this.options.metrics?.recordFundingAmount(
       chain,
@@ -425,7 +577,12 @@ export class KeyFunder {
     }
 
     const decimals = this.getNativeDecimals(chain);
-    const threshold = ethers.utils.parseUnits(sweepConfig.threshold, decimals);
+    const threshold = parseAmountForDecimals(
+      sweepConfig.threshold,
+      decimals,
+      'sweep.threshold',
+      chain,
+    );
     const targetBalance = calculateMultipliedBalance(
       threshold,
       sweepConfig.targetMultiplier,
@@ -448,61 +605,83 @@ export class KeyFunder {
 
     if (funderBalance.gt(triggerThreshold)) {
       let sweepAmount = funderBalance.sub(targetBalance);
-      const transfer = await this.prepareTransfer(
-        chain,
-        sweepConfig.address,
-        sweepAmount,
-      );
-      let transaction = transfer;
-      if (
-        !chainConfig.erc20GasToken &&
-        this.multiProvider.getChainMetadata(chain).technicalStack ===
-          ChainTechnicalStack.ArbitrumNitro
-      ) {
-        // Reserve the same buffered limit and fee cap that will be submitted.
-        const populated = await this.multiProvider
-          .getSigner(chain)
-          .populateTransaction(
-            await this.multiProvider.prepareTx(chain, transfer),
+      const cosmosClient = this.getCosmosClient(chain);
+      let tx: { transactionHash: string };
+
+      if (cosmosClient) {
+        logger.info(
+          {
+            sweepAmount: ethers.utils.formatUnits(sweepAmount, decimals),
+            sweepAddress: sweepConfig.address,
+          },
+          'Sweeping excess funds',
+        );
+        tx = await cosmosClient.sendNativeTokens(
+          sweepConfig.address,
+          sweepAmount,
+        );
+      } else {
+        const transfer = await this.prepareTransfer(
+          chain,
+          sweepConfig.address,
+          sweepAmount,
+        );
+        let transaction = transfer;
+        if (
+          !chainConfig.erc20GasToken &&
+          this.multiProvider.getChainMetadata(chain).technicalStack ===
+            ChainTechnicalStack.ArbitrumNitro
+        ) {
+          // Reserve the same buffered limit and fee cap that will be submitted.
+          const populated = await this.multiProvider
+            .getSigner(chain)
+            .populateTransaction(
+              await this.multiProvider.prepareTx(chain, transfer),
+            );
+          const gasPrice = populated.maxFeePerGas ?? populated.gasPrice;
+          assert(
+            populated.gasLimit && gasPrice,
+            'Missing sweep gas parameters',
           );
-        const gasPrice = populated.maxFeePerGas ?? populated.gasPrice;
-        assert(populated.gasLimit && gasPrice, 'Missing sweep gas parameters');
-        const gasLimit = BigNumber.from(populated.gasLimit);
-        const gasCost = gasLimit.mul(gasPrice);
-        if (sweepAmount.lte(gasCost)) {
-          logger.info('Sweep surplus cannot cover buffered gas cost, skipping');
-          return;
+          const gasLimit = BigNumber.from(populated.gasLimit);
+          const gasCost = gasLimit.mul(gasPrice);
+          if (sweepAmount.lte(gasCost)) {
+            logger.info(
+              'Sweep surplus cannot cover buffered gas cost, skipping',
+            );
+            return;
+          }
+          sweepAmount = sweepAmount.sub(gasCost);
+          transaction = {
+            ...transfer,
+            value: sweepAmount,
+            gasLimit,
+            type: populated.type,
+            gasPrice:
+              populated.gasPrice == null
+                ? undefined
+                : BigNumber.from(populated.gasPrice),
+            maxFeePerGas:
+              populated.maxFeePerGas == null
+                ? undefined
+                : BigNumber.from(populated.maxFeePerGas),
+            maxPriorityFeePerGas:
+              populated.maxPriorityFeePerGas == null
+                ? undefined
+                : BigNumber.from(populated.maxPriorityFeePerGas),
+          };
         }
-        sweepAmount = sweepAmount.sub(gasCost);
-        transaction = {
-          ...transfer,
-          value: sweepAmount,
-          gasLimit,
-          type: populated.type,
-          gasPrice:
-            populated.gasPrice == null
-              ? undefined
-              : BigNumber.from(populated.gasPrice),
-          maxFeePerGas:
-            populated.maxFeePerGas == null
-              ? undefined
-              : BigNumber.from(populated.maxFeePerGas),
-          maxPriorityFeePerGas:
-            populated.maxPriorityFeePerGas == null
-              ? undefined
-              : BigNumber.from(populated.maxPriorityFeePerGas),
-        };
+
+        logger.info(
+          {
+            sweepAmount: ethers.utils.formatUnits(sweepAmount, decimals),
+            sweepAddress: sweepConfig.address,
+          },
+          'Sweeping excess funds',
+        );
+
+        tx = await this.multiProvider.sendTransaction(chain, transaction);
       }
-
-      logger.info(
-        {
-          sweepAmount: ethers.utils.formatUnits(sweepAmount, decimals),
-          sweepAddress: sweepConfig.address,
-        },
-        'Sweeping excess funds',
-      );
-
-      const tx = await this.multiProvider.sendTransaction(chain, transaction);
 
       this.options.metrics?.recordSweepAmount(
         chain,
@@ -522,6 +701,34 @@ export class KeyFunder {
       logger.debug('Funder balance below trigger threshold, no sweep needed');
     }
   }
+}
+
+/**
+ * Parses a decimal token amount against the chain's native decimals,
+ * allowing trailing fractional zeros while rejecting excess significant digits.
+ */
+export function parseAmountForDecimals(
+  amount: string,
+  decimals: number,
+  fieldName: string,
+  chain: string,
+): BigNumber {
+  assert(
+    /^\d+(?:\.\d+)?$/.test(amount),
+    `Invalid decimal amount "${amount}" for ${fieldName} on ${chain}`,
+  );
+  const dotIndex = amount.indexOf('.');
+  const whole = dotIndex === -1 ? amount : amount.slice(0, dotIndex);
+  const fraction = dotIndex === -1 ? '' : amount.slice(dotIndex + 1);
+  const trimmedFraction = fraction.replace(/0+$/, '');
+  if (trimmedFraction.length > decimals) {
+    throw new Error(
+      `Configured ${fieldName} "${amount}" on ${chain} exceeds chain token precision (${decimals} decimals)`,
+    );
+  }
+  const normalized =
+    trimmedFraction.length > 0 ? `${whole}.${trimmedFraction}` : whole;
+  return ethers.utils.parseUnits(normalized, decimals);
 }
 
 /**

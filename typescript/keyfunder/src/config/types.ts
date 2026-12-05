@@ -1,10 +1,41 @@
 import { z } from 'zod';
 
-const AddressSchema = z
+import { isValidCosmosBech32Address } from '../cosmos/CosmosChainClient.js';
+
+const EVM_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
+const COSMOS_NATIVE_ID_REGEX = /^0x[a-fA-F0-9]{64}$/;
+
+export { isValidCosmosBech32Address };
+
+const EvmAddressSchema = z
   .string()
   .regex(
-    /^0x[a-fA-F0-9]{40}$/,
+    EVM_ADDRESS_REGEX,
     'Must be a valid Ethereum address (0x-prefixed, 40 hex characters)',
+  );
+
+const WalletAddressSchema = z
+  .string()
+  .refine(
+    (value) =>
+      EVM_ADDRESS_REGEX.test(value) || isValidCosmosBech32Address(value),
+    {
+      message:
+        'Must be a valid Ethereum (0x-prefixed, 40 hex characters) or Cosmos Bech32 address',
+    },
+  );
+
+const IgpAddressSchema = z
+  .string()
+  .refine(
+    (value) =>
+      EVM_ADDRESS_REGEX.test(value) ||
+      COSMOS_NATIVE_ID_REGEX.test(value) ||
+      isValidCosmosBech32Address(value),
+    {
+      message:
+        'Must be a valid Ethereum IGP address, 32-byte hex CosmosNative IGP ID, or CosmWasm Bech32 contract address',
+    },
   );
 
 // Requires leading digit (e.g., "0.5" not ".5") for YAML readability
@@ -15,12 +46,25 @@ const BalanceStringSchema = z
     'Must be a valid non-negative decimal string with leading digit (e.g., "0.5" not ".5", up to 18 decimals)',
   );
 
-export const RoleConfigSchema = z.object({
-  address: AddressSchema,
-});
+export const RoleConfigSchema = z
+  .object({
+    address: WalletAddressSchema.optional(),
+    chainAddresses: z.record(z.string(), WalletAddressSchema).optional(),
+  })
+  .refine(
+    (data) =>
+      Boolean(data.address) ||
+      Boolean(
+        data.chainAddresses && Object.keys(data.chainAddresses).length > 0,
+      ),
+    {
+      message:
+        'Role config must specify at least an address or non-empty chainAddresses',
+    },
+  );
 
 export const IgpConfigSchema = z.object({
-  address: AddressSchema,
+  address: IgpAddressSchema,
   claimThreshold: BalanceStringSchema,
 });
 
@@ -33,7 +77,7 @@ const MAX_TRIGGER = 200.0;
 export const SweepConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
-    address: AddressSchema.optional(),
+    address: WalletAddressSchema.optional(),
     targetMultiplier: z
       .number()
       .min(MIN_TARGET, `Target multiplier must be at least ${MIN_TARGET}`)
@@ -46,11 +90,11 @@ export const SweepConfigSchema = z
       .default(2.0),
     threshold: BalanceStringSchema.optional(),
   })
-  .refine((data) => !data.enabled || !!data.address, {
+  .refine((data) => !data.enabled || Boolean(data.address), {
     message: 'Sweep address is required when sweep is enabled',
     path: ['address'],
   })
-  .refine((data) => !data.enabled || !!data.threshold, {
+  .refine((data) => !data.enabled || Boolean(data.threshold), {
     message: 'Sweep threshold is required when sweep is enabled',
     path: ['threshold'],
   })
@@ -71,7 +115,7 @@ export const ChainConfigSchema = z.object({
   // Explicit opt-in: some ERC20 native-token interfaces still support native sends.
   erc20GasToken: z
     .object({
-      address: AddressSchema,
+      address: EvmAddressSchema,
       decimals: z.number().int().min(0).max(255),
     })
     .optional(),
@@ -109,6 +153,29 @@ export const KeyFunderConfigSchema = z
     {
       message:
         'Chain balances reference undefined roles. All roles must be defined in the roles section.',
+    },
+  )
+  .refine(
+    (data) => {
+      for (const [chainName, chainConfig] of Object.entries(data.chains)) {
+        if (!chainConfig.balances) continue;
+        for (const roleName of Object.keys(chainConfig.balances)) {
+          if (!Object.prototype.hasOwnProperty.call(data.roles, roleName)) {
+            return false;
+          }
+          const roleConfig = data.roles[roleName];
+          const resolvedAddress =
+            roleConfig.chainAddresses?.[chainName] ?? roleConfig.address;
+          if (!resolvedAddress) {
+            return false;
+          }
+        }
+      }
+      return true;
+    },
+    {
+      message:
+        'Chain balances reference a role without an address configured for that chain.',
     },
   );
 
