@@ -338,6 +338,26 @@ pub fn build_cosmos_connection_conf(
         .parse_string()
         .end();
 
+    let eth_secp256k1_pub_key_type_url = chain
+        .chain(err)
+        .get_opt_key("ethSecp256k1PubKeyTypeUrl")
+        .parse_string()
+        .end()
+        .map(str::to_owned);
+    // Only type URLs the provider can also read back: a transaction signed
+    // under any other URL could not be indexed.
+    if let Some(type_url) = &eth_secp256k1_pub_key_type_url {
+        if !h_cosmos::is_eth_secp256k1_type_url(type_url) {
+            local_err.push(
+                (&chain.cwp).add("eth_secp256k1_pub_key_type_url"),
+                eyre!(
+                    "unsupported eth_secp256k1 public key type URL {type_url}; expected one of {}",
+                    h_cosmos::ETH_SECP256K1_PUB_KEY_TYPE_URLS.join(", ")
+                ),
+            );
+        }
+    }
+
     if !local_err.is_ok() {
         err.merge(local_err);
         return None;
@@ -369,7 +389,8 @@ pub fn build_cosmos_connection_conf(
         native_token,
         gas_multiplier,
         compat_mode,
-    );
+    )
+    .map(|config| config.with_eth_secp256k1_pub_key_type_url(eth_secp256k1_pub_key_type_url));
 
     match config {
         Err(e) => {
@@ -1126,6 +1147,53 @@ mod tests {
             });
             assert_eq!(version, expected);
             assert_eq!(errors.is_ok(), expected.is_some());
+        }
+    }
+
+    #[test]
+    fn cosmos_eth_secp256k1_pub_key_type_url_is_opt_in() {
+        let mut cases = vec![(json!({}), Some(None))];
+        for type_url in h_cosmos::ETH_SECP256K1_PUB_KEY_TYPE_URLS {
+            cases.push((
+                json!({ "ethsecp256k1pubkeytypeurl": type_url }),
+                Some(Some(type_url)),
+            ));
+        }
+        // A URL the provider could sign with but not read back is refused.
+        cases.push((
+            json!({"ethsecp256k1pubkeytypeurl": "/example.crypto.v1.ethsecp256k1.PubKey"}),
+            None,
+        ));
+        for (extra, expected) in cases {
+            let mut value = json!({
+                "chainid": "evm-test-1",
+                "grpcurls": [{"http": "http://localhost:9090"}],
+                "bech32prefix": "cosmos",
+                "gasprice": {"denom": "atest", "amount": "0.1"},
+                "contractaddressbytes": 32,
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let chain = ValueParser::new(ConfigPath::default(), &value);
+            let mut errors = ConfigParsingError::default();
+            let connection = build_cosmos_connection_conf(
+                &[Url::parse("http://localhost:26657").unwrap()],
+                &chain,
+                &mut errors,
+                OpSubmissionConfig::default(),
+                HyperlaneDomainProtocol::CosmosNative,
+            );
+            let Some(expected) = expected else {
+                assert!(!errors.is_ok() && connection.is_none());
+                continue;
+            };
+            assert!(errors.is_ok(), "{errors:?}");
+            let Some(ChainConnectionConf::CosmosNative(connection)) = connection else {
+                panic!("expected a cosmos native connection");
+            };
+            assert_eq!(connection.get_eth_secp256k1_pub_key_type_url(), expected);
         }
     }
 

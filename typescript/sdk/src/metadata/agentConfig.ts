@@ -170,6 +170,16 @@ const AgentCosmosChainMetadataSchema = z.object({
     .positive()
     .lte(32)
     .describe('The number of bytes used to represent a contract address.'),
+  ethSecp256k1PubKeyTypeUrl: z
+    .enum([
+      '/cosmos.evm.crypto.v1.ethsecp256k1.PubKey',
+      '/ethermint.crypto.v1.ethsecp256k1.PubKey',
+      '/injective.crypto.v1beta1.ethsecp256k1.PubKey',
+    ])
+    .optional()
+    .describe(
+      'For chains built on cosmos/evm, which accept only eth_secp256k1 transaction signers: the public key type URL, e.g. /cosmos.evm.crypto.v1.ethsecp256k1.PubKey. When set, transactions are signed over keccak256(SignDoc).',
+    ),
 });
 
 export type AgentCosmosGasPrice = z.infer<

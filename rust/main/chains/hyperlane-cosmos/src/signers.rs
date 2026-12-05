@@ -4,6 +4,22 @@ use redact::Secret;
 
 use crate::{CosmosAddress, HyperlaneCosmosError};
 
+/// The eth_secp256k1 public key type URLs the provider can both sign with
+/// (`ethSecp256k1PubKeyTypeUrl`) and read back from indexed transactions. All
+/// share the cosmos secp256k1 `PubKey` layout (`bytes key = 1`).
+pub const ETH_SECP256K1_PUB_KEY_TYPE_URLS: [&str; 3] = [
+    // cosmos/evm
+    "/cosmos.evm.crypto.v1.ethsecp256k1.PubKey",
+    // ethermint and its descendants
+    "/ethermint.crypto.v1.ethsecp256k1.PubKey",
+    "/injective.crypto.v1beta1.ethsecp256k1.PubKey",
+];
+
+/// Whether `type_url` is one of [`ETH_SECP256K1_PUB_KEY_TYPE_URLS`].
+pub fn is_eth_secp256k1_type_url(type_url: &str) -> bool {
+    ETH_SECP256K1_PUB_KEY_TYPE_URLS.contains(&type_url)
+}
+
 #[derive(Clone, Debug)]
 /// Signer for cosmos chain
 pub struct Signer {
@@ -60,6 +76,22 @@ impl Signer {
     /// gets digest of the cosmos account
     pub fn address_h256(&self) -> H256 {
         self.address.digest()
+    }
+
+    /// Sign a 32-byte prehash the way eth_secp256k1 verifiers (cosmos/evm,
+    /// go-ethereum) expect: a 64-byte R||S with S in the lower half of the
+    /// curve order. No recovery id: those verifiers reject 65 bytes or
+    /// ignore the 65th.
+    pub fn sign_eth_prehash(&self, digest: &[u8; 32]) -> ChainResult<[u8; 64]> {
+        use k256::ecdsa::signature::hazmat::PrehashSigner;
+
+        let key = k256::ecdsa::SigningKey::from_slice(self.private_key.expose_secret())
+            .map_err(|e| HyperlaneCosmosError::SignerInfoError(e.to_string()))?;
+        let signature: k256::ecdsa::Signature = key
+            .sign_prehash(digest)
+            .map_err(|e| HyperlaneCosmosError::SignerInfoError(e.to_string()))?;
+        let signature = signature.normalize_s().unwrap_or(signature);
+        Ok(signature.to_bytes().into())
     }
 }
 
