@@ -8,8 +8,8 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 use crate::dispatcher::{
-    metrics::DispatcherMetrics, DispatcherState, InclusionStage, InclusionStagePool, PayloadDb,
-    TransactionDb,
+    metrics::DispatcherMetrics, DispatcherState, DropTransactionOutcome, InclusionStage,
+    InclusionStagePool, PayloadDb, TransactionDb,
 };
 use crate::error::LanderError;
 use crate::payload::{DropReason as PayloadDropReason, PayloadStatus};
@@ -17,11 +17,13 @@ use crate::tests::test_utils::{
     are_all_txs_in_pool, are_no_txs_in_pool, create_random_txs_and_store_them, dummy_tx,
     initialize_payload_db, tmp_dbs, MockAdapter,
 };
-use crate::transaction::{DropReason as TxDropReason, Transaction, TransactionStatus};
-use crate::FullPayload;
+use crate::transaction::{
+    DropReason as TxDropReason, Transaction, TransactionStatus, TransactionUuid,
+};
+use crate::{CommandEntrypoint, DispatcherEntrypoint, FullPayload};
 
 use super::{
-    SubmitOutcome, MAX_REPROCESS_TXS_POLL_RATE, MAX_TX_STATUS_CHECK_DELAY,
+    SubmitOutcome, MAX_REPROCESS_TXS_POLL_RATE, MAX_TX_STATUS_CHECK_DELAY, OPERATOR_DROP_REASON,
     REPROCESS_TXS_LIVENESS_RATE, STAGE_NAME,
 };
 
@@ -1568,4 +1570,269 @@ async fn mev_deferrals_keep_state_and_retry_unfinished_simulation() {
             if phase == "simulation" { 2 } else { 1 }
         );
     }
+}
+
+fn drop_request_test_state(
+    mock_adapter: MockAdapter,
+) -> (
+    DispatcherState,
+    InclusionStagePool,
+    Arc<dyn PayloadDb>,
+    Arc<dyn TransactionDb>,
+) {
+    let (payload_db, tx_db, _) = tmp_dbs();
+    let state = DispatcherState::new(
+        payload_db.clone(),
+        tx_db.clone(),
+        Arc::new(mock_adapter),
+        DispatcherMetrics::dummy_instance(),
+        "test".to_string(),
+    );
+    (state, Default::default(), payload_db, tx_db)
+}
+
+/// An adapter answering the drop checks: payload delivery, then on-chain status.
+fn drop_check_adapter(
+    delivered: fn() -> Result<bool, LanderError>,
+    chain_status: fn() -> Result<TransactionStatus, LanderError>,
+) -> MockAdapter {
+    let mut mock_adapter = MockAdapter::new();
+    mock_adapter
+        .expect_payload_delivered()
+        .returning(move |_| delivered());
+    mock_adapter
+        .expect_tx_status()
+        .returning(move |_| chain_status());
+    mock_adapter
+}
+
+fn undelivered_and_pending() -> MockAdapter {
+    drop_check_adapter(|| Ok(false), || Ok(TransactionStatus::PendingInclusion))
+}
+
+/// Store one transaction with the given status and place it in the inclusion pool.
+async fn pooled_tx(
+    pool: &InclusionStagePool,
+    payload_db: &Arc<dyn PayloadDb>,
+    tx_db: &Arc<dyn TransactionDb>,
+    status: TransactionStatus,
+) -> Vec<Transaction> {
+    let txs = create_random_txs_and_store_them(1, payload_db, tx_db, status).await;
+    pool.lock()
+        .await
+        .insert(txs[0].uuid.clone(), txs[0].clone());
+    txs
+}
+
+/// Request a drop through the command entrypoint while the inclusion stage runs one scan.
+/// Callers leave the pool empty after the drop, so the scan needs no further adapter calls.
+async fn drop_during_scan(
+    state: &DispatcherState,
+    pool: &InclusionStagePool,
+    tx_uuid: TransactionUuid,
+) -> Result<DropTransactionOutcome, LanderError> {
+    let entrypoint = DispatcherEntrypoint::from_inner(state.clone());
+    let (finality_sender, _finality_receiver) = mpsc::channel(1);
+    // `join!` polls the request first, so it is queued before the scan applies it.
+    let (outcome, step) = tokio::join!(
+        entrypoint.drop_transaction(tx_uuid),
+        InclusionStage::process_txs_step(pool, &finality_sender, state, "test"),
+    );
+    step.unwrap();
+    outcome
+}
+
+/// Request a drop and apply it without scanning, for transactions that stay pooled.
+async fn drop_without_scan(
+    state: &DispatcherState,
+    pool: &InclusionStagePool,
+    tx_uuid: TransactionUuid,
+) -> Result<DropTransactionOutcome, LanderError> {
+    let entrypoint = DispatcherEntrypoint::from_inner(state.clone());
+    tokio::join!(
+        entrypoint.drop_transaction(tx_uuid),
+        InclusionStage::apply_drop_requests(pool, state),
+    )
+    .0
+}
+
+fn operator_dropped() -> TransactionStatus {
+    TransactionStatus::Dropped(TxDropReason::Other(OPERATOR_DROP_REASON.to_owned()))
+}
+
+/// Assert a refused drop left the pending transaction pooled and unchanged.
+async fn assert_still_pending(
+    txs: Vec<Transaction>,
+    pool: &InclusionStagePool,
+    payload_db: &Arc<dyn PayloadDb>,
+    tx_db: &Arc<dyn TransactionDb>,
+) {
+    assert!(are_all_txs_in_pool(txs.clone(), pool).await);
+    assert_tx_status(txs, tx_db, payload_db, TransactionStatus::PendingInclusion).await;
+}
+
+#[tokio::test]
+async fn drop_request_drops_pending_tx_and_releases_its_payloads() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(undelivered_and_pending());
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+
+    let outcome = drop_during_scan(&state, &pool, txs[0].uuid.clone()).await;
+
+    assert_eq!(outcome.unwrap(), DropTransactionOutcome::Dropped);
+    assert!(are_no_txs_in_pool(txs.clone(), &pool).await);
+    assert_tx_status(txs, &tx_db, &payload_db, operator_dropped()).await;
+}
+
+#[tokio::test]
+async fn drop_request_keeps_tx_whose_payload_is_delivered() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(drop_check_adapter(
+        || Ok(true),
+        || Ok(TransactionStatus::PendingInclusion),
+    ));
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+
+    let outcome = drop_without_scan(&state, &pool, txs[0].uuid.clone()).await;
+
+    assert_eq!(outcome.unwrap(), DropTransactionOutcome::PayloadDelivered);
+    assert_still_pending(txs, &pool, &payload_db, &tx_db).await;
+}
+
+#[tokio::test]
+async fn drop_request_keeps_tx_when_payload_delivery_cannot_be_read() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(drop_check_adapter(
+        || Err(LanderError::NetworkError("rpc down".to_owned())),
+        || Ok(TransactionStatus::PendingInclusion),
+    ));
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+
+    let outcome = drop_without_scan(&state, &pool, txs[0].uuid.clone()).await;
+
+    assert!(matches!(outcome, Err(LanderError::NetworkError(_))));
+    assert_still_pending(txs, &pool, &payload_db, &tx_db).await;
+}
+
+#[tokio::test]
+async fn drop_request_keeps_tx_that_landed_since_the_last_scan() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(drop_check_adapter(
+        || Ok(false),
+        || Ok(TransactionStatus::Included),
+    ));
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+
+    let outcome = drop_without_scan(&state, &pool, txs[0].uuid.clone()).await;
+
+    assert_eq!(
+        outcome.unwrap(),
+        DropTransactionOutcome::NotDroppable(TransactionStatus::Included)
+    );
+    assert_still_pending(txs, &pool, &payload_db, &tx_db).await;
+}
+
+#[tokio::test]
+async fn drop_request_keeps_tx_when_its_chain_status_cannot_be_read() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(drop_check_adapter(
+        || Ok(false),
+        || Err(LanderError::NetworkError("rpc down".to_owned())),
+    ));
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+
+    let outcome = drop_without_scan(&state, &pool, txs[0].uuid.clone()).await;
+
+    assert!(matches!(outcome, Err(LanderError::NetworkError(_))));
+    assert_still_pending(txs, &pool, &payload_db, &tx_db).await;
+}
+
+#[tokio::test]
+async fn second_drop_request_reports_tx_already_dropped() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(undelivered_and_pending());
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+    let first = drop_during_scan(&state, &pool, txs[0].uuid.clone()).await;
+    assert_eq!(first.unwrap(), DropTransactionOutcome::Dropped);
+
+    let second = drop_during_scan(&state, &pool, txs[0].uuid.clone()).await;
+
+    assert_eq!(
+        second.unwrap(),
+        DropTransactionOutcome::NotDroppable(operator_dropped())
+    );
+    assert_tx_status(txs, &tx_db, &payload_db, operator_dropped()).await;
+}
+
+#[tokio::test]
+async fn drop_request_for_unknown_tx_reports_not_found() {
+    let (state, pool, _, _) = drop_request_test_state(MockAdapter::new());
+
+    let outcome = drop_during_scan(&state, &pool, TransactionUuid::random()).await;
+
+    assert_eq!(outcome.unwrap(), DropTransactionOutcome::NotFound);
+}
+
+#[tokio::test]
+async fn drop_request_leaves_tx_outside_inclusion_pool_unchanged() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(MockAdapter::new());
+    let txs =
+        create_random_txs_and_store_them(1, &payload_db, &tx_db, TransactionStatus::Finalized)
+            .await;
+
+    let outcome = drop_during_scan(&state, &pool, txs[0].uuid.clone()).await;
+
+    assert_eq!(
+        outcome.unwrap(),
+        DropTransactionOutcome::NotDroppable(TransactionStatus::Finalized)
+    );
+    assert_tx_status(txs, &tx_db, &payload_db, TransactionStatus::Finalized).await;
+}
+
+#[tokio::test]
+async fn drop_request_applies_after_requester_stops_waiting() {
+    let (state, pool, payload_db, tx_db) = drop_request_test_state(undelivered_and_pending());
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+
+    drop(state.request_tx_drop(txs[0].uuid.clone()).await);
+    InclusionStage::apply_drop_requests(&pool, &state).await;
+
+    assert!(are_no_txs_in_pool(txs.clone(), &pool).await);
+    assert_tx_status(txs, &tx_db, &payload_db, operator_dropped()).await;
 }
