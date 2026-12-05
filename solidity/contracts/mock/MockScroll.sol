@@ -1,23 +1,54 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pragma solidity >=0.8.0;
 
-import {IL1MessageQueue} from "../interfaces/scroll/IL1MessageQueue.sol";
+import {IL1MessageQueue, IScrollSystemConfig} from "../interfaces/scroll/IL1MessageQueue.sol";
 import {IL1ScrollMessenger, IScrollChain} from "../interfaces/scroll/IL1ScrollMessenger.sol";
 import {IL2ScrollMessenger} from "../interfaces/scroll/IL2ScrollMessenger.sol";
 
 /**
  * @title MockL1MessageQueue
- * @notice Test double for Scroll's `L1MessageQueueV2` fee estimator and queue index counter.
+ * @notice Test double for Scroll's `L1MessageQueueV2` fee estimator, gas bounds, and queue index counter.
  */
-contract MockL1MessageQueue is IL1MessageQueue {
+contract MockL1MessageQueue is IL1MessageQueue, IScrollSystemConfig {
     uint256 public constant INTRINSIC_GAS_TX = 21_000;
     uint256 public constant INTRINSIC_GAS_PER_BYTE = 40;
+    uint32 public constant DEFAULT_MAX_GAS_LIMIT = 10_000_000;
 
     uint256 public l2BaseFee;
     uint256 public nextCrossDomainMessageIndex;
+    uint32 public maxGasLimit = DEFAULT_MAX_GAS_LIMIT;
+    address internal systemConfigOverride;
 
     constructor(uint256 _l2BaseFee) {
         l2BaseFee = _l2BaseFee;
+    }
+
+    function systemConfig() external view override returns (address) {
+        return
+            systemConfigOverride == address(0)
+                ? address(this)
+                : systemConfigOverride;
+    }
+
+    function setSystemConfig(address _systemConfig) external {
+        systemConfigOverride = _systemConfig;
+    }
+
+    function setMaxGasLimit(uint32 _maxGasLimit) external {
+        maxGasLimit = _maxGasLimit;
+    }
+
+    function messageQueueParameters()
+        external
+        view
+        override
+        returns (
+            uint32 _maxGasLimit,
+            uint112 baseFeeOverhead,
+            uint112 baseFeeScalar
+        )
+    {
+        return (maxGasLimit, 0, 0);
     }
 
     function setL2BaseFee(uint256 _l2BaseFee) external {
@@ -70,7 +101,7 @@ contract MockL1ScrollMessenger is IL1ScrollMessenger, IScrollChain {
         rollupOverride = address(this);
     }
 
-    function rollup() external view override returns (address) {
+    function rollup() public view override returns (address) {
         return rollupOverride == address(0) ? address(this) : rollupOverride;
     }
 
@@ -150,13 +181,14 @@ contract MockL1ScrollMessenger is IL1ScrollMessenger, IScrollChain {
             "Message was already successfully executed"
         );
         if (enforceMerkleProof) {
+            IScrollChain rollupContract = IScrollChain(rollup());
             require(
-                finalizedBatches[proof.batchIndex],
+                rollupContract.isBatchFinalized(proof.batchIndex),
                 "Batch is not finalized"
             );
             require(
                 _verifyMerkleProof(
-                    withdrawRoots[proof.batchIndex],
+                    rollupContract.withdrawRoots(proof.batchIndex),
                     xDomainCalldataHash,
                     nonce,
                     proof.merkleProof
@@ -205,6 +237,11 @@ contract MockL1ScrollMessenger is IL1ScrollMessenger, IScrollChain {
             messageNonce,
             message
         );
+        (uint32 maxGas, , ) = IScrollSystemConfig(
+            IL1MessageQueue(messageQueueV2).systemConfig()
+        ).messageQueueParameters();
+        require(gasLimit <= uint256(maxGas), "Gas limit exceeded");
+
         uint256 intrinsicGas = MockL1MessageQueue(messageQueueV2)
             .calculateIntrinsicGasFee(xDomainCalldata);
         require(gasLimit >= intrinsicGas, "Gas limit below intrinsic gas");

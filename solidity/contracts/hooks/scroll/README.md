@@ -12,7 +12,7 @@ Scroll native rollup bridge hooks and Interchain Security Modules (ISMs) authent
 ## L1 -> L2 Message Flow (`ScrollHook` -> `ScrollIsm`)
 
 1. `Mailbox.dispatch` on Ethereum L1 invokes `ScrollHook.postDispatch(metadata, message)`.
-2. `ScrollHook` resolves the L2 gas limit (defaulting to `100,000` when unspecified or zero in `StandardHookMetadata`), validates it against `IL1MessageQueue(l1Messenger.messageQueueV2()).calculateIntrinsicGasFee(...)`, prices the fee via `estimateCrossDomainMessageFee(gasLimit)`, and calls `L1ScrollMessenger.sendMessage` targeting `ScrollIsm.preVerifyMessage(messageId, msgValue)`.
+2. `ScrollHook` resolves the L2 gas limit (defaulting to `100,000` when unspecified or zero in `StandardHookMetadata`), validates it against both the execution floor (`IL1MessageQueue.calculateIntrinsicGasFee(...) + PRE_VERIFY_EXECUTION_GAS` plus `CALL_VALUE_TRANSFER_GAS` when forwarding ETH) and the `IScrollSystemConfig(l1MessageQueue.systemConfig()).messageQueueParameters()` cap, prices the fee via `estimateCrossDomainMessageFee(gasLimit)`, and calls `L1ScrollMessenger.sendMessage` targeting `ScrollIsm.preVerifyMessage(messageId, msgValue)`.
 3. Scroll's sequencer relays the queued L1 message through `L2ScrollMessenger.relayMessage`, setting `xDomainMessageSender` to `ScrollHook`.
 4. `ScrollIsm.preVerifyMessage` verifies both `msg.sender == address(l2Messenger)` and `l2Messenger.xDomainMessageSender() == authorizedHook`, marking `messageId` verified and recording any forwarded native ETH.
 5. `Mailbox.process` on Scroll L2 calls `ScrollIsm.verify("", message)`, releasing any forwarded ETH to the Hyperlane recipient.

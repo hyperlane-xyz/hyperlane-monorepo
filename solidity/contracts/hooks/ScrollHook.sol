@@ -19,7 +19,7 @@ import {StandardHookMetadata} from "./libs/StandardHookMetadata.sol";
 import {TypeCasts} from "../libs/TypeCasts.sol";
 import {Message} from "../libs/Message.sol";
 import {AbstractMessageIdAuthorizedIsm} from "../isms/hook/AbstractMessageIdAuthorizedIsm.sol";
-import {IL1MessageQueue} from "../interfaces/scroll/IL1MessageQueue.sol";
+import {IL1MessageQueue, IScrollSystemConfig} from "../interfaces/scroll/IL1MessageQueue.sol";
 import {IL1ScrollMessenger} from "../interfaces/scroll/IL1ScrollMessenger.sol";
 
 // ============ External Imports ============
@@ -47,6 +47,13 @@ contract ScrollHook is AbstractMessageIdAuthHook {
     /// @notice Default L2 gas limit for `ScrollIsm.preVerifyMessage`.
     uint256 public constant DEFAULT_GAS_LIMIT = 100_000;
 
+    /// @notice L2 execution gas floor for `L2ScrollMessenger.relayMessage` and
+    /// `ScrollIsm.preVerifyMessage` (cold verification SSTORE + messenger state/events).
+    uint256 public constant PRE_VERIFY_EXECUTION_GAS = 50_000;
+
+    /// @notice Additional EVM positive-value call overhead when forwarding ETH on L2.
+    uint256 public constant CALL_VALUE_TRANSFER_GAS = 9_000;
+
     // ============ Constructor ============
 
     constructor(
@@ -64,6 +71,12 @@ contract ScrollHook is AbstractMessageIdAuthHook {
         address queue = l1Messenger.messageQueueV2();
         require(Address.isContract(queue), "ScrollHook: invalid message queue");
         l1MessageQueue = IL1MessageQueue(queue);
+
+        address config = l1MessageQueue.systemConfig();
+        require(
+            Address.isContract(config),
+            "ScrollHook: invalid system config"
+        );
     }
 
     // ============ Internal Functions ============
@@ -122,6 +135,24 @@ contract ScrollHook is AbstractMessageIdAuthHook {
     ) internal view returns (uint256) {
         uint256 gasLimit = metadata.gasLimit(DEFAULT_GAS_LIMIT);
         uint256 resolved = gasLimit == 0 ? DEFAULT_GAS_LIMIT : gasLimit;
+
+        uint256 minGasLimit = _minGasLimit(forwardedValue, payload);
+        require(resolved >= minGasLimit, "ScrollHook: gas limit too low");
+
+        (uint32 maxGasLimit, , ) = IScrollSystemConfig(
+            l1MessageQueue.systemConfig()
+        ).messageQueueParameters();
+        require(
+            resolved <= uint256(maxGasLimit),
+            "ScrollHook: gas limit exceeds cap"
+        );
+        return resolved;
+    }
+
+    function _minGasLimit(
+        uint256 forwardedValue,
+        bytes memory payload
+    ) internal view returns (uint256) {
         bytes memory xDomainCalldata = abi.encodeWithSignature(
             "relayMessage(address,address,uint256,uint256,bytes)",
             address(this),
@@ -130,12 +161,13 @@ contract ScrollHook is AbstractMessageIdAuthHook {
             l1MessageQueue.nextCrossDomainMessageIndex(),
             payload
         );
-        require(
-            resolved >=
-                l1MessageQueue.calculateIntrinsicGasFee(xDomainCalldata),
-            "ScrollHook: gas limit below intrinsic"
-        );
-        return resolved;
+        uint256 valueOverhead = forwardedValue > 0
+            ? CALL_VALUE_TRANSFER_GAS
+            : 0;
+        return
+            l1MessageQueue.calculateIntrinsicGasFee(xDomainCalldata) +
+            PRE_VERIFY_EXECUTION_GAS +
+            valueOverhead;
     }
 
     function _encodePreVerifyPayload(

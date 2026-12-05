@@ -38,6 +38,7 @@ import {
 import { HyperlaneService } from './HyperlaneService.js';
 import {
   type BatchWithdrawRootReader,
+  DEFAULT_LOOKUP_DEADLINE_MS,
   ScrollBridgeFetcher,
   ScrollProofPendingError,
   redactScrollApiUrl,
@@ -63,8 +64,13 @@ const EnvSchema = z.object({
   /** Comma-separated Scroll Bridge History API base URLs (e.g. https://mainnet-api-bridge-v2.scroll.io/api). */
   SCROLL_BRIDGE_API_URLS: CommaSeparatedUrls,
   SCROLL_BRIDGE_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  SCROLL_BRIDGE_LOOKUP_DEADLINE_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(DEFAULT_LOOKUP_DEADLINE_MS),
   SCROLL_BRIDGE_MAX_BYTES: z.coerce.number().int().positive().default(131_072),
-  SCROLL_BRIDGE_MAX_PAGES: z.coerce.number().int().positive().default(10),
+  SCROLL_BRIDGE_MAX_PAGES: z.coerce.number().int().positive().default(20),
   SCROLL_BRIDGE_MAX_ATTEMPTS: z.coerce.number().int().positive().default(3),
   SCROLL_BRIDGE_RETRY_DELAY_MS: z.coerce
     .number()
@@ -97,6 +103,20 @@ class ScrollEndpointError extends Error {
   }
 }
 
+type ResolvedScrollRoute =
+  | {
+      alreadyVerified: true;
+      l1Ism: string;
+      l2Hook: string;
+    }
+  | {
+      alreadyVerified: false;
+      l1Ism: string;
+      l1Rollup: string;
+      l2Hook: string;
+      l2Messenger: string;
+    };
+
 export interface OriginTransactionResolver {
   getOriginTransactionHashByMessageId(
     id: string,
@@ -108,6 +128,7 @@ export interface ScrollServiceConfig extends ServiceConfigWithMultiProvider {
   bridgeApiUrls: Array<string>;
   maxAttempts: number;
   baseRetryDelayMs: number;
+  lookupDeadlineMs?: number;
   bridgeFetcher: Pick<ScrollBridgeFetcher, 'fetchWithdrawalProof'>;
   hyperlaneService: OriginTransactionResolver;
 }
@@ -130,6 +151,7 @@ export class ScrollService extends BaseService {
   private readonly bridgeApiUrls: Array<string>;
   private readonly maxAttempts: number;
   private readonly baseRetryDelayMs: number;
+  private readonly lookupDeadlineMs: number;
   private readonly bridgeFetcher: Pick<
     ScrollBridgeFetcher,
     'fetchWithdrawalProof'
@@ -146,8 +168,10 @@ export class ScrollService extends BaseService {
       bridgeApiUrls: env.SCROLL_BRIDGE_API_URLS,
       maxAttempts: env.SCROLL_BRIDGE_MAX_ATTEMPTS,
       baseRetryDelayMs: env.SCROLL_BRIDGE_RETRY_DELAY_MS,
+      lookupDeadlineMs: env.SCROLL_BRIDGE_LOOKUP_DEADLINE_MS,
       bridgeFetcher: new ScrollBridgeFetcher(serviceName, {
         timeoutMs: env.SCROLL_BRIDGE_TIMEOUT_MS,
+        lookupDeadlineMs: env.SCROLL_BRIDGE_LOOKUP_DEADLINE_MS,
         maxResponseBytes: env.SCROLL_BRIDGE_MAX_BYTES,
         maxFallbackPages: env.SCROLL_BRIDGE_MAX_PAGES,
       }),
@@ -172,6 +196,8 @@ export class ScrollService extends BaseService {
     this.bridgeApiUrls = config.bridgeApiUrls;
     this.maxAttempts = config.maxAttempts;
     this.baseRetryDelayMs = config.baseRetryDelayMs;
+    this.lookupDeadlineMs =
+      config.lookupDeadlineMs ?? DEFAULT_LOOKUP_DEADLINE_MS;
     this.bridgeFetcher = config.bridgeFetcher;
     this.hyperlaneService = config.hyperlaneService;
   }
@@ -223,6 +249,7 @@ export class ScrollService extends BaseService {
     originTxHash: string | undefined,
     logger: Logger,
   ): Promise<ScrollWithdrawalServiceTuple> {
+    const deadlineAtMs = Date.now() + this.lookupDeadlineMs;
     const log = this.addLoggerServiceContext(logger);
     const messageId = ethers.utils.keccak256(message);
     const parsed = parseMessage(message);
@@ -237,23 +264,22 @@ export class ScrollService extends BaseService {
       'Processing Scroll withdrawal proof request',
     );
 
-    const { l1Ism, l1Rollup, l2Hook, l2Messenger, alreadyVerified } =
-      await this.resolveRoute(
-        parsed.origin,
-        parsed.destination,
-        requestIsm,
-        message,
-        log,
-      );
+    const route = await this.resolveRoute(
+      parsed.origin,
+      parsed.destination,
+      requestIsm,
+      message,
+      log,
+    );
 
-    if (alreadyVerified) {
+    if (route.alreadyVerified) {
       log.info(
-        { messageId, l1Ism },
+        { messageId, l1Ism: route.l1Ism },
         'Scroll withdrawal already verified on L1 ISM; returning fast-path CCIP response',
       );
       return [
-        l2Hook,
-        l1Ism,
+        route.l2Hook,
+        route.l1Ism,
         BigNumber.from(0),
         BigNumber.from(0),
         AUTHORIZED_ISM_IFACE.encodeFunctionData('preVerifyMessage', [
@@ -266,6 +292,8 @@ export class ScrollService extends BaseService {
         },
       ];
     }
+
+    const { l1Ism, l1Rollup, l2Hook, l2Messenger } = route;
 
     const txHash = await this.resolveOriginTxHash(originTxHash, messageId, log);
     let receipt: ethers.providers.TransactionReceipt | null;
@@ -302,6 +330,7 @@ export class ScrollService extends BaseService {
       l1Rollup,
       txHash,
       publication,
+      deadlineAtMs,
       log,
     );
 
@@ -333,13 +362,7 @@ export class ScrollService extends BaseService {
     requestIsm: unknown,
     message: string,
     logger: Logger,
-  ): Promise<{
-    l1Ism: string;
-    l1Rollup: string;
-    l2Hook: string;
-    l2Messenger: string;
-    alreadyVerified: boolean;
-  }> {
+  ): Promise<ResolvedScrollRoute> {
     try {
       assert(
         typeof requestIsm === 'string' && ethers.utils.isAddress(requestIsm),
@@ -366,7 +389,6 @@ export class ScrollService extends BaseService {
 
       const destinationProvider =
         this.multiProvider.getProvider(destinationDomain);
-      const originProvider = this.multiProvider.getProvider(originDomain);
 
       const ismContract = ScrollL2ToL1Ism__factory.connect(
         l1Ism,
@@ -393,6 +415,11 @@ export class ScrollService extends BaseService {
         `ScrollL2ToL1Ism ${l1Ism} has invalid L1 messenger`,
       );
 
+      if (alreadyVerified) {
+        return { alreadyVerified: true, l1Ism, l2Hook };
+      }
+
+      const originProvider = this.multiProvider.getProvider(originDomain);
       const l1MessengerContract = IL1ScrollMessenger__factory.connect(
         l1Messenger,
         destinationProvider,
@@ -415,7 +442,13 @@ export class ScrollService extends BaseService {
         `ScrollL2ToL1Hook ${l2Hook} reported zero L2 messenger address`,
       );
 
-      return { l1Ism, l1Rollup, l2Hook, l2Messenger, alreadyVerified };
+      return {
+        alreadyVerified: false,
+        l1Ism,
+        l1Rollup,
+        l2Hook,
+        l2Messenger,
+      };
     } catch (error) {
       const reason =
         error instanceof RpcUnavailableError
@@ -469,11 +502,14 @@ export class ScrollService extends BaseService {
     l1Rollup: string,
     originTxHash: string,
     publication: ScrollSentMessagePublication,
+    deadlineAtMs: number,
     logger: Logger,
   ): Promise<ScrollWithdrawalProof> {
+    const destinationProvider =
+      this.multiProvider.getProvider(destinationDomain);
     const rollupContract = IScrollChain__factory.connect(
       l1Rollup,
-      this.multiProvider.getProvider(destinationDomain),
+      destinationProvider,
     );
 
     for (let attempt = 0; ; attempt++) {
@@ -483,9 +519,11 @@ export class ScrollService extends BaseService {
           this.bridgeApiUrls.map((url) =>
             this.fetchFromEndpoint(
               url,
+              destinationProvider,
               rollupContract,
               originTxHash,
               publication,
+              deadlineAtMs,
               logger,
             ),
           ),
@@ -509,8 +547,11 @@ export class ScrollService extends BaseService {
         ({ kind }) => kind === EndpointFailureKind.Pending,
       );
       if (pending && attempt + 1 < this.maxAttempts) {
-        await sleep(this.backoffMs(attempt));
-        continue;
+        const delayMs = this.backoffMs(attempt);
+        if (Date.now() + delayMs < deadlineAtMs) {
+          await sleep(delayMs);
+          continue;
+        }
       }
 
       const rpcFailure = failures.find(
@@ -548,9 +589,11 @@ export class ScrollService extends BaseService {
 
   private async fetchFromEndpoint(
     url: string,
+    destinationProvider: ethers.providers.Provider,
     rollupContract: ReturnType<typeof IScrollChain__factory.connect>,
     originTxHash: string,
     publication: ScrollSentMessagePublication,
+    deadlineAtMs: number,
     logger: Logger,
   ): Promise<ScrollWithdrawalProof> {
     try {
@@ -558,10 +601,13 @@ export class ScrollService extends BaseService {
       const readBatchWithdrawRoot: BatchWithdrawRootReader = async (
         batchIndex: BigNumber,
       ) => {
+        const blockTag = await readOnchain(() =>
+          destinationProvider.getBlockNumber(),
+        );
         const [finalized, withdrawRoot] = await readOnchain(() =>
           Promise.all([
-            rollupContract.isBatchFinalized(batchIndex),
-            rollupContract.withdrawRoots(batchIndex),
+            rollupContract.isBatchFinalized(batchIndex, { blockTag }),
+            rollupContract.withdrawRoots(batchIndex, { blockTag }),
           ]),
         );
         verifiedAgainstL1 = true;
@@ -574,6 +620,7 @@ export class ScrollService extends BaseService {
         publication,
         logger,
         readBatchWithdrawRoot,
+        deadlineAtMs,
       );
 
       if (!verifiedAgainstL1) {

@@ -102,6 +102,21 @@ contract ScrollIsmTest is ExternalBridgeTest {
             address(badMessenger)
         );
 
+        MockL1MessageQueue badConfigQueue = new MockL1MessageQueue(
+            L2_GAS_PRICE
+        );
+        badConfigQueue.setSystemConfig(address(0x7777));
+        MockL1ScrollMessenger badConfigMessenger = new MockL1ScrollMessenger(
+            address(badConfigQueue)
+        );
+        vm.expectRevert("ScrollHook: invalid system config");
+        new ScrollHook(
+            address(originMailbox),
+            DESTINATION_DOMAIN,
+            TypeCasts.addressToBytes32(address(ism)),
+            address(badConfigMessenger)
+        );
+
         vm.expectRevert("ScrollIsm: invalid L2Messenger");
         new ScrollIsm(address(0x9ABC));
     }
@@ -132,6 +147,7 @@ contract ScrollIsmTest is ExternalBridgeTest {
             messageId,
             valueToForward
         );
+        ScrollHook scrollHook = ScrollHook(payable(address(hook)));
         uint256 minGas = l1Queue.calculateIntrinsicGasFee(
             abi.encodeWithSignature(
                 "relayMessage(address,address,uint256,uint256,bytes)",
@@ -141,7 +157,9 @@ contract ScrollIsmTest is ExternalBridgeTest {
                 uint256(0),
                 expectedPayload
             )
-        );
+        ) +
+            scrollHook.PRE_VERIFY_EXECUTION_GAS() +
+            (valueToForward > 0 ? scrollHook.CALL_VALUE_TRANSFER_GAS() : 0);
         uint256 boundedGas = bound(uint256(customGasLimit), minGas, 2_000_000);
         bytes memory customMetadata = StandardHookMetadata.format(
             valueToForward,
@@ -190,32 +208,90 @@ contract ScrollIsmTest is ExternalBridgeTest {
         assertEq(address(testRecipient).balance, valueToForward);
     }
 
-    function testFuzz_quoteAndDispatch_revertsWhen_gasLimitBelowIntrinsic(
-        uint16 rawShortGas
+    function testFuzz_quoteAndDispatch_revertsWhen_gasLimitBelowFloorOrAboveCap(
+        uint32 rawShortGas,
+        uint32 rawExcessGas
     ) public {
-        bytes memory payload = _encodeHookData(messageId, 0);
-        uint256 minGas = l1Queue.calculateIntrinsicGasFee(
+        ScrollHook scrollHook = ScrollHook(payable(address(hook)));
+        bytes memory zeroValPayload = _encodeHookData(messageId, 0);
+        uint256 zeroValFloor = l1Queue.calculateIntrinsicGasFee(
             abi.encodeWithSignature(
                 "relayMessage(address,address,uint256,uint256,bytes)",
                 address(hook),
                 address(ism),
                 uint256(0),
                 uint256(0),
-                payload
+                zeroValPayload
             )
-        );
-        uint256 shortGas = bound(uint256(rawShortGas), 1, minGas - 1);
+        ) + scrollHook.PRE_VERIFY_EXECUTION_GAS();
+
+        uint256 shortGas = bound(uint256(rawShortGas), 1, zeroValFloor - 1);
         bytes memory shortGasMeta = StandardHookMetadata.overrideGasLimit(
             shortGas
         );
 
-        vm.expectRevert("ScrollHook: gas limit below intrinsic");
+        vm.expectRevert("ScrollHook: gas limit too low");
         hook.quoteDispatch(shortGasMeta, encodedMessage);
 
         originMailbox.updateLatestDispatchedId(messageId);
-        vm.deal(address(this), 1 ether);
-        vm.expectRevert("ScrollHook: gas limit below intrinsic");
-        hook.postDispatch{value: 1 ether}(shortGasMeta, encodedMessage);
+        vm.deal(address(this), 2 ether);
+        vm.expectRevert("ScrollHook: gas limit too low");
+        hook.postDispatch{value: 2 ether}(shortGasMeta, encodedMessage);
+
+        // Nonzero forwarded value adds CALL_VALUE_TRANSFER_GAS to the floor
+        uint256 nonZeroValFloor = zeroValFloor +
+            scrollHook.CALL_VALUE_TRANSFER_GAS();
+        bytes memory zeroValAtFloorMeta = StandardHookMetadata.format(
+            0,
+            zeroValFloor,
+            address(this)
+        );
+        assertEq(
+            hook.quoteDispatch(zeroValAtFloorMeta, encodedMessage),
+            zeroValFloor * L2_GAS_PRICE
+        );
+
+        bytes memory underNonZeroFloorMeta = StandardHookMetadata.format(
+            1 wei,
+            nonZeroValFloor - 1,
+            address(this)
+        );
+        vm.expectRevert("ScrollHook: gas limit too low");
+        hook.quoteDispatch(underNonZeroFloorMeta, encodedMessage);
+        vm.expectRevert("ScrollHook: gas limit too low");
+        hook.postDispatch{value: 2 ether}(
+            underNonZeroFloorMeta,
+            encodedMessage
+        );
+
+        // Gas limit exactly at maxGasLimit succeeds; above maxGasLimit reverts in both quote and dispatch
+        uint256 maxCap = uint256(l1Queue.maxGasLimit());
+        bytes memory atCapMeta = StandardHookMetadata.overrideGasLimit(maxCap);
+        assertEq(
+            hook.quoteDispatch(atCapMeta, encodedMessage),
+            maxCap * L2_GAS_PRICE
+        );
+
+        uint256 excessGas = bound(
+            uint256(rawExcessGas),
+            maxCap + 1,
+            maxCap + 5_000_000
+        );
+        bytes memory overCapMeta = StandardHookMetadata.overrideGasLimit(
+            excessGas
+        );
+        vm.expectRevert("ScrollHook: gas limit exceeds cap");
+        hook.quoteDispatch(overCapMeta, encodedMessage);
+        vm.expectRevert("ScrollHook: gas limit exceeds cap");
+        hook.postDispatch{value: 2 ether}(overCapMeta, encodedMessage);
+
+        // Lowering queue maxGasLimit below DEFAULT_GAS_LIMIT also bounds zero/empty metadata
+        l1Queue.setMaxGasLimit(uint32(DEFAULT_GAS_LIMIT - 1));
+        vm.expectRevert("ScrollHook: gas limit exceeds cap");
+        hook.quoteDispatch("", encodedMessage);
+        vm.expectRevert("ScrollHook: gas limit exceeds cap");
+        hook.postDispatch{value: 2 ether}("", encodedMessage);
+        l1Queue.setMaxGasLimit(l1Queue.DEFAULT_MAX_GAS_LIMIT());
     }
 
     function test_quoteDispatch_emptyAndZeroGasMetadataUsesDefaultGasLimit()

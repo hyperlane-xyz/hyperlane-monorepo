@@ -162,7 +162,7 @@ contract ScrollL2ToL1IsmTest is ExternalBridgeTest {
             address(this)
         );
         uint256 expectedIgpFee = mockChildIgp.quoteGasPayment(
-            ORIGIN_DOMAIN,
+            DESTINATION_DOMAIN,
             80_000
         );
         assertEq(
@@ -172,7 +172,7 @@ contract ScrollL2ToL1IsmTest is ExternalBridgeTest {
 
         originMailbox.updateLatestDispatchedId(messageId);
         uint256 igpBalanceBefore = address(mockChildIgp).balance;
-        vm.expectEmit(true, false, false, true, address(mockChildIgp));
+        vm.expectEmit(true, true, false, true, address(mockChildIgp));
         emit IInterchainGasPaymaster.GasPayment(
             messageId,
             DESTINATION_DOMAIN,
@@ -337,6 +337,19 @@ contract ScrollL2ToL1IsmTest is ExternalBridgeTest {
         l1Messenger.setBatchWithdrawRoot(99, keccak256("wrong-root"), true);
         vm.expectRevert("Invalid proof");
         ism.verify(metadata, encodedMessage);
+
+        // Configured external rollup is consulted for finality and withdrawRoots
+        MockL1ScrollMessenger externalRollup = new MockL1ScrollMessenger(
+            address(l1Queue)
+        );
+        l1Messenger.setRollup(address(externalRollup));
+        l1Messenger.setEnforceMerkleProof(true);
+        vm.expectRevert("Batch is not finalized");
+        ism.verify(metadata, encodedMessage);
+
+        externalRollup.setBatchWithdrawRoot(99, leaf, true);
+        assertTrue(ism.verify(metadata, encodedMessage));
+        assertTrue(ism.isVerified(encodedMessage));
     }
 
     function test_verify_revertsOnMalformedData() public {

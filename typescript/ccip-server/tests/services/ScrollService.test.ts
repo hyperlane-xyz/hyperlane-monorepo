@@ -15,11 +15,14 @@ import {
   ScrollL2ToL1Ism__factory,
 } from '@hyperlane-xyz/core';
 import { HyperlaneSmartProvider, MultiProvider } from '@hyperlane-xyz/sdk';
-import { addressToBytes32, formatMessage } from '@hyperlane-xyz/utils';
+import { addressToBytes32, formatMessage, sleep } from '@hyperlane-xyz/utils';
 
 import { CCIP_ROUTER_OPTIONS, type CcipApp } from '../../src/http.js';
 import {
+  type BatchWithdrawRootReader,
+  DEFAULT_FALLBACK_PAGE_SIZE,
   ScrollBridgeFetcher,
+  ScrollLookupDeadlineError,
   ScrollProofPendingError,
   buildScrollEndpointUrl,
   redactScrollApiUrl,
@@ -51,6 +54,7 @@ const L2_HOOK = '0x1111111111111111111111111111111111111111';
 const L1_ISM = '0x2222222222222222222222222222222222222222';
 const RECIPIENT = '0x3333333333333333333333333333333333333333';
 const SENDER = '0x4444444444444444444444444444444444444444';
+const PINNED_L1_BLOCK_HEX = '0x1234';
 
 function makeHash(seed: string): string {
   return ethers.utils.id(seed);
@@ -99,6 +103,14 @@ function computeRootForSingleSibling(
   return publication.nonce.mod(2).isZero()
     ? ethers.utils.keccak256(ethers.utils.concat([leaf, sibling]))
     : ethers.utils.keccak256(ethers.utils.concat([sibling, leaf]));
+}
+
+function makeFinalizedRootReader(
+  publication: ScrollSentMessagePublication,
+  sibling?: string,
+): BatchWithdrawRootReader {
+  const withdrawRoot = computeRootForSingleSibling(publication, sibling);
+  return async () => ({ finalized: true, withdrawRoot });
 }
 
 function buildSentMessageLog(params: {
@@ -340,7 +352,8 @@ describe('ScrollService and withdrawal matcher', () => {
   });
 
   describe('ScrollBridgeFetcher', () => {
-    it('builds endpoint URLs preserving configured query params and redacts query strings', () => {
+    it('builds endpoint URLs preserving configured query params, redacts query strings, and sizes default pages under 128 KiB', () => {
+      expect(DEFAULT_FALLBACK_PAGE_SIZE).to.equal(25);
       const configuredBase = 'https://scroll-api.example/api/?key=demo-key';
       expect(buildScrollEndpointUrl(configuredBase, '/txsbyhashes')).to.equal(
         'https://scroll-api.example/api/txsbyhashes?key=demo-key',
@@ -349,10 +362,10 @@ describe('ScrollService and withdrawal matcher', () => {
         buildScrollEndpointUrl(configuredBase, '/l2/unclaimed/withdrawals', {
           address: L2_HOOK,
           page: '2',
-          page_size: '100',
+          page_size: String(DEFAULT_FALLBACK_PAGE_SIZE),
         }),
       ).to.equal(
-        `https://scroll-api.example/api/l2/unclaimed/withdrawals?key=demo-key&address=${encodeURIComponent(L2_HOOK)}&page=2&page_size=100`,
+        `https://scroll-api.example/api/l2/unclaimed/withdrawals?key=demo-key&address=${encodeURIComponent(L2_HOOK)}&page=2&page_size=25`,
       );
       expect(redactScrollApiUrl(configuredBase)).to.equal(
         'https://scroll-api.example/api',
@@ -415,6 +428,7 @@ describe('ScrollService and withdrawal matcher', () => {
         txHash,
         publication,
         logger,
+        makeFinalizedRootReader(publication, proofBytes),
       );
 
       expect(proof.batchIndex.toNumber()).to.equal(502);
@@ -491,6 +505,7 @@ describe('ScrollService and withdrawal matcher', () => {
         txHash,
         publication,
         logger,
+        makeFinalizedRootReader(publication, proofBytes),
       );
 
       expect(proof.batchIndex.toNumber()).to.equal(501);
@@ -508,6 +523,180 @@ describe('ScrollService and withdrawal matcher', () => {
       expect(resolveFetchUrl(fetchStub.getCall(2).args[0])).to.include(
         'page=2',
       );
+    });
+
+    it('reduces fallback page_size when a page exceeds maxResponseBytes while keeping the byte limit enforced', async () => {
+      const { messageId } = buildHyperlaneMessage(43);
+      const txHash = makeHash('scroll-oversized-page-tx');
+      const otherHash = makeHash('scroll-filler-tx');
+      const data = buildPreVerifyCalldata(messageId);
+      const proofBytes = makeHash('proof-shrunk-page');
+      const publication: ScrollSentMessagePublication = {
+        from: L2_HOOK,
+        to: L1_ISM,
+        value: BigNumber.from(0),
+        nonce: BigNumber.from(55),
+        data,
+      };
+
+      const fetchStub = sinon.stub(globalThis, 'fetch');
+      fetchStub.callsFake(async (input) => {
+        const url = new URL(resolveFetchUrl(input));
+        if (url.pathname.endsWith('/txsbyhashes')) {
+          return new Response('not found', { status: 404 });
+        }
+        const pageSize = Number(url.searchParams.get('page_size'));
+        const page = Number(url.searchParams.get('page'));
+        if (pageSize > 1) {
+          // Oversized payload exceeding 1,500-byte limit when page_size > 1
+          return new Response('x'.repeat(2_000), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        const item =
+          page === 1
+            ? { hash: otherHash, claim_info: null }
+            : {
+                hash: txHash,
+                claim_info: {
+                  from: L2_HOOK,
+                  to: L1_ISM,
+                  value: '0',
+                  nonce: '55',
+                  message: data,
+                  claimable: true,
+                  proof: { batch_index: '610', merkle_proof: proofBytes },
+                },
+              };
+        return new Response(
+          JSON.stringify({
+            errcode: 0,
+            errmsg: '',
+            data: { results: [item], total: 2 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      });
+
+      const fetcher = new ScrollBridgeFetcher('scroll', {
+        timeoutMs: 5_000,
+        maxResponseBytes: 1_500,
+        fallbackPageSize: 4,
+        maxFallbackPages: 4,
+      });
+
+      const proof = await fetcher.fetchWithdrawalProof(
+        'https://scroll-api.example/api',
+        txHash,
+        publication,
+        logger,
+        makeFinalizedRootReader(publication, proofBytes),
+      );
+      expect(proof.batchIndex.toNumber()).to.equal(610);
+      expect(proof.merkleProof).to.equal(proofBytes);
+    });
+
+    it('enforces a shared lookup deadline and resumes fallback pagination across retries to reach page 4', async () => {
+      const { messageId } = buildHyperlaneMessage(44);
+      const txHash = makeHash('scroll-page-four-tx');
+      const otherHash = makeHash('scroll-slow-filler-tx');
+      const data = buildPreVerifyCalldata(messageId);
+      const proofBytes = makeHash('proof-page-4');
+      const publication: ScrollSentMessagePublication = {
+        from: L2_HOOK,
+        to: L1_ISM,
+        value: BigNumber.from(0),
+        nonce: BigNumber.from(104),
+        data,
+      };
+
+      const requestedPages: Array<number> = [];
+      sinon.stub(globalThis, 'fetch').callsFake(async (input, init) => {
+        const url = new URL(resolveFetchUrl(input));
+        if (url.pathname.endsWith('/txsbyhashes')) {
+          return new Response('not found', { status: 404 });
+        }
+        const page = Number(url.searchParams.get('page'));
+        requestedPages.push(page);
+
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 35);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              const abortErr = new Error('The operation was aborted');
+              abortErr.name = 'TimeoutError';
+              reject(abortErr);
+            },
+            { once: true },
+          );
+        });
+
+        const item =
+          page === 4
+            ? {
+                hash: txHash,
+                claim_info: {
+                  from: L2_HOOK,
+                  to: L1_ISM,
+                  value: '0',
+                  nonce: '104',
+                  message: data,
+                  claimable: true,
+                  proof: { batch_index: '804', merkle_proof: proofBytes },
+                },
+              }
+            : { hash: otherHash, claim_info: null };
+
+        return new Response(
+          JSON.stringify({
+            errcode: 0,
+            errmsg: '',
+            data: { results: [item], total: 4 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      });
+
+      const fetcher = new ScrollBridgeFetcher('scroll', {
+        timeoutMs: 500,
+        lookupDeadlineMs: 95,
+        maxResponseBytes: 65_536,
+        fallbackPageSize: 1,
+        maxFallbackPages: 10,
+      });
+
+      // Attempt 1: scans pages 1 and 2, then hits the 95ms shared lookup deadline on page 3
+      let firstErr: unknown;
+      try {
+        await fetcher.fetchWithdrawalProof(
+          'https://scroll-api.example/api',
+          txHash,
+          publication,
+          logger,
+          makeFinalizedRootReader(publication, proofBytes),
+        );
+      } catch (err) {
+        firstErr = err;
+      }
+      expect(firstErr).to.be.instanceOf(ScrollLookupDeadlineError);
+
+      // Attempt 2: resumes from the saved cursor (page 3) instead of restarting at page 1, reaching page 4
+      const proof = await fetcher.fetchWithdrawalProof(
+        'https://scroll-api.example/api',
+        txHash,
+        publication,
+        logger,
+        makeFinalizedRootReader(publication, proofBytes),
+      );
+      expect(proof.batchIndex.toNumber()).to.equal(804);
+      expect(proof.merkleProof).to.equal(proofBytes);
+      expect(requestedPages[0]).to.equal(1);
+      expect(requestedPages[requestedPages.length - 1]).to.equal(4);
+      // Confirm Attempt 2 did not restart at page 1
+      expect(requestedPages.filter((p) => p === 1)).to.have.lengthOf(1);
     });
 
     it('does not misclassify fallback pagination budget exhaustion as pending finalization', async () => {
@@ -556,6 +745,7 @@ describe('ScrollService and withdrawal matcher', () => {
           txHash,
           publication,
           logger,
+          makeFinalizedRootReader(publication),
         );
       } catch (err) {
         caught = err;
@@ -620,6 +810,7 @@ describe('ScrollService and withdrawal matcher', () => {
           txHash,
           publication,
           logger,
+          makeFinalizedRootReader(publication),
         );
       } catch (err) {
         caught = err;
@@ -730,6 +921,9 @@ describe('ScrollService and withdrawal matcher', () => {
         alreadyVerified?: boolean;
         batches?: Record<number, { finalized: boolean; withdrawRoot: string }>;
         failL1EthCall?: boolean;
+        failL2Rpc?: boolean;
+        failRollupCall?: boolean;
+        observedRollupBlockTags?: Array<string>;
       } = {},
     ): Promise<MultiProvider> {
       const ismIface = ScrollL2ToL1Ism__factory.createInterface();
@@ -753,6 +947,19 @@ describe('ScrollService and withdrawal matcher', () => {
           replyJson(res, { jsonrpc: '2.0', id: req.id, result: '0x1' });
           return;
         }
+        if (req.method === 'eth_blockNumber') {
+          if (options.failL1EthCall) {
+            res.statusCode = 503;
+            res.end('Service Unavailable');
+            return;
+          }
+          replyJson(res, {
+            jsonrpc: '2.0',
+            id: req.id,
+            result: PINNED_L1_BLOCK_HEX,
+          });
+          return;
+        }
         if (req.method === 'eth_call') {
           if (options.failL1EthCall) {
             res.statusCode = 503;
@@ -760,6 +967,15 @@ describe('ScrollService and withdrawal matcher', () => {
             return;
           }
           const callParam = req.params[0];
+          const blockTagParam =
+            typeof req.params[1] === 'string' ? req.params[1] : '';
+          const callTo =
+            typeof callParam === 'object' &&
+            callParam !== null &&
+            'to' in callParam &&
+            typeof callParam.to === 'string'
+              ? callParam.to.toLowerCase()
+              : '';
           const callData =
             typeof callParam === 'object' &&
             callParam !== null &&
@@ -767,40 +983,50 @@ describe('ScrollService and withdrawal matcher', () => {
             typeof callParam.data === 'string'
               ? callParam.data
               : '';
-          if (callData.startsWith(authorizedHookSelector)) {
-            replyJson(res, {
-              jsonrpc: '2.0',
-              id: req.id,
-              result: ethers.utils.defaultAbiCoder.encode(
-                ['bytes32'],
-                [addressToBytes32(L2_HOOK)],
-              ),
-            });
-            return;
+          if (callTo === L1_ISM.toLowerCase()) {
+            if (callData.startsWith(authorizedHookSelector)) {
+              replyJson(res, {
+                jsonrpc: '2.0',
+                id: req.id,
+                result: ethers.utils.defaultAbiCoder.encode(
+                  ['bytes32'],
+                  [addressToBytes32(L2_HOOK)],
+                ),
+              });
+              return;
+            }
+            if (callData.startsWith(l1MessengerSelector)) {
+              replyJson(res, {
+                jsonrpc: '2.0',
+                id: req.id,
+                result: ethers.utils.defaultAbiCoder.encode(
+                  ['address'],
+                  [L1_MESSENGER],
+                ),
+              });
+              return;
+            }
+            if (callData.startsWith(isVerifiedSelector)) {
+              replyJson(res, {
+                jsonrpc: '2.0',
+                id: req.id,
+                result: ethers.utils.defaultAbiCoder.encode(
+                  ['bool'],
+                  [options.alreadyVerified ?? false],
+                ),
+              });
+              return;
+            }
           }
-          if (callData.startsWith(l1MessengerSelector)) {
-            replyJson(res, {
-              jsonrpc: '2.0',
-              id: req.id,
-              result: ethers.utils.defaultAbiCoder.encode(
-                ['address'],
-                [L1_MESSENGER],
-              ),
-            });
-            return;
-          }
-          if (callData.startsWith(isVerifiedSelector)) {
-            replyJson(res, {
-              jsonrpc: '2.0',
-              id: req.id,
-              result: ethers.utils.defaultAbiCoder.encode(
-                ['bool'],
-                [options.alreadyVerified ?? false],
-              ),
-            });
-            return;
-          }
-          if (callData.startsWith(rollupSelector)) {
+          if (
+            callTo === L1_MESSENGER.toLowerCase() &&
+            callData.startsWith(rollupSelector)
+          ) {
+            if (options.failRollupCall) {
+              res.statusCode = 503;
+              res.end('Rollup lookup disabled');
+              return;
+            }
             replyJson(res, {
               jsonrpc: '2.0',
               id: req.id,
@@ -811,39 +1037,43 @@ describe('ScrollService and withdrawal matcher', () => {
             });
             return;
           }
-          if (callData.startsWith(isBatchFinalizedSelector)) {
-            const [batchIndex] = rollupIface.decodeFunctionData(
-              'isBatchFinalized',
-              callData,
-            );
-            const entry =
-              options.batches?.[BigNumber.from(batchIndex).toNumber()];
-            replyJson(res, {
-              jsonrpc: '2.0',
-              id: req.id,
-              result: ethers.utils.defaultAbiCoder.encode(
-                ['bool'],
-                [entry?.finalized ?? false],
-              ),
-            });
-            return;
-          }
-          if (callData.startsWith(withdrawRootsSelector)) {
-            const [batchIndex] = rollupIface.decodeFunctionData(
-              'withdrawRoots',
-              callData,
-            );
-            const entry =
-              options.batches?.[BigNumber.from(batchIndex).toNumber()];
-            replyJson(res, {
-              jsonrpc: '2.0',
-              id: req.id,
-              result: ethers.utils.defaultAbiCoder.encode(
-                ['bytes32'],
-                [entry?.withdrawRoot ?? ethers.constants.HashZero],
-              ),
-            });
-            return;
+          if (callTo === L1_ROLLUP.toLowerCase()) {
+            if (callData.startsWith(isBatchFinalizedSelector)) {
+              options.observedRollupBlockTags?.push(blockTagParam);
+              const [batchIndex] = rollupIface.decodeFunctionData(
+                'isBatchFinalized',
+                callData,
+              );
+              const entry =
+                options.batches?.[BigNumber.from(batchIndex).toNumber()];
+              replyJson(res, {
+                jsonrpc: '2.0',
+                id: req.id,
+                result: ethers.utils.defaultAbiCoder.encode(
+                  ['bool'],
+                  [entry?.finalized ?? false],
+                ),
+              });
+              return;
+            }
+            if (callData.startsWith(withdrawRootsSelector)) {
+              options.observedRollupBlockTags?.push(blockTagParam);
+              const [batchIndex] = rollupIface.decodeFunctionData(
+                'withdrawRoots',
+                callData,
+              );
+              const entry =
+                options.batches?.[BigNumber.from(batchIndex).toNumber()];
+              replyJson(res, {
+                jsonrpc: '2.0',
+                id: req.id,
+                result: ethers.utils.defaultAbiCoder.encode(
+                  ['bytes32'],
+                  [entry?.withdrawRoot ?? ethers.constants.HashZero],
+                ),
+              });
+              return;
+            }
           }
         }
         replyJson(res, {
@@ -854,12 +1084,24 @@ describe('ScrollService and withdrawal matcher', () => {
       });
 
       const l2RpcUrl = await rpcServers.start((req, res) => {
+        if (options.failL2Rpc) {
+          res.statusCode = 503;
+          res.end('L2 Unavailable');
+          return;
+        }
         if (req.method === 'eth_chainId') {
           replyJson(res, { jsonrpc: '2.0', id: req.id, result: '0x82750' });
           return;
         }
         if (req.method === 'eth_call') {
           const callParam = req.params[0];
+          const callTo =
+            typeof callParam === 'object' &&
+            callParam !== null &&
+            'to' in callParam &&
+            typeof callParam.to === 'string'
+              ? callParam.to.toLowerCase()
+              : '';
           const callData =
             typeof callParam === 'object' &&
             callParam !== null &&
@@ -867,7 +1109,10 @@ describe('ScrollService and withdrawal matcher', () => {
             typeof callParam.data === 'string'
               ? callParam.data
               : '';
-          if (callData.startsWith(l2MessengerSelector)) {
+          if (
+            callTo === L2_HOOK.toLowerCase() &&
+            callData.startsWith(l2MessengerSelector)
+          ) {
             replyJson(res, {
               jsonrpc: '2.0',
               id: req.id,
@@ -947,7 +1192,7 @@ describe('ScrollService and withdrawal matcher', () => {
       return multiProvider;
     }
 
-    it('serves ABI-encoded withdrawal proof over POST and GET CCIP-read routes and skips mirrors with bad Merkle proofs or negative batch_index', async () => {
+    it('serves ABI-encoded withdrawal proof over POST and GET CCIP-read routes, pins L1 rollup blockTag, and skips faulty mirrors', async () => {
       const { message, messageId } = buildHyperlaneMessage(12);
       const txHash = makeHash('scroll-e2e-tx');
       const preVerifyData = buildPreVerifyCalldata(
@@ -975,14 +1220,19 @@ describe('ScrollService and withdrawal matcher', () => {
         }),
       ];
 
+      const observedRollupBlockTags: Array<string> = [];
       const multiProvider = await buildRealRpcMultiProvider(txHash, logs, {
         batches: {
           900: { finalized: true, withdrawRoot: validWithdrawRoot },
         },
+        observedRollupBlockTags,
       });
-      const healthyStub = sinon.stub().resolves({
-        batchIndex: BigNumber.from(900),
-        merkleProof: sibling,
+      const healthyStub = sinon.stub().callsFake(async () => {
+        await sleep(15);
+        return {
+          batchIndex: BigNumber.from(900),
+          merkleProof: sibling,
+        };
       });
       const hyperlaneService = {
         getOriginTransactionHashByMessageId: sinon.stub().resolves(txHash),
@@ -999,7 +1249,7 @@ describe('ScrollService and withdrawal matcher', () => {
         maxAttempts: 2,
         baseRetryDelayMs: 5,
         bridgeFetcher: {
-          fetchWithdrawalProof: async (url, hash, pub, log) => {
+          fetchWithdrawalProof: async (url, hash, pub, log, rootReader) => {
             if (url.includes('negative-batch-mirror')) {
               return {
                 batchIndex: BigNumber.from(-1),
@@ -1012,7 +1262,7 @@ describe('ScrollService and withdrawal matcher', () => {
                 merkleProof: makeHash('forged-sibling'),
               };
             }
-            return healthyStub(url, hash, pub, log);
+            return healthyStub(url, hash, pub, log, rootReader);
           },
         },
         hyperlaneService,
@@ -1042,6 +1292,10 @@ describe('ScrollService and withdrawal matcher', () => {
       expect(postRes.statusCode).to.equal(200);
       expect(hyperlaneService.getOriginTransactionHashByMessageId.called).to.be
         .false;
+      expect(observedRollupBlockTags.length).to.be.greaterThanOrEqual(2);
+      expect(
+        observedRollupBlockTags.every((tag) => tag === PINNED_L1_BLOCK_HEX),
+      ).to.be.true;
 
       const postBody: { data: string } = postRes.json();
       const decoded =
@@ -1068,12 +1322,92 @@ describe('ScrollService and withdrawal matcher', () => {
       await app.close();
     });
 
-    it('returns a usable fast-path CCIP response when withdrawal is already verified out-of-band on L1', async () => {
+    it('reports SCROLL_PROOF_MISMATCH when the only mirror returns a Merkle proof that fails L1 withdrawRoot verification', async () => {
+      const { message, messageId } = buildHyperlaneMessage(17);
+      const txHash = makeHash('scroll-only-bad-root-tx');
+      const preVerifyData = buildPreVerifyCalldata(
+        messageId,
+        BigNumber.from(250),
+      );
+      const validSibling = makeHash('scroll-true-sibling');
+      const publication: ScrollSentMessagePublication = {
+        from: L2_HOOK,
+        to: L1_ISM,
+        value: BigNumber.from(250),
+        nonce: BigNumber.from(314),
+        data: preVerifyData,
+      };
+      const validWithdrawRoot = computeRootForSingleSibling(
+        publication,
+        validSibling,
+      );
+      const logs = [
+        buildSentMessageLog({
+          value: BigNumber.from(250),
+          messageNonce: BigNumber.from(314),
+          data: preVerifyData,
+          txHash,
+        }),
+      ];
+
+      const multiProvider = await buildRealRpcMultiProvider(txHash, logs, {
+        batches: {
+          900: { finalized: true, withdrawRoot: validWithdrawRoot },
+        },
+      });
+      const logSpy = sinon.spy(PrometheusMetrics, 'logUnhandledError');
+
+      const service = new ScrollService({
+        serviceName: 'scroll',
+        multiProvider,
+        bridgeApiUrls: ['https://bad-root-only.scroll.example/api'],
+        maxAttempts: 2,
+        baseRetryDelayMs: 1,
+        bridgeFetcher: {
+          fetchWithdrawalProof: async () => ({
+            batchIndex: BigNumber.from(900),
+            merkleProof: makeHash('forged-only-sibling'),
+          }),
+        },
+        hyperlaneService: {
+          getOriginTransactionHashByMessageId: sinon.stub().resolves(txHash),
+        },
+      });
+
+      const app: CcipApp = Fastify({
+        loggerInstance: pino({ level: 'silent' }),
+        routerOptions: CCIP_ROUTER_OPTIONS,
+      });
+      service.registerRoutes(app, '/scroll');
+
+      const callData =
+        IScrollL2ToL1Service__factory.createInterface().encodeFunctionData(
+          'getWithdrawalProof',
+          [message],
+        );
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/scroll/getWithdrawalProof',
+        payload: { sender: L1_ISM, data: callData, origin_tx_hash: txHash },
+      });
+
+      expect(res.statusCode).to.equal(500);
+      expect(
+        logSpy.calledWith('scroll', UnhandledErrorReason.SCROLL_PROOF_MISMATCH),
+      ).to.be.true;
+
+      await app.close();
+    });
+
+    it('returns a usable fast-path CCIP response when withdrawal is already verified on L1 even if L2 RPC and rollup reads are down', async () => {
       const { message, messageId } = buildHyperlaneMessage(14);
       const txHash = makeHash('scroll-oob-tx');
 
       const multiProvider = await buildRealRpcMultiProvider(txHash, [], {
         alreadyVerified: true,
+        failL2Rpc: true,
+        failRollupCall: true,
       });
       const bridgeFetcher = {
         fetchWithdrawalProof: sinon
