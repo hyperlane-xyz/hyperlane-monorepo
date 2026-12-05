@@ -6,6 +6,7 @@ import { type Address, ProtocolType } from '@hyperlane-xyz/utils';
 
 import { HyperlaneE2ECoreTestCommands } from '../../commands/core.js';
 import { HyperlaneE2EWarpTestCommands } from '../../commands/warp.js';
+import { isRecord } from '../../../submitters/types.js';
 import { createIsmUpdateTests } from '../../helpers/warp-ism-test-factory.js';
 import {
   CHAIN_NAME_1,
@@ -19,6 +20,12 @@ import {
   WARP_DEPLOY_1_ID,
   WARP_DEPLOY_CONFIG_PATH_1,
 } from '../consts.js';
+
+const ROUTING_ISM_TYPE_URLS: ReadonlySet<string> = new Set([
+  '/hyperlane.core.interchain_security.v1.MsgSetRoutingIsmDomain',
+  '/hyperlane.core.interchain_security.v1.MsgRemoveRoutingIsmDomain',
+  '/hyperlane.core.interchain_security.v1.MsgUpdateRoutingIsmOwner',
+]);
 
 describe('hyperlane warp apply ISM updates (Cosmos E2E tests)', async function () {
   this.timeout(DEFAULT_E2E_TEST_TIMEOUT);
@@ -91,6 +98,10 @@ describe('hyperlane warp apply ISM updates (Cosmos E2E tests)', async function (
       get alternateOwnerAddress() {
         return alternateOwnerAddress;
       },
+      isRoutingIsmPrintableTx: (tx) =>
+        isRecord(tx) &&
+        typeof tx.typeUrl === 'string' &&
+        ROUTING_ISM_TYPE_URLS.has(tx.typeUrl),
       skipTests: {
         updateTestIsmToDefaultIsm: true, // CosmosNative does not support unsetting ISMs
       },

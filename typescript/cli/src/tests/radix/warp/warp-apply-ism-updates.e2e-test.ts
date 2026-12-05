@@ -19,7 +19,10 @@ import {
   getWarpDeployConfigPath,
   getWarpId,
 } from '../../constants.js';
+import { isRecord } from '../../../submitters/types.js';
 import { createIsmUpdateTests } from '../../helpers/warp-ism-test-factory.js';
+
+const ROUTING_ISM_METHOD_REGEX = /"(set_route|remove_route)"/;
 
 describe('hyperlane warp apply ISM updates (Radix E2E tests)', async function () {
   this.timeout(DEFAULT_E2E_TEST_TIMEOUT);
@@ -90,6 +93,15 @@ describe('hyperlane warp apply ISM updates (Radix E2E tests)', async function ()
       warpRouteId: WARP_ROUTE_ID,
       warpReadOutputPath: WARP_READ_OUTPUT_PATH,
       alternateOwnerAddress: BURN_ADDRESS_BY_PROTOCOL.radix,
+      isRoutingIsmPrintableTx: (tx) =>
+        isRecord(tx) &&
+        typeof tx.manifest === 'string' &&
+        ROUTING_ISM_METHOD_REGEX.test(tx.manifest),
+      skipTests: {
+        // Update manifests lock their fee from the current owner's account and
+        // the burn address holds no XRD, so its routing ISM cannot be updated.
+        routeTxsBySender: true,
+      },
     },
     hyperlaneCore1,
     hyperlaneWarp,
