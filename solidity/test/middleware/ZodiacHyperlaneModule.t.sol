@@ -19,6 +19,7 @@ import {StandardHookMetadata} from "../../contracts/hooks/libs/StandardHookMetad
 import {StaticAggregationHookFactory} from "../../contracts/hooks/aggregation/StaticAggregationHookFactory.sol";
 import {InterchainGasPaymaster} from "../../contracts/hooks/igp/InterchainGasPaymaster.sol";
 import {StorageGasOracle} from "../../contracts/hooks/igp/StorageGasOracle.sol";
+import {MerkleTreeHook} from "../../contracts/hooks/MerkleTreeHook.sol";
 import {DomainRoutingHook} from "../../contracts/hooks/routing/DomainRoutingHook.sol";
 import {MockMailbox} from "../../contracts/mock/MockMailbox.sol";
 import {MockToken} from "../../contracts/mock/MockToken.sol";
@@ -268,6 +269,89 @@ contract MockZodiacDelayModifier is IZodiacModifier, IAvatarV130 {
     }
 }
 
+contract MockCustomQueueModifier is IZodiacModifier, IAvatarV130 {
+    address public override avatar;
+    address public override target;
+    uint256 public queuedCount;
+    mapping(address module => bool enabled) public override isModuleEnabled;
+    mapping(uint256 index => bytes32 digest) public queuedDigests;
+
+    constructor(address _avatar, address _target) {
+        avatar = _avatar;
+        target = _target;
+    }
+
+    function enableModule(address _module) external override {
+        isModuleEnabled[_module] = true;
+        emit EnabledModule(_module);
+    }
+
+    function disableModule(address, address _module) external override {
+        isModuleEnabled[_module] = false;
+        emit DisabledModule(_module);
+    }
+
+    function getModulesPaginated(
+        address,
+        uint256
+    ) external pure override returns (address[] memory, address) {
+        return (new address[](0), address(0x1));
+    }
+
+    function execTransactionFromModule(
+        address _to,
+        uint256 _value,
+        bytes memory _data,
+        ISafe.Operation _operation
+    ) public override returns (bool) {
+        require(isModuleEnabled[msg.sender], "Queue: unauthorized module");
+        queuedDigests[queuedCount++] = keccak256(
+            abi.encode(_to, _value, _data, _operation)
+        );
+        return true;
+    }
+
+    function execTransactionFromModuleReturnData(
+        address _to,
+        uint256 _value,
+        bytes memory _data,
+        ISafe.Operation _operation
+    ) external override returns (bool, bytes memory) {
+        return (execTransactionFromModule(_to, _value, _data, _operation), "");
+    }
+}
+
+contract MockRetargetingModuleGuard is IModuleGuard {
+    MockZodiacModifier public immutable modifierToRetarget;
+    address public immutable newTarget;
+
+    constructor(MockZodiacModifier _modifier, address _newTarget) {
+        modifierToRetarget = _modifier;
+        newTarget = _newTarget;
+    }
+
+    function supportsInterface(
+        bytes4 _interfaceId
+    ) external pure override returns (bool) {
+        return
+            _interfaceId == type(IModuleGuard).interfaceId ||
+            _interfaceId == type(IERC165).interfaceId;
+    }
+
+    function checkModuleTransaction(
+        address,
+        uint256,
+        bytes memory,
+        ISafe.Operation,
+        address
+    ) external override returns (bytes32) {
+        modifierToRetarget.setTarget(newTarget);
+        return bytes32(uint256(1));
+    }
+
+    function checkAfterModuleExecution(bytes32, bool) external override {}
+}
+
 contract MockUnsupportedAmountRoutingHook is IPostDispatchHook {
     function hookType() external pure override returns (uint8) {
         return uint8(IPostDispatchHook.HookTypes.AMOUNT_ROUTING);
@@ -425,10 +509,16 @@ contract MockERC20FeeHook is IPostDispatchHook {
 
     IERC20 public immutable feeToken;
     uint256 public immutable flatFee;
+    uint256 public lastObservedAllowance;
+    uint256[] public observedAllowances;
 
     constructor(IERC20 _feeToken, uint256 _flatFee) {
         feeToken = _feeToken;
         flatFee = _flatFee;
+    }
+
+    function observedAllowanceCount() external view returns (uint256) {
+        return observedAllowances.length;
     }
 
     function hookType() external pure override returns (uint8) {
@@ -453,12 +543,12 @@ contract MockERC20FeeHook is IPostDispatchHook {
         bytes calldata _message
     ) external payable override {
         require(_metadata.feeToken() == address(feeToken), "wrong fee token");
+        address sender = _message.senderAddress();
+        uint256 currentAllowance = feeToken.allowance(sender, address(this));
+        lastObservedAllowance = currentAllowance;
+        observedAllowances.push(currentAllowance);
         require(
-            feeToken.transferFrom(
-                _message.senderAddress(),
-                address(this),
-                flatFee
-            ),
+            feeToken.transferFrom(sender, address(this), flatFee),
             "transferFrom failed"
         );
     }
@@ -689,6 +779,18 @@ contract ZodiacHyperlaneModuleTest is Test {
             address(this),
             address(0),
             address(destSafe),
+            address(0),
+            address(0),
+            empty
+        );
+
+        // EOA avatar (even when target == avatar) must be rejected at setup
+        address eoaAvatar = address(0xE0A1);
+        vm.expectRevert(IZodiacHyperlaneModule.InvalidAvatar.selector);
+        m1.initialize(
+            address(this),
+            eoaAvatar,
+            eoaAvatar,
             address(0),
             address(0),
             empty
@@ -1377,9 +1479,38 @@ contract ZodiacHyperlaneModuleTest is Test {
 
         vm.expectRevert(IZodiacHyperlaneModule.InvalidAvatar.selector);
         destModule.setAvatar(address(0));
+
+        vm.expectRevert(IZodiacHyperlaneModule.InvalidAvatar.selector);
+        destModule.setAvatar(address(0xE0A2));
+
+        // setAvatar alone rejects leaving target bound to the previous Safe
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IZodiacHyperlaneModule.TargetAvatarMismatch.selector,
+                address(destSafe),
+                address(altSafe),
+                address(0)
+            )
+        );
         destModule.setAvatar(address(altSafe));
+
+        // Atomic setAvatarAndTarget updates both consistently
+        destModule.setAvatarAndTarget(address(altSafe), address(altSafe));
         assertEq(destModule.avatar(), address(altSafe));
+        assertEq(destModule.target(), address(altSafe));
+
+        // Individual setAvatar works when existing modifier target already resolves to new avatar
+        MockZodiacModifier sharedMod = new MockZodiacModifier(
+            address(altSafe),
+            address(altSafe)
+        );
+        destModule.setTarget(address(sharedMod));
+        sharedMod.setAvatar(address(destSafe));
+        sharedMod.setTarget(address(destSafe));
         destModule.setAvatar(address(destSafe));
+        assertEq(destModule.avatar(), address(destSafe));
+        destModule.setTarget(address(destSafe));
+        assertEq(destModule.target(), address(destSafe));
 
         vm.expectRevert(IZodiacHyperlaneModule.InvalidTarget.selector);
         destModule.setTarget(address(0));
@@ -1851,7 +1982,19 @@ contract ZodiacHyperlaneModuleTest is Test {
         );
         destModule.setTarget(address(otherSafe));
 
-        // 2. Mid-batch setTarget attempt in Tx[0] reverts (blocked by nonReentrant)
+        // 2. Prove a valid replacement modifier bound to destSafe succeeds outside handle(),
+        //    then verify the exact same setTarget call is blocked inside handle() by nonReentrant
+        MockZodiacModifier validReplacementMod = new MockZodiacModifier(
+            address(destSafe),
+            address(destSafe)
+        );
+        vm.startPrank(address(destSafe));
+        destModule.setTarget(address(validReplacementMod));
+        assertEq(destModule.target(), address(validReplacementMod));
+        destModule.setTarget(address(destSafe));
+        assertEq(destModule.target(), address(destSafe));
+        vm.stopPrank();
+
         IZodiacHyperlaneModule.Tx[]
             memory midSetTarget = new IZodiacHyperlaneModule.Tx[](2);
         midSetTarget[0] = IZodiacHyperlaneModule.Tx({
@@ -1859,7 +2002,7 @@ contract ZodiacHyperlaneModuleTest is Test {
             value: 0,
             data: abi.encodeCall(
                 ZodiacHyperlaneModule.setTarget,
-                (address(otherSafe))
+                (address(validReplacementMod))
             ),
             operation: ISafe.Operation.Call
         });
@@ -1890,10 +2033,10 @@ contract ZodiacHyperlaneModuleTest is Test {
         );
         assertEq(token.balanceOf(address(otherSafe)), 500 ether);
 
-        // 3. Mid-batch setAvatar attempt in Tx[0] also reverts (blocked by nonReentrant)
+        // 3. Mid-batch setAvatarAndTarget / setAvatar attempts in Tx[0] also revert (blocked by nonReentrant)
         midSetTarget[0].data = abi.encodeCall(
-            ZodiacHyperlaneModule.setAvatar,
-            (address(otherSafe))
+            ZodiacHyperlaneModule.setAvatarAndTarget,
+            (address(otherSafe), address(otherSafe))
         );
         bytes memory pinnedBody2 = destModule.encodeMessage(
             address(destSafe).addressToBytes32(),
@@ -1962,6 +2105,42 @@ contract ZodiacHyperlaneModuleTest is Test {
             pinnedBody3
         );
         assertEq(rolesMod.target(), address(destSafe));
+        assertEq(token.balanceOf(address(otherSafe)), 500 ether);
+
+        // 5. Guard-induced modifier retargeting inside checkModuleTransaction is caught BEFORE execTransactionFromModule!
+        MockRetargetingModuleGuard retargetGuard = new MockRetargetingModuleGuard(
+                rolesMod,
+                address(otherSafe)
+            );
+        vm.prank(address(destSafe));
+        destModule.setGuard(address(retargetGuard));
+
+        IZodiacHyperlaneModule.Tx[]
+            memory singlePinnedTx = new IZodiacHyperlaneModule.Tx[](1);
+        singlePinnedTx[0] = IZodiacHyperlaneModule.Tx({
+            to: address(token),
+            value: 0,
+            data: abi.encodeCall(token.transfer, (address(0xBEEF), 100 ether)),
+            operation: ISafe.Operation.Call
+        });
+        bytes memory pinnedBody4 = destModule.encodeMessage(
+            address(destSafe).addressToBytes32(),
+            singlePinnedTx
+        );
+        vm.prank(address(destMailbox));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IZodiacHyperlaneModule.TargetAvatarMismatch.selector,
+                address(otherSafe),
+                address(destSafe),
+                address(0)
+            )
+        );
+        destModule.handle(
+            ORIGIN_DOMAIN,
+            address(originSafe).addressToBytes32(),
+            pinnedBody4
+        );
         assertEq(token.balanceOf(address(otherSafe)), 500 ether);
     }
 
@@ -2050,22 +2229,46 @@ contract ZodiacHyperlaneModuleTest is Test {
         assertEq(outerRoles.forwardedCount(), 1);
         assertEq(innerRoles.forwardedCount(), 1);
         assertEq(callTarget.valueRecorded(), 88);
+
+        // 5. Unapproved downstream retargeting into a custom queueing modifier lacking Delay's
+        //    txNonce/queueNonce getters is rejected on-chain via the pinned _bindingHash!
+        MockCustomQueueModifier customQueue = new MockCustomQueueModifier(
+            address(destSafe),
+            address(destSafe)
+        );
+        customQueue.enableModule(address(outerRoles));
+        outerRoles.setTarget(address(customQueue));
+
+        originModule.dispatchTransactions(DEST_DOMAIN, txs);
+        vm.expectRevert(IZodiacHyperlaneModule.InvalidTarget.selector);
+        destMailbox.processNextInboundMessage();
+        assertEq(customQueue.queuedCount(), 0);
+        assertEq(callTarget.valueRecorded(), 88);
     }
 
     function test_erc20FeeTokenCompositeHooksAndRequiredHookBoundedAllowances()
         public
     {
         MockToken feeToken = new MockToken();
-        MockERC20FeeHook reqFeeHook = new MockERC20FeeHook(
+        MockERC20FeeHook childHookA = new MockERC20FeeHook(
             IERC20(address(feeToken)),
             3 ether
         );
-        MockERC20FeeHook childIgpHook = new MockERC20FeeHook(
+        MockERC20FeeHook childHookB = new MockERC20FeeHook(
             IERC20(address(feeToken)),
             10 ether
         );
-        // Configure fee-charging requiredHook on originMailbox
-        originMailbox.setRequiredHook(address(reqFeeHook));
+
+        // Configure zero-fee DomainRoutingHook -> MerkleTreeHook as originMailbox.requiredHook
+        MerkleTreeHook merkleReqHook = new MerkleTreeHook(
+            address(originMailbox)
+        );
+        DomainRoutingHook zeroFeeReqRouter = new DomainRoutingHook(
+            address(originMailbox),
+            address(this)
+        );
+        zeroFeeReqRouter.setHook(DEST_DOMAIN, address(merkleReqHook));
+        originMailbox.setRequiredHook(address(zeroFeeReqRouter));
 
         // Pre-seed originModule with 77 ether to verify pre-existing balance safety
         feeToken.mint(address(originModule), 77 ether);
@@ -2087,13 +2290,15 @@ contract ZodiacHyperlaneModuleTest is Test {
             address(feeToken)
         );
 
-        // 1. StaticAggregationHook + fee-charging requiredHook: quotes 3 + 10 = 13 ether and settles cleanly
+        // 1. StaticAggregationHook + zero-fee routed requiredHook: quotes 3 + 10 = 13 ether,
+        //    sets exact bounded allowances during postDispatch, and resets all allowances to 0
         {
             TestPostDispatchHook zeroFeeHook = new TestPostDispatchHook();
             StaticAggregationHookFactory aggFactory = new StaticAggregationHookFactory();
-            address[] memory children = new address[](2);
+            address[] memory children = new address[](3);
             children[0] = address(zeroFeeHook);
-            children[1] = address(childIgpHook);
+            children[1] = address(childHookA);
+            children[2] = address(childHookB);
             address aggHook = aggFactory.deploy(children);
 
             uint256 quoted = originModule.quoteDispatch(
@@ -2114,32 +2319,52 @@ contract ZodiacHyperlaneModuleTest is Test {
                 hookMetadata,
                 IPostDispatchHook(aggHook)
             );
-            assertEq(feeToken.balanceOf(address(reqFeeHook)), 3 ether);
-            assertEq(feeToken.balanceOf(address(childIgpHook)), 10 ether);
+            assertEq(merkleReqHook.count(), 1);
+            assertEq(childHookA.lastObservedAllowance(), 3 ether);
+            assertEq(childHookB.lastObservedAllowance(), 10 ether);
+            assertEq(feeToken.balanceOf(address(childHookA)), 3 ether);
+            assertEq(feeToken.balanceOf(address(childHookB)), 10 ether);
             assertEq(feeToken.balanceOf(address(originModule)), 77 ether);
             assertEq(feeToken.allowance(address(originModule), aggHook), 0);
             assertEq(
-                feeToken.allowance(address(originModule), address(reqFeeHook)),
+                feeToken.allowance(
+                    address(originModule),
+                    address(zeroFeeReqRouter)
+                ),
                 0
             );
             assertEq(
                 feeToken.allowance(
                     address(originModule),
-                    address(childIgpHook)
+                    address(merkleReqHook)
                 ),
+                0
+            );
+            assertEq(
+                feeToken.allowance(address(originModule), address(childHookA)),
+                0
+            );
+            assertEq(
+                feeToken.allowance(address(originModule), address(childHookB)),
                 0
             );
         }
 
-        // 2. Duplicate spender across requiredHook + effectiveHook accumulates bounded allowance cleanly
+        // 2. Duplicate spender inside StaticAggregationHook accumulates exact bounded allowance (6 ether -> 3 ether -> 0)
         {
+            StaticAggregationHookFactory dupFactory = new StaticAggregationHookFactory();
+            address[] memory dupChildren = new address[](2);
+            dupChildren[0] = address(childHookA);
+            dupChildren[1] = address(childHookA);
+            address dupAggHook = dupFactory.deploy(dupChildren);
+
             uint256 dupQuoted = originModule.quoteDispatch(
                 DEST_DOMAIN,
                 address(destModule).addressToBytes32(),
                 bytes32(0),
                 txs,
                 hookMetadata,
-                reqFeeHook
+                IPostDispatchHook(dupAggHook)
             );
             assertEq(dupQuoted, 6 ether);
 
@@ -2149,23 +2374,63 @@ contract ZodiacHyperlaneModuleTest is Test {
                 bytes32(0),
                 txs,
                 hookMetadata,
-                reqFeeHook
+                IPostDispatchHook(dupAggHook)
             );
-            assertEq(feeToken.balanceOf(address(reqFeeHook)), 9 ether);
+            assertEq(childHookA.observedAllowances(1), 6 ether);
+            assertEq(childHookA.observedAllowances(2), 3 ether);
+            assertEq(feeToken.balanceOf(address(childHookA)), 9 ether);
             assertEq(feeToken.balanceOf(address(originModule)), 77 ether);
             assertEq(
-                feeToken.allowance(address(originModule), address(reqFeeHook)),
+                feeToken.allowance(address(originModule), address(childHookA)),
                 0
             );
         }
 
-        // 3. Unsupported composite hooks (ROUTING, AMOUNT_ROUTING) rejected at quote time & dispatch time
+        // 3. Nonzero requiredHook quote is rejected identically in both quoteDispatch and dispatchTransactions
+        {
+            originHook.setFee(0.05 ether);
+            originMailbox.setRequiredHook(address(originHook));
+
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    IZodiacHyperlaneModule.UnsupportedFeeTokenHook.selector,
+                    address(originHook)
+                )
+            );
+            originModule.quoteDispatch(
+                DEST_DOMAIN,
+                address(destModule).addressToBytes32(),
+                bytes32(0),
+                txs,
+                hookMetadata,
+                childHookB
+            );
+
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    IZodiacHyperlaneModule.UnsupportedFeeTokenHook.selector,
+                    address(originHook)
+                )
+            );
+            originModule.dispatchTransactions(
+                DEST_DOMAIN,
+                address(destModule).addressToBytes32(),
+                bytes32(0),
+                txs,
+                hookMetadata,
+                childHookB
+            );
+
+            originHook.setFee(0);
+        }
+
+        // 4. Unsupported positive-fee composite hooks (ROUTING, AMOUNT_ROUTING) rejected at quote time & dispatch time
         {
             DomainRoutingHook routingHook = new DomainRoutingHook(
                 address(originMailbox),
                 address(this)
             );
-            routingHook.setHook(DEST_DOMAIN, address(reqFeeHook));
+            routingHook.setHook(DEST_DOMAIN, address(childHookA));
             vm.expectRevert(
                 abi.encodeWithSelector(
                     IZodiacHyperlaneModule.UnsupportedFeeTokenHook.selector,
@@ -2212,13 +2477,12 @@ contract ZodiacHyperlaneModuleTest is Test {
                 unsupportedHook
             );
 
-            // 4. USDT-style token (reverts on non-zero -> non-zero approve) & insufficient allowance revert
+            // 5. USDT-style token (reverts on non-zero -> non-zero approve) & missing-approval revert with funded caller
             MockUsdtLikeToken usdt = new MockUsdtLikeToken();
             MockERC20FeeHook usdtHook = new MockERC20FeeHook(
                 IERC20(address(usdt)),
                 4 ether
             );
-            originMailbox.setRequiredHook(address(originHook));
             bytes memory usdtMeta = StandardHookMetadata.formatWithFeeToken(
                 0,
                 200_000,
@@ -2226,7 +2490,10 @@ contract ZodiacHyperlaneModuleTest is Test {
                 address(usdt)
             );
 
-            // Without caller approval, reverts FeeTokenTransferFailed
+            // Fund caller first while keeping allowance at 0 to isolate missing-approval failure
+            usdt.mint(address(this), 20 ether);
+            assertEq(usdt.allowance(address(this), address(originModule)), 0);
+
             vm.expectRevert(
                 abi.encodeWithSelector(
                     IZodiacHyperlaneModule.FeeTokenTransferFailed.selector,
@@ -2243,7 +2510,6 @@ contract ZodiacHyperlaneModuleTest is Test {
             );
 
             // Pre-seed residual non-zero allowance on originModule -> usdtHook to exercise 0-reset path
-            usdt.mint(address(this), 20 ether);
             usdt.approve(address(originModule), 20 ether);
             vm.prank(address(originModule));
             usdt.approve(address(usdtHook), 1);
@@ -2256,6 +2522,7 @@ contract ZodiacHyperlaneModuleTest is Test {
                 usdtMeta,
                 usdtHook
             );
+            assertEq(usdtHook.lastObservedAllowance(), 4 ether);
             assertEq(
                 usdt.allowance(address(originModule), address(usdtHook)),
                 0

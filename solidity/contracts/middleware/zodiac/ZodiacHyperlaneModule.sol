@@ -42,9 +42,13 @@ import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet
  *      multisigs) and bidirectional Safe-to-Safe dispatch (`dispatchTransaction` / `dispatchTransactions`).
  *      Inbound verification routes dynamically via `AbstractRoutingIsm` across 4 trust tiers configured
  *      exclusively by `owner`: `(origin, sender)` ISM -> `origin` domain ISM -> module ISM -> `mailbox.defaultIsm()`.
- *      `target` must be `avatar` directly or a synchronous Zodiac `Modifier` (`Roles`, `Bouncer`) whose
- *      downstream `target` chain terminates at `avatar`; asynchronous queueing modifiers (such as Zodiac
- *      `Delay`) are rejected so batch execution and `IModuleGuard` post-checks remain strictly atomic.
+ *      `target` must be `avatar` directly or an owner-trusted synchronous Zodiac `Modifier` (`Roles`,
+ *      `Bouncer`) whose downstream `target` chain terminates at `avatar`. Standard Zodiac `Delay`
+ *      modifiers are rejected heuristically, and the exact owner-configured modifier hop chain is
+ *      pinned via `_bindingHash` and re-verified after `IModuleGuard` pre-checks before each call.
+ *      Because `IAvatar.execTransactionFromModule` exposes no on-chain witness distinguishing
+ *      synchronous execution from custom non-Delay queueing contracts that return `true`, `owner`
+ *      must only configure synchronous targets so batch execution and guard checks stay atomic.
  */
 contract ZodiacHyperlaneModule is
     MailboxClient,
@@ -119,9 +123,11 @@ contract ZodiacHyperlaneModule is
     mapping(uint32 originDomain => EnumerableSet.Bytes32Set controllersSet)
         private _authorizedControllers;
 
+    bytes32 private _bindingHash;
+
     // ============ Upgrade Gap ============
 
-    uint256[42] private __GAP;
+    uint256[41] private __GAP;
 
     // ============ Modifiers ============
 
@@ -230,8 +236,9 @@ contract ZodiacHyperlaneModule is
     /**
      * @notice Processes an authenticated Hyperlane message and executes its `Tx[]` batch on `target`.
      * @dev Reverts atomically if the module is paused, `_sender` is unauthorized on `_origin`,
-     *      `targetAvatar` mismatches `avatar`, `target` does not synchronously resolve to `avatar`,
-     *      `DelegateCall` is disallowed, a guard check fails, or any transaction fails on `IAvatar(target)`.
+     *      `targetAvatar` mismatches `avatar`, the modifier chain no longer matches `_bindingHash`
+     *      after guard pre-checks, `DelegateCall` is disallowed, a guard check fails, or any
+     *      transaction fails on `IAvatar(target)`.
      */
     function handle(
         uint32 _origin,
@@ -294,11 +301,10 @@ contract ZodiacHyperlaneModule is
         bytes calldata _data,
         ISafe.Operation _operation
     ) external payable override onlyAvatarOrOwner returns (bytes32 _messageId) {
-        bytes32 _recipient = _mustHaveRemoteModule(_destination);
         return
             _dispatchPayload(
                 _destination,
-                _recipient,
+                remoteModules[_destination],
                 bytes32(0),
                 ZodiacHyperlaneMessage.encodeSingle(
                     bytes32(0),
@@ -320,11 +326,10 @@ contract ZodiacHyperlaneModule is
         uint32 _destination,
         Tx[] calldata _txs
     ) external payable override onlyAvatarOrOwner returns (bytes32 _messageId) {
-        bytes32 _recipient = _mustHaveRemoteModule(_destination);
         return
             _dispatchPayload(
                 _destination,
-                _recipient,
+                remoteModules[_destination],
                 bytes32(0),
                 _encodeCalldataBatch(bytes32(0), _txs),
                 _defaultHookMetadata(),
@@ -344,9 +349,6 @@ contract ZodiacHyperlaneModule is
         bytes calldata _hookMetadata,
         IPostDispatchHook _hook
     ) external payable override onlyAvatarOrOwner returns (bytes32 _messageId) {
-        if (_recipientModule == bytes32(0)) {
-            revert NoRemoteModuleConfigured(_destination);
-        }
         return
             _dispatchPayload(
                 _destination,
@@ -366,11 +368,10 @@ contract ZodiacHyperlaneModule is
         uint32 _destination,
         Tx[] calldata _txs
     ) external view override returns (uint256 _fee) {
-        bytes32 _recipient = _mustHaveRemoteModule(_destination);
         return
             _quoteBody(
                 _destination,
-                _recipient,
+                remoteModules[_destination],
                 _encodeCalldataBatch(bytes32(0), _txs),
                 _defaultHookMetadata(),
                 hook
@@ -388,9 +389,6 @@ contract ZodiacHyperlaneModule is
         bytes calldata _hookMetadata,
         IPostDispatchHook _hook
     ) external view override returns (uint256 _fee) {
-        if (_recipientModule == bytes32(0)) {
-            revert NoRemoteModuleConfigured(_destination);
-        }
         return
             _quoteBody(
                 _destination,
@@ -417,25 +415,28 @@ contract ZodiacHyperlaneModule is
     // ============ Governance & Configuration (onlyOwner) ============
 
     /**
-     * @notice Updates the Safe / Avatar address (cannot be called mid-batch).
+     * @notice Updates the Safe / Avatar address when the current `target` already resolves to `_avatar`.
+     * @dev Use `setAvatarAndTarget` when migrating both `avatar` and `target` together.
      */
-    function setAvatar(address _avatar) external onlyOwner nonReentrant {
-        if (_avatar == address(0)) revert InvalidAvatar();
-        _rejectAsyncDelayModifier(_avatar);
-        address _previous = avatar;
-        avatar = _avatar;
-        emit AvatarSet(_previous, _avatar);
+    function setAvatar(address _avatar) external {
+        _updateBinding(_avatar, target, true, false);
     }
 
     /**
      * @notice Updates the immediate synchronous `IAvatar` target (`avatar` or an upstream synchronous Zodiac Modifier).
      */
-    function setTarget(address _target) external onlyOwner nonReentrant {
-        if (_target == address(0)) revert InvalidTarget();
-        _validateTargetBinding(avatar, _target);
-        address _previous = target;
-        target = _target;
-        emit TargetSet(_previous, _target);
+    function setTarget(address _target) external {
+        _updateBinding(avatar, _target, false, true);
+    }
+
+    /**
+     * @notice Atomically updates both `avatar` and `target` after validating their binding.
+     */
+    function setAvatarAndTarget(
+        address _avatar,
+        address _target
+    ) external override {
+        _updateBinding(_avatar, _target, true, true);
     }
 
     /**
@@ -653,18 +654,38 @@ contract ZodiacHyperlaneModule is
         address _ism
     ) internal {
         _checkDirectInitializer();
-        _validateSetupAddresses(_owner, _avatar, _target);
+        if (_owner == address(0)) revert InvalidOwner();
         if (_ism == address(this)) revert InvalidIsm(_ism);
-        _validateTargetBinding(_avatar, _target);
+        _bindingHash = _computeValidBindingHash(_avatar, _target);
 
         _MailboxClient_initialize(_hook, _ism, _owner);
 
-        avatar = _avatar;
-        target = _target;
-
-        emit AvatarSet(address(0), _avatar);
-        emit TargetSet(address(0), _target);
+        _writeAvatar(_avatar);
+        _writeTarget(_target);
         emit ZodiacHyperlaneModuleSetup(msg.sender, _owner, _avatar, _target);
+    }
+
+    function _updateBinding(
+        address _avatar,
+        address _target,
+        bool _emitAvatar,
+        bool _emitTarget
+    ) internal onlyOwner nonReentrant {
+        _bindingHash = _computeValidBindingHash(_avatar, _target);
+        if (_emitAvatar) _writeAvatar(_avatar);
+        if (_emitTarget) _writeTarget(_target);
+    }
+
+    function _writeAvatar(address _avatar) internal {
+        address _previous = avatar;
+        avatar = _avatar;
+        emit AvatarSet(_previous, _avatar);
+    }
+
+    function _writeTarget(address _target) internal {
+        address _previous = target;
+        target = _target;
+        emit TargetSet(_previous, _target);
     }
 
     function _authorizeControllersCalldata(
@@ -686,38 +707,50 @@ contract ZodiacHyperlaneModule is
         }
     }
 
-    function _validateSetupAddresses(
-        address _owner,
+    function _computeValidBindingHash(
         address _avatar,
         address _target
-    ) internal pure {
-        if (_owner == address(0)) revert InvalidOwner();
-        if (_avatar == address(0)) revert InvalidAvatar();
+    ) internal view returns (bytes32) {
+        _requireContractAvatar(_avatar);
         if (_target == address(0)) revert InvalidTarget();
+        bytes32 _hash = _hashPair(bytes32(uint256(uint160(_avatar))), _target);
+        if (_target == _avatar) return _hash;
+        return _hashModifierChain(_avatar, _target, _hash);
     }
 
-    function _validateTargetBinding(
-        address _avatar,
-        address _target
-    ) internal view {
+    function _requireContractAvatar(address _avatar) internal view {
+        if (_avatar == address(0) || !_isContract(_avatar)) {
+            revert InvalidAvatar();
+        }
         _rejectAsyncDelayModifier(_avatar);
-        if (_target == _avatar) return;
-        _validateModifierChain(_avatar, _target);
     }
 
-    function _validateModifierChain(
+    function _hashModifierChain(
         address _avatar,
-        address _target
-    ) internal view {
+        address _target,
+        bytes32 _hash
+    ) internal view returns (bytes32) {
         address _cursor = _target;
         for (uint256 i = 0; i < MAX_MODIFIER_DEPTH; ) {
             _cursor = _stepModifierNode(_avatar, _cursor);
-            if (_cursor == _avatar) return;
+            _hash = _hashPair(_hash, _cursor);
+            if (_cursor == _avatar) return _hash;
             unchecked {
                 ++i;
             }
         }
         revert InvalidTarget();
+    }
+
+    function _hashPair(
+        bytes32 _a,
+        address _b
+    ) private pure returns (bytes32 _out) {
+        assembly {
+            mstore(0x00, _a)
+            mstore(0x20, _b)
+            _out := keccak256(0x00, 0x40)
+        }
     }
 
     function _stepModifierNode(
@@ -825,12 +858,11 @@ contract ZodiacHyperlaneModule is
         bytes32 _targetAvatar,
         Tx memory _tx
     ) internal {
-        _validateTxPolicy(_txIndex, _tx);
-        _validateTargetAvatar(_targetAvatar);
-        address _execTarget = target;
-        _validateTargetBinding(avatar, _execTarget);
-
-        (address _guard, bytes32 _guardHash) = _preCheckGuard(_tx);
+        (
+            address _execTarget,
+            address _guard,
+            bytes32 _guardHash
+        ) = _prepareModuleTx(_txIndex, _targetAvatar, _tx);
 
         bool _success = IAvatar(_execTarget).execTransactionFromModule(
             _tx.to,
@@ -860,6 +892,26 @@ contract ZodiacHyperlaneModule is
             _tx.value,
             _tx.operation
         );
+    }
+
+    function _prepareModuleTx(
+        uint256 _txIndex,
+        bytes32 _targetAvatar,
+        Tx memory _tx
+    )
+        internal
+        returns (address _execTarget, address _guard, bytes32 _guardHash)
+    {
+        _validateTxPolicy(_txIndex, _tx);
+        (_guard, _guardHash) = _preCheckGuard(_tx);
+        if (_guard != address(0)) {
+            _validateTxPolicy(_txIndex, _tx);
+        }
+        _validateTargetAvatar(_targetAvatar);
+        _execTarget = target;
+        if (_computeValidBindingHash(avatar, _execTarget) != _bindingHash) {
+            revert InvalidTarget();
+        }
     }
 
     function _validateTxPolicy(uint256 _txIndex, Tx memory _tx) internal view {
@@ -907,6 +959,9 @@ contract ZodiacHyperlaneModule is
         bytes memory _hookMetadata,
         IPostDispatchHook _hook
     ) internal view returns (uint256) {
+        if (_recipientModule == bytes32(0)) {
+            revert NoRemoteModuleConfigured(_destination);
+        }
         if (_hookMetadata.feeToken() != address(0)) {
             return
                 _resolveFeeTokenSpenders(
@@ -936,6 +991,9 @@ contract ZodiacHyperlaneModule is
         IPostDispatchHook _hook,
         uint256 _txCount
     ) internal returns (bytes32 _messageId) {
+        if (_recipientModule == bytes32(0)) {
+            revert NoRemoteModuleConfigured(_destination);
+        }
         IPostDispatchHook _effectiveHook = _resolveHook(_hook);
         address _feeToken = _hookMetadata.feeToken();
         uint256 _balanceBefore;
@@ -1102,19 +1160,9 @@ contract ZodiacHyperlaneModule is
             _recipientModule,
             _body
         );
+        _requireZeroFeeRequiredHook(_hookMetadata, _message);
         _acc.spenders = new address[](MAX_FEE_SPENDERS);
         _acc.amounts = new uint256[](MAX_FEE_SPENDERS);
-        address _reqHook = _staticcallAddress(
-            address(mailbox),
-            IMailbox.requiredHook.selector
-        );
-        _collectHookSpenders(
-            IPostDispatchHook(_reqHook),
-            _hookMetadata,
-            _message,
-            true,
-            _acc
-        );
         _collectHookSpenders(
             _effectiveHook,
             _hookMetadata,
@@ -1122,6 +1170,23 @@ contract ZodiacHyperlaneModule is
             true,
             _acc
         );
+    }
+
+    function _requireZeroFeeRequiredHook(
+        bytes memory _hookMetadata,
+        bytes memory _message
+    ) internal view {
+        address _reqHook = _staticcallAddress(
+            address(mailbox),
+            IMailbox.requiredHook.selector
+        );
+        if (
+            _reqHook != address(0) &&
+            IPostDispatchHook(_reqHook).quoteDispatch(_hookMetadata, _message) >
+            0
+        ) {
+            revert UnsupportedFeeTokenHook(_reqHook);
+        }
     }
 
     function _buildPreviewMessage(
@@ -1161,12 +1226,13 @@ contract ZodiacHyperlaneModule is
         SpenderAccumulator memory _acc
     ) internal view {
         if (address(_hook) == address(0)) return;
-        (, uint256 _typeWord) = _staticcallWord(
+        (bool _ok, uint256 _typeWord) = _staticcallWord(
             address(_hook),
             IPostDispatchHook.hookType.selector
         );
-        uint8 _type = uint8(_typeWord);
-        if (_type == uint8(IPostDispatchHook.HookTypes.AGGREGATION)) {
+        if (
+            _ok && _typeWord == uint8(IPostDispatchHook.HookTypes.AGGREGATION)
+        ) {
             _collectAggregationSpenders(
                 _hook,
                 _hookMetadata,
@@ -1176,11 +1242,34 @@ contract ZodiacHyperlaneModule is
             );
             return;
         }
-        _rejectUnsupportedCompositeHook(_hook, _type);
+        _collectLeafSpender(
+            _hook,
+            _ok,
+            _typeWord,
+            _hookMetadata,
+            _message,
+            _acc
+        );
+    }
+
+    function _collectLeafSpender(
+        IPostDispatchHook _hook,
+        bool _ok,
+        uint256 _typeWord,
+        bytes memory _hookMetadata,
+        bytes memory _message,
+        SpenderAccumulator memory _acc
+    ) internal view {
         uint256 _quote = _hook.quoteDispatch(_hookMetadata, _message);
-        if (_quote > 0) {
-            _recordSpender(_acc, address(_hook), _quote);
+        if (_quote == 0) return;
+        if (
+            !_ok ||
+            _typeWord !=
+            uint8(IPostDispatchHook.HookTypes.INTERCHAIN_GAS_PAYMASTER)
+        ) {
+            revert UnsupportedFeeTokenHook(address(_hook));
         }
+        _recordSpender(_acc, address(_hook), _quote);
     }
 
     function _collectAggregationSpenders(
@@ -1272,33 +1361,6 @@ contract ZodiacHyperlaneModule is
         }
     }
 
-    function _rejectUnsupportedCompositeHook(
-        IPostDispatchHook _hook,
-        uint8 _type
-    ) internal pure {
-        if (
-            _type == uint8(IPostDispatchHook.HookTypes.ROUTING) ||
-            _type == uint8(IPostDispatchHook.HookTypes.FALLBACK_ROUTING) ||
-            _type == uint8(IPostDispatchHook.HookTypes.MAILBOX_DEFAULT_HOOK)
-        ) {
-            revert UnsupportedFeeTokenHook(address(_hook));
-        }
-        _rejectOpaqueRoutingHook(_hook, _type);
-    }
-
-    function _rejectOpaqueRoutingHook(
-        IPostDispatchHook _hook,
-        uint8 _type
-    ) internal pure {
-        if (
-            _type == uint8(IPostDispatchHook.HookTypes.AMOUNT_ROUTING) ||
-            _type == uint8(IPostDispatchHook.HookTypes.TIMELOCK_ROUTING) ||
-            _type == uint8(IPostDispatchHook.HookTypes.PREDICATE_ROUTER_WRAPPER)
-        ) {
-            revert UnsupportedFeeTokenHook(address(_hook));
-        }
-    }
-
     function _recordSpender(
         SpenderAccumulator memory _acc,
         address _spender,
@@ -1321,15 +1383,6 @@ contract ZodiacHyperlaneModule is
         _acc.spenders[_count] = _spender;
         _acc.amounts[_count] = _amount;
         _acc.count = _count + 1;
-    }
-
-    function _mustHaveRemoteModule(
-        uint32 _destination
-    ) internal view returns (bytes32 _recipient) {
-        _recipient = remoteModules[_destination];
-        if (_recipient == bytes32(0)) {
-            revert NoRemoteModuleConfigured(_destination);
-        }
     }
 
     function _resolveScopedIsm(
@@ -1401,15 +1454,26 @@ contract ZodiacHyperlaneModule is
     }
 
     function _requireValidGuard(address _guard) internal view {
-        if (!_isContract(_guard)) {
+        if (!_isContract(_guard) || !_supportsGuardInterface(_guard)) {
             revert InvalidModuleGuard(_guard);
         }
-        try
-            IERC165(_guard).supportsInterface(type(IModuleGuard).interfaceId)
-        returns (bool _supported) {
-            if (!_supported) revert InvalidModuleGuard(_guard);
-        } catch {
-            revert InvalidModuleGuard(_guard);
+    }
+
+    function _supportsGuardInterface(
+        address _guard
+    ) private view returns (bool _supported) {
+        bytes4 _erc165Sel = IERC165.supportsInterface.selector;
+        bytes4 _guardId = type(IModuleGuard).interfaceId;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, _erc165Sel)
+            mstore(add(p, 0x04), _guardId)
+            mstore(0x00, 0)
+            let ok := staticcall(gas(), _guard, p, 0x24, 0x00, 0x20)
+            _supported := and(
+                and(ok, gt(returndatasize(), 0x1f)),
+                eq(mload(0x00), 1)
+            )
         }
     }
 
@@ -1424,12 +1488,6 @@ contract ZodiacHyperlaneModule is
     function _isDomainActive(uint32 _domain) internal view returns (bool) {
         if (_authorizedControllers[_domain].length() > 0) return true;
         if (domainIsms[_domain] != address(0)) return true;
-        return remoteModules[_destinationDomainKey(_domain)] != bytes32(0);
-    }
-
-    function _destinationDomainKey(
-        uint32 _domain
-    ) private pure returns (uint32) {
-        return _domain;
+        return remoteModules[_domain] != bytes32(0);
     }
 }

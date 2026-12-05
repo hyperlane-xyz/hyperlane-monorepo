@@ -153,6 +153,8 @@ interface IZodiacHyperlaneModule is IMessageRecipient {
 
     function target() external view returns (address);
 
+    function setAvatarAndTarget(address _avatar, address _target) external;
+
     function guard() external view returns (address);
 
     function paused() external view returns (bool);
