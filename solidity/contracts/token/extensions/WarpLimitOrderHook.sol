@@ -41,6 +41,10 @@ import {Quotes} from "../libs/Quotes.sol";
  *        `HypERC4626`), and ERC-777 tokens with transfer hooks/callbacks are NOT supported;
  *        placement settles nominal `PoolManager` input debt and epoch/bridge accounting
  *        records nominal amounts without balance-delta measurement or rebase share tracking.
+ *      - Remote scale safety: `TokenRouter` exposes only the local `scaleNumerator` and
+ *        `scaleDenominator`. Approved Warp Routes MUST NOT round a 1-unit outbound message
+ *        down to `0` on the remote router unless the owner first configures a matching
+ *        floor via `setMinBridgeAmount(warpRouter, destinationDomain, minBridgeAmount)`.
  */
 contract WarpLimitOrderHook is
     IHooks,
@@ -55,6 +59,7 @@ contract WarpLimitOrderHook is
 
     /// @dev Canonical Uniswap v4 core StateLibrary POOLS_SLOT for reading Slot0 via extsload.
     bytes32 internal constant POOLS_SLOT = bytes32(uint256(6));
+    uint160 internal constant ALL_HOOK_MASK = uint160((1 << 14) - 1);
     uint256 internal constant SAFE_REFUND_GAS = 50_000;
     uint256 internal constant MAX_FEE_SEARCH_STEPS = 8;
     uint8 internal constant ACTION_PLACE = 1;
@@ -93,7 +98,8 @@ contract WarpLimitOrderHook is
         bool filled;
     }
 
-    struct EpochFeeState {
+    struct EpochMeta {
+        PoolKey key;
         uint256 accFee0PerLiqX128;
         uint256 accFee1PerLiqX128;
         uint256 fee0Remaining;
@@ -166,14 +172,14 @@ contract WarpLimitOrderHook is
     mapping(bytes32 poolSideKey => mapping(int16 wordPos => uint256 bitmap))
         public epochTickBitmap;
 
+    /// @dev Domain-tagged uint256 state (0x01: active side epoch count, 0x02: minBridgeAmount).
+    mapping(bytes32 taggedKey => uint256 value) internal _configWords;
+
     /// @notice Epoch accounting by epoch ID.
     mapping(uint256 epochId => Epoch epoch) public epochs;
 
-    /// @dev PoolKey associated with each epoch ID.
-    mapping(uint256 epochId => PoolKey key) internal _epochPoolKeys;
-
-    /// @dev Cumulative LP fee growth and remaining unclaimed fee balances per epoch ID.
-    mapping(uint256 epochId => EpochFeeState feeState) internal _epochFees;
+    /// @dev PoolKey and cumulative LP fee accounting per epoch ID.
+    mapping(uint256 epochId => EpochMeta meta) internal _epochMeta;
 
     /// @dev Per-order LP fee growth checkpoint snapshotted upon order placement.
     mapping(uint256 orderId => OrderFeeCheckpoint checkpoint)
@@ -198,6 +204,11 @@ contract WarpLimitOrderHook is
         address indexed outputToken,
         address indexed warpRouter,
         bool allowed
+    );
+    event MinBridgeAmountSet(
+        address indexed warpRouter,
+        uint32 indexed destinationDomain,
+        uint256 minBridgeAmount
     );
     event PoolInitialized(bytes32 indexed poolId, int24 initialTick);
     event EpochCreated(
@@ -265,6 +276,7 @@ contract WarpLimitOrderHook is
 
     error UnauthorizedPoolManager();
     error InvalidConstructorAddress();
+    error InvalidHookAddress(address hook);
     error PoolNotInitialized(bytes32 poolId);
     error InvalidOrderParameters();
     error InvalidTickAlignment(int24 tickLower, int24 tickSpacing);
@@ -320,6 +332,7 @@ contract WarpLimitOrderHook is
         ) {
             revert InvalidConstructorAddress();
         }
+        _validateHookAddress();
         poolManager = _poolManager;
         _transferOwnership(_initialOwner);
     }
@@ -328,6 +341,10 @@ contract WarpLimitOrderHook is
 
     /**
      * @notice Configures whether `warpRouter` is an approved Hyperlane `ITokenBridge` for `outputToken`.
+     * @dev If a remote `TokenRouter` on any destination domain downscales inbound message units
+     *      such that a 1-unit outbound message would round to `0` remotely, the owner MUST also
+     *      configure `setMinBridgeAmount(_warpRouter, destinationDomain, minBridgeAmount)` before
+     *      enabling the router.
      * @param _outputToken ERC20 output token address, or address(0) for native output (`HypNative`).
      * @param _warpRouter Hyperlane Warp Route contract address.
      * @param _allowed Whether orders may target this Warp Route.
@@ -340,6 +357,29 @@ contract WarpLimitOrderHook is
         if (_warpRouter == address(0)) revert InvalidOrderParameters();
         allowedWarpRouters[_outputToken][_warpRouter] = _allowed;
         emit AllowedWarpRouterSet(_outputToken, _warpRouter, _allowed);
+    }
+
+    /**
+     * @notice Configures an explicit minimum local bridge amount for `(_warpRouter, _destinationDomain)`
+     *         so fulfillment never dispatches a transfer that rounds down to zero on the remote router.
+     * @param _warpRouter Hyperlane Warp Route contract address.
+     * @param _destinationDomain Hyperlane destination domain ID.
+     * @param _minBridgeAmount Minimum local token amount required (`0` defers to local scale floor).
+     */
+    function setMinBridgeAmount(
+        address _warpRouter,
+        uint32 _destinationDomain,
+        uint256 _minBridgeAmount
+    ) external onlyOwner {
+        if (_warpRouter == address(0)) revert InvalidOrderParameters();
+        _configWords[
+            _routeKey(_warpRouter, _destinationDomain)
+        ] = _minBridgeAmount;
+        emit MinBridgeAmountSet(
+            _warpRouter,
+            _destinationDomain,
+            _minBridgeAmount
+        );
     }
 
     // ============ Maker & Relayer Functions ============
@@ -418,7 +458,7 @@ contract WarpLimitOrderHook is
             _deactivateEpoch(
                 epoch.poolId,
                 epoch.tickLower,
-                _epochPoolKeys[epochId].tickSpacing,
+                _epochMeta[epochId].key.tickSpacing,
                 epoch.zeroForOne
             );
         }
@@ -520,9 +560,7 @@ contract WarpLimitOrderHook is
             _orderId,
             msg.value
         );
-        if (callerLeftover > 0) {
-            _sendNative(payable(msg.sender), callerLeftover);
-        }
+        _refundOrEscrowNative(msg.sender, msg.sender, callerLeftover);
     }
 
     /**
@@ -544,9 +582,7 @@ contract WarpLimitOrderHook is
             );
         }
 
-        if (remainingCallerValue > 0) {
-            _sendNative(payable(msg.sender), remainingCallerValue);
-        }
+        _refundOrEscrowNative(msg.sender, msg.sender, remainingCallerValue);
     }
 
     // ============ View Functions ============
@@ -557,10 +593,20 @@ contract WarpLimitOrderHook is
     function getHookPermissions()
         external
         pure
-        returns (HookPermissions memory perms)
+        returns (HookPermissions memory)
     {
-        perms.afterInitialize = true;
-        perms.afterSwap = true;
+        return _hookPermissions();
+    }
+
+    /**
+     * @notice Returns the effective minimum non-zero local bridge amount required for
+     *         `(_warpRouter, _destinationDomain)`.
+     */
+    function minBridgeAmount(
+        address _warpRouter,
+        uint32 _destinationDomain
+    ) external view returns (uint256) {
+        return _minNonZeroBridgeAmount(_warpRouter, _destinationDomain);
     }
 
     /**
@@ -569,7 +615,7 @@ contract WarpLimitOrderHook is
     function getEpochPoolKey(
         uint256 _epochId
     ) external view returns (PoolKey memory) {
-        return _epochPoolKeys[_epochId];
+        return _epochMeta[_epochId].key;
     }
 
     /**
@@ -601,12 +647,17 @@ contract WarpLimitOrderHook is
             return (false, grossAmountOut, 0, 0, 0);
         }
 
+        uint256 minNonZero = _minNonZeroBridgeAmount(
+            order.warpRouter,
+            order.destinationDomain
+        );
         BridgePlan memory plan = _planBridgeTransfer(
             ITokenBridge(order.warpRouter),
             outToken,
             order.destinationDomain,
             order.recipient,
-            grossAmountOut
+            grossAmountOut,
+            _maxUint(minNonZero, order.minAmountOut)
         );
         bridgeAmount = plan.bridgeAmount;
         nativeGasRequired = plan.nativeGasFee;
@@ -616,7 +667,7 @@ contract WarpLimitOrderHook is
         ready = _isPlanOutputValid(
             plan,
             grossAmountOut,
-            _minNonZeroBridgeAmount(order.warpRouter),
+            minNonZero,
             order.minAmountOut
         );
     }
@@ -628,24 +679,36 @@ contract WarpLimitOrderHook is
         bytes calldata _data
     ) external override onlyPoolManager returns (bytes memory) {
         if ((_lockFlags & LOCK_UNLOCK) == 0) revert UnauthorizedPoolManager();
+        if (_data.length != 96) revert InvalidOrderParameters();
 
-        (uint256 header, uint256 id, uint256 rawLiq) = abi.decode(
-            _data,
-            (uint256, uint256, uint256)
-        );
-        uint8 action = uint8(header >> 160);
-        address maker = address(uint160(header));
-        uint128 liq = uint128(rawLiq);
-        if (action == ACTION_PLACE) {
-            return abi.encode(_handlePlaceCallback(maker, id, liq), uint256(0));
+        uint256 header;
+        uint256 id;
+        uint256 rawLiq;
+        assembly ("memory-safe") {
+            header := calldataload(_data.offset)
+            id := calldataload(add(_data.offset, 0x20))
+            rawLiq := calldataload(add(_data.offset, 0x40))
         }
-        if (action == ACTION_CANCEL) {
-            (uint256 amt0, uint256 amt1) = _handleCancelCallback(
-                maker,
-                id,
-                liq
-            );
-            return abi.encode(amt0, amt1);
+        (uint256 r0, uint256 r1) = _dispatchUnlockAction(
+            uint8(header >> 160),
+            address(uint160(header)),
+            id,
+            uint128(rawLiq)
+        );
+        return abi.encode(r0, r1);
+    }
+
+    function _dispatchUnlockAction(
+        uint8 _action,
+        address _maker,
+        uint256 _id,
+        uint128 _liq
+    ) internal returns (uint256 r0, uint256 r1) {
+        if (_action == ACTION_PLACE) {
+            return (_handlePlaceCallback(_maker, _id, _liq), 0);
+        }
+        if (_action == ACTION_CANCEL) {
+            return _handleCancelCallback(_maker, _id, _liq);
         }
         revert InvalidOrderParameters();
     }
@@ -869,7 +932,10 @@ contract WarpLimitOrderHook is
             abi.encode(header, _id, uint256(_liq))
         );
         _lockFlags &= ~LOCK_UNLOCK;
-        (res0, res1) = abi.decode(raw, (uint256, uint256));
+        assembly ("memory-safe") {
+            res0 := mload(add(raw, 0x20))
+            res1 := mload(add(raw, 0x40))
+        }
     }
 
     function _modifyEpochLiquidity(
@@ -895,7 +961,7 @@ contract WarpLimitOrderHook is
         uint256 _epochId,
         uint128 _liquidity
     ) internal returns (uint256 amountIn) {
-        PoolKey storage key = _epochPoolKeys[_epochId];
+        PoolKey storage key = _epochMeta[_epochId].key;
         Epoch storage epoch = epochs[_epochId];
         (BalanceDelta delta, BalanceDelta feesAccrued) = _modifyEpochLiquidity(
             key,
@@ -937,7 +1003,7 @@ contract WarpLimitOrderHook is
         LimitOrder storage order = orders[_orderId];
         uint256 epochId = order.epochId;
         Epoch storage epoch = epochs[epochId];
-        PoolKey storage key = _epochPoolKeys[epochId];
+        PoolKey storage key = _epochMeta[epochId].key;
 
         (uint256 prin0, uint256 prin1) = _removeAndAccrueCancelLiquidity(
             epochId,
@@ -999,48 +1065,17 @@ contract WarpLimitOrderHook is
         uint256 _feeShare
     ) internal {
         address token = Currency.unwrap(_currency);
-        if (token == address(0)) {
-            _settleCancelNative(_currency, _maker, _principalAmount, _feeShare);
-            return;
-        }
-        _settleCancelErc20(
-            _currency,
-            token,
-            _maker,
-            _principalAmount,
-            _feeShare
-        );
-    }
-
-    function _settleCancelNative(
-        Currency _currency,
-        address _maker,
-        uint256 _principalAmount,
-        uint256 _feeShare
-    ) internal {
         if (_principalAmount > 0) {
-            poolManager.take(_currency, address(this), _principalAmount);
+            _takePoolCurrency(
+                _currency,
+                token == address(0) ? address(this) : _maker,
+                _principalAmount
+            );
         }
-        _deliverCurrencyToMaker(
-            address(0),
-            _maker,
-            _principalAmount + _feeShare
-        );
-    }
-
-    function _settleCancelErc20(
-        Currency _currency,
-        address _token,
-        address _maker,
-        uint256 _principalAmount,
-        uint256 _feeShare
-    ) internal {
-        if (_principalAmount > 0) {
-            poolManager.take(_currency, _maker, _principalAmount);
-        }
-        if (_feeShare > 0) {
-            IERC20(_token).safeTransfer(_maker, _feeShare);
-        }
+        uint256 hookPayout = token == address(0)
+            ? _principalAmount + _feeShare
+            : _feeShare;
+        _deliverCurrencyToMaker(token, _maker, hookPayout);
     }
 
     function _splitPrincipalAndFees(
@@ -1112,14 +1147,14 @@ contract WarpLimitOrderHook is
         uint256 _fee0,
         uint256 _fee1
     ) internal {
-        EpochFeeState storage fs = _epochFees[_epochId];
+        EpochMeta storage fs = _epochMeta[_epochId];
         if (_fee0 > 0) {
-            poolManager.take(_key.currency0, address(this), _fee0);
+            _takePoolCurrency(_key.currency0, address(this), _fee0);
             fs.accFee0PerLiqX128 += (_fee0 << 128) / _activeLiquidity;
             fs.fee0Remaining += _fee0;
         }
         if (_fee1 > 0) {
-            poolManager.take(_key.currency1, address(this), _fee1);
+            _takePoolCurrency(_key.currency1, address(this), _fee1);
             fs.accFee1PerLiqX128 += (_fee1 << 128) / _activeLiquidity;
             fs.fee1Remaining += _fee1;
         }
@@ -1131,7 +1166,7 @@ contract WarpLimitOrderHook is
         PlaceOrderParams calldata _params
     ) internal returns (uint256 orderId) {
         orderId = ++nextOrderId;
-        EpochFeeState storage fs = _epochFees[_epochId];
+        EpochMeta storage fs = _epochMeta[_epochId];
         OrderFeeCheckpoint storage cp = _orderFeeCheckpoints[orderId];
         cp.fee0PerLiqX128 = fs.accFee0PerLiqX128;
         cp.fee1PerLiqX128 = fs.accFee1PerLiqX128;
@@ -1176,7 +1211,7 @@ contract WarpLimitOrderHook is
 
         epochId = ++nextEpochId;
         activeEpochs[eKey] = epochId;
-        _epochPoolKeys[epochId] = _key;
+        _epochMeta[epochId].key = _key;
         Epoch storage ep = epochs[epochId];
         ep.poolId = _poolId;
         ep.tickLower = _tickLower;
@@ -1185,6 +1220,7 @@ contract WarpLimitOrderHook is
         int24 comp = _tickLower / _key.tickSpacing;
         (int16 wordPos, uint8 bitPos) = _bitmapCoords(comp);
         bytes32 sideKey = _poolSideKey(_poolId, _zeroForOne);
+        ++_configWords[sideKey];
         epochTickBitmap[sideKey][wordPos] = LibBit.setBit(
             epochTickBitmap[sideKey][wordPos],
             bitPos
@@ -1202,6 +1238,7 @@ contract WarpLimitOrderHook is
         int24 comp = _tickLower / _tickSpacing;
         (int16 wordPos, uint8 bitPos) = _bitmapCoords(comp);
         bytes32 sideKey = _poolSideKey(_poolId, _zeroForOne);
+        --_configWords[sideKey];
         epochTickBitmap[sideKey][wordPos] = LibBit.clearBit(
             epochTickBitmap[sideKey][wordPos],
             bitPos
@@ -1215,21 +1252,42 @@ contract WarpLimitOrderHook is
         int24 _currentTick,
         bool _upward
     ) internal {
-        int24 comp = _floorCompressed(_prevTick, _spacing);
-        int24 step = _upward ? int24(1) : int24(-1);
-        int24 limitComp = _floorCompressed(_currentTick, _spacing) - step;
         bytes32 sideKey = _poolSideKey(_poolId, _upward);
+        if (_configWords[sideKey] == 0) return;
 
-        while (_withinCompressedBound(comp, limitComp, _upward)) {
-            (int16 wordPos, uint8 bitPos) = _bitmapCoords(comp);
-            uint256 word = epochTickBitmap[sideKey][wordPos];
+        int24 step = _upward ? int24(1) : int24(-1);
+        int24 comp = _floorCompressed(_prevTick, _spacing);
+        int24 limitComp = _floorCompressed(_currentTick, _spacing) - step;
+        _scanSideBitmap(
+            _poolId,
+            sideKey,
+            _spacing,
+            comp,
+            limitComp,
+            step,
+            _upward
+        );
+    }
+
+    function _scanSideBitmap(
+        bytes32 _poolId,
+        bytes32 _sideKey,
+        int24 _spacing,
+        int24 _comp,
+        int24 _limitComp,
+        int24 _step,
+        bool _upward
+    ) internal {
+        while (_withinCompressedBound(_comp, _limitComp, _upward)) {
+            (int16 wordPos, uint8 bitPos) = _bitmapCoords(_comp);
+            uint256 word = epochTickBitmap[_sideKey][wordPos];
             if (word == 0) {
-                comp = _skipEmptyWord(wordPos, _upward);
+                _comp = _skipEmptyWord(wordPos, _upward);
             } else {
                 if (LibBit.isBitSet(word, bitPos)) {
-                    _fillEpochAtCompressed(_poolId, _spacing, comp, _upward);
+                    _fillEpochAtCompressed(_poolId, _spacing, _comp, _upward);
                 }
-                comp += step;
+                _comp += _step;
             }
         }
     }
@@ -1265,7 +1323,7 @@ contract WarpLimitOrderHook is
         _deactivateEpoch(_poolId, tickLower, _spacing, _zeroForOne);
 
         Epoch storage epoch = epochs[epochId];
-        PoolKey storage key = _epochPoolKeys[epochId];
+        PoolKey storage key = _epochMeta[epochId].key;
         uint128 liq = epoch.remainingLiquidity;
         (BalanceDelta delta, BalanceDelta feesAccrued) = _modifyEpochLiquidity(
             key,
@@ -1318,11 +1376,14 @@ contract WarpLimitOrderHook is
             fee1Total
         );
         if (principalOut > 0) {
-            Currency outCurr = _zeroForOne ? _key.currency1 : _key.currency0;
-            poolManager.take(outCurr, address(this), principalOut);
+            _takePoolCurrency(
+                _zeroForOne ? _key.currency1 : _key.currency0,
+                address(this),
+                principalOut
+            );
         }
 
-        EpochFeeState storage fs = _epochFees[_epochId];
+        EpochMeta storage fs = _epochMeta[_epochId];
         uint256 feeOutRem = _zeroForOne ? fs.fee1Remaining : fs.fee0Remaining;
         outTotal = principalOut + feeOutRem;
     }
@@ -1434,17 +1495,22 @@ contract WarpLimitOrderHook is
             _order,
             _epoch
         );
+        uint256 minNonZero = _minNonZeroBridgeAmount(
+            _order.warpRouter,
+            _order.destinationDomain
+        );
         plan = _planBridgeTransfer(
             ITokenBridge(_order.warpRouter),
             _outToken,
             _order.destinationDomain,
             _order.recipient,
-            grossAmountOut
+            grossAmountOut,
+            _maxUint(minNonZero, _order.minAmountOut)
         );
         _validateBridgePlan(
             plan,
             grossAmountOut,
-            _minNonZeroBridgeAmount(_order.warpRouter),
+            minNonZero,
             _order.minAmountOut,
             _order.gasDeposit + _availableCallerValue
         );
@@ -1476,24 +1542,22 @@ contract WarpLimitOrderHook is
     ) internal returns (bytes32 messageId) {
         ITokenBridge bridge = ITokenBridge(_order.warpRouter);
         uint256 residualToken = _grossAmountOut - _plan.tokenCharge;
+        uint256 msgVal = _plan.nativeGasFee;
 
         if (_outToken == address(0)) {
-            messageId = bridge.transferRemote{
-                value: _plan.nativeGasFee + _plan.tokenCharge
-            }(_order.destinationDomain, _order.recipient, _plan.bridgeAmount);
-            _refundOrEscrowNative(_order.maker, _order.maker, residualToken);
+            msgVal += _plan.tokenCharge;
         } else {
             _setBridgeApproval(_outToken, _order.warpRouter, _plan.tokenCharge);
-            messageId = bridge.transferRemote{value: _plan.nativeGasFee}(
-                _order.destinationDomain,
-                _order.recipient,
-                _plan.bridgeAmount
-            );
-            _setBridgeApproval(_outToken, _order.warpRouter, 0);
-            if (residualToken > 0) {
-                IERC20(_outToken).safeTransfer(_order.maker, residualToken);
-            }
         }
+        messageId = bridge.transferRemote{value: msgVal}(
+            _order.destinationDomain,
+            _order.recipient,
+            _plan.bridgeAmount
+        );
+        if (_outToken != address(0)) {
+            _setBridgeApproval(_outToken, _order.warpRouter, 0);
+        }
+        _deliverCurrencyToMaker(_outToken, _order.maker, residualToken);
     }
 
     function _setBridgeApproval(
@@ -1509,58 +1573,12 @@ contract WarpLimitOrderHook is
         address _outToken,
         uint32 _destination,
         bytes32 _recipient,
-        uint256 _grossAmountOut
-    ) internal view returns (BridgePlan memory plan) {
-        if (_grossAmountOut == 0) return plan;
-
-        (uint256 gasAtGross, uint256 tokenAtGross) = _quoteBridgeStep(
-            _bridge,
-            _outToken,
-            _destination,
-            _recipient,
-            _grossAmountOut
-        );
-        if (tokenAtGross <= _grossAmountOut) {
-            plan.bridgeAmount = _grossAmountOut;
-            plan.tokenCharge = tokenAtGross;
-            plan.nativeGasFee = gasAtGross;
-            return plan;
-        }
-
-        _searchAffordableBridgePlan(
-            plan,
-            _bridge,
-            _outToken,
-            _destination,
-            _recipient,
-            _grossAmountOut,
-            gasAtGross,
-            tokenAtGross
-        );
-    }
-
-    function _searchAffordableBridgePlan(
-        BridgePlan memory _plan,
-        ITokenBridge _bridge,
-        address _outToken,
-        uint32 _destination,
-        bytes32 _recipient,
         uint256 _grossAmountOut,
-        uint256 _gasAtGross,
-        uint256 _tokenAtGross
-    ) internal view {
-        uint256 cand = _scaleDownProbe(
-            _grossAmountOut,
-            _grossAmountOut,
-            _tokenAtGross
-        );
-        for (uint256 i = 0; i <= MAX_FEE_SEARCH_STEPS; ++i) {
-            uint256 probe = _selectProbeCandidate(
-                i,
-                cand,
-                _grossAmountOut,
-                _tokenAtGross
-            );
+        uint256 _minRequiredOut
+    ) internal view returns (BridgePlan memory plan) {
+        uint256 probe = _grossAmountOut;
+        uint256 step;
+        while (probe != 0) {
             (uint256 gasFee, uint256 charge) = _quoteBridgeStep(
                 _bridge,
                 _outToken,
@@ -1569,16 +1587,53 @@ contract WarpLimitOrderHook is
                 probe
             );
             if (charge <= _grossAmountOut) {
-                _plan.bridgeAmount = probe;
-                _plan.tokenCharge = charge;
-                _plan.nativeGasFee = gasFee;
-                return;
+                return BridgePlan(probe, charge, gasFee);
             }
-            if (probe == 1) break;
-            cand = _scaleDownProbe(probe, _grossAmountOut, charge);
+            probe = _stepUnmetProbe(
+                plan,
+                step++,
+                probe,
+                _grossAmountOut,
+                _minRequiredOut,
+                gasFee,
+                charge
+            );
         }
-        _plan.tokenCharge = _tokenAtGross;
-        _plan.nativeGasFee = _gasAtGross;
+    }
+
+    function _stepUnmetProbe(
+        BridgePlan memory _plan,
+        uint256 _step,
+        uint256 _probe,
+        uint256 _grossAmountOut,
+        uint256 _minRequiredOut,
+        uint256 _gasFee,
+        uint256 _charge
+    ) internal pure returns (uint256) {
+        if (_step == 0) {
+            _plan.tokenCharge = _charge;
+            _plan.nativeGasFee = _gasFee;
+            if (_grossAmountOut <= _minRequiredOut) return 0;
+        } else if (_probe == _minRequiredOut) {
+            return 0;
+        }
+        return
+            _selectProbeCandidate(
+                _step,
+                _nextScaledCandidate(_probe, _grossAmountOut, _charge),
+                _grossAmountOut,
+                _minRequiredOut,
+                _plan.tokenCharge
+            );
+    }
+
+    function _nextScaledCandidate(
+        uint256 _probe,
+        uint256 _grossAmountOut,
+        uint256 _charge
+    ) internal pure returns (uint256) {
+        uint256 scaled = _scaleDownProbe(_probe, _grossAmountOut, _charge);
+        return scaled < _probe ? scaled : _probe - 1;
     }
 
     function _scaleDownProbe(
@@ -1596,11 +1651,26 @@ contract WarpLimitOrderHook is
         uint256 _step,
         uint256 _cand,
         uint256 _grossAmountOut,
+        uint256 _minRequiredOut,
         uint256 _tokenAtGross
     ) internal pure returns (uint256) {
-        if (_step < MAX_FEE_SEARCH_STEPS && _cand > 0) {
-            return _cand;
+        if (_step < MAX_FEE_SEARCH_STEPS) {
+            return _maxUint(_cand, _minRequiredOut);
         }
+        if (_step == MAX_FEE_SEARCH_STEPS) {
+            return
+                _maxUint(
+                    _flatExcessProbe(_grossAmountOut, _tokenAtGross),
+                    _minRequiredOut
+                );
+        }
+        return _minRequiredOut;
+    }
+
+    function _flatExcessProbe(
+        uint256 _grossAmountOut,
+        uint256 _tokenAtGross
+    ) internal pure returns (uint256) {
         return
             _tokenAtGross < 2 * _grossAmountOut
                 ? 2 * _grossAmountOut - _tokenAtGross
@@ -1692,6 +1762,17 @@ contract WarpLimitOrderHook is
     }
 
     function _minNonZeroBridgeAmount(
+        address _warpRouter,
+        uint32 _destinationDomain
+    ) internal view returns (uint256) {
+        return
+            _maxUint(
+                _minLocalBridgeAmount(_warpRouter),
+                _configWords[_routeKey(_warpRouter, _destinationDomain)]
+            );
+    }
+
+    function _minLocalBridgeAmount(
         address _warpRouter
     ) internal view returns (uint256) {
         uint256 num = _readUintGetter(
@@ -1708,19 +1789,32 @@ contract WarpLimitOrderHook is
 
     function _computePoolId(
         PoolKey calldata _key
-    ) internal pure returns (bytes32) {
-        return keccak256(abi.encode(_key));
+    ) internal pure returns (bytes32 poolId) {
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, _key, 0xa0)
+            poolId := keccak256(ptr, 0xa0)
+        }
+    }
+
+    function _takePoolCurrency(
+        Currency _currency,
+        address _to,
+        uint256 _amount
+    ) internal {
+        poolManager.take(_currency, _to, _amount);
     }
 
     function _readUintGetter(
         address _target,
         bytes4 _selector
     ) internal view returns (uint256 value) {
-        (bool ok, bytes memory data) = _target.staticcall(
-            abi.encodeWithSelector(_selector)
-        );
-        if (ok && data.length >= 32) {
-            value = abi.decode(data, (uint256));
+        assembly ("memory-safe") {
+            mstore(0x00, _selector)
+            let ok := staticcall(gas(), _target, 0x00, 0x04, 0x00, 0x20)
+            if and(ok, gt(returndatasize(), 0x1f)) {
+                value := mload(0x00)
+            }
         }
     }
 
@@ -1808,7 +1902,7 @@ contract WarpLimitOrderHook is
         view
         returns (uint256 outFeeShare, uint256 inFeeShare, uint256 feeOutRem)
     {
-        EpochFeeState storage fs = _epochFees[_epochId];
+        EpochMeta storage fs = _epochMeta[_epochId];
         if (_zeroForOne) {
             return (_fee1Share, _fee0Share, fs.fee1Remaining);
         }
@@ -1830,7 +1924,7 @@ contract WarpLimitOrderHook is
         uint128 _liquidity,
         uint128 _remainingLiquidity
     ) internal view returns (uint256 fee0Share, uint256 fee1Share) {
-        EpochFeeState storage fs = _epochFees[_epochId];
+        EpochMeta storage fs = _epochMeta[_epochId];
         if (_liquidity == _remainingLiquidity) {
             return (fs.fee0Remaining, fs.fee1Remaining);
         }
@@ -1867,7 +1961,7 @@ contract WarpLimitOrderHook is
             _liquidity,
             _remainingLiquidity
         );
-        EpochFeeState storage fs = _epochFees[_epochId];
+        EpochMeta storage fs = _epochMeta[_epochId];
         fs.fee0Remaining -= fee0Share;
         fs.fee1Remaining -= fee1Share;
         uint256 inShare = _zeroForOne ? fee0Share : fee1Share;
@@ -1883,11 +1977,12 @@ contract WarpLimitOrderHook is
         uint256 _bonusAmount
     ) internal {
         if (_bonusAmount == 0) return;
-        PoolKey storage key = _epochPoolKeys[_epochId];
-        address inToken = Currency.unwrap(
-            _zeroForOne ? key.currency0 : key.currency1
+        PoolKey storage key = _epochMeta[_epochId].key;
+        _deliverCurrencyToMaker(
+            Currency.unwrap(_zeroForOne ? key.currency0 : key.currency1),
+            _maker,
+            _bonusAmount
         );
-        IERC20(inToken).safeTransfer(_maker, _bonusAmount);
     }
 
     // ============ Internal: Low-Level Helpers ============
@@ -1902,7 +1997,7 @@ contract WarpLimitOrderHook is
         uint256 _epochId,
         bool _zeroForOne
     ) internal view returns (address) {
-        PoolKey storage key = _epochPoolKeys[_epochId];
+        PoolKey storage key = _epochMeta[_epochId].key;
         return Currency.unwrap(_zeroForOne ? key.currency1 : key.currency0);
     }
 
@@ -1969,6 +2064,60 @@ contract WarpLimitOrderHook is
         bool _zeroForOne
     ) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(_poolId, _zeroForOne));
+    }
+
+    function _routeKey(
+        address _warpRouter,
+        uint32 _destinationDomain
+    ) internal pure returns (bytes32) {
+        return
+            keccak256(
+                abi.encodePacked(uint8(2), _warpRouter, _destinationDomain)
+            );
+    }
+
+    function _maxUint(uint256 _a, uint256 _b) internal pure returns (uint256) {
+        return _a > _b ? _a : _b;
+    }
+
+    function _hookPermissions()
+        internal
+        pure
+        returns (HookPermissions memory perms)
+    {
+        perms.afterInitialize = true;
+        perms.afterSwap = true;
+    }
+
+    function _validateHookAddress() private view {
+        uint160 actual = uint160(address(this)) & ALL_HOOK_MASK;
+        if (actual != _permissionsMask(_hookPermissions())) {
+            revert InvalidHookAddress(address(this));
+        }
+    }
+
+    function _permissionsMask(
+        HookPermissions memory _p
+    ) private pure returns (uint160) {
+        return
+            _bit(_p.beforeInitialize, 13) |
+            _bit(_p.afterInitialize, 12) |
+            _bit(_p.beforeAddLiquidity, 11) |
+            _bit(_p.afterAddLiquidity, 10) |
+            _bit(_p.beforeRemoveLiquidity, 9) |
+            _bit(_p.afterRemoveLiquidity, 8) |
+            _bit(_p.beforeSwap, 7) |
+            _bit(_p.afterSwap, 6) |
+            _bit(_p.beforeDonate, 5) |
+            _bit(_p.afterDonate, 4) |
+            _bit(_p.beforeSwapReturnDelta, 3) |
+            _bit(_p.afterSwapReturnDelta, 2) |
+            _bit(_p.afterAddLiquidityReturnDelta, 1) |
+            _bit(_p.afterRemoveLiquidityReturnDelta, 0);
+    }
+
+    function _bit(bool _enabled, uint8 _shift) private pure returns (uint160) {
+        return _enabled ? (uint160(1) << _shift) : 0;
     }
 
     receive() external payable {}

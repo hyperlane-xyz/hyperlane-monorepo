@@ -151,6 +151,8 @@ contract MockUniswapV4PoolManager is IPoolManager {
 
     bytes32 internal constant POOLS_SLOT = bytes32(uint256(6));
     uint256 internal constant Q128 = 1 << 128;
+    uint160 internal constant AFTER_INITIALIZE_FLAG = 1 << 12;
+    uint160 internal constant AFTER_SWAP_FLAG = 1 << 6;
 
     struct PositionState {
         uint128 liquidity;
@@ -186,7 +188,7 @@ contract MockUniswapV4PoolManager is IPoolManager {
         uint160 sqrtPriceX96 = TestTickMath.getSqrtRatioAtTick(initialTick);
         _writeSlot0(poolId, sqrtPriceX96, initialTick, key.fee);
 
-        if (address(key.hooks) != address(0)) {
+        if ((uint160(address(key.hooks)) & AFTER_INITIALIZE_FLAG) != 0) {
             bytes4 sel = key.hooks.afterInitialize(
                 msg.sender,
                 key,
@@ -247,7 +249,7 @@ contract MockUniswapV4PoolManager is IPoolManager {
             sqrtPriceLimitX96: newSqrtPriceX96
         });
 
-        if (address(key.hooks) != address(0)) {
+        if ((uint160(address(key.hooks)) & AFTER_SWAP_FLAG) != 0) {
             (bytes4 sel, ) = key.hooks.afterSwap(
                 msg.sender,
                 key,
@@ -688,6 +690,12 @@ contract WarpLimitOrderHookTest is Test {
     uint256 internal constant INITIAL_SUPPLY = 10_000_000e18;
     uint256 internal constant DEST_GAS_LIMIT = 100_000;
     int24 internal constant TICK_SPACING = 10;
+    uint160 internal constant ALL_HOOK_MASK = uint160((1 << 14) - 1);
+    uint160 internal constant AFTER_INITIALIZE_FLAG = 1 << 12;
+    uint160 internal constant BEFORE_SWAP_FLAG = 1 << 7;
+    uint160 internal constant AFTER_SWAP_FLAG = 1 << 6;
+    uint160 internal constant REQUIRED_HOOK_FLAGS =
+        AFTER_INITIALIZE_FLAG | AFTER_SWAP_FLAG;
 
     address internal constant ALICE = address(0x10000001);
     address internal constant BOB = address(0x10000002);
@@ -765,7 +773,7 @@ contract WarpLimitOrderHookTest is Test {
         );
 
         poolManager = new MockUniswapV4PoolManager();
-        hook = new WarpLimitOrderHook(poolManager, address(this));
+        hook = _deployHook(poolManager, address(this));
 
         hook.setAllowedWarpRouter(
             address(token0),
@@ -800,6 +808,58 @@ contract WarpLimitOrderHookTest is Test {
         });
 
         poolManager.initializePool(poolKey, 0);
+    }
+
+    function _deployHook(
+        IPoolManager pm,
+        address initialOwner
+    ) internal returns (WarpLimitOrderHook) {
+        return _deployFlaggedHook(pm, initialOwner, REQUIRED_HOOK_FLAGS);
+    }
+
+    function _deployFlaggedHook(
+        IPoolManager pm,
+        address initialOwner,
+        uint160 targetFlags
+    ) internal returns (WarpLimitOrderHook) {
+        (bytes32 salt, ) = _mineCreate2Salt(pm, initialOwner, targetFlags);
+        return new WarpLimitOrderHook{salt: salt}(pm, initialOwner);
+    }
+
+    function _mineCreate2Salt(
+        IPoolManager pm,
+        address initialOwner,
+        uint160 targetFlags
+    ) internal view returns (bytes32 salt, address predicted) {
+        bytes32 initCodeHash = keccak256(
+            abi.encodePacked(
+                type(WarpLimitOrderHook).creationCode,
+                abi.encode(pm, initialOwner)
+            )
+        );
+        for (uint256 s = 0; ; ++s) {
+            salt = bytes32(s);
+            predicted = address(
+                uint160(
+                    uint256(
+                        keccak256(
+                            abi.encodePacked(
+                                bytes1(0xff),
+                                address(this),
+                                salt,
+                                initCodeHash
+                            )
+                        )
+                    )
+                )
+            );
+            if (
+                (uint160(predicted) & ALL_HOOK_MASK) == targetFlags &&
+                predicted.code.length == 0
+            ) {
+                return (salt, predicted);
+            }
+        }
     }
 
     function _deployWarpRoutePair(
@@ -2187,26 +2247,44 @@ contract WarpLimitOrderHookTest is Test {
         assertEq(token1.balanceOf(address(hook)), 0);
     }
 
+    struct MultiMakerClaimCheck {
+        uint256 epochId;
+        uint256 orderA;
+        uint256 orderB;
+        uint128 liqA;
+        uint128 liqB;
+        uint256 amountInA;
+        uint256 amountInB;
+        uint256 realizedPreFee0;
+        uint256 realizedPostFee1;
+        bool doCancel;
+        bool claimBFirst;
+    }
+
     function testFuzz_multiMakerPreAndPostJoinFeeConservation(
         uint64 rawLiqA,
         uint64 rawLiqB,
         uint64 rawPreFee0,
         uint64 rawPostFee1,
-        bool cancelFirst
+        bool doCancel,
+        bool claimBFirst
     ) public {
-        uint128 liqA = uint128(bound(rawLiqA, 1e6, 1_000e18));
-        uint128 liqB = uint128(bound(rawLiqB, 1e6, 1_000e18));
+        MultiMakerClaimCheck memory ctx;
+        ctx.liqA = uint128(bound(rawLiqA, 1e6, 1_000e18));
+        ctx.liqB = uint128(bound(rawLiqB, 1e6, 1_000e18));
+        ctx.doCancel = doCancel;
+        ctx.claimBFirst = claimBFirst;
         uint128 preFee0 = uint128(bound(rawPreFee0, 0, 10e18));
         uint128 postFee1 = uint128(bound(rawPostFee1, 0, 10e18));
 
         vm.startPrank(ALICE);
         token0.approve(address(hook), type(uint256).max);
-        (uint256 orderA, ) = hook.placeOrder(
+        (ctx.orderA, ctx.amountInA) = hook.placeOrder(
             WarpLimitOrderHook.PlaceOrderParams({
                 key: poolKey,
                 tickLower: 20,
                 zeroForOne: true,
-                liquidity: liqA,
+                liquidity: ctx.liqA,
                 minAmountOut: 1,
                 destinationDomain: DEST_DOMAIN,
                 recipient: ALICE.addressToBytes32(),
@@ -2216,7 +2294,7 @@ contract WarpLimitOrderHookTest is Test {
         );
         vm.stopPrank();
 
-        (, uint256 epochId, , , , , , , , , ) = hook.orders(orderA);
+        (, ctx.epochId, , , , , , , , , ) = hook.orders(ctx.orderA);
 
         if (preFee0 > 0) {
             poolManager.accruePositionFees(
@@ -2224,7 +2302,7 @@ contract WarpLimitOrderHookTest is Test {
                 address(hook),
                 20,
                 30,
-                bytes32(epochId),
+                bytes32(ctx.epochId),
                 preFee0,
                 0
             );
@@ -2232,12 +2310,12 @@ contract WarpLimitOrderHookTest is Test {
 
         vm.startPrank(CAROL);
         token0.approve(address(hook), type(uint256).max);
-        (uint256 orderB, ) = hook.placeOrder(
+        (ctx.orderB, ctx.amountInB) = hook.placeOrder(
             WarpLimitOrderHook.PlaceOrderParams({
                 key: poolKey,
                 tickLower: 20,
                 zeroForOne: true,
-                liquidity: liqB,
+                liquidity: ctx.liqB,
                 minAmountOut: 1,
                 destinationDomain: DEST_DOMAIN,
                 recipient: CAROL.addressToBytes32(),
@@ -2247,33 +2325,134 @@ contract WarpLimitOrderHookTest is Test {
         );
         vm.stopPrank();
 
+        // Pre-join currency0 fees realized into the epoch when CAROL joined
+        ctx.realizedPreFee0 = hook.epochBonusInTotal(ctx.epochId);
+
         if (postFee1 > 0) {
             poolManager.accruePositionFees(
                 poolKey,
                 address(hook),
                 20,
                 30,
-                bytes32(epochId),
+                bytes32(ctx.epochId),
                 0,
                 postFee1
             );
+            uint256 totalLiq = ctx.liqA + ctx.liqB;
+            uint256 growth1 = Math.mulDiv(postFee1, 1 << 128, totalLiq);
+            ctx.realizedPostFee1 = Math.mulDiv(growth1, totalLiq, 1 << 128);
         }
 
-        if (cancelFirst) {
-            vm.prank(ALICE);
-            hook.cancelOrder(orderA);
-            vm.prank(CAROL);
-            hook.cancelOrder(orderB);
-        } else {
-            poolManager.executeSwapToTick(poolKey, 30);
-            vm.prank(ALICE);
-            hook.withdrawFilledOrder(orderA);
-            vm.prank(CAROL);
-            hook.withdrawFilledOrder(orderB);
+        _exerciseAndVerifyMultiMakerClaims(ctx);
+    }
+
+    function _exerciseAndVerifyMultiMakerClaims(
+        MultiMakerClaimCheck memory ctx
+    ) internal {
+        uint256 aliceT0Before = token0.balanceOf(ALICE);
+        uint256 aliceT1Before = token1.balanceOf(ALICE);
+        uint256 carolT0Before = token0.balanceOf(CAROL);
+        uint256 carolT1Before = token1.balanceOf(CAROL);
+
+        uint256 principalOutTotal = _runMultiMakerExit(ctx);
+
+        {
+            uint256 aliceGain0 = token0.balanceOf(ALICE) - aliceT0Before;
+            uint256 carolGain0 = token0.balanceOf(CAROL) - carolT0Before;
+            uint256 alicePrin0 = ctx.doCancel
+                ? _expectedCancelPrin0(ctx.liqA)
+                : 0;
+            uint256 carolPrin0 = ctx.doCancel
+                ? _expectedCancelPrin0(ctx.liqB)
+                : 0;
+
+            if (ctx.claimBFirst) {
+                assertEq(carolGain0, carolPrin0);
+                assertEq(aliceGain0, alicePrin0 + ctx.realizedPreFee0);
+            } else {
+                assertApproxEqAbs(
+                    aliceGain0,
+                    alicePrin0 + ctx.realizedPreFee0,
+                    1
+                );
+                assertLe(carolGain0 - carolPrin0, 1);
+            }
+            assertEq(
+                aliceGain0 + carolGain0,
+                alicePrin0 + carolPrin0 + ctx.realizedPreFee0
+            );
+        }
+
+        {
+            uint256 aliceGain1 = token1.balanceOf(ALICE) - aliceT1Before;
+            uint256 carolGain1 = token1.balanceOf(CAROL) - carolT1Before;
+            uint256 totalLiq = ctx.liqA + ctx.liqB;
+            uint256 expectedOutA = (principalOutTotal * ctx.liqA) /
+                totalLiq +
+                (ctx.realizedPostFee1 * ctx.liqA) /
+                totalLiq;
+            uint256 expectedOutB = (principalOutTotal * ctx.liqB) /
+                totalLiq +
+                (ctx.realizedPostFee1 * ctx.liqB) /
+                totalLiq;
+            if (ctx.claimBFirst) {
+                assertApproxEqAbs(carolGain1, expectedOutB, 1);
+                assertApproxEqAbs(aliceGain1, expectedOutA, 3);
+            } else {
+                assertApproxEqAbs(aliceGain1, expectedOutA, 1);
+                assertApproxEqAbs(carolGain1, expectedOutB, 3);
+            }
+            assertEq(
+                aliceGain1 + carolGain1,
+                principalOutTotal + ctx.realizedPostFee1
+            );
         }
 
         assertEq(token0.balanceOf(address(hook)), 0);
         assertEq(token1.balanceOf(address(hook)), 0);
+    }
+
+    function _expectedCancelPrin0(uint128 liq) internal pure returns (uint256) {
+        return
+            TestTickMath.getAmount0Delta(
+                TestTickMath.getSqrtRatioAtTick(20),
+                TestTickMath.getSqrtRatioAtTick(30),
+                liq,
+                false
+            );
+    }
+
+    function _runMultiMakerExit(
+        MultiMakerClaimCheck memory ctx
+    ) internal returns (uint256 principalOutTotal) {
+        if (ctx.doCancel) {
+            if (ctx.claimBFirst) {
+                vm.prank(CAROL);
+                hook.cancelOrder(ctx.orderB);
+                vm.prank(ALICE);
+                hook.cancelOrder(ctx.orderA);
+            } else {
+                vm.prank(ALICE);
+                hook.cancelOrder(ctx.orderA);
+                vm.prank(CAROL);
+                hook.cancelOrder(ctx.orderB);
+            }
+            return 0;
+        }
+        poolManager.executeSwapToTick(poolKey, 30);
+        (, , , , , uint256 amountOutTotal, , ) = hook.epochs(ctx.epochId);
+        principalOutTotal = amountOutTotal - ctx.realizedPostFee1;
+        if (ctx.claimBFirst) {
+            vm.prank(CAROL);
+            hook.withdrawFilledOrder(ctx.orderB);
+            vm.prank(ALICE);
+            hook.withdrawFilledOrder(ctx.orderA);
+        } else {
+            vm.prank(ALICE);
+            hook.withdrawFilledOrder(ctx.orderA);
+            vm.prank(CAROL);
+            hook.withdrawFilledOrder(ctx.orderB);
+        }
     }
 
     function test_inputSideLpFeeBonus_distributedDustFree() public {
@@ -3001,10 +3180,7 @@ contract WarpLimitOrderHookTest is Test {
         public
     {
         MalformedDeltaPoolManager badPm = new MalformedDeltaPoolManager();
-        WarpLimitOrderHook guardedHook = new WarpLimitOrderHook(
-            badPm,
-            address(this)
-        );
+        WarpLimitOrderHook guardedHook = _deployHook(badPm, address(this));
         guardedHook.setAllowedWarpRouter(
             address(token1),
             address(originRouter1),
@@ -3129,5 +3305,457 @@ contract WarpLimitOrderHookTest is Test {
             WarpLimitOrderHook.UnexpectedOppositeCurrencyDelta.selector
         );
         badPm.executeSwapToTick(badKey, 20);
+
+        // 4. Invalid unlockCallback payload length when LOCK_UNLOCK is active
+        vm.prank(address(badPm));
+        vm.expectRevert(WarpLimitOrderHook.UnauthorizedPoolManager.selector);
+        guardedHook.unlockCallback(hex"1234");
+    }
+
+    function test_hookAddressFlags_validFlaggedHookFillsAndMissingAfterSwapReverts()
+        public
+    {
+        // 1. Hook lacking afterSwap (only afterInitialize set) reverts during deployment
+        (
+            bytes32 noAfterSwapSalt,
+            address predictedNoAfterSwap
+        ) = _mineCreate2Salt(poolManager, address(this), AFTER_INITIALIZE_FLAG);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InvalidHookAddress.selector,
+                predictedNoAfterSwap
+            )
+        );
+        new WarpLimitOrderHook{salt: noAfterSwapSalt}(
+            poolManager,
+            address(this)
+        );
+        assertEq(predictedNoAfterSwap.code.length, 0);
+
+        // Extra unimplemented flag (beforeSwap) also reverts during deployment
+        (bytes32 extraFlagSalt, address predictedExtraFlag) = _mineCreate2Salt(
+            poolManager,
+            address(this),
+            REQUIRED_HOOK_FLAGS | BEFORE_SWAP_FLAG
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WarpLimitOrderHook.InvalidHookAddress.selector,
+                predictedExtraFlag
+            )
+        );
+        new WarpLimitOrderHook{salt: extraFlagSalt}(poolManager, address(this));
+        assertEq(predictedExtraFlag.code.length, 0);
+
+        // 2. Correctly flagged hook deploys, initializes a pool, and fills orders after crossing
+        WarpLimitOrderHook flaggedHook = _deployFlaggedHook(
+            poolManager,
+            address(this),
+            REQUIRED_HOOK_FLAGS
+        );
+        assertEq(
+            uint160(address(flaggedHook)) & ALL_HOOK_MASK,
+            REQUIRED_HOOK_FLAGS
+        );
+        flaggedHook.setAllowedWarpRouter(
+            address(token1),
+            address(originRouter1),
+            true
+        );
+
+        PoolKey memory flaggedKey = PoolKey({
+            currency0: Currency.wrap(address(token0)),
+            currency1: Currency.wrap(address(token1)),
+            fee: 500,
+            tickSpacing: TICK_SPACING,
+            hooks: IHooks(address(flaggedHook))
+        });
+        poolManager.initializePool(flaggedKey, 0);
+
+        vm.startPrank(ALICE);
+        token0.approve(address(flaggedHook), type(uint256).max);
+        (uint256 orderId, ) = flaggedHook.placeOrder{
+            value: _expectedGasPayment()
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: flaggedKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 5e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(flaggedKey, 20);
+
+        (bool ready, , uint256 bridgeOut, , ) = flaggedHook.quoteFulfillOrder(
+            orderId
+        );
+        assertTrue(ready);
+        assertGt(bridgeOut, 0);
+
+        vm.prank(RELAYER);
+        (, uint256 bridged) = flaggedHook.fulfillOrder(orderId);
+        destMailbox.processNextInboundMessage();
+        assertEq(destRouter1.balanceOf(BOB), bridged);
+    }
+
+    function test_bridgePlanner_regressiveAndLinearMinimumBoundaries_quoteAndFulfill()
+        public
+    {
+        uint128 liq100At10 = _liqForExactOut1(10, 20, 100);
+        assertEq(
+            TestTickMath.getAmount1Delta(
+                TestTickMath.getSqrtRatioAtTick(10),
+                TestTickMath.getSqrtRatioAtTick(20),
+                liq100At10,
+                false
+            ),
+            100
+        );
+
+        // 1. Exact RegressiveFee case: gross = 100, maxFee = 100, halfAmount = 1, minAmountOut = 10
+        //    fee(10) = (100 * 10) / (1 + 10) = 90 -> charge(10) = 100 <= 100!
+        RegressiveFee regFee = new RegressiveFee(
+            address(token1),
+            100,
+            1,
+            address(this)
+        );
+        originRouter1.setFeeRecipient(address(regFee));
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 regOrderId, ) = hook.placeOrder{value: _expectedGasPayment()}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: liq100At10,
+                minAmountOut: 10,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 20);
+
+        {
+            (bool regReady, uint256 regGross, uint256 regBridge, , ) = hook
+                .quoteFulfillOrder(regOrderId);
+            assertEq(regGross, 100);
+            assertTrue(regReady);
+            assertEq(regBridge, 10);
+
+            vm.prank(RELAYER);
+            hook.fulfillOrder(regOrderId);
+            destMailbox.processNextInboundMessage();
+            assertEq(destRouter1.balanceOf(BOB), 10);
+        }
+
+        // 2. Exact LinearFee rounding case: gross = 100, maxFee = 100, halfAmount = 100, minAmountOut = 67
+        //    100 * 100 / 150 = 66 (< 67), yet 67 + (67 * 100) / 200 = 67 + 33 = 100 <= 100!
+        poolManager.executeSwapToTick(poolKey, 0);
+        LinearFee linFee = new LinearFee(
+            address(token1),
+            100,
+            100,
+            address(this)
+        );
+        originRouter1.setFeeRecipient(address(linFee));
+
+        vm.startPrank(ALICE);
+        (uint256 linOrderId, ) = hook.placeOrder{value: _expectedGasPayment()}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: liq100At10,
+                minAmountOut: 67,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        (uint256 linTooHighId, ) = hook.placeOrder{
+            value: _expectedGasPayment()
+        }(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: _liqForExactOut1(20, 30, 100),
+                minAmountOut: 68,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 30);
+
+        {
+            (bool linReady, uint256 linGross, uint256 linBridge, , ) = hook
+                .quoteFulfillOrder(linOrderId);
+            assertEq(linGross, 100);
+            assertTrue(linReady);
+            assertEq(linBridge, 67);
+
+            vm.prank(RELAYER);
+            hook.fulfillOrder(linOrderId);
+            destMailbox.processNextInboundMessage();
+            assertEq(destRouter1.balanceOf(CAROL), 67);
+        }
+
+        // minAmountOut = 68 requires 68 + 34 = 102 > 100 -> reported not ready and rejected
+        {
+            (bool highReady, uint256 highGross, , , ) = hook.quoteFulfillOrder(
+                linTooHighId
+            );
+            assertEq(highGross, 100);
+            assertFalse(highReady);
+            vm.prank(RELAYER);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    WarpLimitOrderHook.InsufficientBridgeOutput.selector,
+                    100,
+                    150
+                )
+            );
+            hook.fulfillOrder(linTooHighId);
+        }
+    }
+
+    function _liqForExactOut1(
+        int24 tickLower,
+        int24 tickUpper,
+        uint256 targetOut
+    ) internal pure returns (uint128) {
+        uint160 sa = TestTickMath.getSqrtRatioAtTick(tickLower);
+        uint160 sb = TestTickMath.getSqrtRatioAtTick(tickUpper);
+        return
+            uint128(Math.mulDiv(targetOut, 1 << 96, sb - sa, Math.Rounding.Up));
+    }
+
+    function test_matchingThreeToTwoScaleRoute_minBridgeAmountPreventsZeroRemoteDelivery()
+        public
+    {
+        // Matching 3:2 Warp Route: local 1 -> message (1 * 3 / 2 = 1) -> remote (1 * 2 / 3 = 0)!
+        // Whereas local 2 -> message (2 * 3 / 2 = 3) -> remote (3 * 2 / 3 = 2 > 0).
+        (
+            HypERC20Collateral origin32,
+            HypERC20 dest32
+        ) = _deployScaledWarpRoutePair(token1, 3, 2, "Scaled 3-2", "s32");
+        hook.setAllowedWarpRouter(address(token1), address(origin32), true);
+
+        vm.expectRevert(WarpLimitOrderHook.InvalidOrderParameters.selector);
+        hook.setMinBridgeAmount(address(0), DEST_DOMAIN, 2);
+
+        hook.setMinBridgeAmount(address(origin32), DEST_DOMAIN, 2);
+        assertEq(hook.minBridgeAmount(address(origin32), DEST_DOMAIN), 2);
+        assertEq(hook.minBridgeAmount(address(originRouter1), DEST_DOMAIN), 1);
+
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        (uint256 oneUnit32Id, ) = hook.placeOrder{value: _expectedGasPayment()}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: _liqForExactOut1(10, 20, 1),
+                minAmountOut: 0,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(origin32),
+                refundAddress: ALICE
+            })
+        );
+        (uint256 twoUnit32Id, ) = hook.placeOrder{value: _expectedGasPayment()}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: _liqForExactOut1(20, 30, 2),
+                minAmountOut: 0,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(origin32),
+                refundAddress: ALICE
+            })
+        );
+        (uint256 oneUnit11Id, ) = hook.placeOrder{value: _expectedGasPayment()}(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 30,
+                zeroForOne: true,
+                liquidity: _liqForExactOut1(30, 40, 1),
+                minAmountOut: 0,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 40);
+
+        // 1-unit transfer on 3:2 route is marked not ready and rejected before spending local output
+        {
+            (bool ready1, uint256 gross1, , , ) = hook.quoteFulfillOrder(
+                oneUnit32Id
+            );
+            assertEq(gross1, 1);
+            assertFalse(ready1);
+            vm.prank(RELAYER);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    WarpLimitOrderHook.InsufficientBridgeOutput.selector,
+                    1,
+                    2
+                )
+            );
+            hook.fulfillOrder(oneUnit32Id);
+
+            // Maker recovers the 1-unit output locally
+            uint256 aliceBefore = token1.balanceOf(ALICE);
+            vm.prank(ALICE);
+            assertEq(hook.withdrawFilledOrder(oneUnit32Id), 1);
+            assertEq(token1.balanceOf(ALICE) - aliceBefore, 1);
+            assertEq(dest32.balanceOf(BOB), 0);
+        }
+
+        // 2-unit transfer on 3:2 route succeeds and mints 2 remotely
+        {
+            (bool ready2, , uint256 bridge2, , ) = hook.quoteFulfillOrder(
+                twoUnit32Id
+            );
+            assertTrue(ready2);
+            assertEq(bridge2, 2);
+            vm.prank(RELAYER);
+            hook.fulfillOrder(twoUnit32Id);
+            destMailbox.processNextInboundMessage();
+            assertEq(dest32.balanceOf(BOB), 2);
+        }
+
+        // 1-unit transfer on 1:1 route still succeeds
+        {
+            (bool ready11, , uint256 bridge11, , ) = hook.quoteFulfillOrder(
+                oneUnit11Id
+            );
+            assertTrue(ready11);
+            assertEq(bridge11, 1);
+            vm.prank(RELAYER);
+            hook.fulfillOrder(oneUnit11Id);
+            destMailbox.processNextInboundMessage();
+            assertEq(destRouter1.balanceOf(CAROL), 1);
+        }
+    }
+
+    function test_emptySideSkipAndRejectingRelayerLeftoverEscrow() public {
+        // 1. Spacing-1 pool: 100,000-tick move with 0 active epochs skips all 391 bitmap SLOADs
+        PoolKey memory spacing1Key = PoolKey({
+            currency0: Currency.wrap(address(token0)),
+            currency1: Currency.wrap(address(token1)),
+            fee: 100,
+            tickSpacing: 1,
+            hooks: IHooks(address(hook))
+        });
+        poolManager.initializePool(spacing1Key, 0);
+
+        uint256 g0 = gasleft();
+        poolManager.executeSwapToTick(spacing1Key, 100_000);
+        uint256 emptySideGas = g0 - gasleft();
+        // 391 cold SLOADs alone would cost > 820,000 gas; skipping empty side keeps it < 150,000 (even under coverage)
+        assertLt(emptySideGas, 150_000);
+
+        // Place and cancel an order on the downward side so side count increments then returns to 0
+        vm.startPrank(ALICE);
+        token0.approve(address(hook), type(uint256).max);
+        token1.approve(address(hook), type(uint256).max);
+        (uint256 tempDownId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: spacing1Key,
+                tickLower: 50_000,
+                zeroForOne: false,
+                liquidity: 1e15,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter0),
+                refundAddress: ALICE
+            })
+        );
+        hook.cancelOrder(tempDownId);
+        vm.stopPrank();
+
+        uint256 g1 = gasleft();
+        poolManager.executeSwapToTick(spacing1Key, 0);
+        uint256 afterCancelGas = g1 - gasleft();
+        assertLt(afterCancelGas, 150_000);
+
+        // 2. Contract relayer that rejects plain ETH receives pull-claimable leftover on fulfillOrder & fulfillOrders
+        RejectingRefundReceiver rejectingRelayer = new RejectingRefundReceiver();
+        vm.deal(address(rejectingRelayer), 1 ether);
+
+        vm.startPrank(ALICE);
+        (uint256 singleId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 10,
+                zeroForOne: true,
+                liquidity: 5e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: BOB.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        (uint256 batchId, ) = hook.placeOrder(
+            WarpLimitOrderHook.PlaceOrderParams({
+                key: poolKey,
+                tickLower: 20,
+                zeroForOne: true,
+                liquidity: 5e18,
+                minAmountOut: 1,
+                destinationDomain: DEST_DOMAIN,
+                recipient: CAROL.addressToBytes32(),
+                warpRouter: address(originRouter1),
+                refundAddress: ALICE
+            })
+        );
+        vm.stopPrank();
+
+        poolManager.executeSwapToTick(poolKey, 30);
+
+        uint256 gasReq = _expectedGasPayment();
+        vm.prank(address(rejectingRelayer));
+        hook.fulfillOrder{value: gasReq + 0.03 ether}(singleId);
+        assertEq(hook.claimableNative(address(rejectingRelayer)), 0.03 ether);
+
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = batchId;
+        vm.prank(address(rejectingRelayer));
+        hook.fulfillOrders{value: gasReq + 0.04 ether}(ids);
+        assertEq(hook.claimableNative(address(rejectingRelayer)), 0.07 ether);
+
+        uint256 bobBefore = BOB.balance;
+        vm.prank(address(rejectingRelayer));
+        uint256 relayerClaimed = hook.claimNativeRefund(payable(BOB));
+        assertEq(relayerClaimed, 0.07 ether);
+        assertEq(BOB.balance - bobBefore, 0.07 ether);
+        assertEq(hook.claimableNative(address(rejectingRelayer)), 0);
     }
 }
