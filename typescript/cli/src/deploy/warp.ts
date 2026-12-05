@@ -61,6 +61,7 @@ import {
   type ProtocolTransactionWithMetadata,
   type RoutingIsmConfig,
   type RoutingMessageIdMultisigIsmConfig,
+  RoutingSenderSubmitter,
   type SubmissionStrategy,
   type SubmitterFactory,
   type SubmitterMetadata,
@@ -101,6 +102,7 @@ import {
   normalizeScale,
   pairCombinedHookIsmConfigs,
   planWarpRouteHybrids,
+  routingSenderSubmitterFactory,
   splitWarpCoreAndExtendedConfigs,
   throwIfNotMissingSelector,
   tokenTypeToStandard,
@@ -763,6 +765,30 @@ export function withIntermediateWarpOwner(
   };
 }
 
+/**
+ * Rejects the routingSender submitters of the route's chains whose sender keys
+ * are not addresses of the chain's protocol, clash, or whose jsonRpc and
+ * impersonatedAccount children have a userAddress other than their key, before
+ * warp apply plans or submits anything.
+ */
+export function assertValidRoutingSenderStrategy(
+  multiProvider: MultiProvider,
+  strategy: ExtendedChainSubmissionStrategy,
+  chains: ChainName[],
+): void {
+  for (const chain of chains) {
+    const entry = strategy[chain];
+    if (!entry) continue;
+    for (const config of [entry.submitter, entry.feeSubmitter]) {
+      if (config?.type !== TxSubmitterType.ROUTING_SENDER) continue;
+      RoutingSenderSubmitter.assertValidSenderKeys(
+        config,
+        multiProvider.getProtocol(config.chain),
+      );
+    }
+  }
+}
+
 export async function runWarpRouteApply(
   params: WarpApplyParams,
 ): Promise<void> {
@@ -771,6 +797,13 @@ export async function runWarpRouteApply(
 
   WarpRouteDeployConfigSchema.parse(warpDeployConfig);
   WarpCoreConfigSchema.parse(warpCoreConfig);
+  if (params.strategyUrl) {
+    assertValidRoutingSenderStrategy(
+      multiProvider,
+      readChainSubmissionStrategy(params.strategyUrl),
+      Object.keys(warpDeployConfig),
+    );
+  }
   assertWarpApplyTimelocksSupportedByProtocols({
     multiProvider,
     warpDeployConfig,
@@ -1840,6 +1873,7 @@ type AltVmSubmitterFactories = {
     multiProvider: MultiProvider,
     metadata: FileSubmitterConfig,
   ) => AltVMFileSubmitter;
+  [TxSubmitterType.ROUTING_SENDER]: SubmitterFactory;
 };
 
 function buildAltVmSubmitterFactories({
@@ -1876,6 +1910,7 @@ function buildAltVmSubmitterFactories({
       _multiProvider: MultiProvider,
       metadata: FileSubmitterConfig,
     ) => new AltVMFileSubmitter(signer, metadata),
+    [TxSubmitterType.ROUTING_SENDER]: routingSenderSubmitterFactory,
   };
 }
 

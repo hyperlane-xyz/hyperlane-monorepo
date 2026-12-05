@@ -403,6 +403,7 @@ describe('ExtendedChainSubmissionStrategySchema', () => {
   for (const examplePath of [
     './examples/submit/strategy/json-rpc-access-manager-strategy.yaml',
     './examples/submit/strategy/ica-access-manager-strategy.yaml',
+    './examples/submit/strategy/routing-sender-strategy.yaml',
   ]) {
     it(`should parse the ${examplePath} example`, () => {
       const result = ExtendedChainSubmissionStrategySchema.safeParse(

@@ -1,4 +1,5 @@
-import { expect } from 'chai';
+import chai, { expect } from 'chai';
+import chaiAsPromised from 'chai-as-promised';
 import { Wallet, ethers } from 'ethers';
 import fs from 'fs';
 import os from 'os';
@@ -60,12 +61,15 @@ import {
 import { type WriteCommandContext } from '../context/types.js';
 import { writeCombinedBundles } from '../submitters/results.js';
 import {
+  CustomTxSubmitterType,
   type ExtendedChainSubmissionStrategy,
+  ExtendedChainSubmissionStrategySchema,
   isRecord,
 } from '../submitters/types.js';
 import { readYamlOrJson, writeYamlOrJson } from '../utils/files.js';
 
 import {
+  assertValidRoutingSenderStrategy,
   deriveOnChainStandards,
   extendWarpRoute,
   fullyConnectTokens,
@@ -81,6 +85,8 @@ import {
   transformDeployConfigForDisplay,
   withIntermediateWarpOwner,
 } from './warp.js';
+
+chai.use(chaiAsPromised);
 
 // What the derivation of the standard of an Aevo token calls the token with: the
 // selector of the getter of what a minter has minted, with the zero address as
@@ -2677,5 +2683,187 @@ describe('the Safe bundle of each submitter topology', () => {
       { chain: ORIGIN, txs: [warpCall] },
     ]);
     expect(icaInnerCalls).to.deep.equal([]);
+  });
+});
+
+describe('routingSender warp apply submission', () => {
+  const CHAIN = TestChainName.test1;
+  const OWNER_A = '0x7232Ad76d905ae9D8D00379359DDa744a7A21C46';
+  const OWNER_B = '0x32e02dDB233958834fcB5E93b11E254F8D1EAd1b';
+
+  type SubmitParams = Parameters<typeof runWarpRouteApply>[0];
+
+  let directory: string;
+  let signer: Wallet;
+  let multiProvider: MultiProvider;
+  let params: SubmitParams;
+
+  function writeStrategy(entry: Record<string, unknown>): void {
+    const strategyUrl = path.join(directory, 'strategy.yaml');
+    writeYamlOrJson(strategyUrl, { [CHAIN]: entry });
+    params = {
+      context: params.context,
+      warpDeployConfig: params.warpDeployConfig,
+      warpCoreConfig: params.warpCoreConfig,
+      receiptsDir: params.receiptsDir,
+      strategyUrl,
+    };
+  }
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-routed-'));
+    signer = Wallet.createRandom();
+    multiProvider = new MultiProvider(testChainMetadata);
+    multiProvider.setSharedSigner(signer);
+    const context: WriteCommandContext = {
+      altVmSigners: {},
+      altVmProviders: {},
+      chainMetadata: testChainMetadata,
+      key: {},
+      multiProtocolProvider: new MultiProtocolProvider(testChainMetadata),
+      multiProvider,
+      registry: new PartialRegistry({ chainMetadata: testChainMetadata }),
+      signer,
+      skipConfirmation: true,
+      supportedProtocols: [ProtocolType.Ethereum],
+    };
+    params = {
+      context,
+      warpDeployConfig: {},
+      warpCoreConfig: { tokens: [] },
+      receiptsDir: directory,
+    };
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  describe('assertValidRoutingSenderStrategy', () => {
+    const fileChild = {
+      type: CustomTxSubmitterType.FILE,
+      filepath: './a.json',
+    };
+
+    interface StrategyCase {
+      name: string;
+      entry: () => Record<string, unknown>;
+      expectedError?: string;
+    }
+
+    const cases: StrategyCase[] = [
+      {
+        name: 'accepts distinct sender keys with file children',
+        entry: () => ({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: { [OWNER_A]: fileChild, [OWNER_B]: fileChild },
+            fallbackSubmitter: fileChild,
+          },
+        }),
+      },
+      {
+        name: 'rejects submitter keys that are the same sender',
+        entry: () => ({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [OWNER_A]: fileChild,
+              [OWNER_A.toLowerCase()]: fileChild,
+            },
+            fallbackSubmitter: fileChild,
+          },
+        }),
+        expectedError: `routingSender submitter on ${CHAIN} has duplicate submitters for ${OWNER_A} and ${OWNER_A.toLowerCase()}`,
+      },
+      {
+        name: 'rejects a feeSubmitter child that sends as another address than its key',
+        entry: () => ({
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [OWNER_A]: {
+                type: TxSubmitterType.IMPERSONATED_ACCOUNT,
+                userAddress: OWNER_B,
+              },
+            },
+            fallbackSubmitter: fileChild,
+          },
+        }),
+        expectedError: `routingSender submitter on ${CHAIN} has a ${TxSubmitterType.IMPERSONATED_ACCOUNT} submitter for ${OWNER_A} with the userAddress ${OWNER_B}`,
+      },
+    ];
+
+    for (const { name, entry, expectedError } of cases) {
+      it(name, () => {
+        const strategy = ExtendedChainSubmissionStrategySchema.parse({
+          [CHAIN]: entry(),
+        });
+        const check = () =>
+          assertValidRoutingSenderStrategy(multiProvider, strategy, [CHAIN]);
+
+        if (expectedError) {
+          expect(check).to.throw(expectedError);
+        } else {
+          expect(check).to.not.throw();
+        }
+      });
+    }
+
+    it('ignores the routingSender submitters of chains outside the route', () => {
+      const strategy = ExtendedChainSubmissionStrategySchema.parse({
+        [TestChainName.test2]: {
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [OWNER_A]: fileChild,
+              [OWNER_A.toLowerCase()]: fileChild,
+            },
+            fallbackSubmitter: fileChild,
+          },
+        },
+      });
+
+      expect(() =>
+        assertValidRoutingSenderStrategy(multiProvider, strategy, [CHAIN]),
+      ).to.not.throw();
+    });
+
+    it('rejects a malformed routingSender strategy before warp apply plans anything', async () => {
+      writeStrategy({
+        submitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          submitters: {
+            [OWNER_A]: fileChild,
+            [OWNER_A.toLowerCase()]: fileChild,
+          },
+          fallbackSubmitter: fileChild,
+        },
+      });
+      const getAddresses = sinon.spy(params.context.registry, 'getAddresses');
+      const updatePhases = sinon.spy(EvmWarpModule.prototype, 'updatePhases');
+
+      await expect(
+        runWarpRouteApply({
+          context: params.context,
+          strategyUrl: params.strategyUrl,
+          receiptsDir: params.receiptsDir,
+          warpCoreConfig: { tokens: [] },
+          warpDeployConfig: {
+            [CHAIN]: {
+              mailbox: '0x2222222222222222222222222222222222222222',
+              owner: OWNER_A,
+              type: TokenType.native,
+            },
+          },
+        }),
+      ).to.be.rejectedWith(
+        `routingSender submitter on ${CHAIN} has duplicate submitters for ${OWNER_A} and ${OWNER_A.toLowerCase()}`,
+      );
+      expect(getAddresses.called).to.equal(false);
+      expect(updatePhases.called).to.equal(false);
+    });
   });
 });

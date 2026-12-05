@@ -630,6 +630,12 @@ export function getSubmitterChains(
   } else if (submitter.type === TxSubmitterType.ACCESS_MANAGER) {
     if (submitter.proposerSubmitter)
       chains.push(...getSubmitterChains(submitter.proposerSubmitter));
+  } else if (submitter.type === TxSubmitterType.ROUTING_SENDER) {
+    for (const child of Object.values(submitter.submitters)) {
+      chains.push(...getSubmitterChains(child));
+    }
+
+    chains.push(...getSubmitterChains(submitter.fallbackSubmitter));
   }
   return chains;
 }
