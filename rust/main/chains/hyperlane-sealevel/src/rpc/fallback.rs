@@ -21,7 +21,7 @@ use url::Url;
 
 use hyperlane_core::{
     rpc_clients::{FallbackProvider, RpcClientError},
-    ChainCommunicationError, ChainResult, U256,
+    ChainCommunicationError, ChainResult, FinalizedEventState, H256, U256,
 };
 use hyperlane_metric::prometheus_metric::{PrometheusClientMetrics, PrometheusConfig};
 
@@ -397,6 +397,30 @@ impl SealevelFallbackRpcClient {
                 let future =
                     async move { client.get_minimum_balance_for_rent_exemption(len).await };
                 Box::pin(future)
+            })
+            .await
+    }
+
+    /// Read all event streams at one finalized slot on an RPC that has pruned the checkpoint.
+    pub(crate) async fn finalized_state_after_pruning(
+        &self,
+        checkpoint: u64,
+        domain: u32,
+        mailbox: H256,
+        paymaster: H256,
+    ) -> ChainResult<Option<FinalizedEventState>> {
+        self.fallback_provider
+            .call_optional(move |client| {
+                Box::pin(async move {
+                    client
+                        .finalized_state_after_pruning(
+                            checkpoint,
+                            domain,
+                            mailbox.into(),
+                            paymaster.into(),
+                        )
+                        .await
+                })
             })
             .await
     }

@@ -228,9 +228,23 @@ impl Store {
 
     /// Next expected sequences for all four streams in durable history.
     pub async fn sequence_counts(&self) -> Result<[u32; 4]> {
+        self.sequence_counts_through(None).await
+    }
+
+    /// Limit to published rows when replaying a potentially orphaned provisional suffix.
+    pub(super) async fn sequence_counts_through(&self, through: Option<u64>) -> Result<[u32; 4]> {
         let row = self.db.query_one(sql(
-            "SELECT coalesce((SELECT max(nonce::bigint & 4294967295)+1 FROM raw_message_dispatch WHERE origin_domain=$1 AND origin_mailbox=(SELECT mailbox FROM scraper_head WHERE domain=$1)),0) AS dispatches, coalesce((SELECT max(sequence)+1 FROM delivered_message WHERE domain=$1 AND destination_mailbox=(SELECT mailbox FROM scraper_head WHERE domain=$1)),0) AS deliveries, coalesce((SELECT max(sequence)+1 FROM gas_payment WHERE domain=$1 AND interchain_gas_paymaster=(SELECT interchain_gas_paymaster FROM scraper_head WHERE domain=$1)),0) AS payments, coalesce((SELECT max(leaf_index::bigint & 4294967295)+1 FROM merkle_tree_insertion WHERE domain=$1 AND merkle_tree_hook=(SELECT merkle_tree_hook FROM scraper_head WHERE domain=$1)),0) AS insertions",
-            vec![self.domain()],
+            "SELECT
+             coalesce((SELECT max(nonce::bigint & 4294967295)+1 FROM raw_message_dispatch
+               WHERE origin_domain=h.domain AND origin_mailbox=h.mailbox AND ($2::bigint IS NULL OR origin_block_height IS NULL OR origin_block_height<=$2)),0) AS dispatches,
+             coalesce((SELECT max(sequence)+1 FROM delivered_message
+               WHERE domain=h.domain AND destination_mailbox=h.mailbox AND ($2 IS NULL OR block_number IS NULL OR block_number<=$2)),0) AS deliveries,
+             coalesce((SELECT max(sequence)+1 FROM gas_payment
+               WHERE domain=h.domain AND interchain_gas_paymaster=h.interchain_gas_paymaster AND ($2 IS NULL OR block_number IS NULL OR block_number<=$2)),0) AS payments,
+             coalesce((SELECT max(leaf_index::bigint & 4294967295)+1 FROM merkle_tree_insertion
+               WHERE domain=h.domain AND merkle_tree_hook=h.merkle_tree_hook AND ($2 IS NULL OR block_number IS NULL OR block_number<=$2)),0) AS insertions
+             FROM scraper_head h WHERE h.domain=$1",
+            vec![self.domain(), through.map(i64::try_from).transpose()?.into()],
         )).await?.ok_or_else(|| eyre::eyre!("Missing sequence counts"))?;
         Ok([
             u32::try_from(row.try_get::<i64>("", "dispatches")?)?,
@@ -418,8 +432,23 @@ impl Store {
     }
 
     pub async fn append(&self, expected: &State, blocks: &[(Header, Vec<Event>)]) -> Result<()> {
-        let mut previous = expected.hash;
-        let mut height = expected.indexed;
+        self.append_checked(expected, blocks, None).await
+    }
+
+    /// A recovery replaces only provisional data. Normal confirmation publishes the
+    /// verified replacement using the configured depth, cursor and snapshot machinery.
+    pub(super) async fn append_checked(
+        &self,
+        expected: &State,
+        blocks: &[(Header, Vec<Event>)],
+        recovery_from: Option<H256>,
+    ) -> Result<()> {
+        let mut previous = recovery_from.unwrap_or(expected.hash);
+        let mut height = if recovery_from.is_some() {
+            expected.confirmed
+        } else {
+            expected.indexed
+        };
         let mut batches =
             std::collections::BTreeMap::<Table, Vec<Vec<sea_orm::sea_query::SimpleExpr>>>::new();
         for (header, events) in blocks {
@@ -453,13 +482,13 @@ impl Store {
         let tx = self.db.begin().await?;
         let row = tx
             .query_one(sql(
-                "SELECT indexed_hash,healthy,halted,writer_id FROM scraper_head WHERE domain=$1 FOR UPDATE",
+                "SELECT indexed_height,indexed_hash,confirmed_height,healthy,halted,writer_id,writer_lease_until>clock_timestamp() AS leased FROM scraper_head WHERE domain=$1 FOR UPDATE",
                 vec![self.domain()],
             ))
             .await?
             .ok_or_else(|| eyre::eyre!("Missing head state"))?;
         ensure!(
-            row.try_get::<bool>("", "healthy")?
+            (recovery_from.is_some() || row.try_get::<bool>("", "healthy")?)
                 && !row.try_get::<bool>("", "halted")?
                 && row
                     .try_get::<Option<String>>("", "writer_id")?
@@ -468,6 +497,34 @@ impl Store {
                 && row.try_get::<Vec<u8>>("", "indexed_hash")? == expected.hash.as_bytes(),
             "Head changed during log fetch"
         );
+        if let Some(anchor) = recovery_from {
+            let anchored = tx
+                .query_one(sql(
+                    "SELECT 1 FROM scraper_checkpoint WHERE domain=$1 AND height=$2 AND hash=$3",
+                    vec![self.domain(), number(expected.confirmed)?, bytes(anchor)],
+                ))
+                .await?
+                .is_some();
+            ensure!(
+                anchored
+                    && row.try_get::<Option<String>>("", "writer_id")?.as_deref()
+                        == Some(writer_id())
+                    && row.try_get::<bool>("", "leased")?
+                    && row.try_get::<i64>("", "indexed_height")?
+                        == i64::try_from(expected.indexed)?
+                    && row.try_get::<i64>("", "confirmed_height")?
+                        == i64::try_from(expected.confirmed)?,
+                "Recovery checkpoint or writer changed during verification"
+            );
+            if expected.indexed > expected.confirmed {
+                self.delete_suffix(&tx, expected.confirmed).await?;
+            }
+            tx.execute(sql(
+                "UPDATE scraper_head SET healthy=true,head_height=$2 WHERE domain=$1",
+                vec![self.domain(), number(expected.head)?],
+            ))
+            .await?;
+        }
         for (query, rows) in batches {
             insert_batch(&tx, query, &rows).await?;
         }

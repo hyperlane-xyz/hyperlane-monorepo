@@ -11,7 +11,9 @@ use tokio::{
 use tracing::{debug, warn};
 
 use super::{
-    pipeline::{confirm_leased_through, confirmation_lease, ingest_cached, observe, CountCache},
+    pipeline::{
+        confirm_leased_through, confirmation_lease, ingest_cached, observe_cached, CountCache,
+    },
     source::{Header, Source},
     store::{State, Store},
 };
@@ -263,17 +265,17 @@ impl Worker {
     }
 
     async fn cycle(&self, count_cache: &mut CountCache) -> eyre::Result<CycleOutcome> {
-        self.store
-            .claim(confirmation_lease(self.poll_interval))
-            .await?;
+        let lease = confirmation_lease(self.poll_interval);
+        self.store.claim(lease).await?;
         self.source.begin_cycle().await;
-        let mut observed = match observe(self.source.as_ref(), &self.store).await {
-            Ok(state) => state,
-            Err(error) => {
-                self.store.pause(false).await?;
-                return Err(error);
-            }
-        };
+        let (mut observed, mut recovered_events) =
+            match observe_cached(self.source.as_ref(), &self.store, count_cache, lease).await {
+                Ok(state) => state,
+                Err(error) => {
+                    self.store.pause(false).await?;
+                    return Err(error);
+                }
+            };
         // Reuse this observation to detect stalled WebSocket delivery; no probe RPC.
         self.polled_head.send_replace(observed.head);
         if self.domain.domain_protocol() == HyperlaneDomainProtocol::Sealevel
@@ -334,7 +336,11 @@ impl Worker {
                             )
                             .await?;
                         // A rewind leaves the head unhealthy until it is observed again.
-                        observed = observe(self.source.as_ref(), &self.store).await?;
+                        let (state, wrote_events) =
+                            observe_cached(self.source.as_ref(), &self.store, count_cache, lease)
+                                .await?;
+                        observed = state;
+                        recovered_events |= wrote_events;
                         count_cache.proven_through = Some(observed.confirmed);
                     }
                     unproven_suffix = false;
@@ -369,9 +375,10 @@ impl Worker {
         } else {
             Ok((false, false))
         };
-        if ingestion
-            .as_ref()
-            .is_ok_and(|(_, wrote_events)| *wrote_events)
+        if recovered_events
+            || ingestion
+                .as_ref()
+                .is_ok_and(|(_, wrote_events)| *wrote_events)
         {
             self.receipt_wakeup.send_replace(());
             self.polled_event_slots.send_if_modified(|slots| {
@@ -459,7 +466,7 @@ impl Worker {
             self.source.as_ref(),
             &self.store,
             &self.period,
-            confirmation_lease(self.poll_interval),
+            lease,
             publishable,
         )
         .await?;
