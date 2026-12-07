@@ -71,9 +71,7 @@ export async function checkMessageStatus({
 
   const dispatched = core.getDispatchedMessages(dispatchedReceipt);
 
-  const messages = messageId
-    ? dispatched.filter((m) => m.id === messageId)
-    : dispatched;
+  const messages = selectDispatchedMessages(dispatched, messageId);
 
   if (selfRelay && context.key) {
     const destinationChains = [
@@ -168,6 +166,24 @@ export async function checkMessageStatus({
       );
     }
   }
+}
+
+/** @internal Exported for testing */
+export function selectDispatchedMessages(
+  dispatched: DispatchedMessage[],
+  messageId?: string,
+): DispatchedMessage[] {
+  const messages = messageId
+    ? dispatched.filter((message) => message.id === messageId)
+    : dispatched;
+
+  if (messageId && messages.length === 0) {
+    throw new Error(
+      `Message ${messageId} was not found in the dispatch transaction`,
+    );
+  }
+
+  return messages;
 }
 
 /**
