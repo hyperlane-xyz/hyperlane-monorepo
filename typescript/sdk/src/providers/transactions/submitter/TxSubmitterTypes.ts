@@ -6,4 +6,5 @@ export enum TxSubmitterType {
   INTERCHAIN_ACCOUNT = 'interchainAccount',
   TIMELOCK_CONTROLLER = 'timelockController',
   ACCESS_MANAGER = 'accessManager',
+  ROUTING_SENDER = 'routingSender',
 }

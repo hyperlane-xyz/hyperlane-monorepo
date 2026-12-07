@@ -57,10 +57,13 @@ import {
   type OpStackIsmConfig,
   type PausableIsmConfig,
   type HypTokenRouterConfig,
+  type ProtocolMap,
   type ProtocolTransactionWithMetadata,
   type RoutingIsmConfig,
   type RoutingMessageIdMultisigIsmConfig,
+  RoutingSenderSubmitter,
   type SubmissionStrategy,
+  type SubmitterFactory,
   type SubmitterMetadata,
   type TokenMetadataMap,
   type TokenStandard,
@@ -99,6 +102,7 @@ import {
   normalizeScale,
   pairCombinedHookIsmConfigs,
   planWarpRouteHybrids,
+  routingSenderSubmitterFactory,
   splitWarpCoreAndExtendedConfigs,
   throwIfNotMissingSelector,
   tokenTypeToStandard,
@@ -141,8 +145,13 @@ import {
   type ExtendedChainSubmissionStrategy,
   ExtendedChainSubmissionStrategySchema,
   type ExtendedSubmissionStrategy,
-  isRecord,
 } from '../submitters/types.js';
+import {
+  type SafeTxBuilderPayload,
+  isSafeTxBuilderPayload,
+  splitSafeTxBuilderPayloads,
+  writeCombinedBundles,
+} from '../submitters/results.js';
 import {
   indentYamlOrJson,
   readYamlOrJson,
@@ -756,6 +765,30 @@ export function withIntermediateWarpOwner(
   };
 }
 
+/**
+ * Rejects the routingSender submitters of the route's chains whose sender keys
+ * are not addresses of the chain's protocol, clash, or whose jsonRpc and
+ * impersonatedAccount children have a userAddress other than their key, before
+ * warp apply plans or submits anything.
+ */
+export function assertValidRoutingSenderStrategy(
+  multiProvider: MultiProvider,
+  strategy: ExtendedChainSubmissionStrategy,
+  chains: ChainName[],
+): void {
+  for (const chain of chains) {
+    const entry = strategy[chain];
+    if (!entry) continue;
+    for (const config of [entry.submitter, entry.feeSubmitter]) {
+      if (config?.type !== TxSubmitterType.ROUTING_SENDER) continue;
+      RoutingSenderSubmitter.assertValidSenderKeys(
+        config,
+        multiProvider.getProtocol(config.chain),
+      );
+    }
+  }
+}
+
 export async function runWarpRouteApply(
   params: WarpApplyParams,
 ): Promise<void> {
@@ -764,6 +797,13 @@ export async function runWarpRouteApply(
 
   WarpRouteDeployConfigSchema.parse(warpDeployConfig);
   WarpCoreConfigSchema.parse(warpCoreConfig);
+  if (params.strategyUrl) {
+    assertValidRoutingSenderStrategy(
+      multiProvider,
+      readChainSubmissionStrategy(params.strategyUrl),
+      Object.keys(warpDeployConfig),
+    );
+  }
   assertWarpApplyTimelocksSupportedByProtocols({
     multiProvider,
     warpDeployConfig,
@@ -1284,70 +1324,6 @@ type WarpApplyTransactions = {
   feeTxs: ChainMap<ChainTransactions>;
   ownershipTxs: ChainMap<ChainTransactions>;
 };
-
-type SafeTxBuilderPayload = {
-  version: string;
-  chainId: string;
-  meta: Record<string, unknown>;
-  transactions: object[];
-};
-
-function isSafeTxBuilderPayload(value: unknown): value is SafeTxBuilderPayload {
-  return (
-    value != null &&
-    typeof value === 'object' &&
-    'chainId' in value &&
-    'transactions' in value &&
-    Array.isArray((value as SafeTxBuilderPayload).transactions)
-  );
-}
-
-function withSafeAddress(
-  payload: SafeTxBuilderPayload,
-  safeAddress: string,
-): SafeTxBuilderPayload {
-  return {
-    version: payload.version,
-    chainId: payload.chainId,
-    meta: { ...payload.meta, _safeAddress: safeAddress },
-    transactions: payload.transactions,
-  };
-}
-
-/**
- * Splits a submit result into its Safe TX Builder payloads, tagged with the Safe
- * address that keys the combined bundle, and the remaining receipts. Composite
- * submitters (timelock, AccessManager) return the proposer's payload followed by
- * the deferred execute txs, which end up in `rest`.
- */
-export function splitSafeTxBuilderPayloads<T>(
-  result: void | T | T[],
-  safeAddress: string,
-): { safePayloads: SafeTxBuilderPayload[]; rest: void | T | T[] } {
-  if (!Array.isArray(result)) {
-    return isSafeTxBuilderPayload(result)
-      ? {
-          safePayloads: [withSafeAddress(result, safeAddress)],
-          rest: undefined,
-        }
-      : { safePayloads: [], rest: result };
-  }
-
-  const safePayloads: SafeTxBuilderPayload[] = [];
-  const rest: T[] = [];
-  for (const item of result) {
-    if (isSafeTxBuilderPayload(item)) {
-      safePayloads.push(withSafeAddress(item, safeAddress));
-    } else {
-      rest.push(item);
-    }
-  }
-
-  if (safePayloads.length === 0) {
-    return { safePayloads, rest: result };
-  }
-  return { safePayloads, rest: rest.length > 0 ? rest : undefined };
-}
 
 /** EVM update planning may deploy contracts, so it must never auto-retry. */
 export async function runWarpUpdatePlanning<T>(
@@ -1897,6 +1873,7 @@ type AltVmSubmitterFactories = {
     multiProvider: MultiProvider,
     metadata: FileSubmitterConfig,
   ) => AltVMFileSubmitter;
+  [TxSubmitterType.ROUTING_SENDER]: SubmitterFactory;
 };
 
 function buildAltVmSubmitterFactories({
@@ -1933,7 +1910,44 @@ function buildAltVmSubmitterFactories({
       _multiProvider: MultiProvider,
       metadata: FileSubmitterConfig,
     ) => new AltVMFileSubmitter(signer, metadata),
+    [TxSubmitterType.ROUTING_SENDER]: routingSenderSubmitterFactory,
   };
+}
+
+/**
+ * The CLI-only submitter factories: `file` for EVM chains, and the AltVM
+ * submitters of the chain's protocol when it is not EVM.
+ */
+function buildAdditionalSubmitterFactories(
+  chain: ChainName,
+  context: WriteCommandContext,
+): ProtocolMap<Record<string, SubmitterFactory>> {
+  const { multiProvider, altVmSigners } = context;
+  const protocol = multiProvider.getProtocol(chain);
+
+  const additionalSubmitterFactories: any = {
+    [ProtocolType.Tron]: {
+      file: (_multiProvider: MultiProvider, metadata: any) =>
+        new EV5FileSubmitter(metadata),
+    },
+    [ProtocolType.Ethereum]: {
+      file: (_multiProvider: MultiProvider, metadata: any) =>
+        new EV5FileSubmitter(metadata),
+    },
+  };
+
+  // Only add non-Ethereum protocol factories if we have an alt VM signer
+  if (!isEVMLike(protocol)) {
+    const signer = mustGet(altVmSigners, chain);
+    additionalSubmitterFactories[protocol] = buildAltVmSubmitterFactories({
+      protocol,
+      chain,
+      multiProvider,
+      signer,
+    });
+  }
+
+  return additionalSubmitterFactories;
 }
 
 /**
@@ -1950,7 +1964,7 @@ async function getFeeSubmitterByStrategy<T extends ProtocolType>({
   context: WriteCommandContext;
   strategyUrl?: string;
 }): Promise<TxSubmitterBuilder<T> | undefined> {
-  const { multiProvider, altVmSigners, registry } = context;
+  const { multiProvider, registry } = context;
 
   if (!strategyUrl) return undefined;
 
@@ -1961,33 +1975,14 @@ async function getFeeSubmitterByStrategy<T extends ProtocolType>({
     submitter: submissionStrategy.feeSubmitter,
   };
 
-  const protocol = multiProvider.getProtocol(chain);
-  const additionalSubmitterFactories: any = {
-    [ProtocolType.Tron]: {
-      file: (_multiProvider: MultiProvider, metadata: any) =>
-        new EV5FileSubmitter(metadata),
-    },
-    [ProtocolType.Ethereum]: {
-      file: (_multiProvider: MultiProvider, metadata: any) =>
-        new EV5FileSubmitter(metadata),
-    },
-  };
-
-  if (!isEVMLike(protocol)) {
-    const signer = mustGet(altVmSigners, chain);
-    additionalSubmitterFactories[protocol] = buildAltVmSubmitterFactories({
-      protocol,
-      chain,
-      multiProvider,
-      signer,
-    });
-  }
-
   return getSubmitterBuilder<T>({
     submissionStrategy: auxiliaryStrategy as SubmissionStrategy,
     multiProvider,
     coreAddressesByChain: await registry.getAddresses(),
-    additionalSubmitterFactories,
+    additionalSubmitterFactories: buildAdditionalSubmitterFactories(
+      chain,
+      context,
+    ),
   });
 }
 
@@ -1995,18 +1990,6 @@ type ChainTxPayloads = {
   safePayloads: SafeTxBuilderPayload[];
   feeError?: string;
 };
-
-// Extracts the Gnosis Safe address from a submitter metadata object via duck-typing.
-// Handles direct Safe submitters (safeAddress) and wrapping submitters (ICA,
-// timelock, AccessManager) by recursing into internalSubmitter/proposerSubmitter.
-export function extractSafeAddressFromSubmitter(meta: unknown): string {
-  if (!isRecord(meta)) return '';
-  if (typeof meta.safeAddress === 'string') return meta.safeAddress;
-  return (
-    extractSafeAddressFromSubmitter(meta.internalSubmitter) ||
-    extractSafeAddressFromSubmitter(meta.proposerSubmitter)
-  );
-}
 
 /**
  * True when the submitter materializes its batch into a payload/file artifact
@@ -2066,11 +2049,11 @@ export async function retryChainSubmission(
 }
 
 /**
- * Self-relays the message dispatched by the submitted receipts when `--relay`
+ * Self-relays the messages dispatched by the submitted receipts when `--relay`
  * is set and the strategy allows it. Relay errors are logged, not thrown, so a
  * failed relay does not re-run the already broadcast submission.
  *
- * @returns true when a self-relay was attempted and failed
+ * @returns true when a self-relay of any receipt was attempted and failed
  */
 async function selfRelayReceipts({
   params,
@@ -2086,20 +2069,26 @@ async function selfRelayReceipts({
     return false;
   }
 
-  try {
-    await retryAsync(() =>
-      runSelfRelay({
-        txReceipt: canRelay.txReceipt,
-        multiProvider: params.context.multiProvider,
-        registry: params.context.registry,
-        successMessage: WarpSendLogs.SUCCESS,
-      }),
-    );
-    return false;
-  } catch (error) {
-    warnYellow(`Error when self-relaying Warp transaction`, error);
-    return true;
+  let relayFailed = false;
+  for (const txReceipt of canRelay.txReceipts) {
+    try {
+      await retryAsync(() =>
+        runSelfRelay({
+          txReceipt,
+          multiProvider: params.context.multiProvider,
+          registry: params.context.registry,
+          successMessage: WarpSendLogs.SUCCESS,
+        }),
+      );
+    } catch (error) {
+      warnYellow(
+        `Error when self-relaying Warp transaction ${txReceipt.transactionHash}`,
+        error,
+      );
+      relayFailed = true;
+    }
   }
+  return relayFailed;
 }
 
 /**
@@ -2107,7 +2096,7 @@ async function selfRelayReceipts({
  * Returns Safe TX Builder payloads for main and fee when dedicated submitters produced them,
  * so callers can merge payloads across chains into combined files per chain ID.
  */
-async function submitChainTransactions(
+export async function submitChainTransactions(
   params: WarpApplyParams,
   chain: ChainName,
   transactions: ChainTransactions,
@@ -2117,17 +2106,16 @@ async function submitChainTransactions(
 ): Promise<ChainTxPayloads> {
   const protocol = params.context.multiProvider.getProtocol(chain);
 
-  // Read safe addresses once; used to key combined bundles by (chainId, safeAddress)
-  // so payloads for two different Safes on the same origin chain stay separate.
   const chainStrategyEntry = params.strategyUrl
     ? readChainSubmissionStrategy(params.strategyUrl)[chain]
     : undefined;
-  const mainSafeAddress = extractSafeAddressFromSubmitter(
-    chainStrategyEntry?.submitter,
-  );
-  const feeSafeAddress = extractSafeAddressFromSubmitter(
-    chainStrategyEntry?.feeSubmitter ?? chainStrategyEntry?.submitter,
-  );
+  // A routingSender submitter retries each sender's batch on its own. Extended
+  // chains submit their main and ownership txs through the default jsonRpc
+  // submitter, but their fee txs through the configured feeSubmitter.
+  const submitsThroughRoutingSender =
+    (!isExtendedChain &&
+      chainStrategyEntry?.submitter.type === TxSubmitterType.ROUTING_SENDER) ||
+    chainStrategyEntry?.feeSubmitter?.type === TxSubmitterType.ROUTING_SENDER;
 
   // Fee-contract-owner txs are merged into the main submission only when there is
   // no dedicated feeSubmitter AND the main submitter materializes a payload/file
@@ -2161,7 +2149,7 @@ async function submitChainTransactions(
           : undefined;
 
       const { safePayloads: mainSafePayloads, rest: mainReceipts } =
-        splitSafeTxBuilderPayloads(transactionReceipts, mainSafeAddress);
+        splitSafeTxBuilderPayloads(transactionReceipts);
       attempt.safePayloads.push(...mainSafePayloads);
 
       let mainRelayFailed = false;
@@ -2212,13 +2200,9 @@ async function submitChainTransactions(
             );
             feeConfig = { submitter: chainStrategyEntry.feeSubmitter };
           }
-          const feeSafeAddressForBundle = dedicatedFeeSubmitter
-            ? feeSafeAddress
-            : mainSafeAddress;
           const { safePayloads: feeSafePayloads, rest: feeReceipts } =
             splitSafeTxBuilderPayloads(
               await submitChainBatch(feeSubmitter, feeTxs),
-              feeSafeAddressForBundle,
             );
           attempt.safePayloads.push(...feeSafePayloads);
           if (feeReceipts && isEVMLike(protocol)) {
@@ -2250,7 +2234,6 @@ async function submitChainTransactions(
         const { safePayloads: ownershipSafePayloads, rest: ownershipReceipts } =
           splitSafeTxBuilderPayloads(
             await submitChainBatch(submitter, ownershipTxs),
-            mainSafeAddress,
           );
         attempt.safePayloads.push(...ownershipSafePayloads);
         if (ownershipReceipts && isEVMLike(protocol)) {
@@ -2275,7 +2258,9 @@ async function submitChainTransactions(
         }
       }
     },
-    5, // attempts
+    // Re-running a routingSender submission would re-submit the txs of the
+    // senders already submitted.
+    submitsThroughRoutingSender ? 1 : 5, // attempts
     100, // baseRetryMs
   );
 }
@@ -2396,43 +2381,6 @@ async function submitWarpApplyTransactions(
   }
 }
 
-/** Writes one combined bundle per (chainId, safeAddress) and returns their paths. */
-function writeCombinedBundles(
-  receiptsDir: string,
-  payloads: SafeTxBuilderPayload[],
-): string[] {
-  // Group by (chainId, safeAddress) — payloads for different Safes on the same origin
-  // chain stay separate; main and fee payloads for the same Safe are merged together.
-  const byGroup = new Map<string, SafeTxBuilderPayload[]>();
-  for (const payload of payloads) {
-    const safeAddress = (payload.meta._safeAddress as string) ?? '';
-    const groupKey = `${payload.chainId}:${safeAddress}`;
-    const list = byGroup.get(groupKey) ?? [];
-    list.push(payload);
-    byGroup.set(groupKey, list);
-  }
-  const writtenPaths: string[] = [];
-  for (const [groupKey, group] of byGroup.entries()) {
-    const [chainId, safeAddress] = groupKey.split(':');
-    const combinedMeta: Record<string, unknown> = { ...group[0].meta };
-    delete combinedMeta._safeAddress;
-    const combined: SafeTxBuilderPayload = {
-      version: group[0].version,
-      chainId,
-      meta: combinedMeta,
-      transactions: group.flatMap((p) => p.transactions),
-    };
-    const safeSegment = safeAddress ? `-safe${safeAddress.slice(0, 8)}` : '';
-    const path = `${receiptsDir}/combined-chainId${chainId}${safeSegment}-${Date.now()}-receipts.json`;
-    writeYamlOrJson(path, combined);
-    writtenPaths.push(path);
-    logGreen(
-      `Combined ${group.length} bundle(s) (${combined.transactions.length} txs) for chain ID ${chainId} written to ${path}`,
-    );
-  }
-  return writtenPaths;
-}
-
 /**
  * Helper function to get warp apply specific submitter.
  *
@@ -2452,7 +2400,7 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
   submitter: TxSubmitterBuilder<T>;
   config: ExtendedSubmissionStrategy;
 }> {
-  const { multiProvider, altVmSigners, registry } = context;
+  const { multiProvider, registry } = context;
 
   const defaultSubmitter: ExtendedSubmissionStrategy = {
     submitter: {
@@ -2468,38 +2416,16 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
       : defaultSubmitter;
 
   const strategyToUse = submissionStrategy ?? defaultSubmitter;
-  const protocol = multiProvider.getProtocol(chain);
-
-  const additionalSubmitterFactories: any = {
-    [ProtocolType.Tron]: {
-      file: (_multiProvider: MultiProvider, metadata: any) => {
-        return new EV5FileSubmitter(metadata);
-      },
-    },
-    [ProtocolType.Ethereum]: {
-      file: (_multiProvider: MultiProvider, metadata: any) => {
-        return new EV5FileSubmitter(metadata);
-      },
-    },
-  };
-
-  // Only add non-Ethereum protocol factories if we have an alt VM signer
-  if (!isEVMLike(protocol)) {
-    const signer = mustGet(altVmSigners, chain);
-    additionalSubmitterFactories[protocol] = buildAltVmSubmitterFactories({
-      protocol,
-      chain,
-      multiProvider,
-      signer,
-    });
-  }
 
   return {
     submitter: await getSubmitterBuilder<T>({
       submissionStrategy: strategyToUse as SubmissionStrategy, // TODO: fix this
       multiProvider,
       coreAddressesByChain: await registry.getAddresses(),
-      additionalSubmitterFactories,
+      additionalSubmitterFactories: buildAdditionalSubmitterFactories(
+        chain,
+        context,
+      ),
     }),
     config: strategyToUse,
   };

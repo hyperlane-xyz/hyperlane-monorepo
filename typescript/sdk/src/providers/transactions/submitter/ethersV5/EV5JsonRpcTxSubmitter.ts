@@ -29,6 +29,29 @@ export class EV5JsonRpcSubmissionError extends Error {
   }
 }
 
+/**
+ * True when the error reports transactions that were already broadcast, so
+ * re-submitting the batch would send them again.
+ */
+export function hasSubmittedTransactions(
+  error: unknown,
+): error is EV5JsonRpcSubmissionError {
+  return (
+    error instanceof EV5JsonRpcSubmissionError &&
+    error.submittedTransactions.length > 0
+  );
+}
+
+/** True when the error proves that the batch broadcast no transaction. */
+export function failedBeforeBroadcast(
+  error: unknown,
+): error is EV5JsonRpcSubmissionError {
+  return (
+    error instanceof EV5JsonRpcSubmissionError &&
+    error.submittedTransactions.length === 0
+  );
+}
+
 export class EV5JsonRpcTxSubmitter implements EV5TxSubmitterInterface {
   public readonly txSubmitterType: TxSubmitterType = TxSubmitterType.JSON_RPC;
 

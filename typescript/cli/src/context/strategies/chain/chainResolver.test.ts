@@ -103,6 +103,43 @@ describe('getSubmitterChains', () => {
     ]);
   });
 
+  it(`should return the chains of the children and fallback of a ${TxSubmitterType.ROUTING_SENDER} submitter`, () => {
+    const submitter: Submitter = {
+      type: TxSubmitterType.ROUTING_SENDER,
+      chain: 'arbitrum',
+      submitters: {
+        '0x0000000000000000000000000000000000000001': {
+          type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+          chain: 'ethereum',
+          owner: '0x0000000000000000000000000000000000000002',
+          destinationChain: 'arbitrum',
+          internalSubmitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: 'ethereum',
+          },
+        },
+        '0x0000000000000000000000000000000000000003': {
+          type: 'file',
+          chain: 'arbitrum',
+          filepath: './owner-b.yaml',
+        },
+      },
+      fallbackSubmitter: {
+        type: TxSubmitterType.GNOSIS_SAFE,
+        chain: 'optimism',
+        safeAddress: '0x0000000000000000000000000000000000000004',
+      },
+    };
+    expect(getSubmitterChains(submitter)).to.deep.equal([
+      'arbitrum',
+      'ethereum',
+      'arbitrum',
+      'ethereum',
+      'arbitrum',
+      'optimism',
+    ]);
+  });
+
   it('should handle nested ICA with Gnosis Safe internal submitter', () => {
     const submitter: Submitter = {
       type: TxSubmitterType.INTERCHAIN_ACCOUNT,

@@ -653,6 +653,8 @@ export { deployTestAccessManager } from './test/accessManager.js';
 export { TxSubmitterInterface } from './providers/transactions/submitter/TxSubmitterInterface.js';
 export { TxSubmitterType } from './providers/transactions/submitter/TxSubmitterTypes.js';
 export {
+  NestedSubmitterMetadata,
+  NestedSubmitterMetadataSchema,
   SubmitterMetadata,
   SubmitterMetadataSchema,
 } from './providers/transactions/submitter/types.js';
@@ -665,10 +667,12 @@ export {
   EvmAccessManagerSubmitterProps,
   EvmAccessManagerSubmitterPropsSchema,
   EvmIcaTxSubmitterProps,
+  EvmNestedSubmitterMetadata,
+  EvmSubmitterMetadata,
   EvmTimelockControllerSubmitterProps,
-  buildEvmAccessManagerSubmitterPropsSchema,
-  buildEvmIcaTxSubmitterPropsSchema,
-  buildEvmTimelockControllerSubmitterPropsSchema,
+  RoutingSenderSubmitterProps,
+  RoutingSenderSubmitterPropsSchema,
+  buildSubmitterMetadataSchemas,
   isJsonRpcSubmitterConfig,
 } from './providers/transactions/submitter/ethersV5/types.js';
 
@@ -678,8 +682,7 @@ export {
   ChainSubmissionStrategySchema,
   SubmissionStrategy,
   SubmissionStrategySchema,
-  refineChainSubmissionStrategy,
-  preprocessChainSubmissionStrategy,
+  buildChainSubmissionStrategySchemas,
 } from './providers/transactions/submitter/builder/types.js';
 
 export { EV5GnosisSafeTxBuilder } from './providers/transactions/submitter/ethersV5/EV5GnosisSafeTxBuilder.js';
@@ -689,15 +692,26 @@ export {
   EV5JsonRpcSubmissionError,
   EV5JsonRpcTxSubmitter,
   EV5SubmittedTransaction,
+  hasSubmittedTransactions,
 } from './providers/transactions/submitter/ethersV5/EV5JsonRpcTxSubmitter.js';
 export { EV5TxSubmitterInterface } from './providers/transactions/submitter/ethersV5/EV5TxSubmitterInterface.js';
 export { EvmIcaTxSubmitter } from './providers/transactions/submitter/IcaTxSubmitter.js';
 export { EV5AccessManagerSubmitter } from './providers/transactions/submitter/ethersV5/EV5AccessManagerSubmitter.js';
 export {
+  ROUTING_SENDER_SUBMIT_ATTEMPTS,
+  type FailedRoutedBucket,
+  type RoutedTxBucket,
+  type RoutingSenderKeysConfig,
+  RoutingBucketKind,
+  RoutingSenderSubmissionError,
+  RoutingSenderSubmitter,
+} from './providers/transactions/submitter/RoutingSenderSubmitter.js';
+export {
   SubmitterBuilderSettings,
   SubmitterFactory,
   getSubmitterBuilder,
   getSubmitter,
+  routingSenderSubmitterFactory,
 } from './providers/transactions/submitter/submitterBuilderGetter.js';
 export { HyperlaneCCIPDeployer } from './ccip/HyperlaneCCIPDeployer.js';
 export {

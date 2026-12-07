@@ -5,22 +5,29 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import sinon from 'sinon';
 
+import { PartialRegistry } from '@hyperlane-xyz/registry';
 import {
+  EV5GnosisSafeTxBuilder,
   EV5JsonRpcSubmissionError,
   EV5JsonRpcTxSubmitter,
   type EV5TransactionWithMetadata,
+  MultiProtocolProvider,
   MultiProvider,
+  TxSubmitterType,
   testChainMetadata,
   testSealevelChain,
 } from '@hyperlane-xyz/sdk';
+import { ProtocolType } from '@hyperlane-xyz/utils';
 
+import { type WriteCommandContext } from '../context/types.js';
 import { EV5FileSubmitter } from '../submitters/EV5FileSubmitter.js';
-import { readYamlOrJson } from '../utils/files.js';
+import { readYamlOrJson, writeYamlOrJson } from '../utils/files.js';
 
 import {
   getTransactions,
   prepareExternalSubmission,
   runExternalSubmit,
+  runSubmit,
   validateExternalTransactions,
 } from './submit.js';
 
@@ -571,5 +578,160 @@ describe('external submission', () => {
         ),
       ).to.throw('Unrecognized keys: \\"chainId\\", \\"to\\", \\"data\\"');
     });
+  });
+});
+
+describe('runSubmit', () => {
+  const CHAIN = 'test1';
+  const OWNER_A = '0x7232Ad76d905ae9D8D00379359DDa744a7A21C46';
+  const OWNER_B = '0x32e02dDB233958834fcB5E93b11E254F8D1EAd1b';
+  const SAFE_A = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
+  const SAFE_B = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
+  const chainId = Number(testChainMetadata.test1.chainId);
+
+  let directory: string;
+  let receiptsDir: string;
+  let context: WriteCommandContext;
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'hyperlane-submit-'));
+    receiptsDir = join(directory, 'receipts');
+    const signer = Wallet.createRandom();
+    const multiProvider = new MultiProvider(testChainMetadata);
+    multiProvider.setSharedSigner(signer);
+    context = {
+      altVmSigners: {},
+      altVmProviders: {},
+      chainMetadata: testChainMetadata,
+      key: {},
+      multiProtocolProvider: new MultiProtocolProvider(testChainMetadata),
+      multiProvider,
+      registry: new PartialRegistry({ chainMetadata: testChainMetadata }),
+      signer,
+      skipConfirmation: true,
+      supportedProtocols: [ProtocolType.Ethereum],
+    };
+    sinon
+      .stub(EV5GnosisSafeTxBuilder, 'create')
+      .callsFake(
+        async (builderMultiProvider, props) =>
+          new EV5GnosisSafeTxBuilder(
+            builderMultiProvider,
+            props,
+            Object.create(null),
+            Object.create(null),
+          ),
+      );
+    sinon
+      .stub(EV5GnosisSafeTxBuilder.prototype, 'submit')
+      .callsFake(async function (
+        this: EV5GnosisSafeTxBuilder,
+        ...txs: EV5TransactionWithMetadata[]
+      ) {
+        return {
+          version: this.props.version,
+          chainId: String(chainId),
+          meta: { createdFromSafeAddress: this.props.safeAddress },
+          transactions: txs.map(({ transaction }) => ({
+            data: transaction.data,
+          })),
+        };
+      });
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  function safeBuilder(safeAddress: string) {
+    return {
+      type: TxSubmitterType.GNOSIS_TX_BUILDER,
+      safeAddress,
+      version: '1.0',
+    };
+  }
+
+  function tx(sender: string, data: string): EV5TransactionWithMetadata {
+    return {
+      chain: CHAIN,
+      sender,
+      transaction: { chainId, to: SAFE_B, data },
+    };
+  }
+
+  function writtenFiles() {
+    return readdirSync(receiptsDir)
+      .sort()
+      .map((file) => ({
+        file: file.replace(/-\d+-receipts\.json$/, ''),
+        content: readYamlOrJson(join(receiptsDir, file)),
+      }));
+  }
+
+  async function submitWith(
+    submitter: Record<string, unknown>,
+    transactions: EV5TransactionWithMetadata[],
+  ): Promise<void> {
+    const strategyPath = join(directory, 'strategy.yaml');
+    writeYamlOrJson(strategyPath, { [CHAIN]: { submitter } });
+    await runSubmit({
+      context,
+      chain: CHAIN,
+      transactions,
+      receiptsFilepath: receiptsDir,
+      strategyPath,
+    });
+  }
+
+  it('writes the payloads of a routingSender submitter as one importable bundle per Safe', async () => {
+    await submitWith(
+      {
+        type: TxSubmitterType.ROUTING_SENDER,
+        submitters: {
+          [OWNER_A]: safeBuilder(SAFE_A),
+          [OWNER_B]: safeBuilder(SAFE_B),
+        },
+        fallbackSubmitter: safeBuilder(SAFE_A),
+      },
+      [tx(OWNER_A, '0xa1'), tx(OWNER_B, '0xb1'), tx(OWNER_A, '0xa2')],
+    );
+
+    expect(writtenFiles()).to.deep.equal([
+      {
+        file: `combined-chainId${chainId}-safe${SAFE_A.slice(0, 8)}`,
+        content: {
+          version: '1.0',
+          chainId: String(chainId),
+          meta: { createdFromSafeAddress: SAFE_A },
+          transactions: [{ data: '0xa1' }, { data: '0xa2' }],
+        },
+      },
+      {
+        file: `combined-chainId${chainId}-safe${SAFE_B.slice(0, 8)}`,
+        content: {
+          version: '1.0',
+          chainId: String(chainId),
+          meta: { createdFromSafeAddress: SAFE_B },
+          transactions: [{ data: '0xb1' }],
+        },
+      },
+    ]);
+  });
+
+  it('writes the payload of a gnosisSafeTxBuilder submitter as the bundle of its Safe', async () => {
+    await submitWith(safeBuilder(SAFE_A), [tx(OWNER_A, '0xa1')]);
+
+    expect(writtenFiles()).to.deep.equal([
+      {
+        file: `combined-chainId${chainId}-safe${SAFE_A.slice(0, 8)}`,
+        content: {
+          version: '1.0',
+          chainId: String(chainId),
+          meta: { createdFromSafeAddress: SAFE_A },
+          transactions: [{ data: '0xa1' }],
+        },
+      },
+    ]);
   });
 });

@@ -4,6 +4,7 @@ import { ChainMap, ProtocolMap } from '../../../types.js';
 import { MultiProvider } from '../../MultiProvider.js';
 
 import { EvmIcaTxSubmitter } from './IcaTxSubmitter.js';
+import { RoutingSenderSubmitter } from './RoutingSenderSubmitter.js';
 import { TxSubmitterInterface } from './TxSubmitterInterface.js';
 import { TxSubmitterType } from './TxSubmitterTypes.js';
 import { TxSubmitterBuilder } from './builder/TxSubmitterBuilder.js';
@@ -46,6 +47,24 @@ export type SubmitterFactory<TProtocol extends ProtocolType = any> = (
   coreAddressesByChain: ChainMap<Record<string, string>>,
   getSubmitterFn: SubmitterGetter,
 ) => Promise<TxSubmitterInterface<TProtocol>> | TxSubmitterInterface<TProtocol>;
+
+export const routingSenderSubmitterFactory: SubmitterFactory = (
+  multiProvider,
+  metadata,
+  coreAddressesByChain,
+  getSubmitterFn,
+) => {
+  assert(
+    metadata.type === TxSubmitterType.ROUTING_SENDER,
+    `Invalid metadata type: ${metadata.type}, expected ${TxSubmitterType.ROUTING_SENDER}`,
+  );
+  return RoutingSenderSubmitter.fromConfig(
+    metadata,
+    multiProvider,
+    coreAddressesByChain,
+    getSubmitterFn,
+  );
+};
 
 const EVM_SUBMITTERS_FACTORIES: Record<string, SubmitterFactory> = {
   [TxSubmitterType.JSON_RPC]: (multiProvider, metadata) => {
@@ -129,6 +148,7 @@ const EVM_SUBMITTERS_FACTORIES: Record<string, SubmitterFactory> = {
       getSubmitterFn,
     );
   },
+  [TxSubmitterType.ROUTING_SENDER]: routingSenderSubmitterFactory,
 };
 
 const defaultSubmitterFactories: ProtocolMap<Record<string, SubmitterFactory>> =

@@ -26,6 +26,7 @@ import {
 } from '../context/types.js';
 import { getSubmitterByStrategy } from '../deploy/warp.js';
 import { logGray, logRed, logTable } from '../logger.js';
+import { writeSubmitResults } from '../submitters/results.js';
 import {
   indentYamlOrJson,
   readYamlOrJson,
@@ -53,16 +54,12 @@ export async function runSubmit({
 
   try {
     const transactionReceipts = await submitter.submit(...transactions);
-    if (transactionReceipts) {
-      logGray(
-        '🧾 Transaction receipts:\n\n',
-        indentYamlOrJson(yamlStringify(transactionReceipts, null, 2), 4),
-      );
-      const receiptPath = `${receiptsFilepath}/${chain}-${
-        submitter.txSubmitterType
-      }-${Date.now()}-receipts.json`;
-      writeYamlOrJson(receiptPath, transactionReceipts, 'json');
-    }
+    writeSubmitResults({
+      receiptsDir: receiptsFilepath,
+      chain,
+      label: submitter.txSubmitterType,
+      result: transactionReceipts,
+    });
   } catch (error) {
     logRed(
       `⛔️ Failed to submit ${transactions.length} transactions:`,

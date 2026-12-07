@@ -15,6 +15,7 @@ import { EV5TransactionWithMetadata } from '../../../ProviderType.js';
 import {
   EV5JsonRpcSubmissionError,
   EV5JsonRpcTxSubmitter,
+  hasSubmittedTransactions,
 } from './EV5JsonRpcTxSubmitter.js';
 
 describe('EV5JsonRpcTxSubmitter', () => {
@@ -193,6 +194,43 @@ describe('EV5JsonRpcTxSubmitter', () => {
       { transactionHash: response.hash, receipt },
     ]);
   });
+});
+
+describe('hasSubmittedTransactions', () => {
+  interface Case {
+    name: string;
+    error: unknown;
+    expected: boolean;
+  }
+
+  const cases: Case[] = [
+    {
+      name: 'a submission error with a broadcast transaction',
+      error: new EV5JsonRpcSubmissionError(
+        'failed',
+        [{ transactionHash: `0x${'ab'.repeat(32)}` }],
+        new Error('reverted'),
+      ),
+      expected: true,
+    },
+    {
+      name: 'a submission error with no broadcast transaction',
+      error: new EV5JsonRpcSubmissionError(
+        'failed',
+        [],
+        new Error('estimation failed'),
+      ),
+      expected: false,
+    },
+    { name: 'another error', error: new Error('failed'), expected: false },
+    { name: 'a value that is not an error', error: 'failed', expected: false },
+  ];
+
+  for (const { name, error, expected } of cases) {
+    it(`is ${expected} for ${name}`, () => {
+      expect(hasSubmittedTransactions(error)).to.equal(expected);
+    });
+  }
 });
 
 async function captureSubmissionError(
