@@ -85,6 +85,11 @@ pub fn build_ethereum_connection_conf(
                 .get_opt_key("priorityFeeCap")
                 .parse_u256()
                 .end(),
+            priority_fee_percentile: value_parser
+                .chain(err)
+                .get_opt_key("priorityFeePercentile")
+                .parse_f64()
+                .end(),
 
             min_gas_price: value_parser
                 .chain(err)
@@ -130,6 +135,18 @@ pub fn build_ethereum_connection_conf(
                 .end(),
         })
         .unwrap_or_default();
+    // eth_feeHistory rejects percentiles outside [0, 100], which would defer every
+    // submission. p0 is the zero-tip collapse; p100 can be an extreme MEV outlier.
+    if let Some(percentile) = transaction_overrides.priority_fee_percentile {
+        if !(percentile > 0.0 && percentile < 100.0) {
+            err.push(
+                (&chain.cwp)
+                    .add("transaction_overrides")
+                    .add("priority_fee_percentile"),
+                eyre!("priority fee percentile must be greater than 0 and less than 100"),
+            );
+        }
+    }
 
     let consider_null_transaction_receipt = chain
         .chain(err)
@@ -1157,6 +1174,35 @@ mod tests {
                 connection.transaction_overrides.priority_fee_cap,
                 cap.map(Into::into)
             );
+        }
+    }
+
+    #[test]
+    fn ethereum_priority_fee_percentile_is_optional_and_bounded() {
+        for (percentile, expected) in [
+            (None, Ok(None)),
+            (Some(json!(50)), Ok(Some(50.0))),
+            (Some(json!("12.5")), Ok(Some(12.5))),
+            (Some(json!(0)), Err(())),
+            (Some(json!(100)), Err(())),
+            (Some(json!(-1)), Err(())),
+        ] {
+            let overrides = percentile.map_or(json!({}), |p| json!({"priorityfeepercentile": p}));
+            let (connection, errors) =
+                parse_ethereum_hedge(json!({"transactionoverrides": overrides}));
+            match expected {
+                Ok(expected) => {
+                    assert!(errors.is_ok());
+                    let ChainConnectionConf::Ethereum(connection) = connection else {
+                        panic!("expected ethereum connection");
+                    };
+                    assert_eq!(
+                        connection.transaction_overrides.priority_fee_percentile,
+                        expected
+                    );
+                }
+                Err(()) => assert!(!errors.is_ok()),
+            }
         }
     }
 
