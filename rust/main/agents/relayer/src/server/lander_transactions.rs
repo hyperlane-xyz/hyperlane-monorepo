@@ -140,7 +140,7 @@ async fn drop_transaction(
         DropTransactionOutcome::PayloadDelivered => Err(error(
             StatusCode::CONFLICT,
             format!(
-                "A payload of transaction {tx_uuid} is already delivered on chain; the transaction may have landed, so it was not dropped"
+                "A payload of transaction {tx_uuid} is already delivered on chain; the transaction may have landed, so it was not dropped. If another transaction delivered it, restarting the relayer drops this one during recovery"
             ),
         )),
         DropTransactionOutcome::TooManyPendingRequests => Err(error(
