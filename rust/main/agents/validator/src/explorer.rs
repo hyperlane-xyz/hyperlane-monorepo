@@ -63,7 +63,15 @@ impl Explorer {
             data: Option<T>,
             errors: Option<Value>,
         }
-        let result: Response<T> = serde_json::from_slice(&bytes)?;
+        // Serde can quote response values, and a proxy may echo credentials.
+        let result: Response<T> = serde_json::from_slice(&bytes).map_err(|err| {
+            eyre::eyre!(
+                "Invalid Explorer response: {:?} error at line {} column {}",
+                err.classify(),
+                err.line(),
+                err.column()
+            )
+        })?;
         ensure!(result.errors.is_none(), "Explorer GraphQL returned errors");
         result.data.context("Missing Explorer GraphQL data")
     }

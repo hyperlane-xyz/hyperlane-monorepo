@@ -107,3 +107,11 @@ async fn pages_check_scope_contiguity_and_limits() {
         assert!(api.page(0, 10).await.is_err(), "{field}");
     }
 }
+
+#[tokio::test]
+async fn decode_errors_do_not_echo_response_values() {
+    let api = serve(|_| json!({"data":"secret-token"}), 0, H256::zero()).await;
+    let error = api.page(0, 1).await.expect_err("invalid data").to_string();
+    assert!(!error.contains("secret-token"), "{error}");
+    assert!(error.contains("Data error"), "{error}");
+}
