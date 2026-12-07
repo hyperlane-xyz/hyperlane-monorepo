@@ -55,6 +55,8 @@ pub trait AdaptsChain: Send + Sync {
 
     /// Estimates a Transaction's gas limit. Called in the Inclusion Stage (PayloadDispatcher)
     /// Skips estimation if the Transaction has already been estimated
+    /// May rebuild the Transaction without some of its payloads; the Inclusion Stage
+    /// marks the payloads no longer in the Transaction as dropped
     async fn estimate_tx(&self, tx: &mut Transaction) -> Result<(), LanderError>;
 
     /// Sets / escalates gas price, sets nonce / blockhash and broadcasts the Transaction. Even if broadcasting fails, the Transaction struct remains mutated with the new estimates. Called in the Inclusion Stage (PayloadDispatcher)

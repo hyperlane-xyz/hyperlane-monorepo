@@ -619,23 +619,45 @@ impl InclusionStage {
         tx: &Transaction,
         state: &DispatcherState,
     ) -> Result<Transaction, LanderError> {
-        call_until_success_or_nonretryable_error(
-            || {
-                let tx_clone = tx.clone();
-                async move {
-                    let mut tx_clone_inner = tx_clone;
-                    with_rpc_operation(
-                        RpcOperation::RelayerEstimate,
-                        state.adapter.estimate_tx(&mut tx_clone_inner),
-                    )
-                    .await?;
-                    Ok(tx_clone_inner)
-                }
-            },
-            "Estimating transaction",
-            state,
-        )
-        .await
+        let estimate = || {
+            let tx_clone = tx.clone();
+            async move {
+                let mut tx_clone_inner = tx_clone;
+                with_rpc_operation(
+                    RpcOperation::RelayerEstimate,
+                    state.adapter.estimate_tx(&mut tx_clone_inner),
+                )
+                .await?;
+                Ok(tx_clone_inner)
+            }
+        };
+        let estimated =
+            call_until_success_or_nonretryable_error(estimate, "Estimating transaction", state)
+                .await?;
+
+        // The adapter may remove payloads whose own estimate reverted. Drop them,
+        // as simulation does with failed payloads.
+        let removed_payloads = tx
+            .payload_details
+            .iter()
+            .filter(|details| {
+                !estimated
+                    .payload_details
+                    .iter()
+                    .any(|remaining| remaining.uuid == details.uuid)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !removed_payloads.is_empty() {
+            state
+                .update_status_for_payloads(
+                    &removed_payloads,
+                    PayloadStatus::Dropped(PayloadDropReason::FailedSimulation),
+                )
+                .await;
+        }
+
+        Ok(estimated)
     }
 
     async fn simulate_tx(

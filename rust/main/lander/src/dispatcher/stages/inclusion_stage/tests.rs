@@ -1569,3 +1569,66 @@ async fn mev_deferrals_keep_state_and_retry_unfinished_simulation() {
         );
     }
 }
+
+fn preflight_test_adapter() -> MockAdapter {
+    let mut mock_adapter = MockAdapter::new();
+    mock_adapter
+        .expect_estimated_block_time()
+        .return_const(Duration::from_millis(400));
+    mock_adapter
+        .expect_tx_status()
+        .returning(|_| Ok(TransactionStatus::PendingInclusion));
+    mock_adapter
+        .expect_tx_ready_for_resubmission()
+        .returning(|_| true);
+    mock_adapter
+}
+
+/// Payloads that the adapter removes from a transaction while estimating it
+/// are marked dropped; the rest of the transaction proceeds.
+#[tokio::test]
+async fn payloads_removed_by_estimation_are_dropped() {
+    let mut mock_adapter = preflight_test_adapter();
+    mock_adapter.expect_simulate_tx().returning(|_| Ok(vec![]));
+    mock_adapter.expect_estimate_tx().returning(|tx| {
+        tx.payload_details.truncate(1);
+        Ok(())
+    });
+    mock_adapter.expect_submit().returning(|_| Ok(()));
+    mock_adapter
+        .expect_update_vm_specific_metrics()
+        .returning(|_, _| ());
+    let (state, pool) = reprocess_test_state(mock_adapter);
+    let payloads = vec![FullPayload::random(), FullPayload::random()];
+    for payload in &payloads {
+        initialize_payload_db(&state.payload_db, payload).await;
+    }
+    let tx = dummy_tx(payloads.clone(), TransactionStatus::PendingInclusion);
+    state.tx_db.store_transaction_by_uuid(&tx).await.unwrap();
+    pool.lock().await.insert(tx.uuid.clone(), tx.clone());
+    let (sender, _receiver) = mpsc::channel(1);
+
+    InclusionStage::process_txs_step(&pool, &sender, &state, "test")
+        .await
+        .unwrap();
+
+    let stored = pool.lock().await.get(&tx.uuid).cloned().unwrap();
+    assert_eq!(stored.status, TransactionStatus::Mempool);
+    assert_eq!(stored.payload_details, vec![payloads[0].details.clone()]);
+    assert_eq!(
+        state
+            .payload_db
+            .retrieve_payload_status_by_uuid(&payloads[0].details.uuid)
+            .await
+            .unwrap(),
+        Some(PayloadStatus::InTransaction(TransactionStatus::Mempool))
+    );
+    assert_eq!(
+        state
+            .payload_db
+            .retrieve_payload_status_by_uuid(&payloads[1].details.uuid)
+            .await
+            .unwrap(),
+        Some(PayloadStatus::Dropped(PayloadDropReason::FailedSimulation))
+    );
+}
