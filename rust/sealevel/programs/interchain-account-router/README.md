@@ -51,7 +51,7 @@ fields as EVM; the resulting address is a Solana PDA, not an EVM CREATE2 address
 Delivery executes the calls immediately, following the Hyp token recipient pattern:
 
 ```text
-Mailbox.process / InboxProcessFromAccount
+Mailbox.InboxProcess
   -> Inbox.default_ism verifies the full message and metadata
   -> ICA.Handle authenticates the mailbox's process authority
   -> executes all calls, signing only for the derived ICA
@@ -67,12 +67,8 @@ The mailbox provides replay protection. Any failed call rolls back the entire
 batch and mailbox delivery, so the message can be retried. There is no separate
 execution instruction or router execution-receipt PDA.
 
-Small messages can use normal `InboxProcess` with inline message bytes; no buffer
-is needed. Larger messages can use `InboxProcessFromAccount`. In that case, buffer
-creation, upload, and cleanup remain the caller's responsibility. Both entrypoints
-use the same ISM verification and `Handle` path; CPI, heap, and compute limits still
-apply. The buffered mailbox entrypoint rejects message-plus-metadata inputs above
-2,560 bytes to stay within the default SBF heap.
+The relayer submits the encoded message and ISM metadata inline. Both must fit
+in a single Solana delivery transaction along with its account references.
 
 ### Incoming ISM
 
@@ -218,9 +214,7 @@ cargo build-sbf --manifest-path programs/interchain-account-router/Cargo.toml
 BPF_OUT_DIR="$PWD/target/deploy" cargo test -p hyperlane-sealevel-interchain-account-router --test functional
 ```
 
-Setting `BPF_OUT_DIR` executes the compiled router; the test mailbox, ISM, and warp
-program remain native. Tests cover the real native warp program's ISM/ownership
-batch through both mailbox entrypoints, atomic rollback and retry, initialization
-authorization, account privileges, mailbox replay protection, rejection of mailbox
-callbacks, independent outbound dispatch, a buffered eight-transfer SOL batch,
-and an independently generated ethers ABI fixture.
+Tests cover inline warp ownership transfer, atomic rollback and retry,
+initialization authorization, account privileges, mailbox replay protection,
+rejection of mailbox callbacks, independent outbound dispatch, and an
+independently generated ethers ABI fixture.
