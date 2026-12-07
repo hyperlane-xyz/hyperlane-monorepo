@@ -41,6 +41,8 @@ struct Chain {
     pruned_below: AtomicU64,
     first_available_block: AtomicU64,
     archived_header: Mutex<Option<Header>>,
+    /// Fail the next cached read at this height, as one RPC in a pool might.
+    fail_header_once: AtomicU64,
     pruned_checkpoint: Mutex<Option<FinalizedEventState>>,
     indexing_tip: AtomicU64,
     fail_tip_counts: AtomicBool,
@@ -79,6 +81,7 @@ impl Chain {
             pruned_below: AtomicU64::new(0),
             first_available_block: AtomicU64::new(0),
             archived_header: Mutex::default(),
+            fail_header_once: AtomicU64::new(u64::MAX),
             pruned_checkpoint: Mutex::default(),
             indexing_tip: AtomicU64::new(u64::MAX),
             fail_tip_counts: AtomicBool::new(false),
@@ -98,6 +101,12 @@ impl Source for Arc<Chain> {
         let tagged = matches!(&block, BlockSelector::Safe | BlockSelector::Finalized);
         let height = match block {
             BlockSelector::Height(height) => {
+                ensure!(
+                    self.fail_header_once
+                        .compare_exchange(height, u64::MAX, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err(),
+                    "Header temporarily unavailable"
+                );
                 if let Some(header) = self
                     .archived_header
                     .lock()
@@ -1347,25 +1356,115 @@ async fn pruned_checkpoint_halts_after_a_conflicting_confirmed_hash() -> Result<
 
 #[tokio::test]
 async fn forward_gap_allows_confirmation_of_a_complete_prefix() -> Result<()> {
-    let chain = Arc::new(Chain::new(2, false));
-    chain.events.lock().expect("events").push(gas_event(2, 0));
-    let (_postgres, worker) = header_worker(chain.clone(), 3).await?;
+    // (later nonce returned, boundary counts match, expected error, confirmed)
+    for (later_nonce, boundary_matches, reason, confirmed) in [
+        (false, true, "Incomplete event range", 2),
+        (true, true, "dispatch sequence", 2),
+        (true, false, "dispatch sequence", 0),
+    ] {
+        let chain = Arc::new(Chain::new(2, false));
+        chain.events.lock().expect("events").push(gas_event(2, 0));
+        let (_postgres, worker) = header_worker(chain.clone(), 3).await?;
+        let mut cache = CountCache::default();
+        worker.cycle(&mut cache).await?;
+        let state = worker.store.state().await?.expect("state");
+        assert_eq!((state.indexed, state.confirmed), (2, 0));
+
+        // Block 2 becomes final while the RPC omits nonce 0 at block 3,
+        // optionally returning nonce 1 at block 4.
+        let first_counted = if boundary_matches { 3 } else { 2 };
+        chain
+            .first_counted_block
+            .store(first_counted, Ordering::SeqCst);
+        *chain.count_values.lock().expect("counts") = [1 + u32::from(later_nonce), 0];
+        if later_nonce {
+            chain
+                .events
+                .lock()
+                .expect("events")
+                .push(dispatch_event(4, 1));
+        }
+        chain.head.store(5, Ordering::SeqCst);
+        let error = worker
+            .cycle(&mut cache)
+            .await
+            .expect_err("missing dispatch must be retried");
+        assert!(error.to_string().contains(reason), "{error:#}");
+        let state = worker.store.state().await?.expect("state");
+        assert_eq!((state.indexed, state.confirmed), (2, confirmed));
+        if !boundary_matches {
+            // An unproven prefix is still replayed on the next cycle.
+            assert!(worker.cycle(&mut cache).await.is_err());
+            let state = worker.store.state().await?.expect("state");
+            assert_eq!((state.indexed, state.confirmed), (0, 0));
+        }
+    }
+    Ok(())
+}
+
+/// The first read of the indexed checkpoint fails on one RPC, then another RPC
+/// serves a conflicting hash for that confirmed checkpoint during recovery.
+#[tokio::test]
+async fn pruned_recovery_rechecks_a_confirmed_indexed_checkpoint() -> Result<()> {
+    let chain = Chain::sequence_indexed(1);
+    let (_postgres, worker) = header_worker(chain.clone(), 0).await?;
     let mut cache = CountCache::default();
     worker.cycle(&mut cache).await?;
-    let state = worker.store.state().await?.expect("state");
-    assert_eq!((state.indexed, state.confirmed), (2, 0));
+    let state = worker.store.state().await?.expect("head");
+    assert_eq!((state.indexed, state.confirmed), (1, 1));
 
-    // Block 2 becomes final while the RPC omits a dispatch at block 3.
-    chain.first_counted_block.store(3, Ordering::SeqCst);
-    *chain.count_values.lock().expect("counts") = [1, 0];
-    chain.head.store(5, Ordering::SeqCst);
-    let error = worker
-        .cycle(&mut cache)
-        .await
-        .expect_err("missing dispatch must be retried");
-    assert!(error.to_string().contains("Incomplete event range"));
-    let state = worker.store.state().await?.expect("state");
-    assert_eq!((state.indexed, state.confirmed), (2, 2));
+    chain.head.store(8, Ordering::SeqCst);
+    chain.first_available_block.store(5, Ordering::SeqCst);
+    *chain.pruned_checkpoint.lock().expect("proof") = Some(finalized_state(8, [0; 4]));
+    *chain.archived_header.lock().expect("header") = Some(Header {
+        hash: H256::repeat_byte(31),
+        ..streamed_header(1)
+    });
+    chain.fail_header_once.store(1, Ordering::SeqCst);
+    assert!(worker.cycle(&mut cache).await.is_err());
+    let halted = worker.store.state().await?.expect("head");
+    assert!(halted.halted);
+    assert_eq!((halted.indexed, halted.confirmed), (1, 1));
+    assert!(worker.store.hash(8).await?.is_none());
+    Ok(())
+}
+
+/// Recovery replaces the provisional suffix when the diverged tip has a
+/// pruned ancestor, including when that ancestor is the confirmed checkpoint.
+#[tokio::test]
+async fn pruned_ancestor_of_a_diverged_provisional_tip_recovers() -> Result<()> {
+    for has_intermediate_checkpoint in [false, true] {
+        let chain = Chain::sequence_indexed(3);
+        let (_postgres, worker) = header_worker(chain.clone(), 2).await?;
+        if has_intermediate_checkpoint {
+            chain.events.lock().expect("events").push(Event {
+                sequence: Some(0),
+                ..gas_event(2, 0)
+            });
+        }
+        worker.cycle(&mut CountCache::default()).await?;
+        let before = worker.store.state().await?.expect("head");
+        assert_eq!((before.indexed, before.confirmed), (3, 1));
+        assert_eq!(
+            worker.store.hash(2).await?.is_some(),
+            has_intermediate_checkpoint
+        );
+
+        // Blocks from 2 reorg away, and the RPC has pruned everything below 3.
+        chain.events.lock().expect("events").clear();
+        chain.fork_from.store(2, Ordering::SeqCst);
+        chain.first_available_block.store(3, Ordering::SeqCst);
+        chain.head.store(8, Ordering::SeqCst);
+        let mut proof = finalized_state(8, [0; 4]);
+        proof.block.hash = H256::repeat_byte(99).into();
+        *chain.pruned_checkpoint.lock().expect("proof") = Some(proof);
+        worker.cycle(&mut CountCache::default()).await?;
+        let recovered = worker.store.state().await?.expect("head");
+        assert!(!recovered.halted);
+        assert_eq!(recovered.indexed, 8);
+        assert_eq!(recovered.hash, H256::repeat_byte(99));
+        assert_eq!(worker.store.sequence_counts().await?, [0; 4]);
+    }
     Ok(())
 }
 

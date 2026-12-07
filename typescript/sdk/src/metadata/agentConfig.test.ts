@@ -587,6 +587,29 @@ describe('ValidatorAgentConfigSchema live indexing', () => {
     }
   });
 
+  it('requires explorerApiUrl for Explorer-only indexing with a custom WebSocket', () => {
+    const parse = (extra: Record<string, unknown>) =>
+      ValidatorAgentConfigSchema.safeParse({
+        ...config,
+        allowRpcIndexingFallback: false,
+        ...extra,
+      }).success;
+    expect(parse({ websocketUrl: 'wss://scraper.example/validators' })).to.be
+      .false;
+    expect(
+      parse({
+        websocketUrl: 'wss://scraper.example/validators',
+        explorerApiUrl: 'https://scraper.example/graphql',
+      }),
+    ).to.be.true;
+    expect(
+      parse({ websocketUrl: 'wss://explorer-api.hyperlane.xyz/validators' }),
+    ).to.be.true;
+    // Unset websocketUrl resolves from the origin domain type in the validator.
+    expect(parse({})).to.be.true;
+    expect(parse({ websocketUrl: 'not a url' })).to.be.false;
+  });
+
   it('accepts disabled RPC indexing fallback and HTTP(S) Explorer endpoints', () => {
     const { skipAnnounce, allowRpcIndexingFallback, explorerApiUrl } =
       ValidatorAgentConfigSchema.shape;

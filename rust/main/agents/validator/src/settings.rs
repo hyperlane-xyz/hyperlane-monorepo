@@ -78,7 +78,8 @@ pub struct ValidatorSettings {
     pub rpcs: Vec<RpcConfig>,
     /// If the validator oped into public RPCs
     pub allow_public_rpcs: bool,
-    /// Skip on-chain announcement and pre-start publication when the on-chain frontier is verified.
+    /// Test-only: skips on-chain announcement, and pre-start publication when the on-chain
+    /// frontier is verified. Never use in production.
     pub skip_announce: bool,
     /// Max sign concurrency
     pub max_sign_concurrency: usize,
@@ -142,7 +143,7 @@ impl FromRawConf<RawValidatorSettings> for ValidatorSettings {
         for removed in ["lightweight", "leightweigt"] {
             if raw.get(removed).is_some() {
                 err.push(cwp.add(removed), eyre!(
-                    "{removed} was removed; validators now require RPC indexing for startup and WebSocket recovery. Remove the setting."
+                    "Remove the obsolete {removed} setting. Frontier bootstrap and checkpoint verification use RPC. Set allowRpcIndexingFallback to false with explorerApiUrl to use Explorer for routine insertion indexing."
                 ));
             }
         }
@@ -1077,7 +1078,7 @@ mod test {
     }
 
     #[test]
-    fn removed_lightweight_settings_require_rpc_indexing() {
+    fn removed_lightweight_settings_point_to_explorer_indexing() {
         for flag in ["lightweight", "leightweigt"] {
             for value in [
                 Value::Bool(true),
@@ -1093,7 +1094,9 @@ mod test {
                     "validator",
                 )
                 .expect_err("removed setting");
-                assert!(error.to_string().contains("require RPC indexing"));
+                assert!(error
+                    .to_string()
+                    .contains("allowRpcIndexingFallback to false"));
             }
         }
     }

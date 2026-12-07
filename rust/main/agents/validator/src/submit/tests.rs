@@ -10,7 +10,7 @@ use std::{
 use async_trait::async_trait;
 use eyre::Result;
 use prometheus::Registry;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use hyperlane_base::tests::mock_hyperlane_db::MockHyperlaneDb as MockDb;
 use hyperlane_core::{
@@ -159,7 +159,7 @@ async fn new_websocket_insertions_verify_and_sign_before_the_poll_interval() {
             }
             None => {
                 submitter.merkle_tree_hook = hooks.pop().unwrap();
-                tokio::spawn(submitter.checkpoint_submitter(IncrementalMerkle::default()))
+                tokio::spawn(submitter.checkpoint_submitter(IncrementalMerkle::default(), None))
             }
         };
         let started = tokio::time::Instant::now();
@@ -226,7 +226,7 @@ async fn websocket_insertion_received_during_rpc_wakes_the_next_round() {
             tokio::spawn(start_consensus_submitter(submitter, reader))
         } else {
             submitter.merkle_tree_hook = Arc::new(hook);
-            tokio::spawn(submitter.checkpoint_submitter(IncrementalMerkle::default()))
+            tokio::spawn(submitter.checkpoint_submitter(IncrementalMerkle::default(), None))
         };
         for _ in 0..200 {
             tokio::task::yield_now().await;
@@ -276,7 +276,7 @@ async fn stale_rpc_checkpoint_retries_back_off_and_reset_after_progress() {
             tokio::spawn(start_consensus_submitter(submitter, reader))
         } else {
             submitter.merkle_tree_hook = Arc::new(hook);
-            tokio::spawn(submitter.checkpoint_submitter(IncrementalMerkle::default()))
+            tokio::spawn(submitter.checkpoint_submitter(IncrementalMerkle::default(), None))
         };
         for _ in 0..200 {
             tokio::task::yield_now().await;
@@ -1259,7 +1259,7 @@ async fn checkpoint_submitter_detects_reorg_when_count_is_unchanged() {
     );
 
     let task = tokio::spawn(async move {
-        submitter.checkpoint_submitter(local_tree).await;
+        submitter.checkpoint_submitter(local_tree, None).await;
     });
     tokio::task::yield_now().await;
 
@@ -1327,7 +1327,7 @@ async fn rpc_indexed_validator_audits_roots_without_pending_insertions() {
     );
 
     let task = tokio::spawn(async move {
-        submitter.checkpoint_submitter(tree).await;
+        submitter.checkpoint_submitter(tree, None).await;
     });
 
     tokio::task::yield_now().await;
@@ -2459,7 +2459,7 @@ async fn backfill_restores_validated_snapshot_and_replays_tail() {
         .await
         .unwrap_or_default();
     submitter
-        .backfill_checkpoint_submitter(target, restored)
+        .backfill_checkpoint_submitter(target, restored, oneshot::channel().0)
         .await;
 }
 
@@ -2519,8 +2519,11 @@ async fn backfill_progress_counts_published_checkpoints_not_reconstruction_or_re
 
     let mut submitter = snapshot_test_submitter(domain, signer, syncer, db);
     submitter.metrics = metrics.clone();
-    let task =
-        tokio::spawn(submitter.backfill_checkpoint_submitter(target, IncrementalMerkle::default()));
+    let task = tokio::spawn(submitter.backfill_checkpoint_submitter(
+        target,
+        IncrementalMerkle::default(),
+        oneshot::channel().0,
+    ));
     for _ in 0..40 {
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
@@ -2570,7 +2573,7 @@ async fn backfill_restores_snapshot_at_target_without_replay() {
         .await
         .unwrap_or_default();
     submitter
-        .backfill_checkpoint_submitter(target, restored)
+        .backfill_checkpoint_submitter(target, restored, oneshot::channel().0)
         .await;
     assert_eq!(metrics.backfill_merkle_tree_leaf_count.get(), 2);
     assert_eq!(metrics.merkle_tree_leaf_count.get(), 0);
@@ -2631,7 +2634,7 @@ async fn assert_backfill_rebuilds_tree(snapshot: Result<Option<MerkleTreeSnapsho
         .await
         .unwrap_or_default();
     submitter
-        .backfill_checkpoint_submitter(target, restored)
+        .backfill_checkpoint_submitter(target, restored, oneshot::channel().0)
         .await;
 }
 
@@ -2695,7 +2698,9 @@ async fn normal_backfill_replays_skipped_history_after_snapshot_loss() {
         for insertion in &insertions[replay_from..2] {
             db.store_tree_insertion(insertion, 1).unwrap();
         }
-        submitter.backfill_checkpoint_submitter(target, tree).await;
+        submitter
+            .backfill_checkpoint_submitter(target, tree, oneshot::channel().0)
+            .await;
         let mut indices = published.lock().unwrap().clone();
         indices.sort_unstable();
         assert_eq!(indices, vec![0, 1, 2]);
@@ -3089,14 +3094,6 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
         target.block_height = Some(20);
         let mut indexer = MockRecoveryIndexer::new();
         let mut calls = mockall::Sequence::new();
-        if matches!(mode, IndexMode::Block) {
-            indexer
-                .expect_fetch_logs_in_range()
-                .once()
-                .in_sequence(&mut calls)
-                .with(mockall::predicate::eq(start..=start + 2))
-                .returning(|_| Err(eyre::eyre!("one block per request").into()));
-        }
         for position in start..=start + 1 {
             let leaf = leaves[0];
             indexer
@@ -3115,9 +3112,6 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
                 });
         }
         let (mut recovery, _dir) = rpc_recovery_fixture(indexer);
-        if matches!(mode, IndexMode::Block) {
-            recovery.index_settings.chunk_size = 3;
-        }
         recovery.index_settings.mode = mode;
         let db = recovery.db.clone();
         let mut sync = MerkleTreeHookWebSocketSync::new(
@@ -3156,8 +3150,8 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
     }
 }
 
-#[tokio::test]
-async fn historical_backfill_keeps_reduced_span_after_provider_limit() {
+#[tokio::test(start_paused = true)]
+async fn historical_backfill_retries_a_failed_range_at_full_chunk_size() {
     use crate::merkle_tree_hook_sync::MerkleTreeHookWebSocketSync;
 
     let (_, leaves, _, mut target, _) = three_leaf_snapshot_fixture();
@@ -3170,8 +3164,8 @@ async fn historical_backfill_keeps_reduced_span_after_provider_limit() {
         .returning(move |range| {
             let mut calls = observed.lock().expect("RPC ranges");
             calls.push(range.clone());
-            if range.start() != range.end() {
-                return Err(eyre::eyre!("one block per request").into());
+            if calls.len() == 1 {
+                return Err(eyre::eyre!("rate limited").into());
             }
             Ok(leaves
                 .iter()
@@ -3198,13 +3192,11 @@ async fn historical_backfill_keeps_reduced_span_after_provider_limit() {
         IntGauge::new("ws_span", "test").expect("gauge"),
         IntGauge::new("rpc_span", "test").expect("gauge"),
     );
-    tokio::time::timeout(Duration::from_secs(5), sync.fill_history(recovery, target))
+    tokio::time::timeout(Duration::from_secs(30), sync.fill_history(recovery, target))
         .await
         .expect("history completes");
-    assert_eq!(
-        *ranges.lock().expect("RPC ranges"),
-        vec![10..=12, 10..=10, 11..=11, 12..=12]
-    );
+    // A transient failure must not shrink later queries.
+    assert_eq!(*ranges.lock().expect("RPC ranges"), vec![10..=12, 10..=12]);
 }
 
 #[tokio::test]
@@ -3479,7 +3471,7 @@ async fn merkle_reconstruction_exposes_progress_before_completion() {
                     assert_eq!(tree.committed.root(), target.root);
                 } else {
                     let mut tree = IncrementalMerkle::default();
-                    let queue = submitter.verified_checkpoints(&mut tree, target).await;
+                    let queue = submitter.verified_checkpoints(&mut tree, target, false).await;
                     assert_eq!(queue.len(), count as usize);
                     assert_eq!(tree.root(), target.root);
                 }
@@ -3785,7 +3777,9 @@ impl ValidatorSubmitter {
                 }
                 CheckpointBatch::WaitingForRpc => return,
                 CheckpointBatch::Verified { checkpoint, .. } => {
-                    let queue = self.verified_checkpoints(signed_tree, &checkpoint).await;
+                    let queue = self
+                        .verified_checkpoints(signed_tree, &checkpoint, true)
+                        .await;
                     self.sign_and_submit_checkpoints(
                         queue
                             .into_iter()
@@ -4654,7 +4648,7 @@ async fn rpc_only_bootstrap_finds_last_insertion_on_quiet_block_indexed_chain() 
     let (mut recovery, _directory) = rpc_recovery_fixture(indexer);
     recovery.index_settings.chunk_size = 4;
     let page = recovery
-        .frontier_page(None, 7, 8, Some(100), None)
+        .frontier_page(None, 7, 8, Some(100), &std::sync::OnceLock::new())
         .await
         .expect("frontier fixture");
     assert_eq!(page[0].0.index(), 7);
@@ -4678,7 +4672,7 @@ async fn rpc_frontier_fetches_only_the_insertion_block_when_counts_are_available
         });
     let (recovery, _directory) = rpc_recovery_fixture(indexer);
     let rows = recovery
-        .frontier_page(None, 7, 8, Some(100000), None)
+        .frontier_page(None, 7, 8, Some(100000), &std::sync::OnceLock::new())
         .await
         .expect("tip insertion");
     assert_eq!(rows.len(), 1);
@@ -4874,6 +4868,59 @@ async fn pre_start_publication_persists_snapshot_without_a_live_target() {
     assert_eq!(metrics.backfill_complete.get(), 1);
     drop(send);
     task.await.expect("history worker");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_start_recovery_mismatch_against_consensus_root_retries_without_reorg_flag() {
+    // One log source keeps returning the same wrong leaves for a consensus-verified target.
+    let mut indexer = MockRecoveryIndexer::new();
+    indexer.expect_fetch_logs_in_range().returning(|range| {
+        Ok(range
+            .map(|index| {
+                (
+                    MerkleTreeInsertion::new(index, H256::from_low_u64_be(999)).into(),
+                    hyperlane_core::LogMeta::default(),
+                )
+            })
+            .collect())
+    });
+    let (mut recovery, _dir) = rpc_recovery_fixture(indexer);
+    recovery.index_settings.mode = hyperlane_core::IndexMode::Sequence;
+    recovery.index_settings.chunk_size = 10;
+    for index in 0..3 {
+        recovery
+            .db
+            .store_tree_insertion(
+                &MerkleTreeInsertion::new(index, H256::from_low_u64_be(999)),
+                0,
+            )
+            .expect("store fixture");
+    }
+    let mut submitter = consensus_test_submitter(Arc::new(AtomicUsize::new(3)), Arc::default());
+    submitter.db = Arc::new(recovery.db.clone());
+    submitter = submitter.with_insertion_recovery(recovery);
+    let mut store = MockCheckpointSyncer::new();
+    store.expect_write_reorg_status().never();
+    store.expect_write_checkpoint().never();
+    store.expect_write_merkle_snapshot().never();
+    submitter.checkpoint_syncer = Arc::new(store);
+    let mut live = IncrementalMerkle::default();
+    for i in 1..=3 {
+        live.ingest(H256::from_low_u64_be(i));
+    }
+    let (_send, receive) = watch::channel(None);
+    let task = tokio::spawn(submitter.checkpoint_history_submitter(
+        Some(IncrementalMerkle::default()),
+        live,
+        receive,
+    ));
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(!task.is_finished(), "history must retry, not halt");
+    task.abort();
+    assert!(task.await.expect_err("cancel worker").is_cancelled());
 }
 
 // Mirror production startup: authenticate once, then pass that same tree to signing.
@@ -5231,24 +5278,7 @@ async fn consensus_does_not_replay_minority_tail_on_consecutive_advances() {
 }
 
 #[tokio::test]
-async fn recovery_sources_repair_only_the_prefix_verified_by_rpc_votes() {
-    use crate::explorer::tests::{fixture, serve};
-    let calls = Arc::new(AtomicUsize::new(0));
-    let api = serve(
-        move |r| {
-            let mut result = fixture(r, 2);
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                result["data"]["merkle_tree_insertions"]["insertions"][0]["message_id"] =
-                    serde_json::json!(H256::zero());
-            }
-            result
-        },
-        0,
-        H256::zero(),
-    )
-    .await;
-    let (mut explorer, explorer_dir) = rpc_recovery_fixture(MockRecoveryIndexer::new());
-    explorer.source = crate::merkle_tree_hook_sync::RecoverySource::Explorer(api);
+async fn rpc_recovery_repairs_only_the_prefix_verified_by_votes() {
     let mut indexer = MockRecoveryIndexer::new();
     indexer
         .expect_fetch_logs_in_range()
@@ -5268,10 +5298,10 @@ async fn recovery_sources_repair_only_the_prefix_verified_by_rpc_votes() {
                 })
                 .collect())
         });
-    let (mut rpc, rpc_dir) = rpc_recovery_fixture(indexer);
-    rpc.index_settings.mode = hyperlane_core::IndexMode::Sequence;
-    rpc.index_settings.chunk_size = 10;
-    for (recovery, _dir) in [(explorer, explorer_dir), (rpc, rpc_dir)] {
+    let (mut recovery, _dir) = rpc_recovery_fixture(indexer);
+    recovery.index_settings.mode = hyperlane_core::IndexMode::Sequence;
+    recovery.index_settings.chunk_size = 10;
+    {
         for index in 0..3 {
             recovery
                 .db
@@ -5283,10 +5313,6 @@ async fn recovery_sources_repair_only_the_prefix_verified_by_rpc_votes() {
         }
         let mut submitter = consensus_test_submitter(Arc::new(AtomicUsize::new(3)), Arc::default());
         submitter.db = Arc::new(recovery.db.clone());
-        let explorer_only = matches!(
-            &recovery.source,
-            crate::merkle_tree_hook_sync::RecoverySource::Explorer(_)
-        );
         submitter = submitter.with_insertion_recovery(recovery);
         let checkpoints = consensus_checkpoints(3);
         let mut invented = checkpoints[2].clone();
@@ -5301,22 +5327,6 @@ async fn recovery_sources_repair_only_the_prefix_verified_by_rpc_votes() {
             submitter.verify_checkpoint_batch(&mut tree, &samples).await,
             CheckpointBatch::WaitingForRpc
         ));
-        if explorer_only {
-            assert!(submitter
-                .recover_checkpoint_batch(&mut tree, &samples)
-                .await
-                .is_none());
-            assert_eq!(tree.committed.count(), 0);
-            assert_eq!(
-                submitter
-                    .db
-                    .retrieve_merkle_tree_insertion_by_leaf_index(&0)
-                    .expect("read")
-                    .expect("cached leaf")
-                    .message_id(),
-                H256::from_low_u64_be(999)
-            );
-        }
         assert!(
             matches!(submitter.recover_checkpoint_batch(&mut tree, &samples).await, Some(CheckpointBatch::Verified { checkpoint, .. }) if checkpoint.index == 1)
         );
@@ -5520,6 +5530,48 @@ async fn count_lookup_budget_starts_with_each_candidate_page() {
     )
     .await
     .expect("candidate deadline");
+    assert!(start.is_some());
+    assert_eq!(*ranges.lock().expect("RPC scans"), vec![1_000_000]);
+}
+
+/// Explorer fails only after the one-second count budget would have elapsed.
+/// The RPC count lookup must still get its budget and avoid a log scan.
+#[tokio::test]
+async fn slow_explorer_failure_leaves_the_count_lookup_budget() {
+    use crate::explorer::tests::serve_async;
+
+    let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut recovery, _directory) = rpc_recovery_fixture(SlowRecoveryIndexer {
+        ranges: ranges.clone(),
+        count_stalls: false,
+    });
+    // A log scan would walk back from the tip in four-block ranges.
+    recovery.index_settings.chunk_size = 4;
+    let api = serve_async(
+        |_| async {
+            sleep(Duration::from_millis(1500)).await;
+            serde_json::json!({"errors": [{"message": "unavailable"}]})
+        },
+        0,
+        H256::zero(),
+    )
+    .await;
+    let mut hook = MockMerkleTreeHook::new();
+    hook.expect_tree().returning(|_| {
+        let mut tree = frontier_fixture(1);
+        tree.block_height = Some(1_000_000);
+        Ok(tree)
+    });
+    hook.expect_latest_checkpoint()
+        .returning(|_| Ok(consensus_checkpoints(1).pop().expect("vote")));
+    let reader = CheckpointReader::single(Arc::new(hook));
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let start = tokio::time::timeout(
+        Duration::from_secs(10),
+        submitter.bootstrap_frontier(&reader, &recovery, Some(&api)),
+    )
+    .await
+    .expect("bounded bootstrap");
     assert!(start.is_some());
     assert_eq!(*ranges.lock().expect("RPC scans"), vec![1_000_000]);
 }
@@ -5805,7 +5857,7 @@ async fn classic_signing_keeps_snapshots_current_after_initial_retry() {
     submitter.checkpoint_syncer = Arc::new(store);
     let tree = IncrementalMerkle::default();
     submitter.start_historical_publication(&tree);
-    let task = tokio::spawn(submitter.checkpoint_submitter(tree));
+    let task = tokio::spawn(submitter.checkpoint_submitter(tree, published_prefix()));
     tokio::time::timeout(Duration::from_secs(15), async {
         assert_eq!(signatures.recv().await, Some(0));
         assert_eq!(writes.recv().await, Some(0));
@@ -5820,6 +5872,127 @@ async fn classic_signing_keeps_snapshots_current_after_initial_retry() {
     })
     .await
     .expect("signing and snapshot retry progress");
+    task.abort();
+    assert!(task.await.expect_err("cancel worker").is_cancelled());
+}
+
+/// A prefix that is already fully published, as after a restored start.
+fn published_prefix() -> Option<oneshot::Receiver<()>> {
+    let (published, prefix) = oneshot::channel();
+    published.send(()).expect("receiver alive");
+    Some(prefix)
+}
+
+#[tokio::test(start_paused = true)]
+async fn classic_signing_advances_snapshots_after_restored_start() {
+    let available = Arc::new(AtomicUsize::new(1));
+    let wake = Arc::new(Notify::new());
+    let mut submitter = consensus_test_submitter(available.clone(), Arc::default())
+        .with_checkpoint_wake(Some(wake.clone()));
+    let tip = available.clone();
+    let checkpoints = consensus_checkpoints(3);
+    let mut hook = MockMerkleTreeHook::new();
+    hook.expect_domain().return_const(dummy_domain(0, "test"));
+    hook.expect_address().return_const(H256::zero());
+    hook.expect_latest_checkpoint()
+        .returning(move |_| Ok(checkpoints[tip.load(Ordering::SeqCst) - 1].clone()));
+    submitter.merkle_tree_hook = Arc::new(hook);
+    let (snapshots, mut writes) = tokio::sync::mpsc::unbounded_channel();
+    let mut store = MockCheckpointSyncer::new();
+    store.expect_fetch_checkpoint().returning(|_| Ok(None));
+    store.expect_update_latest_index().returning(|_| Ok(()));
+    store.expect_write_checkpoint().returning(|_| Ok(()));
+    store
+        .expect_write_merkle_snapshot()
+        .returning(move |snapshot| {
+            snapshots.send(snapshot.index).expect("record snapshot");
+            Ok(())
+        });
+    submitter.checkpoint_syncer = Arc::new(store);
+    // A restart restores the published prefix through leaf 0.
+    let mut tree = IncrementalMerkle::default();
+    tree.ingest(H256::from_low_u64_be(1));
+    let task = tokio::spawn(submitter.checkpoint_submitter(tree, published_prefix()));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        available.store(2, Ordering::SeqCst);
+        wake.notify_one();
+        assert_eq!(writes.recv().await, Some(1));
+    })
+    .await
+    .expect("restored signer advances its snapshot");
+    // Idle audits that find no new leaf must not rewrite the same snapshot.
+    for _ in 0..120 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(writes.try_recv().is_err(), "duplicate snapshot write");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        available.store(3, Ordering::SeqCst);
+        wake.notify_one();
+        assert_eq!(writes.recv().await, Some(2));
+    })
+    .await
+    .expect("restored signer advances its snapshot again");
+    task.abort();
+    assert!(task.await.expect_err("cancel worker").is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn classic_tip_snapshots_wait_for_the_published_prefix() {
+    let available = Arc::new(AtomicUsize::new(2));
+    let wake = Arc::new(Notify::new());
+    let mut submitter = consensus_test_submitter(available.clone(), Arc::default())
+        .with_checkpoint_wake(Some(wake.clone()));
+    let tip = available.clone();
+    let checkpoints = consensus_checkpoints(3);
+    let mut hook = MockMerkleTreeHook::new();
+    hook.expect_domain().return_const(dummy_domain(0, "test"));
+    hook.expect_address().return_const(H256::zero());
+    hook.expect_latest_checkpoint()
+        .returning(move |_| Ok(checkpoints[tip.load(Ordering::SeqCst) - 1].clone()));
+    submitter.merkle_tree_hook = Arc::new(hook);
+    let (snapshots, mut writes) = tokio::sync::mpsc::unbounded_channel();
+    let (signatures, mut signed) = tokio::sync::mpsc::unbounded_channel();
+    let mut store = MockCheckpointSyncer::new();
+    store.expect_fetch_checkpoint().returning(|_| Ok(None));
+    store.expect_update_latest_index().returning(|_| Ok(()));
+    store.expect_write_checkpoint().returning(move |cp| {
+        signatures.send(cp.value.index).expect("record signature");
+        Ok(())
+    });
+    store
+        .expect_write_merkle_snapshot()
+        .returning(move |snapshot| {
+            snapshots.send(snapshot.index).expect("record snapshot");
+            Ok(())
+        });
+    submitter.checkpoint_syncer = Arc::new(store);
+    // The startup frontier is leaf 0; a backfill worker still owns checkpoint 0.
+    let mut tree = IncrementalMerkle::default();
+    tree.ingest(H256::from_low_u64_be(1));
+    let (published, prefix) = oneshot::channel();
+    let task = tokio::spawn(submitter.checkpoint_submitter(tree, Some(prefix)));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        assert_eq!(signed.recv().await, Some(1));
+        available.store(3, Ordering::SeqCst);
+        wake.notify_one();
+        assert_eq!(signed.recv().await, Some(2));
+    })
+    .await
+    .expect("tip signs while the prefix is pending");
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        writes.try_recv().is_err(),
+        "snapshot ahead of an unpublished prefix"
+    );
+    published.send(()).expect("tip worker alive");
+    let write = tokio::time::timeout(Duration::from_secs(15), writes.recv())
+        .await
+        .expect("snapshot after the prefix is published");
+    assert_eq!(write, Some(2));
     task.abort();
     assert!(task.await.expect_err("cancel worker").is_cancelled());
 }
@@ -5846,7 +6019,7 @@ async fn single_checkpoint_websocket_skips_idle_reads_and_verifies_pending_inser
     submitter.merkle_tree_hook = Arc::new(hook);
     let mut tree = IncrementalMerkle::default();
     tree.ingest(H256::from_low_u64_be(1));
-    let task = tokio::spawn(submitter.checkpoint_submitter(tree));
+    let task = tokio::spawn(submitter.checkpoint_submitter(tree, None));
     for _ in 0..10 {
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
@@ -5900,7 +6073,7 @@ async fn healthy_websocket_idle_audit_detects_same_count_single_provider_reorg()
             Ok(())
         });
     submitter.checkpoint_syncer = Arc::new(syncer);
-    let task = tokio::spawn(submitter.checkpoint_submitter(committed));
+    let task = tokio::spawn(submitter.checkpoint_submitter(committed, None));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(59)).await;
     tokio::task::yield_now().await;

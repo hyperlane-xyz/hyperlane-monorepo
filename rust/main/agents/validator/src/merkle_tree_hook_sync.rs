@@ -96,7 +96,7 @@ impl MerkleTreeRecovery {
         first: u32,
         end: u32,
         height: Option<u64>,
-        count_lookup_deadline: Option<tokio::time::Instant>,
+        shared_count_lookup_deadline: &std::sync::OnceLock<tokio::time::Instant>,
     ) -> Result<Vec<(MerkleTreeInsertion, u64)>> {
         let sync = match &self.source {
             RecoverySource::Explorer(api) => return api.page(first, end).await,
@@ -124,10 +124,11 @@ impl MerkleTreeRecovery {
         // Providers can cap log queries at a few blocks. When historical counts
         // are available, locate the insertion and request only its block.
         let exact_block = if matches!(self.index_settings.mode, IndexMode::Block) {
-            let deadline = count_lookup_deadline.unwrap_or_else(|| {
+            // A shared budget starts here so a slow Explorer cannot consume it.
+            let deadline = *shared_count_lookup_deadline.get_or_init(|| {
                 tokio::time::Instant::now()
-                    .checked_add(Duration::from_secs(5))
-                    .expect("five-second deadline fits")
+                    .checked_add(Duration::from_secs(1))
+                    .expect("one-second deadline fits")
             });
             match tokio::time::timeout_at(deadline, insertion_block(sync, first, cursor)).await {
                 Ok(block) => block,
@@ -229,35 +230,9 @@ impl MerkleTreeRecovery {
                 ..Default::default()
             };
         }
-        let sync = match &self.source {
-            RecoverySource::Explorer(api) => {
-                let end = checkpoint
-                    .index
-                    .checked_add(1)
-                    .context("Invalid checkpoint index")?;
-                let mut next = progress.next.unwrap_or(first_sequence);
-                while next < end {
-                    let page = match api.page(next, end).await {
-                        Ok(page) => page,
-                        Err(err) if next > first_sequence => {
-                            tracing::debug!(
-                                ?err,
-                                next,
-                                "Verifying available Explorer recovery prefix"
-                            );
-                            break;
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    for row in page {
-                        progress.leaves.insert(row.0.index(), row);
-                        next = next.checked_add(1).context("Insertion count overflow")?;
-                    }
-                    progress.next = Some(next);
-                }
-                return Ok(progress.prefix(first_sequence, checkpoint.index));
-            }
-            RecoverySource::Rpc(sync) => sync,
+        // Signing recovery repairs untrusted rows, so it always reads chain logs.
+        let RecoverySource::Rpc(sync) = &self.source else {
+            bail!("Insertion recovery requires an RPC source");
         };
         let (mut start, end) = self.rpc_bounds(sync, first_sequence, checkpoint).await?;
         start = progress.next.unwrap_or(start);
@@ -606,7 +581,6 @@ impl MerkleTreeHookWebSocketSync {
             .expect("verified frontier count");
         let mut next = 0;
         let mut block_range = None;
-        let mut span = recovery.index_settings.chunk_size.max(1);
         while next < end {
             let result: Result<()> = async {
                 next = load_contiguous_sequence(self.db.clone(), next).await?;
@@ -627,24 +601,9 @@ impl MerkleTreeHookWebSocketSync {
                     None => recovery.rpc_bounds(sync, next, &target).await?,
                 };
                 ensure!(start <= last, "Empty historical RPC scan range");
-                let (batch_end, mut logs) = loop {
-                    let end = start.saturating_add(span.saturating_sub(1)).min(last);
-                    match fetch_rpc_logs(sync, start..=end).await {
-                        Ok(logs) => break (end, logs),
-                        Err(err)
-                            if matches!(recovery.index_settings.mode, IndexMode::Block)
-                                && start < end =>
-                        {
-                            span = end.saturating_sub(start).div_ceil(2);
-                            warn!(
-                                ?err,
-                                start, end, span, "Reducing historical RPC block range"
-                            );
-                        }
-                        Err(err) => return Err(err),
-                    }
-                };
-                // Keep a successful span; providers may enforce a fixed range limit.
+                // Like the live indexer, retry a failed batch at the configured chunk size.
+                let batch_end = recovery.batch_end(start, last);
+                let mut logs = fetch_rpc_logs(sync, start..=batch_end).await?;
                 logs.sort_unstable_by_key(|(row, _)| row.inner().index());
                 let first = next;
                 // Restart a block scan if the returned leaves expose an earlier gap.
