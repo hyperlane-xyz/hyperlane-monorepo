@@ -120,6 +120,10 @@ try {
     })
     .showHelpOnFail(false).argv;
 } catch (error: any) {
-  errorRed('Error: ' + error.message);
+  if (jsonStatusRequested) {
+    console.error('Error: ' + error.message);
+  } else {
+    errorRed('Error: ' + error.message);
+  }
   process.exit(1);
 }
