@@ -53,6 +53,27 @@ impl NonceManagerState {
         Ok(next_nonce)
     }
 
+    /// Clears the nonce tracked for the transaction, so that it can be assigned
+    /// again. Does nothing if the nonce is now tracked by another transaction.
+    #[instrument(skip(self), fields(?tx_uuid))]
+    pub(crate) async fn release_nonce(&self, tx_uuid: &TransactionUuid) -> NonceResult<()> {
+        let _guard = self.boundary_update_lock.lock().await;
+        let Some(nonce) = self
+            .get_tx_nonce(tx_uuid)
+            .await?
+            .filter(|nonce| *nonce != U256::MAX)
+        else {
+            return Ok(());
+        };
+        if *tx_uuid != self.get_tracked_tx_uuid(&nonce).await? {
+            return Ok(());
+        }
+        warn!(?nonce, "Releasing nonce assigned to transaction");
+        self.clear_tracked_tx_uuid(&nonce).await?;
+        self.clear_tracked_tx_nonce(tx_uuid).await?;
+        Ok(())
+    }
+
     #[instrument(skip(self), fields(?finalized_nonce, ?upper_nonce))]
     async fn identify_next_nonce(
         &self,
