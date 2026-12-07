@@ -1579,9 +1579,21 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
     let balance = Arc::new(AtomicU64::new(1));
     let mut mock_evm_provider = MockEvmProvider::new();
     mock_finalized_block_number(&mut mock_evm_provider);
-    mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
+    // The estimate changes after the top-up: the send must not reuse a stale one.
+    let estimate_balance = balance.clone();
+    mock_evm_provider
+        .expect_estimate_gas_limit()
+        .returning(move |_, _| {
+            Ok(match estimate_balance.load(Ordering::Relaxed) {
+                1 => 21_000,
+                _ => 30_000,
+            }
+            .into())
+        });
+    let fresh_gas_limit =
+        apply_estimate_buffer_to_ethers(EthersU256::from(30_000), &TEST_DOMAIN.into()).unwrap();
     let observed_balance = balance.clone();
     mock_evm_provider
         .expect_get_balance()
@@ -1593,11 +1605,15 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
     mock_evm_provider
         .expect_get_transaction_receipt()
         .returning(|_| Ok(None));
-    mock_evm_provider.expect_send().once().returning(|tx, _| {
-        assert_eq!(tx.nonce(), Some(&EthersU256::from(1)));
-        assert_eq!(tx.gas_price(), Some(EthersU256::from(200000)));
-        Ok(H256::random())
-    });
+    mock_evm_provider
+        .expect_send()
+        .once()
+        .returning(move |tx, _| {
+            assert_eq!(tx.nonce(), Some(&EthersU256::from(1)));
+            assert_eq!(tx.gas(), Some(&fresh_gas_limit));
+            assert_eq!(tx.gas_price(), Some(EthersU256::from(200000)));
+            Ok(H256::random())
+        });
 
     let dispatcher_state = mock_dispatcher_state_with_provider(
         mock_evm_provider,
@@ -1623,7 +1639,8 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
         .insert(created_tx.uuid.clone(), created_tx.clone());
     let mock_domain = TEST_DOMAIN.as_str();
 
-    let mut expected = ExpectedEvmTxState {
+    // A send deferred before broadcast is not an attempt, so preflight keeps running.
+    let expected = ExpectedEvmTxState {
         nonce: None,
         gas_limit: Some(*TEST_GAS_LIMIT),
         gas_price: None,
@@ -1632,7 +1649,7 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
         retries: 0,
         tx_type: ExpectedTxType::Eip1559,
     };
-    for attempt in 0..3 {
+    for _ in 0..3 {
         InclusionStage::process_txs_step(
             &inclusion_stage_pool,
             &finality_stage_sender,
@@ -1641,7 +1658,6 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
         )
         .await
         .unwrap();
-        expected.retries = attempt + 1;
         assert_tx_db_state(&expected, &dispatcher_state.tx_db, &created_tx).await;
         assert!(inclusion_stage_pool
             .lock()
@@ -1675,7 +1691,8 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
             EIP1559_FEE_ESTIMATION_DEFAULT_PRIORITY_FEE,
         )),
         status: TransactionStatus::Mempool,
-        retries: 4,
+        gas_limit: Some(fresh_gas_limit),
+        retries: 1,
         ..expected
     };
     assert_tx_db_state(&sent, &dispatcher_state.tx_db, &created_tx).await;

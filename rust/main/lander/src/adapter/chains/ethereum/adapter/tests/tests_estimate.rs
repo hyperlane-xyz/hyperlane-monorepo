@@ -98,13 +98,13 @@ async fn single_delivery_preserves_paid_gas_and_buffers_larger_estimates() {
         let mut provider = MockEvmProvider::new();
         provider
             .expect_estimate_gas_limit()
-            .once()
+            .times(2)
             .withf(|tx, _| tx.gas().is_none())
             .returning(move |_, _| Ok(estimate.into()));
         mock_get_block(&mut provider);
         let mut adapter = mock_ethereum_adapter(
             provider,
-            payload_db,
+            payload_db.clone(),
             tx_db,
             nonce_db,
             H160::zero(),
@@ -112,10 +112,15 @@ async fn single_delivery_preserves_paid_gas_and_buffers_larger_estimates() {
             Duration::ZERO,
         );
         adapter.domain = domain.into();
-        let mut built = adapter
-            .build_transactions(&[paid_payload(paid, adapter.domain.clone()).await])
-            .await;
+        let payload = paid_payload(paid, adapter.domain.clone()).await;
+        payload_db.store_payload_by_uuid(&payload).await.unwrap();
+        let mut built = adapter.build_transactions(&[payload]).await;
         let mut tx = built[0].maybe_tx.take().unwrap();
+        adapter.estimate_tx(&mut tx).await.unwrap();
+        assert_eq!(tx.precursor().tx.gas(), Some(&EthersU256::from(expected)));
+
+        // A deferred, never-broadcast transaction is estimated again from the paid
+        // budget, not from the buffered limit, so the buffer does not compound.
         adapter.estimate_tx(&mut tx).await.unwrap();
         assert_eq!(tx.precursor().tx.gas(), Some(&EthersU256::from(expected)));
 

@@ -747,7 +747,15 @@ impl AdaptsChain for EthereumAdapter {
         let provider = self.submission_provider(tx).await?;
         let protected = self.is_protected_provider(provider);
         if tx.payload_details.len() == 1 {
-            // No batching, estimate gas limit for the single payload
+            // No batching, estimate gas limit for the single payload. A deferred,
+            // never-broadcast transaction is estimated again: start from the payload's
+            // gas budget, as `from_payload` does, since the stored limit already
+            // includes the buffer.
+            let payloads = self.load_payloads(tx).await?;
+            let gas_floor = payloads.iter().fold(U256::zero(), |sum, payload| {
+                sum.saturating_add(payload.gas_limit)
+            });
+            *tx.precursor_mut().tx.gas_mut() = (!gas_floor.is_zero()).then(|| gas_floor.into());
             return self
                 .estimate_single_payload_tx(tx, provider, protected)
                 .await;

@@ -546,7 +546,13 @@ impl InclusionStage {
         // Submitting transaction to the node
         tx = match Self::submit_tx(tx, state).await? {
             SubmitOutcome::Submitted(tx) => tx,
-            SubmitOutcome::RetryLater(tx, reason) => {
+            SubmitOutcome::RetryLater(mut tx, reason) => {
+                if matches!(reason, LanderError::TxSubmissionDeferred) && tx.tx_hashes.is_empty() {
+                    // Deferred before anything was broadcast, e.g. fees above the signer
+                    // balance. Not counting the attempt keeps simulation and gas
+                    // estimation running, so a send after a long deferral is not stale.
+                    tx.submission_attempts = tx.submission_attempts.saturating_sub(1);
+                }
                 return Self::retain_for_retry(tx, reason, state, pool, domain).await;
             }
         };
