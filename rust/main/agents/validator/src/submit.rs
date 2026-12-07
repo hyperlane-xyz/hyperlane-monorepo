@@ -7,7 +7,7 @@ use std::vec;
 use futures::{future::join_all, FutureExt, StreamExt};
 use prometheus::{IntCounter, IntGauge};
 use tokio::{
-    sync::{watch, Notify},
+    sync::{oneshot, watch, Notify},
     time::sleep,
 };
 use tracing::{debug, error, info, warn};
@@ -314,12 +314,13 @@ impl ValidatorSubmitter {
         }
     }
 
-    /// Submits signed checkpoints from index 0 until the target checkpoint (inclusive).
-    /// Runs idly forever once the target checkpoint is reached to avoid exiting the task.
+    /// Submits signed checkpoints from `tree` until the target checkpoint (inclusive),
+    /// then releases the tip worker's snapshot writes through `prefix_published`.
     pub(crate) async fn backfill_checkpoint_submitter(
         mut self,
         target_checkpoint: CheckpointAtBlock,
         mut tree: IncrementalMerkle,
+        prefix_published: oneshot::Sender<()>,
     ) {
         self.start_historical_publication(&tree);
         self.submit_checkpoints_until_correctness_checkpoint(&mut tree, &target_checkpoint)
@@ -342,6 +343,9 @@ impl ValidatorSubmitter {
                 warn!(?err, "Failed to capture merkle snapshot");
             }
         }
+        // Every checkpoint through the target is durable, and this worker's own
+        // snapshot write has finished, so later tip snapshots cannot be overtaken.
+        let _ = prefix_published.send(());
 
         info!(
             ?target_checkpoint,
@@ -854,7 +858,7 @@ impl ValidatorSubmitter {
                     .borrow_and_update()
                     .clone()
                     .expect("verified target");
-                let mut queue = self.verified_checkpoints(&mut live, &target).await;
+                let mut queue = self.verified_checkpoints(&mut live, &target, true).await;
                 // The live verifier already published this target before notifying us.
                 if queue.pop().is_some() && self.historical_publication {
                     self.metrics.backfill_merkle_tree_leaf_count.inc();
@@ -882,7 +886,9 @@ impl ValidatorSubmitter {
                     through_index = target.index,
                     "Reconstructing historical checkpoints from cached insertions before publication"
                 );
-                let queue = self.verified_checkpoints(&mut restored, &target).await;
+                let queue = self
+                    .verified_checkpoints(&mut restored, &target, true)
+                    .await;
                 self.submit_checkpoints(
                     queue
                         .into_iter()
@@ -1208,16 +1214,25 @@ impl ValidatorSubmitter {
         Some(batch)
     }
 
-    /// Submits signed checkpoints indefinitely, starting from the `tree`.
-    pub(crate) async fn checkpoint_submitter(self, tree: IncrementalMerkle) {
-        if !self.historical_publication {
+    /// Submits signed checkpoints indefinitely, starting from the `tree`. Snapshots are
+    /// persisted only after `prefix_published` resolves, once every checkpoint before
+    /// `tree` is durable. Without it (a live-only run) no snapshot is written.
+    pub(crate) async fn checkpoint_submitter(
+        self,
+        tree: IncrementalMerkle,
+        prefix_published: Option<oneshot::Receiver<()>>,
+    ) {
+        let Some(prefix_published) = prefix_published else {
             return self.submit_tip(tree, None).await;
-        }
-        // Only this worker publishes the initial prefix when starting from zero.
+        };
         // Keep the newest durable frontier available while storage is retrying.
         let (published, mut pending) = watch::channel(tree.clone());
         let signer = self.clone();
         let persist = async move {
+            // A dropped sender means the prefix was never published.
+            if prefix_published.await.is_err() {
+                return;
+            }
             while pending.changed().await.is_ok() {
                 loop {
                     let tree = pending.borrow_and_update().clone();
@@ -1299,7 +1314,10 @@ impl ValidatorSubmitter {
             }
             self.submit_checkpoints_until_correctness_checkpoint(&mut tree, &latest_checkpoint)
                 .await;
-            if let Some(sender) = snapshots.as_ref().filter(|s| !s.is_closed()) {
+            if let Some(sender) = snapshots
+                .as_ref()
+                .filter(|s| tree.count() != previous_count && !s.is_closed())
+            {
                 sender.send_replace(tree.clone());
             }
             if self.historical_publication {
@@ -1338,7 +1356,7 @@ impl ValidatorSubmitter {
         correctness_checkpoint: &CheckpointAtBlock,
     ) {
         let queue = self
-            .verified_checkpoints(tree, correctness_checkpoint)
+            .verified_checkpoints(tree, correctness_checkpoint, false)
             .await;
         self.sign_and_submit_checkpoints(
             queue
@@ -1364,10 +1382,13 @@ impl ValidatorSubmitter {
     }
 
     /// Reconstruct a complete prefix and verify it before exposing checkpoints to signing.
+    /// A `consensus_target` was authenticated by checkpoint votes, so recovered leaves that
+    /// still disagree with it are an input failure from one log source, not a reorg.
     async fn verified_checkpoints(
         &self,
         tree: &mut IncrementalMerkle,
         correctness_checkpoint: &CheckpointAtBlock,
+        consensus_target: bool,
     ) -> Vec<QueuedCheckpoint> {
         self.record_tree_progress(tree).await;
         let start = Instant::now();
@@ -1464,14 +1485,10 @@ impl ValidatorSubmitter {
                             .await;
                     }
                     checkpoint = self.checkpoint(tree.root(), tree.index());
-                    // Explorer disagreement is an unverified input failure. Retry without
-                    // writing a permanent on-chain reorg flag for this candidate suffix.
-                    if matches!(
-                        recovery.source,
-                        crate::merkle_tree_hook_sync::RecoverySource::Explorer(_)
-                    ) && checkpoint != correctness_checkpoint.checkpoint
-                    {
-                        warn!("Explorer recovery disagrees with RPC; signing remains blocked");
+                    // One log source cannot disprove a consensus-verified root. Retry
+                    // without writing a permanent reorg flag.
+                    if consensus_target && checkpoint != correctness_checkpoint.checkpoint {
+                        warn!("Recovered insertions disagree with the consensus root; signing remains blocked");
                         sleep(self.interval).await;
                         continue;
                     }

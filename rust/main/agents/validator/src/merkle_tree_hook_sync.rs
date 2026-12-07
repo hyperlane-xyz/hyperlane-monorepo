@@ -235,35 +235,9 @@ impl MerkleTreeRecovery {
                 ..Default::default()
             };
         }
-        let sync = match &self.source {
-            RecoverySource::Explorer(api) => {
-                let end = checkpoint
-                    .index
-                    .checked_add(1)
-                    .context("Invalid checkpoint index")?;
-                let mut next = progress.next.unwrap_or(first_sequence);
-                while next < end {
-                    let page = match api.page(next, end).await {
-                        Ok(page) => page,
-                        Err(err) if next > first_sequence => {
-                            tracing::debug!(
-                                ?err,
-                                next,
-                                "Verifying available Explorer recovery prefix"
-                            );
-                            break;
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    for row in page {
-                        progress.leaves.insert(row.0.index(), row);
-                        next = next.checked_add(1).context("Insertion count overflow")?;
-                    }
-                    progress.next = Some(next);
-                }
-                return Ok(progress.prefix(first_sequence, checkpoint.index));
-            }
-            RecoverySource::Rpc(sync) => sync,
+        // Signing recovery repairs untrusted rows, so it always reads chain logs.
+        let RecoverySource::Rpc(sync) = &self.source else {
+            bail!("Insertion recovery requires an RPC source");
         };
         let (mut start, end) = self.rpc_bounds(sync, first_sequence, checkpoint).await?;
         start = progress.next.unwrap_or(start);

@@ -850,21 +850,27 @@ impl Validator {
             submitter = submitter.with_insertion_recovery(recovery);
         }
 
+        // Tip snapshots wait until every checkpoint before the tip is published.
+        // A live-only run (no history) cannot attest to that prefix.
+        let mut prefix_published = None;
         if let Some(history) = backfill_tree {
+            let (published, prefix) = tokio::sync::oneshot::channel();
+            prefix_published = Some(prefix);
             if tip_tree.count() == 0 {
                 // The live worker already replays the entire first batch from zero.
                 submitter.start_historical_publication(&history);
+                let _ = published.send(());
             } else {
                 let target = submitter.checkpoint_at_block(&tip_tree);
                 tasks.push(spawn_submitter(
                     info_span!("BackfillCheckpointSubmitter"),
-                    backfill_submitter.backfill_checkpoint_submitter(target, history),
+                    backfill_submitter.backfill_checkpoint_submitter(target, history, published),
                 ));
             }
         }
         tasks.push(spawn_submitter(
             info_span!("TipCheckpointSubmitter"),
-            submitter.checkpoint_submitter(tip_tree.tree),
+            submitter.checkpoint_submitter(tip_tree.tree, prefix_published),
         ));
         tasks
     }
