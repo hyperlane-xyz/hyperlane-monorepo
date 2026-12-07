@@ -76,7 +76,14 @@ pub async fn estimate_gas_price(
         return Ok(escalate(GasPrice::NonEip1559 { gas_price }));
     }
 
-    let eip1559_fee_result = estimate_eip1559_fees(provider, None, domain, tx).await;
+    let eip1559_fee_result = estimate_eip1559_fees(
+        provider,
+        None,
+        domain,
+        tx,
+        transaction_overrides.priority_fee_percentile,
+    )
+    .await;
     let ((base_fee, max_fee, max_priority_fee), _) = match eip1559_fee_result {
         Ok(result) => result,
         Err(err) => {
@@ -217,11 +224,12 @@ pub(crate) async fn estimate_eip1559_fees(
     estimator: Option<FeeEstimator>,
     domain: &HyperlaneDomain,
     tx: &TypedTransaction,
+    reward_percentile: Option<f64>,
 ) -> ChainResult<(Eip1559Fee, Block<TxHash>)> {
     if domain.is_zksync_stack() {
         estimate_eip1559_fees_zksync(provider, tx).await
     } else {
-        estimate_eip1559_fees_default(provider, estimator).await
+        estimate_eip1559_fees_default(provider, estimator, reward_percentile).await
     }
 }
 
@@ -271,21 +279,29 @@ async fn zksync_estimate_fee(
 /// but returns the base fee as well as the max fee and max priority fee.
 /// Gets a heuristic recommendation of max fee per gas and max priority fee per gas for
 /// EIP-1559 compatible transactions.
+///
+/// A configured reward percentile is queried as is, without the zero-reward fallback
+/// percentiles; `min_priority_fee_per_gas` is the guard if its rewards are all zero.
 async fn estimate_eip1559_fees_default(
     provider: &Arc<dyn EvmProviderForLander>,
     estimator: Option<FeeEstimator>,
+    reward_percentile: Option<f64>,
 ) -> ChainResult<((EthersU256, EthersU256, EthersU256), Block<TxHash>)> {
     let latest_block = latest_block(provider);
 
+    let percentiles = [reward_percentile.unwrap_or(EIP1559_FEE_ESTIMATION_REWARD_PERCENTILE)];
     let fee_history = provider.fee_history(
         EIP1559_FEE_ESTIMATION_PAST_BLOCKS.into(),
         BlockNumber::Latest,
-        &[EIP1559_FEE_ESTIMATION_REWARD_PERCENTILE],
+        &percentiles,
     );
 
     let (latest_block, fee_history) = try_join!(latest_block, fee_history)?;
 
-    let fee_history = ensure_non_empty_rewards(provider, fee_history).await?;
+    let fee_history = match reward_percentile {
+        Some(_) => fee_history,
+        None => ensure_non_empty_rewards(provider, fee_history).await?,
+    };
 
     let base_fee_per_gas = latest_block
         .base_fee_per_gas
@@ -580,6 +596,99 @@ mod tests {
         let provider: Arc<dyn EvmProviderForLander> = Arc::new(provider);
         let precursor = dummy_tx_precursor(ExpectedTxType::Eip1559, H160::zero());
         estimate_gas_price(&provider, &precursor, overrides, domain).await
+    }
+
+    /// Mocks exactly one fee history query, at the configured percentile. Any other
+    /// query, including the default p5 and its fallbacks, fails the test.
+    async fn estimate_with_configured_percentile(
+        base_fee: EthersU256,
+        rewards: Vec<EthersU256>,
+        overrides: &TransactionOverrides,
+    ) -> GasPrice {
+        let percentile = overrides
+            .priority_fee_percentile
+            .expect("test requires a configured percentile");
+        let mut provider = MockEvmProvider::new();
+        provider.expect_get_block().once().returning(move |_| {
+            Ok(Some(Block {
+                base_fee_per_gas: Some(base_fee),
+                ..Default::default()
+            }))
+        });
+        provider
+            .expect_fee_history()
+            .once()
+            .withf(move |_, _, percentiles| percentiles == [percentile])
+            .returning(move |_, _, _| {
+                Ok(FeeHistory {
+                    oldest_block: 0.into(),
+                    reward: rewards.iter().map(|reward| vec![*reward]).collect(),
+                    base_fee_per_gas: vec![base_fee; rewards.len() + 1],
+                    gas_used_ratio: vec![0.5; rewards.len()],
+                })
+            });
+        let provider: Arc<dyn EvmProviderForLander> = Arc::new(provider);
+        let precursor = dummy_tx_precursor(ExpectedTxType::Eip1559, H160::zero());
+        estimate_gas_price(
+            &provider,
+            &precursor,
+            overrides,
+            &KnownHyperlaneDomain::Ethereum.into(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_configured_percentile_sets_the_tip() {
+        // Per-block p50 tips from 0.04 to 0.5 gwei; the median is 0.135 gwei.
+        let rewards = [40, 60, 80, 100, 120, 150, 200, 250, 300, 500]
+            .into_iter()
+            .map(gwei_milli)
+            .collect();
+        let overrides = TransactionOverrides {
+            priority_fee_percentile: Some(50.0),
+            min_priority_fee_per_gas: Some(gwei_milli(50).into()),
+            ..Default::default()
+        };
+        let estimate =
+            estimate_with_configured_percentile(gwei_milli(220), rewards, &overrides).await;
+        assert_eq!(
+            estimate,
+            GasPrice::Eip1559 {
+                max_fee: gwei_milli(440 + 135).into(),
+                max_priority_fee: gwei_milli(135).into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_configured_percentile_zero_rewards_use_the_floor() {
+        // Zero rewards collapse the estimate to 100,000 wei, the tip that froze the
+        // ethereum signer nonce. The configured floor must still apply.
+        for (floor, expected_tip) in [
+            (None, EthersU256::from(100_000)),
+            (Some(gwei_milli(50)), gwei_milli(50)),
+        ] {
+            let overrides = TransactionOverrides {
+                priority_fee_percentile: Some(50.0),
+                min_priority_fee_per_gas: floor.map(Into::into),
+                ..Default::default()
+            };
+            let estimate = estimate_with_configured_percentile(
+                gwei_milli(220),
+                vec![EthersU256::zero(); 10],
+                &overrides,
+            )
+            .await;
+            assert_eq!(
+                estimate,
+                GasPrice::Eip1559 {
+                    max_fee: (gwei_milli(440) + expected_tip).into(),
+                    max_priority_fee: expected_tip.into(),
+                }
+            );
+        }
     }
 
     #[tokio::test]

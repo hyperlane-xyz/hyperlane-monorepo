@@ -35776,6 +35776,31 @@
       ]
     },
     {
+      "name": "jitoSOL/aleo",
+      "matchingList": [
+        {
+          "originDomain": 1634493807,
+          "senderAddress": [
+            "0x6b4499eb298738df7c70b130e2ed841720fac889e2820be5f72c83c19f1e6b0b"
+          ],
+          "destinationDomain": 1399811149,
+          "recipientAddress": [
+            "0x0a14b0c8c1a21f37112194471ecbde41f9d7ed81efc36dbb0ffa0cf70f71f7cc"
+          ]
+        },
+        {
+          "originDomain": 1399811149,
+          "senderAddress": [
+            "0x0a14b0c8c1a21f37112194471ecbde41f9d7ed81efc36dbb0ffa0cf70f71f7cc"
+          ],
+          "destinationDomain": 1634493807,
+          "recipientAddress": [
+            "0x6b4499eb298738df7c70b130e2ed841720fac889e2820be5f72c83c19f1e6b0b"
+          ]
+        }
+      ]
+    },
+    {
       "name": "USAD/aleo",
       "matchingList": [
         {

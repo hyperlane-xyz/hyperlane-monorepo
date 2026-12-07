@@ -13,6 +13,17 @@ pub struct BlockInfo {
     pub number: u64,
 }
 
+/// Complete event-stream state witnessed at one finalized block.
+#[derive(Clone, Debug)]
+pub struct FinalizedEventState {
+    /// Canonical finalized block for this observation.
+    pub block: BlockInfo,
+    /// Next dispatch, delivery, gas-payment, and Merkle insertion sequences.
+    pub counts: [u32; 4],
+    /// Incremental insertion tree at the same block.
+    pub tree: crate::accumulator::incremental::IncrementalMerkle,
+}
+
 /// Metrics about the chain.
 #[derive(Debug, Clone, Default, new)]
 pub struct ChainInfo {

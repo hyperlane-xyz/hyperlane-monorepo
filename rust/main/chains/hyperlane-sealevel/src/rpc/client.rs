@@ -33,6 +33,8 @@ use hyperlane_core::{rpc_clients::BlockNumberGetter, ChainCommunicationError, Ch
 use crate::error::HyperlaneSealevelError;
 use crate::tx_type::SealevelTxType;
 
+mod checkpoint;
+
 /// Wrapper struct around Solana's RpcClient
 #[derive(Clone)]
 pub struct SealevelRpcClient {
