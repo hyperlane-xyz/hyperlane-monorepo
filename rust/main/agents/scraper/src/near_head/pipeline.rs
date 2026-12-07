@@ -181,9 +181,12 @@ pub(super) async fn ingest_cached(
                 count_cache
                     .retry_gap(source, store, state, chunk_size)
                     .await?;
-            } else {
-                // A previously proven suffix may have come from stale RPC data.
-                // Recheck it on the next poll before treating this as a forward-only gap.
+            } else if !matches!(
+                source.counts(state.hash).await,
+                Ok(Some(counts)) if counts == [start_counts[0], start_counts[3]]
+            ) {
+                // A forward omission can coexist with a complete, publishable prefix.
+                // Invalidate its cached proof only if the indexed boundary fails revalidation.
                 count_cache.proven_through = None;
             }
             return Err(error);

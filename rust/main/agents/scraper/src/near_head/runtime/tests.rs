@@ -36,6 +36,7 @@ struct Chain {
     sequence: AtomicBool,
     counts: AtomicBool,
     count_values: Mutex<[u32; 2]>,
+    first_counted_block: AtomicU64,
     pruned_below: AtomicU64,
     indexing_tip: AtomicU64,
     fail_tip_counts: AtomicBool,
@@ -61,6 +62,7 @@ impl Chain {
             sequence: AtomicBool::new(false),
             counts: AtomicBool::new(true),
             count_values: Mutex::new([0; 2]),
+            first_counted_block: AtomicU64::new(0),
             pruned_below: AtomicU64::new(0),
             indexing_tip: AtomicU64::new(u64::MAX),
             fail_tip_counts: AtomicBool::new(false),
@@ -164,10 +166,13 @@ impl Source for Arc<Chain> {
             height >= self.pruned_below.load(Ordering::SeqCst),
             "Historical state pruned"
         );
-        Ok(self
-            .counts
-            .load(Ordering::SeqCst)
-            .then(|| *self.count_values.lock().unwrap()))
+        Ok(self.counts.load(Ordering::SeqCst).then(|| {
+            if height < self.first_counted_block.load(Ordering::SeqCst) {
+                [0; 2]
+            } else {
+                *self.count_values.lock().expect("counts")
+            }
+        }))
     }
 
     fn has_historical_counts(&self) -> bool {
@@ -1049,6 +1054,30 @@ async fn header_worker(
         ..Arc::into_inner(worker(db, chain).await?).expect("sole worker")
     };
     Ok((postgres, worker))
+}
+
+#[tokio::test]
+async fn forward_gap_allows_confirmation_of_a_complete_prefix() -> Result<()> {
+    let chain = Arc::new(Chain::new(2, false));
+    chain.events.lock().expect("events").push(gas_event(2, 0));
+    let (_postgres, worker) = header_worker(chain.clone(), 3).await?;
+    let mut cache = CountCache::default();
+    worker.cycle(&mut cache).await?;
+    let state = worker.store.state().await?.expect("state");
+    assert_eq!((state.indexed, state.confirmed), (2, 0));
+
+    // Block 2 becomes final while the RPC omits a dispatch at block 3.
+    chain.first_counted_block.store(3, Ordering::SeqCst);
+    *chain.count_values.lock().expect("counts") = [1, 0];
+    chain.head.store(5, Ordering::SeqCst);
+    let error = worker
+        .cycle(&mut cache)
+        .await
+        .expect_err("missing dispatch must be retried");
+    assert!(error.to_string().contains("Incomplete event range"));
+    let state = worker.store.state().await?.expect("state");
+    assert_eq!((state.indexed, state.confirmed), (2, 2));
+    Ok(())
 }
 
 #[tokio::test]
