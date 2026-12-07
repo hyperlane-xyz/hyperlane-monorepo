@@ -17,8 +17,9 @@ const GAS_PRICE_CAP_MULTIPLIER: u32 = 3;
 /// 1. Escalate old price by 10% to help stuck transactions
 /// 2. Use max of escalated and newly estimated price (market responsiveness)
 /// 3. Cap at gas_price_cap_multiplier × new_estimated_price (prevent runaway costs).
-///    For the EIP-1559 tip, `priority_fee_escalation_floor` floors the estimate the
-///    cap is computed from, so a low fresh tip cannot pin a replacement at its old tip.
+///    For EIP-1559, `priority_fee_escalation_floor` floors the tip and max fee
+///    estimates both caps are computed from, so a low fresh tip cannot pin a
+///    replacement at its old tip. Flooring both keeps the tip at or below max fee.
 /// 4. Ensure result ≥ old price (RBF compatibility)
 ///
 /// Formula: Max(Min(Max(Escalate(oldGasPrice), newEstimatedGasPrice), cap_multiplier × newEstimatedGasPrice), oldGasPrice)
@@ -86,7 +87,7 @@ pub fn escalate_gas_price_if_needed(
             let escalated_max_fee_per_gas = get_escalated_price_from_old_and_new(
                 old_max_fee,
                 estimated_max_fee,
-                None,
+                transaction_overrides.priority_fee_escalation_floor.as_ref(),
                 transaction_overrides,
             );
 
@@ -228,6 +229,44 @@ mod tests {
         // The tip rises by the 10% bump and stays under the floored 3 gwei cap;
         // the max fee is unchanged by the tip floor.
         assert_eq!(floored, eip1559(44 * GWEI, 1_100_000_000));
+    }
+
+    #[test]
+    fn test_escalation_floor_keeps_the_tip_within_max_fee_at_a_low_base_fee() {
+        // Base fee 0.2 gwei, p50 tip 0.14 gwei: fresh max fee is 0.54 gwei, under the floor.
+        let overrides = TransactionOverrides {
+            priority_fee_escalation_floor: Some(U256::from(GWEI)),
+            ..default_transaction_overrides()
+        };
+        let fresh = eip1559(540_000_000, 140_000_000);
+
+        // A tip sent under the old 1 gwei floor: both legs take the 10% bump.
+        let pending = eip1559(1_400_000_000, GWEI);
+        assert_eq!(
+            escalate_gas_price_if_needed(&pending, &fresh, &overrides),
+            eip1559(1_540_000_000, 1_100_000_000)
+        );
+
+        // Lander writes each escalation back before sending, and retries an
+        // underpriced replacement, so rounds compound. The tip must never pass
+        // max fee, which nodes reject outright.
+        for start in [pending, fresh.clone()] {
+            let mut price = start;
+            for _ in 0..40 {
+                price = escalate_gas_price_if_needed(&price, &fresh, &overrides);
+                let GasPrice::Eip1559 {
+                    max_fee,
+                    max_priority_fee,
+                } = price
+                else {
+                    panic!("expected an EIP-1559 price");
+                };
+                assert!(
+                    max_priority_fee <= max_fee,
+                    "{max_priority_fee} > {max_fee}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -53,9 +53,9 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
       // The 12-05 nonce stall was an insufficient-funds escalation, not the tip.
       priorityFeePercentile: 50,
       minPriorityFeePerGas: 5 * 10 ** 7, // 0.05 gwei tip floor
-      // Replacement tips are capped at 3x the fresh estimate. Compute that cap from
-      // at least 1 gwei, so a pending tip sent under the old 1 gwei floor (or any
-      // tip below 2.7 gwei) can still take the required 10% replacement bump.
+      // Replacement tip and max fee are capped at 3x the fresh estimate. Compute
+      // both caps from at least 1 gwei, so a pending tip sent under the old 1 gwei
+      // floor (or any tip below 2.7 gwei) can still take the 10% replacement bump.
       priorityFeeEscalationFloor: 1 * 10 ** 9,
     },
   },
