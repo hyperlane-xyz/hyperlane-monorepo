@@ -50,8 +50,19 @@ describe('Async Utilities', () => {
       return expect.fail('Expected sleepWithSignal to reject');
     }
 
+    function captureOf(
+      options:
+        | boolean
+        | AddEventListenerOptions
+        | EventListenerOptions
+        | undefined,
+    ): boolean {
+      return typeof options === 'boolean' ? options : !!options?.capture;
+    }
+
     it('resolves after the delay and detaches its abort listener', async () => {
       const controller = new AbortController();
+      const addListener = sinon.spy(controller.signal, 'addEventListener');
       const removeListener = sinon.spy(
         controller.signal,
         'removeEventListener',
@@ -74,7 +85,14 @@ describe('Async Utilities', () => {
       await pending;
 
       expect(outcome).to.deep.equal({ resolved: true });
+      expect(addListener.calledOnceWith('abort')).to.equal(true);
       expect(removeListener.calledOnceWith('abort')).to.equal(true);
+      // A listener is only detached by the same callback and capture flag.
+      const [, addedCallback, addOptions] = addListener.firstCall.args;
+      const [, removedCallback, removeOptions] = removeListener.firstCall.args;
+      expect(addedCallback).to.be.a('function');
+      expect(removedCallback).to.equal(addedCallback);
+      expect(captureOf(removeOptions)).to.equal(captureOf(addOptions));
       expect(clock.countTimers()).to.equal(0);
     });
 
