@@ -102,7 +102,11 @@ export async function writeMessageStatusReport({
   // otherwise contaminate JSON on stdout. Never overwrite existing evidence.
   await writeFile(
     output,
-    JSON.stringify({ version: 1, origin, dispatchTx: receipt.transactionHash, records }, null, 2) + '\n',
+    JSON.stringify(
+      { version: 1, origin, dispatchTx: receipt.transactionHash, records },
+      null,
+      2,
+    ) + '\n',
     { encoding: 'utf8', flag: 'wx', mode: 0o600 },
   );
   return records.every((record) => record.status !== 'unknown');
