@@ -228,9 +228,9 @@ describe('SvmProtocolProvider', () => {
 
         expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
         expect(warn.args.map(([fields]) => fields)).to.deep.equal([
-          { chain: 'solanamainnet', urlIndex: 1 },
-          { chain: 'solanamainnet', urlIndex: 2 },
-          { chain: 'solanamainnet', urlIndex: 3 },
+          { chain: 'solanamainnet', metadataRpcUrlIndex: 1 },
+          { chain: 'solanamainnet', metadataRpcUrlIndex: 2 },
+          { chain: 'solanamainnet', metadataRpcUrlIndex: 3 },
         ]);
         expect(JSON.stringify(warn.args)).to.not.include('key-c');
         expect(JSON.stringify(warn.args)).to.not.include('secret-d');
