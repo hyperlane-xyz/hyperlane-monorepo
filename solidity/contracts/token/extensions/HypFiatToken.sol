@@ -2,7 +2,7 @@
 pragma solidity >=0.8.0;
 
 import {IFiatToken} from "../interfaces/IFiatToken.sol";
-import {HypERC20Collateral} from "../HypERC20Collateral.sol";
+import {TokenMessage} from "../libs/TokenMessage.sol";
 import {TokenRouter} from "../libs/TokenRouter.sol";
 import {ERC20Collateral} from "../libs/TokenCollateral.sol";
 import {LpCollateralRouterStorage} from "../libs/LpCollateralRouter.sol";
@@ -41,7 +41,7 @@ contract HypFiatToken is TokenRouter {
 
     /**
      * @inheritdoc TokenRouter
-     * @dev Token fees are not supported for fiat tokens. Transfers and quotes revert until a configured fee recipient is removed.
+     * @dev Warp fees paid to a fee recipient are unsupported. IGP fees use the fee hook.
      */
     function feeRecipient() public view override returns (address) {
         require(
@@ -53,13 +53,35 @@ contract HypFiatToken is TokenRouter {
 
     /**
      * @inheritdoc TokenRouter
-     * @dev Overrides to burn tokens on outbound transfer.
+     * @dev Collect the principal and fees together, but burn only the local principal.
      */
-    function _transferFromSender(uint256 _amount) internal override {
-        // transfer amount to address(this)
-        wrappedToken._transferFromSender(_amount);
-        // burn amount of address(this) balance
+    function _transferRemote(
+        uint32 _destination,
+        bytes32 _recipient,
+        uint256 _amount
+    ) internal override returns (bytes32) {
+        (, uint256 remainingNativeValue) = _calculateFeesAndCharge(
+            _destination,
+            _recipient,
+            _amount,
+            msg.value
+        );
         wrappedToken.burn(_amount);
+
+        uint256 scaledAmount = _outboundAmount(_amount);
+        return
+            _emitAndDispatch(
+                _destination,
+                _recipient,
+                scaledAmount,
+                remainingNativeValue,
+                TokenMessage.format(_recipient, scaledAmount)
+            );
+    }
+
+    /// @inheritdoc TokenRouter
+    function _transferFromSender(uint256 _amount) internal override {
+        wrappedToken._transferFromSender(_amount);
     }
 
     /**
