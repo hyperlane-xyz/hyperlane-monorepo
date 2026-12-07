@@ -8,7 +8,7 @@ use crate::adapter::chains::ethereum::tests::MockEvmProvider;
 use crate::adapter::AdaptsChain;
 use crate::tests::evm::test_utils::mock_ethereum_adapter;
 use crate::tests::test_utils::tmp_dbs;
-use crate::{TransactionStatus, TransactionUuid};
+use crate::{TransactionDropReason, TransactionStatus, TransactionUuid};
 
 #[tokio::test]
 async fn test_other_boundary_refresh_cannot_consume_reorg_transition() {
@@ -100,4 +100,68 @@ async fn test_other_boundary_refresh_cannot_consume_reorg_transition() {
         .await
         .unwrap();
     assert!(adapter.get_reprocess_txs().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reorg_does_not_reprocess_operator_dropped_transaction() {
+    let (payload_db, tx_db, nonce_db) = tmp_dbs();
+    let mut provider = MockEvmProvider::new();
+    provider
+        .expect_get_next_nonce_on_finalized_block()
+        .times(1)
+        .returning(|_, _| Ok(U256::from(91)));
+    let signer = Address::random();
+    let adapter = mock_ethereum_adapter(
+        provider,
+        payload_db,
+        tx_db.clone(),
+        nonce_db,
+        signer,
+        Duration::from_secs(60),
+        Duration::from_millis(1),
+    );
+    adapter
+        .nonce_manager
+        .state
+        .set_finalized_nonce_test(&U256::from(100))
+        .await
+        .unwrap();
+    // Another transaction filled nonce 95 outside Lander, so the nonce still maps to
+    // the transaction the operator dropped.
+    let dropped_tx_uuid = TransactionUuid::random();
+    let dropped_tx = dummy_tx(
+        dropped_tx_uuid.clone(),
+        TransactionStatus::Dropped(TransactionDropReason::OperatorRequest),
+        Some(U256::from(95)),
+        Some(signer),
+    );
+    tx_db.store_transaction_by_uuid(&dropped_tx).await.unwrap();
+    adapter
+        .nonce_manager
+        .state
+        .set_tracked_tx_uuid_test(&U256::from(95), &dropped_tx_uuid)
+        .await
+        .unwrap();
+    let finalized_tx_uuid = TransactionUuid::random();
+    let finalized_tx = dummy_tx(
+        finalized_tx_uuid.clone(),
+        TransactionStatus::Finalized,
+        Some(U256::from(100)),
+        Some(signer),
+    );
+    tx_db
+        .store_transaction_by_uuid(&finalized_tx)
+        .await
+        .unwrap();
+    adapter
+        .nonce_manager
+        .state
+        .set_tracked_tx_uuid_test(&U256::from(100), &finalized_tx_uuid)
+        .await
+        .unwrap();
+
+    let reprocess_txs = adapter.get_reprocess_txs().await.unwrap();
+
+    assert_eq!(reprocess_txs.len(), 1);
+    assert_eq!(reprocess_txs[0].uuid, finalized_tx_uuid);
 }

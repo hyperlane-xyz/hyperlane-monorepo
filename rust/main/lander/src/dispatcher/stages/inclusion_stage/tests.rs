@@ -23,7 +23,7 @@ use crate::transaction::{
 use crate::{CommandEntrypoint, DispatcherEntrypoint, FullPayload};
 
 use super::{
-    SubmitOutcome, MAX_REPROCESS_TXS_POLL_RATE, MAX_TX_STATUS_CHECK_DELAY, OPERATOR_DROP_REASON,
+    SubmitOutcome, MAX_REPROCESS_TXS_POLL_RATE, MAX_TX_STATUS_CHECK_DELAY,
     REPROCESS_TXS_LIVENESS_RATE, STAGE_NAME,
 };
 
@@ -1657,7 +1657,7 @@ async fn drop_without_scan(
 }
 
 fn operator_dropped() -> TransactionStatus {
-    TransactionStatus::Dropped(TxDropReason::Other(OPERATOR_DROP_REASON.to_owned()))
+    TransactionStatus::Dropped(TxDropReason::OperatorRequest)
 }
 
 /// Assert a refused drop left the pending transaction pooled and unchanged.

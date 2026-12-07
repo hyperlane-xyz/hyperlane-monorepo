@@ -35,8 +35,6 @@ pub type InclusionStagePool = Arc<Mutex<HashMap<TransactionUuid, Transaction>>>;
 
 pub const STAGE_NAME: &str = "InclusionStage";
 
-const OPERATOR_DROP_REASON: &str = "Dropped on operator request";
-
 const MIN_TX_STATUS_CHECK_DELAY: Duration = Duration::from_millis(100);
 // Upper bound on how rarely a long-pending tx is re-checked. Caps the
 // exponential backoff so a tx that never lands on-chain stops spamming the RPC
@@ -756,13 +754,7 @@ impl InclusionStage {
             return Ok(DropTransactionOutcome::NotDroppable(chain_status));
         }
         warn!(?tx, "Dropping transaction on operator request");
-        Self::drop_tx(
-            state,
-            &mut tx,
-            TxDropReason::Other(OPERATOR_DROP_REASON.to_owned()),
-            pool,
-        )
-        .await?;
+        Self::drop_tx(state, &mut tx, TxDropReason::OperatorRequest, pool).await?;
         Ok(DropTransactionOutcome::Dropped)
     }
 
