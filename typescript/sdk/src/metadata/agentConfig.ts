@@ -987,7 +987,7 @@ export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
     config.allowRpcIndexingFallback === false &&
     !config.explorerApiUrl &&
     config.websocketUrl &&
-    new URL(config.websocketUrl).href !== PUBLIC_EXPLORER_WEBSOCKET_URL
+    config.websocketUrl !== PUBLIC_EXPLORER_WEBSOCKET_URL
   ) {
     ctx.addIssue({
       code: 'custom',

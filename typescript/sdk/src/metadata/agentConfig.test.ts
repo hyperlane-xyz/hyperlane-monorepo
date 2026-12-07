@@ -607,6 +607,7 @@ describe('ValidatorAgentConfigSchema live indexing', () => {
     ).to.be.true;
     // Unset websocketUrl resolves from the origin domain type in the validator.
     expect(parse({})).to.be.true;
+    expect(parse({ websocketUrl: 'not a url' })).to.be.false;
   });
 
   it('accepts disabled RPC indexing fallback and HTTP(S) Explorer endpoints', () => {
