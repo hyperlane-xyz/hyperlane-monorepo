@@ -165,6 +165,7 @@ mockall::mock! {
         async fn get_next_nonce_on_finalized_block(&self, address: &Address, reorg_period: &EthereumReorgPeriod) -> ChainResult<U256>;
 
         async fn get_balance(&self, address: &Address) -> ChainResult<U256>;
+        async fn get_gas_price(&self) -> ChainResult<U256>;
 
         /// Get the fee history
         async fn fee_history(

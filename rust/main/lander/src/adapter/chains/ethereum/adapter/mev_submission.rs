@@ -1086,6 +1086,9 @@ mod tests {
         ) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
             self.rest.get_balance(address).await
         }
+        async fn get_gas_price(&self) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
+            self.rest.get_gas_price().await
+        }
         fn get_signer(&self) -> Option<H160> {
             self.rest.get_signer()
         }
