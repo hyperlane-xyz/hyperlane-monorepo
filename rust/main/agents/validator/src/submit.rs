@@ -375,18 +375,14 @@ impl ValidatorSubmitter {
                 sleep(Duration::from_secs(1)).await;
             }
             // Each candidate shares a short count-lookup budget across its pages.
-            // Start it on the first page read, after storage and checkpoint reads.
+            // It starts at the first RPC count lookup, after any Explorer read.
             let count_lookup_deadlines: Vec<std::sync::OnceLock<tokio::time::Instant>> =
                 vec![std::sync::OnceLock::new(); reader.endpoint_count()];
+            let deadlines = &count_lookup_deadlines;
             let bootstrap = async {
                 let start = self
-                    .chain_start(reader, |slot, first, end, height| {
-                        let deadline = *count_lookup_deadlines[slot].get_or_init(|| {
-                            tokio::time::Instant::now()
-                                .checked_add(Duration::from_secs(1))
-                                .expect("one-second deadline fits")
-                        });
-                        recovery.frontier_page(api, first, end, height, Some(deadline))
+                    .chain_start(reader, move |slot, first, end, height| {
+                        recovery.frontier_page(api, first, end, height, Some(&deadlines[slot]))
                     })
                     .await?;
                 start.map(|start| start.resume(&recovery.db)).transpose()

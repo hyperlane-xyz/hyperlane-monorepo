@@ -63,13 +63,15 @@ pub(super) async fn observe_cached(
             head.clone()
         } else {
             match source.header(height.into()).await {
-                Err(error) if height == state.indexed => {
+                // A diverged provisional tip can walk back to a pruned ancestor.
+                // Recovery replays from the confirmed frontier and rechecks it.
+                Err(error) => {
                     let Some(proof) = source.pruned_checkpoint(height).await? else {
                         return Err(error);
                     };
                     return recover_pruned(source, store, &state, proof, cache, lease).await;
                 }
-                result => result?,
+                Ok(header) => header,
             }
         };
         if store.hash(height).await? == Some(header.hash) {
@@ -122,12 +124,12 @@ async fn recover_pruned(
         "Finalized block hash disagrees with state"
     );
     let (anchor, mut tree) = store.confirmed_frontier(state.confirmed).await?;
-    if state.indexed != state.confirmed {
-        if let Ok(header) = source.fresh_header(state.confirmed.into()).await {
-            if header.hash != anchor {
-                store.pause(true).await?;
-                eyre::bail!("Reorg crossed published history; operator repair required");
-            }
+    // Recheck even at `indexed == confirmed`: the read that triggered recovery
+    // can fail on one RPC while another still serves a conflicting hash.
+    if let Ok(header) = source.fresh_header(state.confirmed.into()).await {
+        if header.hash != anchor {
+            store.pause(true).await?;
+            eyre::bail!("Reorg crossed published history; operator repair required");
         }
     }
     let mut counts = store
@@ -356,8 +358,21 @@ pub(super) async fn ingest_cached(
         "Event outside requested block range"
     );
     let sequences = advance_sequences(&batch.events, start_counts);
+    // Indexed-boundary counts cover only dispatches and insertions. A forward
+    // gap in those streams can leave the prefix complete; other gaps cannot.
+    let unprovable_gap = sequences.is_err()
+        && advance_sequences(
+            batch.events.iter().filter(|event| {
+                matches!(
+                    event.data,
+                    source::EventData::Delivery(_) | source::EventData::Gas { .. }
+                )
+            }),
+            start_counts,
+        )
+        .is_err();
     let replay_provisional = overlaps_indexed
-        || sequences.is_err()
+        || unprovable_gap
         || count_cache.proven_through.unwrap_or(state.confirmed) < state.indexed;
     let validated_counts = match sequences.and_then(|counts| {
         ensure!(!overlaps_indexed, "Sequence page overlaps indexed history");
@@ -507,7 +522,10 @@ impl CountCache {
     }
 }
 
-pub(super) fn advance_sequences(events: &[source::Event], mut next: [u32; 4]) -> Result<[u32; 4]> {
+pub(super) fn advance_sequences<'a>(
+    events: impl IntoIterator<Item = &'a source::Event>,
+    mut next: [u32; 4],
+) -> Result<[u32; 4]> {
     const STREAMS: [&str; 4] = ["dispatch", "delivery", "gas payment", "insertion"];
     for event in events {
         let (stream, index) = match &event.data {

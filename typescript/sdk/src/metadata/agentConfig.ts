@@ -931,11 +931,15 @@ export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
   lightweight: z
     .never()
     .optional()
-    .describe('Removed: RPC indexing is required.'),
+    .describe(
+      'Removed. Use allowRpcIndexingFallback: false with explorerApiUrl to avoid routine RPC log indexing.',
+    ),
   leightweigt: z
     .never()
     .optional()
-    .describe('Removed: RPC indexing is required.'),
+    .describe(
+      'Removed. Use allowRpcIndexingFallback: false with explorerApiUrl to avoid routine RPC log indexing.',
+    ),
   skipAnnounce: z
     .boolean()
     .optional()

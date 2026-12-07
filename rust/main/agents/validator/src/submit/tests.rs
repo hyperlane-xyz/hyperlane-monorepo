@@ -5524,6 +5524,48 @@ async fn count_lookup_budget_starts_with_each_candidate_page() {
     assert_eq!(*ranges.lock().expect("RPC scans"), vec![1_000_000]);
 }
 
+/// Explorer fails only after the one-second count budget would have elapsed.
+/// The RPC count lookup must still get its budget and avoid a log scan.
+#[tokio::test]
+async fn slow_explorer_failure_leaves_the_count_lookup_budget() {
+    use crate::explorer::tests::serve_async;
+
+    let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut recovery, _directory) = rpc_recovery_fixture(SlowRecoveryIndexer {
+        ranges: ranges.clone(),
+        count_stalls: false,
+    });
+    // A log scan would walk back from the tip in four-block ranges.
+    recovery.index_settings.chunk_size = 4;
+    let api = serve_async(
+        |_| async {
+            sleep(Duration::from_millis(1500)).await;
+            serde_json::json!({"errors": [{"message": "unavailable"}]})
+        },
+        0,
+        H256::zero(),
+    )
+    .await;
+    let mut hook = MockMerkleTreeHook::new();
+    hook.expect_tree().returning(|_| {
+        let mut tree = frontier_fixture(1);
+        tree.block_height = Some(1_000_000);
+        Ok(tree)
+    });
+    hook.expect_latest_checkpoint()
+        .returning(|_| Ok(consensus_checkpoints(1).pop().expect("vote")));
+    let reader = CheckpointReader::single(Arc::new(hook));
+    let submitter = consensus_test_submitter(Arc::default(), Arc::default());
+    let start = tokio::time::timeout(
+        Duration::from_secs(10),
+        submitter.bootstrap_frontier(&reader, &recovery, Some(&api)),
+    )
+    .await
+    .expect("bounded bootstrap");
+    assert!(start.is_some());
+    assert_eq!(*ranges.lock().expect("RPC scans"), vec![1_000_000]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn recovery_resumes_completed_ranges_after_resample_timeout() {
     let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
