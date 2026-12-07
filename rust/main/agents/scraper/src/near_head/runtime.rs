@@ -325,11 +325,17 @@ impl Worker {
                             ?counts,
                             "Unproven provisional suffix is incomplete; replaying it"
                         );
-                        self.store.rewind_to_confirmed(&observed).await?;
-                        count_cache.boundary = None;
-                        count_cache.proven_through = Some(observed.confirmed);
+                        count_cache
+                            .retry_gap(
+                                self.source.as_ref(),
+                                &self.store,
+                                &observed,
+                                self.chunk_size,
+                            )
+                            .await?;
                         // A rewind leaves the head unhealthy until it is observed again.
                         observed = observe(self.source.as_ref(), &self.store).await?;
+                        count_cache.proven_through = Some(observed.confirmed);
                     }
                     unproven_suffix = false;
                 }
@@ -434,10 +440,9 @@ impl Worker {
                     self.store.checkpoint(proven).await?
                 };
             } else if !unavailable && !stale && incomplete {
-                if state.indexed > state.confirmed {
-                    self.store.rewind_to_confirmed(&state).await?;
-                }
-                count_cache.boundary = None;
+                count_cache
+                    .retry_gap(self.source.as_ref(), &self.store, &state, self.chunk_size)
+                    .await?;
                 ingestion = Err(eyre::eyre!("Incomplete event range at provider tip"));
             }
         }

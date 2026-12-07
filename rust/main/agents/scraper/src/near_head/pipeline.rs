@@ -72,6 +72,16 @@ pub(super) struct CountCache {
     pub(super) event_slots: [u64; 3],
 }
 
+/// Sequence sources page by nonce internally. Only block-indexed reads need
+/// their height range limited by the configured chunk size.
+fn page_end(source: &dyn Source, after: u64, head: u64, chunk_size: u64) -> u64 {
+    if source.indexes_by_sequence() {
+        head
+    } else {
+        head.min(after.saturating_add(chunk_size))
+    }
+}
+
 /// Returns (more indexing work, appended events).
 pub(super) async fn ingest_cached(
     source: &dyn Source,
@@ -104,14 +114,7 @@ pub(super) async fn ingest_cached(
             counts
         }
     };
-    let requested_end = if source.indexes_by_sequence() {
-        // Sequence paging is already bounded by its configured page size. Use
-        // the observed head as the block boundary so sparse-slot chains do not
-        // turn a sequence page into thousands of one-slot ingestion cycles.
-        available_head
-    } else {
-        available_head.min(state.indexed.saturating_add(chunk_size))
-    };
+    let requested_end = page_end(source, state.indexed, available_head, chunk_size);
     if source.has_events_after(start_counts).await? == Some(false) {
         let boundary = source
             .range_end(state.indexed, requested_end, available_head)
@@ -154,14 +157,38 @@ pub(super) async fn ingest_cached(
         source.events_after(state.indexed.saturating_add(1), end, start_counts),
         end_counts,
     )?;
-    if end_counts.is_none()
-        && batch
-            .events
-            .iter()
-            .any(|event| event.block_number <= state.confirmed)
-    {
-        eyre::bail!("Event range crossed confirmed history");
-    }
+    // Native sequence pages can reveal a late event behind the block cursor.
+    let overlaps_indexed = batch.events.iter().any(|e| e.block_number <= state.indexed);
+    ensure!(
+        !overlaps_indexed || source.indexes_by_sequence(),
+        "Event outside requested block range"
+    );
+    let sequences = advance_sequences(&batch.events, start_counts);
+    let replay_provisional = overlaps_indexed
+        || sequences.is_err()
+        || count_cache.proven_through.unwrap_or(state.confirmed) < state.indexed;
+    let validated_counts = match sequences.and_then(|counts| {
+        ensure!(!overlaps_indexed, "Sequence page overlaps indexed history");
+        ensure!(
+            end_counts.is_none_or(|end| end == [counts[0], counts[3]]),
+            "Incomplete event range"
+        );
+        Ok(counts)
+    }) {
+        Ok(counts) => counts,
+        Err(error) => {
+            if state.indexed == state.confirmed || replay_provisional {
+                count_cache
+                    .retry_gap(source, store, state, chunk_size)
+                    .await?;
+            } else {
+                // A previously proven suffix may have come from stale RPC data.
+                // Recheck it on the next poll before treating this as a forward-only gap.
+                count_cache.proven_through = None;
+            }
+            return Err(error);
+        }
+    };
     ensure!(
         batch.through > state.indexed,
         "Event batch made no block progress"
@@ -174,29 +201,6 @@ pub(super) async fn ingest_cached(
     }
     let events = batch.events;
     let event_count = events.len();
-    let validated_counts = match advance_sequences(&events, start_counts) {
-        Ok(counts) => counts,
-        Err(error) => {
-            if state.indexed > state.confirmed {
-                store.rewind_to_confirmed(state).await?;
-            }
-            count_cache.boundary = None;
-            return Err(error);
-        }
-    };
-    if let Some(end_counts) = end_counts {
-        if validated_counts[0] != end_counts[0] || validated_counts[3] != end_counts[1] {
-            // With an unproven provisional suffix the missing events may be in an
-            // earlier range; replay it instead of failing the same way forever.
-            // Otherwise everything before this range is proven and a retry suffices.
-            let unproven = count_cache.proven_through.unwrap_or(state.confirmed) < state.indexed;
-            if unproven && state.indexed > state.confirmed {
-                store.rewind_to_confirmed(state).await?;
-                count_cache.boundary = None;
-            }
-            eyre::bail!("Incomplete event range");
-        }
-    }
     let mut event_slots = count_cache.event_slots;
     for event in events {
         ensure!(
@@ -256,6 +260,76 @@ pub(super) async fn ingest_cached(
         count_cache.proven_through = Some(end);
     }
     Ok((end < state.head, event_count > 0))
+}
+
+impl CountCache {
+    /// A forward retry cannot see a sequence behind its confirmed cursor. Reread
+    /// the retained empty suffix only on a gap, using the source's native paging.
+    pub(super) async fn retry_gap(
+        &mut self,
+        source: &dyn Source,
+        store: &Store,
+        state: &State,
+        chunk_size: u64,
+    ) -> Result<()> {
+        self.boundary = None;
+        self.proven_through = None;
+        let confirmed;
+        let state = if state.indexed > state.confirmed {
+            store.rewind_to_confirmed(state).await?;
+            confirmed = store
+                .state()
+                .await?
+                .ok_or_else(|| eyre::eyre!("Missing rewound head"))?;
+            &confirmed
+        } else {
+            state
+        };
+        let Some(height) = store.empty_suffix_anchor(state.confirmed).await? else {
+            return Ok(());
+        };
+        let sequences = store.sequence_counts().await?;
+        let mut cursor = height;
+        while cursor < state.confirmed {
+            let end = page_end(source, cursor, state.confirmed, chunk_size);
+            let batch = source
+                .events_after(cursor.saturating_add(1), end, sequences)
+                .await?;
+            ensure!(
+                cursor < batch.through && batch.through <= end,
+                "Invalid gap retry range"
+            );
+            for event in &batch.events {
+                ensure!(
+                    event.block_number > cursor && event.block_number <= batch.through,
+                    "Event outside gap retry range"
+                );
+                if advance_sequences(std::slice::from_ref(event), sequences)? == sequences {
+                    continue;
+                }
+                let header = source.fresh_header(event.block_number.into()).await?;
+                ensure!(
+                    event.block_hash.is_zero() || event.block_hash == header.hash,
+                    "Cannot verify historical sequence on the canonical chain"
+                );
+                let anchor = source.fresh_header(height.into()).await?;
+                ensure!(
+                    source.fresh_header(state.confirmed.into()).await?.hash == state.hash,
+                    "Confirmed block changed during gap retry"
+                );
+                store.rewind(state, Some(&anchor)).await?;
+                warn!(
+                    domain = store.domain,
+                    height,
+                    missing_at = event.block_number,
+                    "Replaying missing sequence behind confirmed cursor"
+                );
+                return Ok(());
+            }
+            cursor = batch.through;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn advance_sequences(events: &[source::Event], mut next: [u32; 4]) -> Result<[u32; 4]> {
