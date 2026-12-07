@@ -19,17 +19,17 @@ use solana_sdk::signature::Signature;
 use solana_sdk::signer::Signer;
 use solana_sdk::transaction::{Transaction, VersionedTransaction};
 use solana_transaction_status::{
-    option_serializer::OptionSerializer, EncodedTransactionWithStatusMeta, UiTransaction,
-    UiTransactionStatusMeta,
+    option_serializer::OptionSerializer, EncodedTransactionWithStatusMeta, UiConfirmedBlock,
+    UiTransaction, UiTransactionStatusMeta,
 };
 use solana_transaction_status::{TransactionStatus, UiReturnDataEncoding};
 use tokio::sync::{OnceCell, RwLock};
 use tracing::warn;
 
 use hyperlane_core::{
-    utils::to_atto, BlockInfo, ChainCommunicationError, ChainInfo, ChainResult, HyperlaneChain,
-    HyperlaneDomain, HyperlaneProvider, HyperlaneProviderError, NativeToken, TxnInfo,
-    TxnReceiptInfo, H256, H512, U256,
+    utils::to_atto, BlockInfo, ChainCommunicationError, ChainInfo, ChainResult,
+    FinalizedEventState, HyperlaneChain, HyperlaneDomain, HyperlaneProvider,
+    HyperlaneProviderError, NativeToken, TxnInfo, TxnReceiptInfo, H256, H512, U256,
 };
 use hyperlane_sealevel_interchain_security_module_interface::{
     InterchainSecurityModuleInstruction, VerifyInstruction, VERIFY_ACCOUNT_METAS_PDA_SEEDS,
@@ -127,6 +127,17 @@ pub trait SealevelProviderForLander: Send + Sync {
     /// exits at the processed commitment level (as opposite to finalized),
     /// it should be enough.
     async fn get_account(&self, account: Pubkey) -> ChainResult<Option<Account>>;
+}
+
+pub(crate) fn block_info(slot: u64, block: UiConfirmedBlock) -> ChainResult<BlockInfo> {
+    let timestamp = block
+        .block_time
+        .ok_or(HyperlaneProviderError::CouldNotFindBlockByHeight(slot))?;
+    Ok(BlockInfo {
+        hash: decode_h256(&block.blockhash)?,
+        timestamp: timestamp as u64,
+        number: slot,
+    })
 }
 
 /// A wrapper around a Sealevel provider to get generic blockchain information.
@@ -692,23 +703,6 @@ impl SealevelProvider {
         Ok(signed_tx)
     }
 
-    async fn block_info_by_height(&self, slot: u64) -> Result<BlockInfo, ChainCommunicationError> {
-        let confirmed_block = self.rpc_client.get_block_info(slot).await?;
-
-        let block_hash = decode_h256(&confirmed_block.blockhash)?;
-
-        let block_time = confirmed_block
-            .block_time
-            .ok_or(HyperlaneProviderError::CouldNotFindBlockByHeight(slot))?;
-
-        let block_info = BlockInfo {
-            hash: block_hash,
-            timestamp: block_time as u64,
-            number: slot,
-        };
-        Ok(block_info)
-    }
-
     /// Simulates an Instruction that will return a list of AccountMetas.
     pub async fn get_account_metas(
         &self,
@@ -846,8 +840,23 @@ impl HyperlaneChain for SealevelProvider {
 #[async_trait]
 impl HyperlaneProvider for SealevelProvider {
     async fn get_block_by_height(&self, slot: u64) -> ChainResult<BlockInfo> {
-        let block_info = self.block_info_by_height(slot).await?;
-        Ok(block_info)
+        block_info(slot, self.rpc_client.get_block_info(slot).await?)
+    }
+
+    async fn finalized_state_after_pruning(
+        &self,
+        checkpoint: u64,
+        mailbox: H256,
+        hook: H256,
+        paymaster: H256,
+    ) -> ChainResult<Option<FinalizedEventState>> {
+        // The Sealevel mailbox is the Merkle hook and emits one leaf per dispatch.
+        if hook != mailbox {
+            return Ok(None);
+        }
+        self.rpc_client
+            .finalized_state_after_pruning(checkpoint, self.domain.id(), mailbox, paymaster)
+            .await
     }
 
     fn is_block_unavailable(&self, error: &ChainCommunicationError) -> bool {
