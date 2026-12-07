@@ -852,6 +852,9 @@ export const ScraperAgentConfigSchema = AgentConfigSchema.extend({
 
 export type ScraperConfig = z.infer<typeof ScraperAgentConfigSchema>;
 
+const PUBLIC_EXPLORER_WEBSOCKET_URL =
+  'wss://explorer-api.hyperlane.xyz/validators';
+
 export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
   db: z
     .string()
@@ -977,6 +980,22 @@ export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
     .describe(
       'Live Merkle tree insertions from /validators without query parameters. Explorer or RPC supplies history before an RPC-verified live-start handoff. Checkpoint roots are verified through configured RPCs before signing.',
     ),
+}).superRefine((config, ctx) => {
+  // Mirror the validator: only the public WebSocket implies a GraphQL endpoint.
+  // Unset websocketUrl depends on the origin domain type, which Rust checks.
+  if (
+    config.allowRpcIndexingFallback === false &&
+    !config.explorerApiUrl &&
+    config.websocketUrl &&
+    new URL(config.websocketUrl).href !== PUBLIC_EXPLORER_WEBSOCKET_URL
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['explorerApiUrl'],
+      message:
+        'Set explorerApiUrl when allowRpcIndexingFallback is false with a custom websocketUrl',
+    });
+  }
 });
 
 export type ValidatorConfig = z.infer<typeof ValidatorAgentConfigSchema>;
