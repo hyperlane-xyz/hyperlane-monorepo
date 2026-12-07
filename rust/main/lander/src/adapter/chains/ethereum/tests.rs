@@ -164,6 +164,8 @@ mockall::mock! {
         /// Get the next nonce to use for a given address (using the finalized block)
         async fn get_next_nonce_on_finalized_block(&self, address: &Address, reorg_period: &EthereumReorgPeriod) -> ChainResult<U256>;
 
+        async fn get_balance(&self, address: &Address) -> ChainResult<U256>;
+
         /// Get the fee history
         async fn fee_history(
             &self,
@@ -182,6 +184,11 @@ mockall::mock! {
         fn get_signer(&self) -> Option<H160>;
         async fn get_chain_id(&self) -> ChainResult<u64>;
     }
+}
+
+/// Funds the signer beyond any fee, for tests that do not exercise the balance ceiling.
+pub fn mock_ample_balance(provider: &mut MockEvmProvider) {
+    provider.expect_get_balance().returning(|_| Ok(U256::MAX));
 }
 
 /// Expected transaction type for assertions in tests.

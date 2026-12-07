@@ -7,7 +7,7 @@ use ethers::types::transaction::eip2930::AccessList;
 use ethers::types::{Address, Eip1559TransactionRequest, NameOrAddress, U256 as EthersU256, U64};
 use hyperlane_core::{ChainCommunicationError, H256, U256};
 
-use crate::adapter::chains::ethereum::tests::MockEvmProvider;
+use crate::adapter::chains::ethereum::tests::{mock_ample_balance, MockEvmProvider};
 use crate::adapter::chains::ethereum::transaction::Precursor;
 use crate::adapter::{AdaptsChain, AdaptsChainAction};
 use crate::tests::evm::test_utils::mock_ethereum_adapter;
@@ -65,6 +65,7 @@ async fn test_submit_assigns_nonce() {
         }))
     });
 
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),
@@ -153,6 +154,7 @@ async fn test_submit_assigns_correct_nonce_after_reset() {
         }))
     });
 
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),
@@ -305,6 +307,7 @@ async fn test_multiple_submissions_after_reset() {
         }))
     });
 
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),
@@ -444,6 +447,7 @@ async fn submit_first_send_with_error(
         }))
     });
 
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),
@@ -541,6 +545,7 @@ async fn test_submit_after_reset_to_finalized_plus_one() {
         }))
     });
 
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),
@@ -655,6 +660,7 @@ async fn test_submit_with_interleaved_resets() {
         }))
     });
 
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),
@@ -810,6 +816,7 @@ async fn failed_nonce_read_keeps_transaction_and_nonce_state_unchanged() {
             ..Default::default()
         }))
     });
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),
@@ -891,6 +898,7 @@ async fn capped_fee_rejection_after_renonce_keeps_submission_retryable() {
                     ..Default::default()
                 }))
             });
+            mock_ample_balance(&mut provider);
             provider
                 .expect_fee_history()
                 .returning(|_, _, _| Ok(crate::tests::evm::test_utils::mock_fee_history(100, 10)));
@@ -1037,6 +1045,7 @@ async fn assert_gas_capped_transaction_is_rebroadcast(
             ..Default::default()
         }))
     });
+    mock_ample_balance(&mut provider);
     provider
         .expect_fee_history()
         .returning(|_, _, _| Ok(crate::tests::evm::test_utils::mock_fee_history(100, 10)));
@@ -1167,6 +1176,7 @@ async fn reassigned_nonce_is_broadcast_even_when_fees_are_unchanged() {
             ..Default::default()
         }))
     });
+    mock_ample_balance(&mut provider);
     provider
         .expect_fee_history()
         .returning(|_, _, _| Ok(crate::tests::evm::test_utils::mock_fee_history(100, 10)));
@@ -1236,6 +1246,7 @@ async fn test_submit_obeys_priority_fee_cap() {
                     ..Default::default()
                 }))
             });
+            mock_ample_balance(&mut provider);
             provider.expect_fee_history().returning(|_, _, _| {
                 Ok(ethers::types::FeeHistory {
                     oldest_block: 0.into(),
@@ -1308,6 +1319,7 @@ async fn fee_estimation_deferral_does_not_reserve_a_nonce() {
                 ))
             });
         } else {
+            mock_ample_balance(&mut provider);
             provider.expect_fee_history().returning(|_, _, _| {
                 Err(ChainCommunicationError::CustomError(
                     "RPC unavailable".into(),
@@ -1353,5 +1365,75 @@ async fn fee_estimation_deferral_does_not_reserve_a_nonce() {
             );
             assert!(tx.tx_hashes.is_empty());
         }
+    }
+}
+
+/// 12-05: the first price (552 gwei × 2,213,892 gas = 1.22 ETH) exceeded the
+/// 0.497 ETH balance. Submission defers without reserving a nonce or writing a price.
+#[tokio::test]
+async fn unaffordable_first_send_defers_without_a_nonce_or_price() {
+    use crate::adapter::chains::ethereum::gas_price::GasPrice;
+    use crate::adapter::chains::ethereum::tests::{dummy_evm_tx, ExpectedTxType};
+    use hyperlane_ethereum::TransactionOverrides;
+
+    const GWEI: u64 = 1_000_000_000;
+    let (payload_db, tx_db, nonce_db) = tmp_dbs();
+    let signer = Address::random();
+    let mut provider = MockEvmProvider::new();
+    provider.expect_get_block().returning(|_| {
+        Ok(Some(ethers::types::Block {
+            base_fee_per_gas: Some((100 * GWEI).into()),
+            ..Default::default()
+        }))
+    });
+    provider.expect_fee_history().returning(|_, _, _| {
+        Ok(crate::tests::evm::test_utils::mock_fee_history(
+            0,
+            GWEI as u32,
+        ))
+    });
+    provider
+        .expect_get_balance()
+        .withf(move |address| *address == signer)
+        .returning(|_| Ok(U256::from(497) * U256::from(10u64.pow(15))));
+    provider.expect_get_finalized_block_number().never();
+    provider.expect_get_next_nonce_on_finalized_block().never();
+    provider.expect_send().never();
+    let mut adapter = mock_ethereum_adapter(
+        provider,
+        payload_db,
+        tx_db,
+        nonce_db.clone(),
+        signer,
+        Duration::from_millis(100),
+        Duration::from_millis(100),
+    );
+    adapter.transaction_overrides = TransactionOverrides {
+        max_fee_per_gas: Some((552 * GWEI).into()),
+        max_priority_fee_per_gas: Some((2 * GWEI).into()),
+        ..Default::default()
+    };
+    let mut tx = dummy_evm_tx(
+        ExpectedTxType::Eip1559,
+        vec![],
+        crate::TransactionStatus::PendingInclusion,
+        signer,
+    );
+    tx.precursor_mut().tx.set_gas(2_213_892);
+    for _ in 0..2 {
+        assert!(matches!(
+            adapter.submit(&mut tx).await,
+            Err(LanderError::TxSubmissionDeferred)
+        ));
+        assert_eq!(tx.precursor().tx.nonce(), None);
+        assert_eq!(tx.precursor().extract_gas_price(), GasPrice::None);
+        assert_eq!(
+            nonce_db
+                .retrieve_nonce_by_transaction_uuid(&signer, &tx.uuid)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(tx.tx_hashes.is_empty());
     }
 }

@@ -15,7 +15,7 @@ use ethers::types::{Address, Eip1559TransactionRequest, NameOrAddress, U256 as E
 use hyperlane_core::{H256, U256};
 use tokio::sync::mpsc;
 
-use crate::adapter::chains::ethereum::tests::MockEvmProvider;
+use crate::adapter::chains::ethereum::tests::{mock_ample_balance, MockEvmProvider};
 use crate::adapter::chains::ethereum::transaction::Precursor;
 use crate::adapter::chains::ethereum::{EthereumAdapter, NonceManagerState};
 use crate::adapter::AdaptsChain;
@@ -67,6 +67,7 @@ fn provider(sent_nonces: Arc<Mutex<Vec<u64>>>) -> MockEvmProvider {
             ..Default::default()
         }))
     });
+    mock_ample_balance(&mut provider);
     provider.expect_fee_history().returning(|_, _, _| {
         Ok(ethers::types::FeeHistory {
             oldest_block: 0.into(),

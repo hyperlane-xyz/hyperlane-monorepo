@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,7 +17,7 @@ use hyperlane_core::{ChainCommunicationError, KnownHyperlaneDomain, H256, H512, 
 
 use crate::adapter::chains::ethereum::{
     apply_estimate_buffer_to_ethers,
-    tests::{ExpectedEvmTxState, ExpectedTxType, MockEvmProvider},
+    tests::{mock_ample_balance, ExpectedEvmTxState, ExpectedTxType, MockEvmProvider},
     Precursor,
 };
 use crate::dispatcher::{DispatcherState, InclusionStage, TransactionDb};
@@ -94,6 +95,7 @@ async fn test_inclusion_gas_spike() {
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
     // One receipt read per unique hash: include after the third submission.
@@ -232,6 +234,7 @@ async fn test_inclusion_gas_underpriced() {
     mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_default_fee_history(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
     // after the tx is sent and gets a tx hash, immediately report it in a finalized block
@@ -328,6 +331,7 @@ async fn test_tx_which_fails_simulation_after_submission_is_delivered() {
     let mut mock_evm_provider = MockEvmProvider::new();
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_default_fee_history(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
@@ -465,6 +469,7 @@ async fn test_inclusion_escalate_but_old_hash_finalized() {
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
     mock_default_fee_history(&mut mock_evm_provider);
 
@@ -557,6 +562,7 @@ async fn test_escalate_gas_and_upgrade_legacy_to_eip1559() {
     let mut mock_evm_provider = MockEvmProvider::new();
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_default_fee_history(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
@@ -653,6 +659,7 @@ async fn test_inclusion_estimate_gas_limit_error_drops_tx_and_payload() {
     let mut mock_evm_provider = MockEvmProvider::new();
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_default_fee_history(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
@@ -756,6 +763,7 @@ async fn test_inclusion_stage_nonce_too_low_error_does_not_drop_tx() {
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
     mock_default_fee_history(&mut mock_evm_provider);
 
@@ -976,6 +984,7 @@ async fn test_tx_finalized_but_failed() {
     let mut mock_evm_provider = MockEvmProvider::new();
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_default_fee_history(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
@@ -1118,6 +1127,7 @@ async fn test_tx_mempool_but_assigned_new_nonce() {
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
     mock_evm_provider.expect_fee_history().returning(|_, _, _| {
@@ -1313,6 +1323,7 @@ async fn assert_capped_rebroadcast_failure_keeps_tx(send_error: &'static str) {
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
     // Mock fee_history to return a gas price that ethers will use (200000 default)
@@ -1557,4 +1568,115 @@ async fn assert_tx_db_state(
             "Max fee per gas mismatch"
         );
     }
+}
+
+/// A pending first send the signer cannot afford stays pending with no nonce
+/// and no price, and is never dropped. After a top-up it goes out at the fresh price.
+#[tokio::test]
+#[traced_test]
+async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
+    let signer = H160::random();
+    let balance = Arc::new(AtomicU64::new(1));
+    let mut mock_evm_provider = MockEvmProvider::new();
+    mock_finalized_block_number(&mut mock_evm_provider);
+    mock_estimate_gas_limit(&mut mock_evm_provider);
+    mock_get_block(&mut mock_evm_provider);
+    mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
+    let observed_balance = balance.clone();
+    mock_evm_provider
+        .expect_get_balance()
+        .withf(move |address| *address == signer)
+        .returning(move |_| Ok(observed_balance.load(Ordering::Relaxed).into()));
+    mock_evm_provider
+        .expect_fee_history()
+        .returning(|_, _, _| Ok(mock_fee_history(0, 0)));
+    mock_evm_provider
+        .expect_get_transaction_receipt()
+        .returning(|_| Ok(None));
+    mock_evm_provider.expect_send().once().returning(|tx, _| {
+        assert_eq!(tx.nonce(), Some(&EthersU256::from(1)));
+        assert_eq!(tx.gas_price(), Some(EthersU256::from(200000)));
+        Ok(H256::random())
+    });
+
+    let dispatcher_state = mock_dispatcher_state_with_provider(
+        mock_evm_provider,
+        signer,
+        TEST_BLOCK_TIME,
+        TEST_MINIMUM_TIME_BETWEEN_RESUBMISSIONS,
+    );
+    let (finality_stage_sender, _finality_stage_receiver) = mpsc::channel(100);
+    let inclusion_stage_pool = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let created_tx = mock_evm_txs(
+        1,
+        &dispatcher_state.payload_db,
+        &dispatcher_state.tx_db,
+        TransactionStatus::PendingInclusion,
+        signer,
+        ExpectedTxType::Eip1559,
+    )
+    .await
+    .remove(0);
+    inclusion_stage_pool
+        .lock()
+        .await
+        .insert(created_tx.uuid.clone(), created_tx.clone());
+    let mock_domain = TEST_DOMAIN.as_str();
+
+    let mut expected = ExpectedEvmTxState {
+        nonce: None,
+        gas_limit: Some(*TEST_GAS_LIMIT),
+        gas_price: None,
+        priority_fee: None,
+        status: TransactionStatus::PendingInclusion,
+        retries: 0,
+        tx_type: ExpectedTxType::Eip1559,
+    };
+    for attempt in 0..3 {
+        InclusionStage::process_txs_step(
+            &inclusion_stage_pool,
+            &finality_stage_sender,
+            &dispatcher_state,
+            mock_domain,
+        )
+        .await
+        .unwrap();
+        expected.retries = attempt + 1;
+        assert_tx_db_state(&expected, &dispatcher_state.tx_db, &created_tx).await;
+        assert!(inclusion_stage_pool
+            .lock()
+            .await
+            .contains_key(&created_tx.uuid));
+        let payload = dispatcher_state
+            .payload_db
+            .retrieve_payload_by_uuid(&created_tx.payload_details[0].uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            payload.status,
+            PayloadStatus::InTransaction(TransactionStatus::PendingInclusion)
+        );
+    }
+
+    balance.store(u64::MAX, Ordering::Relaxed);
+    InclusionStage::process_txs_step(
+        &inclusion_stage_pool,
+        &finality_stage_sender,
+        &dispatcher_state,
+        mock_domain,
+    )
+    .await
+    .unwrap();
+    let sent = ExpectedEvmTxState {
+        nonce: Some(EthersU256::from(1)),
+        gas_price: Some(EthersU256::from(200000)),
+        priority_fee: Some(EthersU256::from(
+            EIP1559_FEE_ESTIMATION_DEFAULT_PRIORITY_FEE,
+        )),
+        status: TransactionStatus::Mempool,
+        retries: 4,
+        ..expected
+    };
+    assert_tx_db_state(&sent, &dispatcher_state.tx_db, &created_tx).await;
 }

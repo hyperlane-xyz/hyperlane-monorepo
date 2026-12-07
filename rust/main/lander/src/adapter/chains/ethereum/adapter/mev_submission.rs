@@ -129,7 +129,7 @@ mod tests {
     use crate::{
         adapter::{
             chains::ethereum::{
-                tests::{dummy_evm_tx, ExpectedTxType, MockEvmProvider},
+                tests::{dummy_evm_tx, mock_ample_balance, ExpectedTxType, MockEvmProvider},
                 transaction::Precursor,
             },
             AdaptsChain,
@@ -292,6 +292,7 @@ mod tests {
         mock_get_block(&mut normal);
         mock_get_next_nonce_on_finalized_block(&mut normal);
         mock_default_fee_history(&mut normal);
+        mock_ample_balance(&mut normal);
         normal
             .expect_batch()
             .returning(|_, _, precursors, _| Ok(precursors[0].clone()));
@@ -497,6 +498,7 @@ mod tests {
                         ..Default::default()
                     }))
                 });
+                mock_ample_balance(&mut estimator);
                 estimator.expect_fee_history().returning(|_, _, _| {
                     Ok(ethers::types::FeeHistory {
                         reward: vec![vec![8_000_000_000_u64.into()]],
@@ -1078,6 +1080,12 @@ mod tests {
         ) -> hyperlane_core::ChainResult<hyperlane_ethereum::ZksyncEstimateFeeResponse> {
             self.rest.zk_estimate_fee(tx).await
         }
+        async fn get_balance(
+            &self,
+            address: &ethers::types::Address,
+        ) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
+            self.rest.get_balance(address).await
+        }
         fn get_signer(&self) -> Option<H160> {
             self.rest.get_signer()
         }
@@ -1128,6 +1136,7 @@ mod tests {
         mock_get_block(&mut rest);
         mock_get_next_nonce_on_finalized_block(&mut rest);
         mock_default_fee_history(&mut rest);
+        mock_ample_balance(&mut rest);
         // The aggregate precursor targets a separate address, so it cannot be
         // mistaken for a member.
         rest.expect_batch().returning(|_, _, precursors, _| {
@@ -1603,6 +1612,7 @@ mod tests {
         mock_finalized_block_number(&mut rest);
         mock_get_block(&mut rest);
         mock_default_fee_history(&mut rest);
+        mock_ample_balance(&mut rest);
         rest.expect_batch()
             .returning(|_, _, precursors, _| Ok(precursors[0].clone()));
         let counter = simulations.clone();
