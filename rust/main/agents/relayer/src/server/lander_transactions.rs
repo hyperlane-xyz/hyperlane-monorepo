@@ -15,8 +15,9 @@ use hyperlane_base::server::utils::{
 };
 use lander::{CommandEntrypoint, DropTransactionOutcome, Transaction, TransactionUuid};
 
-/// Bounds the request while the inclusion stage finishes its current scan. A request
-/// that times out is still applied, so calling again reports its outcome.
+/// Bounds the wait for the inclusion stage, which applies a few drops per scan and
+/// only after startup recovery. The request is queued before the wait starts, so
+/// one that times out is still applied and calling again reports its outcome.
 const DROP_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, new)]
@@ -140,6 +141,12 @@ async fn drop_transaction(
             StatusCode::CONFLICT,
             format!(
                 "A payload of transaction {tx_uuid} is already delivered on chain; the transaction may have landed, so it was not dropped"
+            ),
+        )),
+        DropTransactionOutcome::TooManyPendingRequests => Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Too many drop requests are pending for domain {domain_id}; transaction {tx_uuid} was not queued, retry later"
             ),
         )),
     }
@@ -387,6 +394,20 @@ mod tests {
             .as_str()
             .expect("message")
             .contains("already delivered"));
+    }
+
+    #[tokio::test]
+    async fn full_drop_queue_returns_service_unavailable() {
+        let (status, body) = post_drop(
+            StubEntrypoint::dropping(Some(|| Ok(DropTransactionOutcome::TooManyPendingRequests))),
+            DOMAIN_ID,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body["message"]
+            .as_str()
+            .expect("message")
+            .contains("was not queued"));
     }
 
     #[tokio::test]

@@ -16,7 +16,8 @@ pub trait CommandEntrypoint: Sync + Send {
     ) -> Result<Option<Transaction>, LanderError>;
 
     /// Drop a transaction awaiting inclusion, releasing its payloads and nonce.
-    /// The drop is applied by the inclusion stage even if the caller stops waiting.
+    /// The request is queued before this first awaits, and the inclusion stage
+    /// applies it even if the caller stops waiting.
     async fn drop_transaction(
         &self,
         tx_uuid: TransactionUuid,
@@ -44,14 +45,12 @@ impl CommandEntrypoint for DispatcherEntrypoint {
         &self,
         tx_uuid: TransactionUuid,
     ) -> Result<DropTransactionOutcome, LanderError> {
-        // Recovery loads pending transactions into the inclusion pool. Before it
-        // completes, a pending transaction would be reported as not droppable.
-        self.inner.wait_for_recovery().await;
-        self.inner
-            .request_tx_drop(tx_uuid)
-            .await
-            .await
-            .map_err(|_| LanderError::ChannelClosed)?
+        // Queue before waiting on anything else: the inclusion stage holds the request
+        // until recovery completes, so a caller that times out has still queued it.
+        let Some(response) = self.inner.request_tx_drop(tx_uuid).await else {
+            return Ok(DropTransactionOutcome::TooManyPendingRequests);
+        };
+        response.await.map_err(|_| LanderError::ChannelClosed)?
     }
 }
 

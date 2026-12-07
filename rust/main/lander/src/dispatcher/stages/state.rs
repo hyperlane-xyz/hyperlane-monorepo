@@ -46,7 +46,12 @@ pub enum DropTransactionOutcome {
     /// A payload of the transaction is already delivered on chain, so the transaction
     /// may have landed. It was left unchanged for Lander to confirm.
     PayloadDelivered,
+    /// Too many drop requests are outstanding for this domain; nothing was queued.
+    TooManyPendingRequests,
 }
+
+/// Bounds the drop requests a domain holds while its inclusion stage drains them.
+pub(crate) const MAX_PENDING_DROP_REQUESTS: usize = 32;
 
 /// An operator request to drop a transaction, answered by the inclusion stage.
 pub(crate) struct DropRequest {
@@ -96,6 +101,10 @@ impl RecoveryGate {
     fn open(&self) {
         self.ready.store(true, Ordering::Release);
         self.activity.notify_waiters();
+    }
+
+    fn is_open(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 }
 
@@ -157,22 +166,35 @@ impl DispatcherState {
         self.reprocess_txs_wakeup.notified().await;
     }
 
-    /// Queue a drop request for the inclusion stage. The request is applied even if
+    /// Queue a drop request for the inclusion stage, or return `None` when the domain
+    /// already holds `MAX_PENDING_DROP_REQUESTS`. A queued request is applied even if
     /// the returned receiver is dropped before the inclusion stage answers.
     pub(crate) async fn request_tx_drop(
         &self,
         tx_uuid: TransactionUuid,
-    ) -> oneshot::Receiver<Result<DropTransactionOutcome, LanderError>> {
+    ) -> Option<oneshot::Receiver<Result<DropTransactionOutcome, LanderError>>> {
+        let mut drop_requests = self.drop_requests.lock().await;
+        if drop_requests.len() >= MAX_PENDING_DROP_REQUESTS {
+            return None;
+        }
         let (respond_to, response) = oneshot::channel();
-        self.drop_requests.lock().await.push(DropRequest {
+        drop_requests.push(DropRequest {
             tx_uuid,
             respond_to,
         });
-        response
+        Some(response)
     }
 
-    pub(crate) async fn take_drop_requests(&self) -> Vec<DropRequest> {
-        std::mem::take(&mut *self.drop_requests.lock().await)
+    /// Take up to `limit` of the oldest drop requests. Requests stay queued until
+    /// recovery has loaded pending transactions into the inclusion pool, since a
+    /// pending transaction absent from the pool would be reported as not droppable.
+    pub(crate) async fn take_drop_requests(&self, limit: usize) -> Vec<DropRequest> {
+        if !self.recovery_gate.is_open() {
+            return Vec::new();
+        }
+        let mut drop_requests = self.drop_requests.lock().await;
+        let taken = limit.min(drop_requests.len());
+        drop_requests.drain(..taken).collect()
     }
 
     pub async fn try_from_settings(

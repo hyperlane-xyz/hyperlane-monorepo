@@ -35,6 +35,11 @@ pub type InclusionStagePool = Arc<Mutex<HashMap<TransactionUuid, Transaction>>>;
 
 pub const STAGE_NAME: &str = "InclusionStage";
 
+// Each scan applies a few drop requests, so a backlog cannot delay inclusion work.
+const MAX_DROPS_PER_SCAN: usize = 4;
+// A slow chain read keeps the transaction rather than holding up the scan.
+const DROP_GUARD_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
 const MIN_TX_STATUS_CHECK_DELAY: Duration = Duration::from_millis(100);
 // Upper bound on how rarely a long-pending tx is re-checked. Caps the
 // exponential backoff so a tx that never lands on-chain stops spamming the RPC
@@ -699,7 +704,7 @@ impl InclusionStage {
     /// Apply queued operator drop requests. This runs in the task that resubmits
     /// transactions, so no in-flight submission can restore a dropped transaction.
     async fn apply_drop_requests(pool: &InclusionStagePool, state: &DispatcherState) {
-        for request in state.take_drop_requests().await {
+        for request in state.take_drop_requests(MAX_DROPS_PER_SCAN).await {
             let outcome = Self::drop_on_request(&request.tx_uuid, pool, state).await;
             info!(tx_uuid = ?request.tx_uuid, ?outcome, "Applied transaction drop request");
             // The requester may have stopped waiting; the outcome stands regardless.
@@ -730,11 +735,11 @@ impl InclusionStage {
         // Delivery is the reliable guard: a transaction that landed successfully has
         // delivered its payloads. Keep the transaction if delivery cannot be read.
         for payload in &tx.payload_details {
-            let delivered = with_rpc_operation(
+            let delivered = with_guard_deadline(with_rpc_operation(
                 RpcOperation::TransactionLifecycle,
                 state.adapter.payload_delivered(payload),
-            )
-            .await?;
+            ))
+            .await??;
             if delivered {
                 return Ok(DropTransactionOutcome::PayloadDelivered);
             }
@@ -742,11 +747,11 @@ impl InclusionStage {
         // Best effort: some adapters, EVM included, report failed receipt reads as
         // pending. Use the adapter's bounded batch read, since a long-pending
         // transaction can carry many replacement hashes.
-        let chain_status = with_rpc_operation(
+        let chain_status = with_guard_deadline(with_rpc_operation(
             RpcOperation::TransactionLifecycle,
             state.adapter.tx_statuses(std::slice::from_ref(&tx)),
-        )
-        .await
+        ))
+        .await?
         .into_iter()
         .next()
         .ok_or_else(|| eyre!("No status returned for transaction {tx_uuid}"))??;
@@ -772,4 +777,13 @@ impl InclusionStage {
             err.is_infra_error(),
         )
     }
+}
+
+/// Bound a chain read made before an operator drop. A timeout keeps the transaction.
+async fn with_guard_deadline<F: Future>(read: F) -> Result<F::Output, LanderError> {
+    tokio::time::timeout(DROP_GUARD_READ_TIMEOUT, read)
+        .await
+        .map_err(|_| {
+            LanderError::NetworkError("Timed out reading transaction state before drop".to_owned())
+        })
 }

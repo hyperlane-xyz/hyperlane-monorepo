@@ -9,7 +9,7 @@ use tokio::time::sleep;
 
 use crate::dispatcher::{
     metrics::DispatcherMetrics, DispatcherState, DropTransactionOutcome, InclusionStage,
-    InclusionStagePool, PayloadDb, TransactionDb,
+    InclusionStagePool, PayloadDb, TransactionDb, MAX_PENDING_DROP_REQUESTS,
 };
 use crate::error::LanderError;
 use crate::payload::{DropReason as PayloadDropReason, PayloadStatus};
@@ -23,8 +23,8 @@ use crate::transaction::{
 use crate::{CommandEntrypoint, DispatcherEntrypoint, FullPayload};
 
 use super::{
-    SubmitOutcome, MAX_REPROCESS_TXS_POLL_RATE, MAX_TX_STATUS_CHECK_DELAY,
-    REPROCESS_TXS_LIVENESS_RATE, STAGE_NAME,
+    with_guard_deadline, SubmitOutcome, MAX_DROPS_PER_SCAN, MAX_REPROCESS_TXS_POLL_RATE,
+    MAX_TX_STATUS_CHECK_DELAY, REPROCESS_TXS_LIVENESS_RATE, STAGE_NAME,
 };
 
 async fn yield_to_reprocess_task() {
@@ -1835,4 +1835,101 @@ async fn drop_request_applies_after_requester_stops_waiting() {
 
     assert!(are_no_txs_in_pool(txs.clone(), &pool).await);
     assert_tx_status(txs, &tx_db, &payload_db, operator_dropped()).await;
+}
+
+#[tokio::test]
+async fn drop_request_waits_for_recovery_before_applying() {
+    let (payload_db, tx_db, _) = tmp_dbs();
+    let state = DispatcherState::new_recovery_pending(
+        payload_db.clone(),
+        tx_db.clone(),
+        Arc::new(undelivered_and_pending()),
+        DispatcherMetrics::dummy_instance(),
+        "test".to_string(),
+    );
+    let pool = InclusionStagePool::default();
+    let txs = pooled_tx(
+        &pool,
+        &payload_db,
+        &tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+    let mut response = state
+        .request_tx_drop(txs[0].uuid.clone())
+        .await
+        .expect("request queued");
+
+    InclusionStage::apply_drop_requests(&pool, &state).await;
+    assert!(response.try_recv().is_err());
+    assert_still_pending(txs.clone(), &pool, &payload_db, &tx_db).await;
+
+    state.mark_recovery_complete();
+    InclusionStage::apply_drop_requests(&pool, &state).await;
+
+    assert_eq!(
+        response.await.unwrap().unwrap(),
+        DropTransactionOutcome::Dropped
+    );
+    assert_tx_status(txs, &tx_db, &payload_db, operator_dropped()).await;
+}
+
+#[tokio::test]
+async fn drop_requests_beyond_the_pending_limit_are_rejected() {
+    let (state, _, _, _) = drop_request_test_state(MockAdapter::new());
+    let mut queued = Vec::new();
+    for _ in 0..MAX_PENDING_DROP_REQUESTS {
+        queued.push(
+            state
+                .request_tx_drop(TransactionUuid::random())
+                .await
+                .expect("request queued"),
+        );
+    }
+
+    let outcome = DispatcherEntrypoint::from_inner(state.clone())
+        .drop_transaction(TransactionUuid::random())
+        .await;
+
+    assert_eq!(
+        outcome.unwrap(),
+        DropTransactionOutcome::TooManyPendingRequests
+    );
+}
+
+#[tokio::test]
+async fn each_scan_applies_a_bounded_number_of_drop_requests() {
+    let (state, pool, _, _) = drop_request_test_state(MockAdapter::new());
+    let mut responses = Vec::new();
+    for _ in 0..=MAX_DROPS_PER_SCAN {
+        responses.push(
+            state
+                .request_tx_drop(TransactionUuid::random())
+                .await
+                .expect("request queued"),
+        );
+    }
+
+    InclusionStage::apply_drop_requests(&pool, &state).await;
+    let mut last = responses.pop().expect("last response");
+    for response in responses {
+        assert_eq!(
+            response.await.unwrap().unwrap(),
+            DropTransactionOutcome::NotFound
+        );
+    }
+    assert!(last.try_recv().is_err());
+
+    InclusionStage::apply_drop_requests(&pool, &state).await;
+    assert_eq!(
+        last.await.unwrap().unwrap(),
+        DropTransactionOutcome::NotFound
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drop_guard_read_that_never_answers_times_out() {
+    let outcome = with_guard_deadline(std::future::pending::<()>()).await;
+
+    assert!(matches!(outcome, Err(LanderError::NetworkError(_))));
 }
