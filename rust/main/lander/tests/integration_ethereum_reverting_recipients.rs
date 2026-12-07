@@ -53,6 +53,9 @@ use ethereum_test_chain::{test_chain, TestChain, TestChainHandle, LOCAL_DOMAIN};
 
 const ORIGIN_DOMAIN: u32 = 1000;
 
+/// Upper bound for the tests' waits on the chain and on the database.
+const WAIT_LIMIT: Duration = Duration::from_secs(30);
+
 /// Strings `LanderError::is_retryable` matches as transient node errors.
 const RETRY_LIST_REASONS: [&str; 6] = [
     "already known",
@@ -205,8 +208,19 @@ async fn latest_timestamp(rpc: &str) -> u64 {
         .as_u64()
 }
 
+/// Waits until the latest block's timestamp reaches `target`, for at most
+/// `WAIT_LIMIT`.
 async fn wait_until_timestamp(rpc: &str, target: u64) {
-    while latest_timestamp(rpc).await < target {
+    let started = Instant::now();
+    loop {
+        let latest = latest_timestamp(rpc).await;
+        if latest >= target {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "chain time did not reach {target} within {WAIT_LIMIT:?}; latest block timestamp: {latest}"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -371,8 +385,8 @@ fn batching_runtime() -> Runtime {
 
 /// Sends a message that reverts with `reason` once Lander estimates it, then a
 /// succeeding message, and checks that the first is dropped without retries
-/// and the second is delivered.
-async fn reverting_then_succeeding(env: &Env, harness: &Harness, reason: &str) {
+/// and the second is delivered. Returns the dropped payload.
+async fn reverting_then_succeeding(env: &Env, harness: &Harness, reason: &str) -> FullPayload {
     let deadline = latest_timestamp(&env.rpc).await + 3;
     let reverting = reverting_message(env, deadline, reason, false);
     let reverting_payload = harness.payload(env, &reverting).await;
@@ -402,10 +416,11 @@ async fn reverting_then_succeeding(env: &Env, harness: &Harness, reason: &str) {
         "{reason:?}"
     );
     assert_eq!(harness.preflight_retries(), 0, "{reason:?}");
+    reverting_payload
 }
 
 #[test]
-#[ignore = "requires anvil and pnpm on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
+#[ignore = "requires anvil and node on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
 fn succeeding_message_is_delivered() {
     let env = env();
     init_tracing();
@@ -428,7 +443,7 @@ fn succeeding_message_is_delivered() {
 /// A reverting recipient does not hold later transactions, whatever its revert
 /// reason, including reasons that contain retry-list strings.
 #[test]
-#[ignore = "requires anvil and pnpm on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
+#[ignore = "requires anvil and node on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
 fn reverting_recipient_does_not_hold_later_transactions() {
     let env = env();
     init_tracing();
@@ -449,7 +464,7 @@ fn reverting_recipient_does_not_hold_later_transactions() {
 /// After a restart over the same database, the dropped transaction is not
 /// resumed and new transactions are delivered.
 #[test]
-#[ignore = "requires anvil and pnpm on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
+#[ignore = "requires anvil and node on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
 fn dropped_transaction_is_not_resumed_after_restart() {
     let env = env();
     init_tracing();
@@ -457,9 +472,11 @@ fn dropped_transaction_is_not_resumed_after_restart() {
     let rt = runtime();
     let key = rt.block_on(funded_key(&env.rpc));
 
-    rt.block_on(async {
+    let (dropped, dropped_status) = rt.block_on(async {
         let harness = Harness::start(&env, key, dir.path()).await;
-        reverting_then_succeeding(&env, &harness, "already known").await;
+        let dropped = reverting_then_succeeding(&env, &harness, "already known").await;
+        let status = harness.status(&dropped).await;
+        (dropped, status)
     });
     // Stop every task and release the database, as a process restart does.
     rt.shutdown_timeout(Duration::from_secs(10));
@@ -467,8 +484,18 @@ fn dropped_transaction_is_not_resumed_after_restart() {
     let rt = runtime();
     rt.block_on(async {
         // RocksDB may release its lock asynchronously.
-        while let Err(err) = DB::from_path(dir.path()) {
-            println!("database not yet released: {err}");
+        let started = Instant::now();
+        loop {
+            match DB::from_path(dir.path()) {
+                Ok(_) => break,
+                Err(err) => {
+                    assert!(
+                        started.elapsed() < WAIT_LIMIT,
+                        "database not released within {WAIT_LIMIT:?}: {err}"
+                    );
+                    println!("database not yet released: {err}");
+                }
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let harness = Harness::start(&env, key, dir.path()).await;
@@ -481,6 +508,12 @@ fn dropped_transaction_is_not_resumed_after_restart() {
                 .await
         );
         assert_eq!(harness.preflight_retries(), 0);
+        // The metrics registry is new after the restart, so these count only
+        // drops of this run: resuming the dropped transaction would drop it
+        // again here.
+        assert_eq!(harness.counter("dropped_transactions", None), 0);
+        assert_eq!(harness.counter("dropped_payloads", None), 0);
+        assert_eq!(harness.status(&dropped).await, dropped_status);
     });
     rt.shutdown_timeout(Duration::from_secs(5));
 }
@@ -488,7 +521,7 @@ fn dropped_transaction_is_not_resumed_after_restart() {
 /// A batch member that reverts in the batch simulation is dropped; the other
 /// member is delivered.
 #[test]
-#[ignore = "requires anvil and pnpm on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
+#[ignore = "requires anvil and node on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
 fn batch_simulation_drops_reverting_member() {
     let env = env();
     init_tracing();
@@ -532,7 +565,7 @@ fn batch_simulation_drops_reverting_member() {
 /// directly passes the batch simulation but fails its own gas estimate. It is
 /// removed from the batch; the other members are delivered together.
 #[test]
-#[ignore = "requires anvil and pnpm on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
+#[ignore = "requires anvil and node on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
 fn batch_member_whose_own_estimate_reverts_is_removed() {
     let env = env();
     init_tracing();
@@ -582,7 +615,7 @@ fn batch_member_whose_own_estimate_reverts_is_removed() {
 /// number of attempts in builds with the `integration_test` feature), and a
 /// later transaction is delivered.
 #[test]
-#[ignore = "requires anvil and pnpm on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
+#[ignore = "requires anvil and node on PATH and an installed, built monorepo; see tests/ethereum_test_chain"]
 fn batch_whose_members_all_fail_simulation_is_dropped() {
     let env = env();
     init_tracing();
