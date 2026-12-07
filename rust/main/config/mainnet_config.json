@@ -563,7 +563,9 @@
       "interchainAccountRouterV3": "0xD61F078592CeD81449a7405d837Ff1B963b830EA",
       "quotedCallsV3": "0x7411773a3Fe643CAc5F3af5794dF7D1BdC24a670",
       "transactionOverrides": {
-        "minPriorityFeePerGas": 1000000000
+        "priorityFeePercentile": 50,
+        "minPriorityFeePerGas": 50000000,
+        "priorityFeeEscalationFloor": 1000000000
       }
     },
     "fraxtal": {

@@ -46,11 +46,17 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
   },
   ethereum: {
     transactionOverrides: {
-      // The node's eth_maxPriorityFeePerGas can return ~0.0001 gwei (100000 wei).
-      // Without a floor the relayer builds txs with a near-zero tip that validators
-      // never include, which starves the signer and freezes its nonce (stalling all
-      // mainnet3 EVM relaying). Enforce a sane minimum tip so txs get mined.
-      minPriorityFeePerGas: 1 * 10 ** 9, // 1 gwei tip
+      // The default estimator takes the median of the last 10 blocks' p5 tips,
+      // which is ~0 on ethereum and floors at 100000 wei (0.0001 gwei). Track the
+      // p50 tip instead, floored for windows where fee history returns all-zero
+      // rewards. A static 1 gwei floor made tips ~84% of ethereum delivery spend.
+      // The 12-05 nonce stall was an insufficient-funds escalation, not the tip.
+      priorityFeePercentile: 50,
+      minPriorityFeePerGas: 5 * 10 ** 7, // 0.05 gwei tip floor
+      // Replacement tip and max fee are capped at 3x the fresh estimate. Compute
+      // both caps from at least 1 gwei, so a pending tip sent under the old 1 gwei
+      // floor (or any tip below 2.7 gwei) can still take the 10% replacement bump.
+      priorityFeeEscalationFloor: 1 * 10 ** 9,
     },
   },
   fluent: {

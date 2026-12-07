@@ -147,6 +147,16 @@ pub struct TransactionOverrides {
     /// Lander priority fee ceiling, in wei, including replacement transactions.
     /// When set, replaces the default max(4 * base fee, 5 gwei) ceiling.
     pub priority_fee_cap: Option<U256>,
+    /// Lander `eth_feeHistory` reward percentile for the estimated tip, in (0, 100).
+    /// When set, replaces the default p5 query and its fallback percentiles.
+    /// `min_priority_fee_per_gas` still floors the result. Ignored on zkSync stacks.
+    pub priority_fee_percentile: Option<f64>,
+    /// Lander floor, in wei, under the fresh tip and max fee estimates that the
+    /// EIP-1559 replacement caps (`gas_price_cap_multiplier` × estimate) are computed
+    /// from. Fresh fees are not floored by it. Keeps the caps above a pending tip sent
+    /// under a higher floor, so a replacement can still raise its tip by the required
+    /// bump; flooring max fee too keeps the tip at or below max fee.
+    pub priority_fee_escalation_floor: Option<U256>,
 
     /// Min gas price to use for Legacy transactions, in wei.
     pub min_gas_price: Option<U256>,
