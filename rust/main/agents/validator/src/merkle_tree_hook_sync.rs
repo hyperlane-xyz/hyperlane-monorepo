@@ -96,7 +96,7 @@ impl MerkleTreeRecovery {
         first: u32,
         end: u32,
         height: Option<u64>,
-        shared_count_lookup_deadline: Option<&std::sync::OnceLock<tokio::time::Instant>>,
+        shared_count_lookup_deadline: &std::sync::OnceLock<tokio::time::Instant>,
     ) -> Result<Vec<(MerkleTreeInsertion, u64)>> {
         let sync = match &self.source {
             RecoverySource::Explorer(api) => return api.page(first, end).await,
@@ -125,16 +125,11 @@ impl MerkleTreeRecovery {
         // are available, locate the insertion and request only its block.
         let exact_block = if matches!(self.index_settings.mode, IndexMode::Block) {
             // A shared budget starts here so a slow Explorer cannot consume it.
-            let deadline = match shared_count_lookup_deadline {
-                Some(shared) => *shared.get_or_init(|| {
-                    tokio::time::Instant::now()
-                        .checked_add(Duration::from_secs(1))
-                        .expect("one-second deadline fits")
-                }),
-                None => tokio::time::Instant::now()
-                    .checked_add(Duration::from_secs(5))
-                    .expect("five-second deadline fits"),
-            };
+            let deadline = *shared_count_lookup_deadline.get_or_init(|| {
+                tokio::time::Instant::now()
+                    .checked_add(Duration::from_secs(1))
+                    .expect("one-second deadline fits")
+            });
             match tokio::time::timeout_at(deadline, insertion_block(sync, first, cursor)).await {
                 Ok(block) => block,
                 Err(_) => {

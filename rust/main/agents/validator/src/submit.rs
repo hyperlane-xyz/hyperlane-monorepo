@@ -386,7 +386,7 @@ impl ValidatorSubmitter {
             let bootstrap = async {
                 let start = self
                     .chain_start(reader, move |slot, first, end, height| {
-                        recovery.frontier_page(api, first, end, height, Some(&deadlines[slot]))
+                        recovery.frontier_page(api, first, end, height, &deadlines[slot])
                     })
                     .await?;
                 start.map(|start| start.resume(&recovery.db)).transpose()
@@ -620,7 +620,8 @@ impl ValidatorSubmitter {
                     );
                     last_insertion = Some((leaf, block));
                 }
-                if votes.iter().any(|v| v.index == leaf.index()) {
+                // Pages end at the next voted index, so only that leaf can match a vote.
+                if leaf.index() == target {
                     let root = tree.root();
                     matching = matching.saturating_add(
                         votes

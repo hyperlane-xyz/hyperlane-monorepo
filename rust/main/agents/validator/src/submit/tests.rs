@@ -4648,7 +4648,7 @@ async fn rpc_only_bootstrap_finds_last_insertion_on_quiet_block_indexed_chain() 
     let (mut recovery, _directory) = rpc_recovery_fixture(indexer);
     recovery.index_settings.chunk_size = 4;
     let page = recovery
-        .frontier_page(None, 7, 8, Some(100), None)
+        .frontier_page(None, 7, 8, Some(100), &std::sync::OnceLock::new())
         .await
         .expect("frontier fixture");
     assert_eq!(page[0].0.index(), 7);
@@ -4672,7 +4672,7 @@ async fn rpc_frontier_fetches_only_the_insertion_block_when_counts_are_available
         });
     let (recovery, _directory) = rpc_recovery_fixture(indexer);
     let rows = recovery
-        .frontier_page(None, 7, 8, Some(100000), None)
+        .frontier_page(None, 7, 8, Some(100000), &std::sync::OnceLock::new())
         .await
         .expect("tip insertion");
     assert_eq!(rows.len(), 1);

@@ -78,7 +78,8 @@ pub struct ValidatorSettings {
     pub rpcs: Vec<RpcConfig>,
     /// If the validator oped into public RPCs
     pub allow_public_rpcs: bool,
-    /// Skip on-chain announcement and pre-start publication when the on-chain frontier is verified.
+    /// Test-only: skips on-chain announcement, and pre-start publication when the on-chain
+    /// frontier is verified. Never use in production.
     pub skip_announce: bool,
     /// Max sign concurrency
     pub max_sign_concurrency: usize,

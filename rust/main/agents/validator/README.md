@@ -41,6 +41,10 @@ before signing. Normal restarts resume from the validator's own authenticated sn
 or replay missing publication history. Known mainnet and testnet domains use Explorer
 for insertion backfill and WebSocket for live events.
 
+Frontier startup checks that the checkpoint bucket holds no earlier signatures. The
+validator needs `s3:ListBucket` (S3) or `storage.objects.list` (GCS) on its bucket;
+without it, startup replays history from the first insertion.
+
 - `explorerApiUrl` defaults to `https://explorer-api.hyperlane.xyz/graphql`. Set it explicitly for local or unknown domains.
 - `websocketUrl` defaults to the Explorer host at `/validators`. Setting only a custom WebSocket URL uses RPC for backfill.
 - `allowRpcIndexingFallback` defaults to `true`. Set it to `false` to use Explorer for ordinary insertion indexing and startup insertion reads. A healthy WebSocket waits for missing Explorer pages; historical fill also retries Explorer. Root mismatches and WebSocket session failures can still use RPC insertion logs for recovery. Both settings use RPC for the startup frontier and checkpoint verification.
