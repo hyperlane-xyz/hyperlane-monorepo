@@ -752,7 +752,7 @@ impl SealevelMailbox {
         match try_recover_duplicate_commit(
             message,
             cfg,
-            self.provider.rpc_client(),
+            &self.provider,
             self.priority_fee_oracle.clone(),
             payer,
             ccs_signer.as_ref(),
@@ -815,7 +815,7 @@ impl SealevelMailbox {
                                 maybe_spawn_reveal(
                                     message,
                                     cfg,
-                                    self.provider.rpc_client().clone(),
+                                    self.provider.clone(),
                                     self.priority_fee_oracle.clone(),
                                     payer.clone(),
                                     ccs_signer.clone(),

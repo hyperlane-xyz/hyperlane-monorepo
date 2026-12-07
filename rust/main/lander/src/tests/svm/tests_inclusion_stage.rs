@@ -613,27 +613,7 @@ fn mock_get_priority_fee_instruction(mock_provider: &mut MockSubmitter) {
 
 fn mock_simulate_transaction(mock_provider: &mut MockClient) {
     mock_provider
-        .expect_simulate_transaction()
-        .returning(|_tx| {
-            Ok(RpcSimulateTransactionResult {
-                err: None,
-                logs: None,
-                accounts: None,
-                units_consumed: None,
-                return_data: None,
-                replacement_blockhash: None,
-                inner_instructions: None,
-                fee: None,
-                loaded_accounts_data_size: None,
-                loaded_addresses: None,
-                post_balances: None,
-                post_token_balances: None,
-                pre_balances: None,
-                pre_token_balances: None,
-            })
-        });
-    mock_provider
-        .expect_simulate_versioned_transaction()
+        .expect_simulate_sealevel_tx()
         .returning(|_tx| {
             Ok(RpcSimulateTransactionResult {
                 err: None,

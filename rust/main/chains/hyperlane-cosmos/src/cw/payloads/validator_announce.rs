@@ -1,12 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use super::general::EmptyStruct;
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GetAnnouncedValidatorsRequest {
-    pub get_announced_validators: EmptyStruct,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GetAnnounceStorageLocationsRequest {
     pub get_announce_storage_locations: GetAnnounceStorageLocationsRequestInner,
@@ -30,11 +23,6 @@ pub struct AnnouncementRequestInner {
 }
 
 // ========= resp ============
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct GetAnnouncedValidatorsResponse {
-    pub validators: Vec<String>,
-}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GetAnnounceStorageLocationsResponse {

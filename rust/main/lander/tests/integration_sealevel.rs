@@ -54,8 +54,7 @@ mock! {
         async fn get_transaction(&self, signature: Signature) -> ChainResult<EncodedConfirmedTransactionWithStatusMeta>;
         async fn get_transaction_with_commitment(&self, signature: Signature, commitment: CommitmentConfig) -> ChainResult<EncodedConfirmedTransactionWithStatusMeta>;
         async fn get_signature_statuses_with_history(&self, signatures: &[Signature]) -> Vec<ChainResult<Option<SealevelTransactionStatus>>>;
-        async fn simulate_transaction(&self, transaction: &SealevelLegacyTransaction) -> ChainResult<RpcSimulateTransactionResult>;
-        async fn simulate_versioned_transaction(&self, transaction: &SealevelVersionedTransaction) -> ChainResult<RpcSimulateTransactionResult>;
+        async fn simulate_sealevel_tx(&self, transaction: &SealevelTxType) -> ChainResult<RpcSimulateTransactionResult>;
     }
 }
 
@@ -228,12 +227,8 @@ fn create_sealevel_client() -> MockClient {
     client
         .expect_get_signature_statuses_with_history()
         .returning(move |_| vec![Ok(Some(finalized_signature_status()))]);
-    let result_clone = result.clone();
     client
-        .expect_simulate_transaction()
-        .returning(move |_| Ok(result_clone.clone()));
-    client
-        .expect_simulate_versioned_transaction()
+        .expect_simulate_sealevel_tx()
         .returning(move |_| Ok(result.clone()));
     client
 }
@@ -490,10 +485,13 @@ async fn test_sealevel_payload_simulation_failure_results_in_dropped() {
     client
         .expect_get_transaction_with_commitment()
         .returning(move |_, _| Ok(encoded_svm_transaction()));
-    // Simulation fails (legacy tx - payload has no ALT)
-    client
-        .expect_simulate_transaction()
-        .returning(|_| Err(eyre::eyre!("Simulation failed").into()));
+    // The RPC responds successfully but the program fails during execution.
+    client.expect_simulate_sealevel_tx().returning(|_| {
+        Ok(
+            serde_json::from_value(serde_json::json!({"err": "AccountNotFound"}))
+                .expect("valid simulation response"),
+        )
+    });
 
     let provider = create_sealevel_provider_for_successful_tx();
     let oracle = MockOracle::new();

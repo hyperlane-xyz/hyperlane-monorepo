@@ -27,6 +27,7 @@ solana-rpc-client.workspace = true
 solana-commitment-config.workspace = true
 solana-compute-budget-interface.workspace = true
 solana-loader-v3-interface.workspace = true
+solana-message-v1 = { package = "solana-message", version = "4.6", features = ["wincode"] }
 solana-program.workspace = true
 solana-pubsub-client.workspace = true
 solana-sdk.workspace = true
@@ -34,6 +35,8 @@ solana-sdk-ids.workspace = true
 solana-stake-interface.workspace = true
 solana-system-interface.workspace = true
 solana-transaction-status.workspace = true
+solana-transaction-v1 = { package = "solana-transaction", version = "4.3", features = ["serde", "wincode"] }
+wincode = "0.6"
 solana-vote-interface.workspace = true
 hex.workspace = true
 thiserror.workspace = true

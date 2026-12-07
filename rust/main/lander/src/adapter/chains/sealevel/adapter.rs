@@ -398,16 +398,17 @@ impl AdaptsChain for SealevelAdapter {
         let precursor = tx.precursor();
         let svm_transaction = self.create_unsigned_transaction(precursor).await?;
 
-        // Simulate based on transaction type
-        let result = match &svm_transaction {
-            SealevelTxType::Legacy(t) => self.client.simulate_transaction(t).await,
-            SealevelTxType::Versioned(t) => self.client.simulate_versioned_transaction(t).await,
-        };
-
-        result.map_err(|e| {
-            error!(?tx, ?e, "failed to simulate transaction");
-            LanderError::SimulationFailed(vec![e.to_string()])
-        })?;
+        let result = self
+            .client
+            .simulate_sealevel_tx(&svm_transaction)
+            .await
+            .map_err(|e| {
+                error!(?tx, ?e, "failed to simulate transaction");
+                LanderError::SimulationFailed(vec![e.to_string()])
+            })?;
+        if let Some(err) = result.err {
+            return Err(LanderError::SimulationFailed(vec![err.to_string()]));
+        }
         info!(?tx, "simulated transaction successfully");
         Ok(vec![])
     }
