@@ -90,6 +90,11 @@ pub fn build_ethereum_connection_conf(
                 .get_opt_key("priorityFeePercentile")
                 .parse_f64()
                 .end(),
+            priority_fee_escalation_floor: value_parser
+                .chain(err)
+                .get_opt_key("priorityFeeEscalationFloor")
+                .parse_u256()
+                .end(),
 
             min_gas_price: value_parser
                 .chain(err)
@@ -1173,6 +1178,28 @@ mod tests {
             assert_eq!(
                 connection.transaction_overrides.priority_fee_cap,
                 cap.map(Into::into)
+            );
+        }
+    }
+
+    #[test]
+    fn ethereum_priority_fee_escalation_floor_is_optional() {
+        for floor in [None, Some(1_000_000_000u64)] {
+            let overrides = floor.map_or(
+                json!({}),
+                |floor| json!({"priorityfeeescalationfloor": floor.to_string()}),
+            );
+            let (connection, errors) =
+                parse_ethereum_hedge(json!({"transactionoverrides": overrides}));
+            assert!(errors.is_ok());
+            let ChainConnectionConf::Ethereum(connection) = connection else {
+                panic!("expected ethereum connection");
+            };
+            assert_eq!(
+                connection
+                    .transaction_overrides
+                    .priority_fee_escalation_floor,
+                floor.map(Into::into)
             );
         }
     }

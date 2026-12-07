@@ -151,6 +151,11 @@ pub struct TransactionOverrides {
     /// When set, replaces the default p5 query and its fallback percentiles.
     /// `min_priority_fee_per_gas` still floors the result. Ignored on zkSync stacks.
     pub priority_fee_percentile: Option<f64>,
+    /// Lander floor, in wei, under the fresh tip estimate that the replacement tip
+    /// cap (`gas_price_cap_multiplier` × estimate) is computed from. Fresh tips are
+    /// not floored by it. Keeps the cap above a pending tip sent under a higher
+    /// floor, so a replacement can still raise its tip by the required bump.
+    pub priority_fee_escalation_floor: Option<U256>,
 
     /// Min gas price to use for Legacy transactions, in wei.
     pub min_gas_price: Option<U256>,
