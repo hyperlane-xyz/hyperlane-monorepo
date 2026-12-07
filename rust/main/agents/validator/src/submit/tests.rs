@@ -5917,12 +5917,22 @@ async fn classic_signing_advances_snapshots_after_restored_start() {
         available.store(2, Ordering::SeqCst);
         wake.notify_one();
         assert_eq!(writes.recv().await, Some(1));
+    })
+    .await
+    .expect("restored signer advances its snapshot");
+    // Idle audits that find no new leaf must not rewrite the same snapshot.
+    for _ in 0..120 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(writes.try_recv().is_err(), "duplicate snapshot write");
+    tokio::time::timeout(Duration::from_secs(15), async {
         available.store(3, Ordering::SeqCst);
         wake.notify_one();
         assert_eq!(writes.recv().await, Some(2));
     })
     .await
-    .expect("restored signer advances its snapshot");
+    .expect("restored signer advances its snapshot again");
     task.abort();
     assert!(task.await.expect_err("cancel worker").is_cancelled());
 }

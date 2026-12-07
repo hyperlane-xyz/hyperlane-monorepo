@@ -43,7 +43,8 @@ for insertion backfill and WebSocket for live events.
 
 Frontier startup checks that the checkpoint bucket holds no earlier signatures. The
 validator needs `s3:ListBucket` (S3) or `storage.objects.list` (GCS) on its bucket;
-without it, startup replays history from the first insertion.
+without it, startup replays history from the first insertion. Historical RPC backfill
+queries `chunkSize` blocks at a time, so set it within the provider's log range limit.
 
 - `explorerApiUrl` defaults to `https://explorer-api.hyperlane.xyz/graphql`. Set it explicitly for local or unknown domains.
 - `websocketUrl` defaults to the Explorer host at `/validators`. Setting only a custom WebSocket URL uses RPC for backfill.
