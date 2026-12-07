@@ -82,6 +82,18 @@ pub struct VerifyInstruction {
 }
 
 impl VerifyInstruction {
+    /// Discriminator and the two Borsh vector lengths.
+    pub const ENCODING_OVERHEAD: usize = Discriminator::LENGTH + 2 * size_of::<u32>();
+
+    /// Encodes Verify without allocating owned copies of metadata and message.
+    pub fn encode_from_slices(metadata: &[u8], message: &[u8]) -> Result<Vec<u8>, ProgramError> {
+        let mut data = Vec::with_capacity(Self::ENCODING_OVERHEAD + metadata.len() + message.len());
+        (VERIFY_DISCRIMINATOR, metadata, message)
+            .serialize(&mut data)
+            .map_err(|_| ProgramError::BorshIoError)?;
+        Ok(data)
+    }
+
     pub fn new(metadata: Vec<u8>, message: Vec<u8>) -> Self {
         Self { metadata, message }
     }
@@ -125,9 +137,9 @@ impl InterchainSecurityModuleInstruction {
                 buf.extend_from_slice(TYPE_DISCRIMINATOR_SLICE);
             }
             InterchainSecurityModuleInstruction::Verify(instruction) => {
-                buf.extend_from_slice(VERIFY_DISCRIMINATOR_SLICE);
-                buf.extend_from_slice(
-                    &borsh::to_vec(&instruction).map_err(|_| ProgramError::BorshIoError)?[..],
+                return VerifyInstruction::encode_from_slices(
+                    &instruction.metadata,
+                    &instruction.message,
                 );
             }
             InterchainSecurityModuleInstruction::VerifyAccountMetas(instruction) => {

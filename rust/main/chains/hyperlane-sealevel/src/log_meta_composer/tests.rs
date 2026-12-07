@@ -110,6 +110,16 @@ pub fn test_search_delivered_message_transaction() {
 }
 
 #[test]
+fn recognizes_buffered_delivery_instruction() {
+    use hyperlane_sealevel_mailbox::instruction::Instruction;
+
+    let data = Instruction::InboxProcessFromAccount
+        .into_instruction_data()
+        .unwrap();
+    assert!(is_message_delivery_instruction(&data));
+}
+
+#[test]
 pub fn test_search_delivered_message_reverted_transaction() {
     // given
     let mailbox_program_id = decode_pubkey("EitxJuv2iBjsg2d7jVy2LDC1e2zBrx4GB5Y9h2Ko3A9Y").unwrap();

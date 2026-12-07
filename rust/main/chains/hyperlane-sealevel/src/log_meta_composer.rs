@@ -142,7 +142,10 @@ pub fn is_message_delivery_instruction(instruction_data: &[u8]) -> bool {
         Err(_) => return false,
     };
 
-    matches!(instruction, Instruction::InboxProcess(_))
+    matches!(
+        instruction,
+        Instruction::InboxProcess(_) | Instruction::InboxProcessFromAccount
+    )
 }
 
 pub fn is_interchain_payment_instruction(instruction_data: &[u8]) -> bool {

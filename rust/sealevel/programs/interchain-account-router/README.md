@@ -69,6 +69,9 @@ execution instruction or router execution-receipt PDA.
 
 The relayer submits the encoded message and ISM metadata inline. Both must fit
 in a single Solana delivery transaction along with its account references.
+For larger calls, a client can upload both to a buffer account. The compiled-program
+regression delivers 5,120 bytes of target instruction data with eight target
+accounts and a 4-of-9 message-ID ISM. See the [Mailbox buffer format and limits](../mailbox/README.md#buffered-delivery).
 
 ### Incoming ISM
 
@@ -210,6 +213,8 @@ From `rust/sealevel`:
 ```sh
 cargo test -p hyperlane-sealevel-interchain-account-router
 cargo clippy -p hyperlane-sealevel-interchain-account-router --all-targets --no-deps -- -D warnings
+cargo build-sbf --manifest-path programs/mailbox/Cargo.toml
+cargo build-sbf --manifest-path programs/ism/multisig-ism-message-id/Cargo.toml
 cargo build-sbf --manifest-path programs/interchain-account-router/Cargo.toml
 BPF_OUT_DIR="$PWD/target/deploy" cargo test -p hyperlane-sealevel-interchain-account-router --test functional
 ```

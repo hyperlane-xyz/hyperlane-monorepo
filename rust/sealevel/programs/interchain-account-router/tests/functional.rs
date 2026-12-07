@@ -50,6 +50,8 @@ use solana_sdk::{
 
 const ROUTER: Pubkey = Pubkey::new_from_array([41; 32]);
 const WARP: Pubkey = Pubkey::new_from_array([42; 32]);
+const LARGE_TARGET: Pubkey = Pubkey::new_from_array([43; 32]);
+const MULTISIG_ISM: Pubkey = Pubkey::new_from_array([44; 32]);
 const ORIGIN: u32 = 1;
 const DESTINATION: u32 = 1399811149;
 
@@ -118,6 +120,10 @@ impl TestContext {
     }
 
     async fn uninitialized() -> Self {
+        Self::with_extra_programs(|_| {}).await
+    }
+
+    async fn with_extra_programs(add: impl FnOnce(&mut ProgramTest)) -> Self {
         let upgrade_authority = Keypair::new();
         let mut test = ProgramTest::new(
             "hyperlane_sealevel_interchain_account_router",
@@ -131,6 +137,7 @@ impl TestContext {
             mailbox_id(),
             processor!(hyperlane_sealevel_mailbox::processor::process_instruction),
         );
+        add(&mut test);
         test.prefer_bpf(false);
         test.add_program(
             "hyperlane_sealevel_test_ism",
@@ -218,6 +225,23 @@ impl TestContext {
         )
         .await
         .map(|_| ())
+    }
+
+    fn store_buffer(&mut self, metadata: &[u8], message: &HyperlaneMessage) -> Pubkey {
+        let buffer = Pubkey::new_unique();
+        let mut data = borsh::to_vec(metadata).unwrap();
+        message.write_to(&mut data).unwrap();
+        self.context.set_account(
+            &buffer,
+            &Account {
+                lamports: Rent::default().minimum_balance(data.len()),
+                data,
+                owner: Pubkey::new_unique(),
+                ..Account::default()
+            }
+            .into(),
+        );
+        buffer
     }
 
     async fn delivery_instruction(&mut self, message: &HyperlaneMessage) -> Instruction {
@@ -485,6 +509,212 @@ async fn handle_executes_warp_calls_and_mailbox_prevents_replay() {
             )
         )) if code == MailboxError::MessageAlreadyProcessed as u32
     ));
+}
+
+#[tokio::test]
+async fn buffered_delivery_accepts_the_verify_cpi_limit() {
+    let mut test = TestContext::new().await;
+    let new_owner = Pubkey::new_unique();
+    let message = message(body(vec![native_call(
+        transfer_ownership_instruction(WARP, ica(), Some(new_owner)).unwrap(),
+    )]));
+    let metadata = vec![0x42; 10_224 - message.to_vec().len()];
+    let buffer = test.store_buffer(&metadata, &message);
+    let mut delivery = test.delivery_instruction(&message).await;
+    delivery
+        .accounts
+        .insert(0, AccountMeta::new_readonly(buffer, false));
+    delivery.data = MailboxInstruction::InboxProcessFromAccount
+        .into_instruction_data()
+        .unwrap();
+    test.submit(delivery).await.unwrap();
+    assert_eq!(test.token_state().await.owner, Some(new_owner));
+    assert!(test.delivered(&message).await);
+}
+
+#[tokio::test]
+async fn handle_executes_a_large_buffered_instruction() {
+    use hyperlane_core::{Checkpoint, CheckpointWithMessageId, Signable};
+    use hyperlane_sealevel_mailbox::instruction::set_default_ism_instruction;
+    use hyperlane_sealevel_multisig_ism_message_id::{
+        domain_data_pda_seeds,
+        error::Error as MultisigError,
+        instruction::{
+            init_instruction as init_ism_instruction, set_validators_and_threshold_instruction,
+            ValidatorsAndThreshold,
+        },
+    };
+    use hyperlane_test_utils::{assert_transaction_error, eth_address, sign_hash};
+    use k256::ecdsa::SigningKey;
+    use solana_compute_budget_interface::ComputeBudgetInstruction;
+
+    const PAYLOAD_LEN: usize = 5 * 1024;
+    fn target(
+        _program_id: &Pubkey,
+        accounts: &[solana_program::account_info::AccountInfo],
+        data: &[u8],
+    ) -> solana_program::entrypoint::ProgramResult {
+        assert_eq!(data, &[7; PAYLOAD_LEN]);
+        accounts[0].try_borrow_mut_data()?[0] += 1;
+        Ok(())
+    }
+
+    let mut test = TestContext::with_extra_programs(|programs| {
+        programs.add_program(
+            "hyperlane_sealevel_multisig_ism_message_id",
+            MULTISIG_ISM,
+            processor!(hyperlane_sealevel_multisig_ism_message_id::processor::process_instruction),
+        );
+        programs.prefer_bpf(false);
+        programs.add_program("large_target", LARGE_TARGET, processor!(target));
+    })
+    .await;
+    test.initialize().await.unwrap();
+    let signers: Vec<_> = (1..=9)
+        .map(|i| SigningKey::from_slice(&[i; 32]).unwrap())
+        .collect();
+    let validators = signers.iter().map(eth_address).collect();
+    let payer = test.context.payer.pubkey();
+    test.submit(init_ism_instruction(MULTISIG_ISM, payer).unwrap())
+        .await
+        .unwrap();
+    test.submit(
+        set_validators_and_threshold_instruction(
+            MULTISIG_ISM,
+            payer,
+            ORIGIN,
+            ValidatorsAndThreshold {
+                validators,
+                threshold: 4,
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    test.submit(set_default_ism_instruction(mailbox_id(), payer, MULTISIG_ISM).unwrap())
+        .await
+        .unwrap();
+
+    let target_accounts: Vec<_> = (0..8).map(|_| Pubkey::new_unique()).collect();
+    for key in &target_accounts {
+        test.context.set_account(
+            key,
+            &Account {
+                lamports: 1_000_000,
+                data: vec![0],
+                owner: LARGE_TARGET,
+                ..Account::default()
+            }
+            .into(),
+        );
+    }
+    let call = native_call(Instruction {
+        program_id: LARGE_TARGET,
+        accounts: target_accounts
+            .iter()
+            .map(|key| AccountMeta::new(*key, false))
+            .collect(),
+        data: vec![7; PAYLOAD_LEN],
+    });
+    let message = message(body(vec![call]));
+    let checkpoint = CheckpointWithMessageId {
+        checkpoint: Checkpoint {
+            merkle_tree_hook_address: [21; 32].into(),
+            mailbox_domain: ORIGIN,
+            root: [22; 32].into(),
+            index: message.nonce,
+        },
+        message_id: message.id(),
+    };
+    let mut metadata = Vec::with_capacity(328);
+    metadata.extend_from_slice(checkpoint.merkle_tree_hook_address.as_bytes());
+    metadata.extend_from_slice(checkpoint.root.as_bytes());
+    metadata.extend_from_slice(&checkpoint.index.to_be_bytes());
+    let digest = checkpoint.eth_signed_message_hash();
+    for signer in &signers[..4] {
+        metadata.extend_from_slice(&sign_hash(signer, digest.as_fixed_bytes()));
+    }
+    assert_eq!(metadata.len(), 328);
+
+    let buffer = test.store_buffer(&metadata, &message);
+    metadata[0] ^= 1;
+    let invalid_buffer = test.store_buffer(&metadata, &message);
+
+    // Derive the accounts locally: an RPC simulation carrying the full message
+    // would exceed the packet limit just like an inline delivery.
+    let mailbox = mailbox_id();
+    let authority =
+        Pubkey::find_program_address(mailbox_process_authority_pda_seeds!(&ROUTER), &mailbox).0;
+    let processed =
+        Pubkey::find_program_address(mailbox_processed_message_pda_seeds!(message.id()), &mailbox)
+            .0;
+    let validators = Pubkey::find_program_address(domain_data_pda_seeds!(ORIGIN), &MULTISIG_ISM).0;
+    let mut accounts = vec![
+        AccountMeta::new(payer, true),
+        AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+        AccountMeta::new(test.mailbox.inbox, false),
+        AccountMeta::new_readonly(authority, false),
+        AccountMeta::new(processed, false),
+        AccountMeta::new_readonly(account_utils::SPL_NOOP_PROGRAM_ID, false),
+        AccountMeta::new_readonly(MULTISIG_ISM, false),
+        AccountMeta::new_readonly(validators, false),
+        AccountMeta::new_readonly(ROUTER, false),
+    ];
+    accounts.extend(handle_account_metas(&ROUTER, &handle(&message)).unwrap());
+    let transaction = |buffer, units| {
+        let mut delivery_accounts = vec![AccountMeta::new_readonly(buffer, false)];
+        delivery_accounts.extend_from_slice(&accounts);
+        let deliver = Instruction {
+            program_id: mailbox,
+            accounts: delivery_accounts,
+            data: MailboxInstruction::InboxProcessFromAccount
+                .into_instruction_data()
+                .unwrap(),
+        };
+        let tx = Transaction::new_signed_with_payer(
+            &[
+                ComputeBudgetInstruction::set_compute_unit_limit(units),
+                deliver,
+            ],
+            Some(&payer),
+            &[&test.context.payer],
+            test.context.last_blockhash,
+        );
+        let size = bincode::serialized_size(&tx).unwrap();
+        assert!(size <= 1232, "delivery is {size} bytes");
+        tx
+    };
+    let bad_proof = transaction(invalid_buffer, 1_400_000);
+    let valid = transaction(buffer, 1_400_000);
+    let replay = transaction(buffer, 1_399_999);
+    let client = &mut test.context.banks_client;
+    assert_transaction_error(
+        client.process_transaction(bad_proof).await,
+        TransactionError::InstructionError(
+            1,
+            InstructionError::Custom(MultisigError::ThresholdNotMet as u32),
+        ),
+    );
+    assert!(client.get_account(processed).await.unwrap().is_none());
+    client.process_transaction(valid).await.unwrap();
+    assert!(client.get_account(processed).await.unwrap().is_some());
+    assert_transaction_error(
+        client.process_transaction(replay).await,
+        TransactionError::InstructionError(
+            1,
+            InstructionError::Custom(MailboxError::MessageAlreadyProcessed as u32),
+        ),
+    );
+    assert_eq!(
+        client
+            .get_account(target_accounts[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        [1]
+    );
 }
 
 #[tokio::test]

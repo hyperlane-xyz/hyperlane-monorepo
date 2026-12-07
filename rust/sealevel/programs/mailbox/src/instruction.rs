@@ -2,6 +2,7 @@
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use hyperlane_core::H256;
+use hyperlane_sealevel_interchain_security_module_interface::VerifyInstruction;
 use solana_program::{
     instruction::{AccountMeta, Instruction as SolanaInstruction},
     program_error::ProgramError,
@@ -13,6 +14,11 @@ use crate::{mailbox_inbox_pda_seeds, mailbox_outbox_pda_seeds, protocol_fee::Pro
 
 /// The current message version.
 pub const VERSION: u8 = 3;
+
+/// Verify CPI instruction data includes an 8-byte discriminator and two Borsh u32 lengths.
+pub const MAX_BUFFERED_PAYLOAD_LEN: usize = solana_program::syscalls::MAX_CPI_INSTRUCTION_DATA_LEN
+    as usize
+    - VerifyInstruction::ENCODING_OVERHEAD;
 
 /// Instructions supported by the Mailbox program.
 #[derive(BorshDeserialize, BorshSerialize, Debug, PartialEq)]
@@ -41,6 +47,9 @@ pub enum Instruction {
     ClaimProtocolFees,
     /// Sets the protocol fee configuration.
     SetProtocolFeeConfig(ProtocolFee),
+    /// Reads `u32_le(metadata.len()) || metadata || message` from the first,
+    /// read-only account. Subsequent accounts match `InboxProcess`.
+    InboxProcessFromAccount,
 }
 
 impl Instruction {

@@ -21,7 +21,9 @@ use hyperlane_test_utils::{
     mailbox_id, new_funded_keypair, process, process_instruction, process_with_accounts,
 };
 use solana_program::{
+    account_info::AccountInfo,
     instruction::{AccountMeta, Instruction},
+    program_error::ProgramError,
     pubkey::Pubkey,
     rent::Rent,
 };
@@ -1014,6 +1016,48 @@ async fn test_get_recipient_ism_errors_with_malformatted_recipient_ism_return_da
             TransactionError::InstructionError(_, InstructionError::BorshIoError)
         ))
     ));
+}
+
+#[test]
+fn test_process_from_account_missing_malformed_or_oversized_buffer() {
+    use hyperlane_sealevel_mailbox::instruction::MAX_BUFFERED_PAYLOAD_LEN;
+    let instruction = MailboxInstruction::InboxProcessFromAccount
+        .into_instruction_data()
+        .unwrap();
+    let process = hyperlane_sealevel_mailbox::processor::process_instruction;
+    assert_eq!(
+        process(&mailbox_id(), &[], &instruction),
+        Err(ProgramError::NotEnoughAccountKeys)
+    );
+
+    let run = |data: &mut [u8], writable| {
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let mut lamports = 1;
+        let buffer = AccountInfo::new(&key, false, writable, &mut lamports, data, &owner, false);
+        process(&mailbox_id(), &[buffer], &instruction)
+    };
+    for mut malformed in [
+        vec![],
+        vec![0; 3],
+        vec![1, 0, 0, 0],
+        vec![0xff; 4],
+        vec![0; 4 + MAX_BUFFERED_PAYLOAD_LEN + 1],
+    ] {
+        assert_eq!(
+            run(&mut malformed, false),
+            Err(ProgramError::InvalidInstructionData)
+        );
+    }
+    // A valid prefix followed by an incomplete message reaches the normal decoder.
+    assert_eq!(
+        run(&mut [0; 4 + 76], false),
+        Err(MailboxError::DecodeError.into())
+    );
+    assert_eq!(
+        run(&mut [0; 4 + 77], true),
+        Err(ProgramError::InvalidArgument)
+    );
 }
 
 #[tokio::test]

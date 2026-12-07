@@ -56,6 +56,13 @@ pub struct HandleInstruction {
 }
 
 impl HandleInstruction {
+    /// Writes the complete Handle instruction into a reusable CPI data buffer.
+    pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), ProgramError> {
+        buf.clear();
+        buf.extend_from_slice(HANDLE_DISCRIMINATOR_SLICE);
+        self.serialize(buf).map_err(|_| ProgramError::BorshIoError)
+    }
+
     pub fn new(origin: u32, sender: H256, message: Vec<u8>) -> Self {
         Self {
             origin,
@@ -95,10 +102,7 @@ impl MessageRecipientInstruction {
                 buf.extend_from_slice(INTERCHAIN_SECURITY_MODULE_ACCOUNT_METAS_DISCRIMINATOR_SLICE);
             }
             MessageRecipientInstruction::Handle(instruction) => {
-                buf.extend_from_slice(HANDLE_DISCRIMINATOR_SLICE);
-                buf.extend_from_slice(
-                    &borsh::to_vec(&instruction).map_err(|_| ProgramError::BorshIoError)?[..],
-                );
+                instruction.encode_into(&mut buf)?;
             }
             MessageRecipientInstruction::HandleAccountMetas(instruction) => {
                 buf.extend_from_slice(HANDLE_ACCOUNT_METAS_DISCRIMINATOR_SLICE);

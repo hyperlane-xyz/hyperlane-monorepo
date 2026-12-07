@@ -22,9 +22,7 @@ use solana_program::{
 use solana_system_interface::{instruction as system_instruction, program as system_program};
 
 use account_utils::{create_pda_account, verify_account_uninitialized};
-use hyperlane_sealevel_interchain_security_module_interface::{
-    InterchainSecurityModuleInstruction, VerifyInstruction,
-};
+use hyperlane_sealevel_interchain_security_module_interface::VerifyInstruction;
 use hyperlane_sealevel_message_recipient_interface::{
     HandleInstruction, MessageRecipientInstruction,
 };
@@ -36,7 +34,9 @@ use crate::{
         ProcessedMessage, ProcessedMessageAccount,
     },
     error::Error,
-    instruction::{InboxProcess, Init, Instruction as MailboxIxn, OutboxDispatch, VERSION},
+    instruction::{
+        Init, Instruction as MailboxIxn, OutboxDispatch, MAX_BUFFERED_PAYLOAD_LEN, VERSION,
+    },
     mailbox_dispatched_message_pda_seeds, mailbox_inbox_pda_seeds,
     mailbox_message_dispatch_authority_pda_seeds, mailbox_outbox_pda_seeds,
     mailbox_process_authority_pda_seeds, mailbox_processed_message_pda_seeds,
@@ -63,7 +63,29 @@ pub fn process_instruction(
 
     match MailboxIxn::from_instruction_data(instruction_data)? {
         MailboxIxn::Init(init) => initialize(program_id, accounts, init),
-        MailboxIxn::InboxProcess(process) => inbox_process(program_id, accounts, process),
+        MailboxIxn::InboxProcess(process) => {
+            inbox_process(program_id, accounts, &process.metadata, &process.message)
+        }
+        MailboxIxn::InboxProcessFromAccount => {
+            let (buffer, process_accounts) = accounts
+                .split_first()
+                .ok_or(ProgramError::NotEnoughAccountKeys)?;
+            if buffer.is_writable {
+                return Err(ProgramError::InvalidArgument);
+            }
+            let data = buffer.try_borrow_data()?;
+            let mut payload = &data[..];
+            let metadata_len = u32::deserialize(&mut payload)
+                .map_err(|_| ProgramError::InvalidInstructionData)?
+                as usize;
+            if payload.len() > MAX_BUFFERED_PAYLOAD_LEN {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            let (metadata, message) = payload
+                .split_at_checked(metadata_len)
+                .ok_or(ProgramError::InvalidInstructionData)?;
+            inbox_process(program_id, process_accounts, metadata, message)
+        }
         MailboxIxn::InboxSetDefaultIsm(ism) => inbox_set_default_ism(program_id, accounts, ism),
         MailboxIxn::InboxGetRecipientIsm(recipient) => {
             inbox_get_recipient_ism(program_id, accounts, recipient)
@@ -195,12 +217,13 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo], init: Init) -> Prog
 fn inbox_process(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
-    process: InboxProcess,
+    metadata: &[u8],
+    message_bytes: &[u8],
 ) -> ProgramResult {
     let accounts_iter = &mut accounts.iter().peekable();
 
     // Decode the message bytes.
-    let message = HyperlaneMessage::read_from(&mut std::io::Cursor::new(&process.message))
+    let message = HyperlaneMessage::read_from(&mut std::io::Cursor::new(message_bytes))
         .map_err(|_| ProgramError::from(Error::DecodeError))?;
     let message_id = message.id();
 
@@ -376,12 +399,11 @@ fn inbox_process(
     }
 
     // Call into the ISM to verify the message.
-    let verify_instruction = InterchainSecurityModuleInstruction::Verify(VerifyInstruction {
-        metadata: process.metadata,
-        message: process.message,
-    });
-    let verify =
-        Instruction::new_with_bytes(ism, &verify_instruction.encode()?, ism_verify_account_metas);
+    let verify = Instruction {
+        program_id: ism,
+        data: VerifyInstruction::encode_from_slices(metadata, message_bytes)?,
+        accounts: ism_verify_account_metas,
+    };
     invoke_signed(
         &verify,
         &ism_verify_infos,
@@ -418,16 +440,14 @@ fn inbox_process(
         .map_err(|_| ProgramError::BorshIoError)?;
 
     // Now call into the recipient program with the verified message!
-    let handle_instruction = Instruction::new_with_bytes(
-        recipient_program_id,
-        &MessageRecipientInstruction::Handle(HandleInstruction::new(
-            message.origin,
-            message.sender,
-            message.body,
-        ))
-        .encode()?,
-        recipient_account_metas,
-    );
+    // The SBF bump allocator cannot reclaim Verify's large CPI buffer.
+    let mut data = verify.data;
+    HandleInstruction::new(message.origin, message.sender, message.body).encode_into(&mut data)?;
+    let handle_instruction = Instruction {
+        program_id: recipient_program_id,
+        data,
+        accounts: recipient_account_metas,
+    };
     invoke_signed(
         &handle_instruction,
         &recipient_infos,
