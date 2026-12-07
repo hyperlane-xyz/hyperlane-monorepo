@@ -97,8 +97,10 @@ const SVM_BLOCKHASH_NOT_FOUND_ERROR: &str = "Blockhash not found";
 // Add constant for block gas limit error
 const EVM_EXCEEDS_BLOCK_GAS_LIMIT_ERROR: &str = "exceeds block gas limit";
 
-// this error is returned randomly by the `TestTokenRecipient`,
-// to simulate delivery errors
+// this error is returned randomly by the `TestSendReceiver` test contract,
+// to simulate delivery errors. It is only treated as retryable when the
+// `integration_test` feature is enabled; production builds do not enable it.
+#[cfg(any(test, feature = "integration_test"))]
 const SIMULATED_DELIVERY_FAILURE_ERROR: &str = "block hash ends in 0";
 
 pub trait IsRetryable {
@@ -121,6 +123,7 @@ impl IsRetryable for LanderError {
                 if err_str.contains(EVM_EXCEEDS_BLOCK_GAS_LIMIT_ERROR) {
                     return false;
                 }
+                #[cfg(feature = "integration_test")]
                 if err_str.contains(SIMULATED_DELIVERY_FAILURE_ERROR) {
                     return true;
                 }
@@ -140,9 +143,12 @@ impl IsRetryable for LanderError {
                 // TODO: add logic to classify based on the error message
                 false
             }
+            #[cfg(feature = "integration_test")]
             SimulationFailed(reasons) => reasons
                 .iter()
                 .all(|r| r.contains(SIMULATED_DELIVERY_FAILURE_ERROR)),
+            #[cfg(not(feature = "integration_test"))]
+            SimulationFailed(_) => false,
             ChannelSendFailure(_)
             | NonRetryableError(_)
             | TxDropped(_)

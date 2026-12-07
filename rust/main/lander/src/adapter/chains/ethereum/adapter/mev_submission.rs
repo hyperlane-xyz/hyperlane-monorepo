@@ -1585,4 +1585,94 @@ mod tests {
         );
         assert_eq!(batch, original);
     }
+
+    /// When batch simulation fails for every member with the test contracts'
+    /// simulated delivery failure, the transaction is retried in place only in
+    /// builds with the `integration_test` feature, and at most
+    /// `MAX_PREFLIGHT_ATTEMPTS` times. A later transaction is not held.
+    #[tokio::test(start_paused = true)]
+    async fn batch_simulation_failing_for_every_member_is_not_retried_in_production_builds() {
+        use crate::dispatcher::{
+            DispatcherState, InclusionStage, InclusionStagePool, MAX_PREFLIGHT_ATTEMPTS,
+        };
+        use crate::{DispatcherMetrics, TransactionDropReason};
+
+        let simulations = Arc::new(AtomicUsize::new(0));
+        let estimates = Arc::new(AtomicUsize::new(0));
+        let mut rest = MockEvmProvider::new();
+        mock_finalized_block_number(&mut rest);
+        mock_get_block(&mut rest);
+        mock_default_fee_history(&mut rest);
+        rest.expect_batch()
+            .returning(|_, _, precursors, _| Ok(precursors[0].clone()));
+        let counter = simulations.clone();
+        rest.expect_simulate_batch().returning(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                vec![],
+                vec![
+                    (0, "block hash ends in 0".to_owned()),
+                    (1, "block hash ends in 0".to_owned()),
+                ],
+            ))
+        });
+        rest.expect_send()
+            .times(1)
+            .returning(|_, _| Ok(H256::zero()));
+        // Only an unrelated payload's estimate reverts: the later transaction's
+        // estimate succeeds.
+        let unrelated = member_payload(99);
+        let adapter = split_adapter(
+            3,
+            "execution reverted: unused",
+            None,
+            vec![&unrelated],
+            &estimates,
+            rest,
+        );
+        let [first, second, later] = [1, 2, 3].map(member_payload);
+        let batch = built_transaction(&adapter, &[first, second]).await;
+        let single = built_transaction(&adapter, &[later]).await;
+
+        let (_, tx_db, _) = tmp_dbs();
+        let state = DispatcherState::new(
+            adapter.payload_db.clone(),
+            tx_db,
+            Arc::new(adapter),
+            DispatcherMetrics::dummy_instance(),
+            "test".into(),
+        );
+        let pool = InclusionStagePool::default();
+        for tx in [&batch, &single] {
+            pool.lock().await.insert(tx.uuid.clone(), tx.clone());
+        }
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            InclusionStage::process_txs_step(&pool, &sender, &state, "test"),
+        )
+        .await
+        .expect("batch simulation retries must be bounded")
+        .unwrap();
+
+        let expected_simulations = if cfg!(feature = "integration_test") {
+            MAX_PREFLIGHT_ATTEMPTS as usize
+        } else {
+            1
+        };
+        assert_eq!(simulations.load(Ordering::SeqCst), expected_simulations);
+        let dropped = stored_tx(&state, &batch).await;
+        assert!(
+            matches!(
+                dropped.status,
+                TransactionStatus::Dropped(TransactionDropReason::Other(_))
+            ),
+            "{:?}",
+            dropped.status
+        );
+        assert_eq!(
+            stored_tx(&state, &single).await.status,
+            TransactionStatus::Mempool
+        );
+    }
 }
