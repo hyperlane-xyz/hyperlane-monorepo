@@ -851,12 +851,14 @@ impl AdaptsChain for EthereumAdapter {
         let provider = self.submission_provider(tx).await?;
 
         // Fee estimation can defer indefinitely. Do not reserve a fresh nonce
-        // until it succeeds, or later transactions could queue behind a gap.
+        // until it succeeds, or later transactions could queue behind a gap. A
+        // transaction whose earlier send failed keeps its nonce while it defers.
         let gas_price = gas_price::estimate_gas_price(
             &self.provider,
             tx.precursor(),
             &self.transaction_overrides,
             &self.domain,
+            !tx.tx_hashes.is_empty(),
         )
         .await?;
         let (nonce, nonce_assigned) = self

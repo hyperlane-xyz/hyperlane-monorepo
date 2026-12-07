@@ -1437,3 +1437,314 @@ async fn unaffordable_first_send_defers_without_a_nonce_or_price() {
         assert!(tx.tx_hashes.is_empty());
     }
 }
+
+/// Retries of a transaction whose first, unprotected send failed. The failure leaves
+/// its nonce linked in the nonce db, no nonce on the request, the price it was sent
+/// at stored, and no hashes.
+mod failed_first_send {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    use hyperlane_ethereum::TransactionOverrides;
+
+    use super::*;
+    use crate::adapter::chains::ethereum::gas_price::GasPrice;
+    use crate::adapter::chains::ethereum::tests::{dummy_evm_tx, ExpectedTxType};
+    use crate::adapter::chains::ethereum::{EthereumAdapter, NonceDb};
+    use crate::dispatcher::TransactionDb;
+    use crate::tests::evm::test_utils::mock_fee_history;
+    use crate::transaction::Transaction;
+    use crate::TransactionStatus;
+
+    const GWEI: u64 = 1_000_000_000;
+    const MILLI_ETH: u64 = 1_000_000_000_000_000;
+    const GAS_LIMIT: u64 = 2_213_892;
+    /// The first send's price, fixed by the overrides: 1.222 ETH at the gas limit.
+    const MAX_FEE: u64 = 552 * GWEI;
+    const TIP: u64 = 2 * GWEI;
+    /// The stored price bumped by 10%: 1.344 ETH at the gas limit.
+    const BUMPED_MAX_FEE: u64 = 607_200_000_000;
+    const BUMPED_TIP: u64 = 2_200_000_000;
+    /// Covers the first price but not its bump.
+    const BALANCE_BELOW_BUMP: u64 = 1_300 * MILLI_ETH;
+    /// The first nonce above the finalized nonce 50.
+    const FIRST_NONCE: u64 = 51;
+
+    fn fee_overrides(max_fee: u64, tip: u64) -> TransactionOverrides {
+        TransactionOverrides {
+            max_fee_per_gas: Some(max_fee.into()),
+            max_priority_fee_per_gas: Some(tip.into()),
+            ..Default::default()
+        }
+    }
+
+    /// (nonce, max fee, tip) of a sent request.
+    fn nonce_and_fees(tx: &TypedTransaction) -> (Option<u64>, u64, u64) {
+        let TypedTransaction::Eip1559(request) = tx else {
+            panic!("expected an EIP-1559 request, got {tx:?}");
+        };
+        (
+            request.nonce.map(|nonce| nonce.as_u64()),
+            request.max_fee_per_gas.unwrap().as_u64(),
+            request.max_priority_fee_per_gas.unwrap().as_u64(),
+        )
+    }
+
+    struct Fixture {
+        adapter: EthereumAdapter,
+        tx_db: Arc<dyn TransactionDb>,
+        nonce_db: Arc<dyn NonceDb>,
+        signer: Address,
+        /// The signer balance, in wei.
+        balance: Arc<AtomicU64>,
+        send_fails: Arc<AtomicBool>,
+        sent: Arc<Mutex<Vec<TypedTransaction>>>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (payload_db, tx_db, nonce_db) = tmp_dbs();
+            let signer = Address::random();
+            let balance = Arc::new(AtomicU64::new(u64::MAX));
+            let send_fails = Arc::new(AtomicBool::new(false));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut provider = MockEvmProvider::new();
+            provider.expect_get_block().returning(|_| {
+                Ok(Some(ethers::types::Block {
+                    number: Some(42.into()),
+                    base_fee_per_gas: Some((100 * GWEI).into()),
+                    ..Default::default()
+                }))
+            });
+            provider
+                .expect_fee_history()
+                .returning(|_, _, _| Ok(mock_fee_history(0, GWEI as u32)));
+            let signer_balance = balance.clone();
+            provider
+                .expect_get_balance()
+                .withf(move |address| *address == signer)
+                .returning(move |_| Ok(signer_balance.load(Relaxed).into()));
+            provider
+                .expect_get_finalized_block_number()
+                .returning(|_| Ok(43));
+            provider
+                .expect_get_next_nonce_on_finalized_block()
+                .returning(|_, _| Ok(FIRST_NONCE.into()));
+            let (fails, sent_requests) = (send_fails.clone(), sent.clone());
+            provider.expect_send().returning(move |tx, _| {
+                sent_requests.lock().unwrap().push(tx.clone());
+                if fails.load(Relaxed) {
+                    Err(ChainCommunicationError::CustomError(
+                        "connection reset by peer".into(),
+                    ))
+                } else {
+                    Ok(H256::random())
+                }
+            });
+            let mut adapter = mock_ethereum_adapter(
+                provider,
+                payload_db,
+                tx_db.clone(),
+                nonce_db.clone(),
+                signer,
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            );
+            adapter.transaction_overrides = fee_overrides(MAX_FEE, TIP);
+            Self {
+                adapter,
+                tx_db,
+                nonce_db,
+                signer,
+                balance,
+                send_fails,
+                sent,
+            }
+        }
+
+        /// A new transaction, stored as the dispatcher stores it.
+        async fn new_tx(&self) -> Transaction {
+            let mut tx = dummy_evm_tx(
+                ExpectedTxType::Eip1559,
+                vec![],
+                TransactionStatus::PendingInclusion,
+                self.signer,
+            );
+            tx.precursor_mut().tx.set_gas(GAS_LIMIT);
+            self.tx_db.store_transaction_by_uuid(&tx).await.unwrap();
+            tx
+        }
+
+        async fn linked_nonce(&self, tx: &Transaction) -> Option<U256> {
+            self.nonce_db
+                .retrieve_nonce_by_transaction_uuid(&self.signer, &tx.uuid)
+                .await
+                .unwrap()
+        }
+
+        fn sent(&self) -> Vec<TypedTransaction> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        /// Submits a new transaction whose send fails, and checks the state it leaves.
+        async fn tx_after_failed_send(&self) -> Transaction {
+            let mut tx = self.new_tx().await;
+            self.send_fails.store(true, Relaxed);
+            let result = self.adapter.submit(&mut tx).await;
+            self.send_fails.store(false, Relaxed);
+            assert!(
+                result.is_err() && !matches!(result, Err(LanderError::TxSubmissionDeferred)),
+                "{result:?}"
+            );
+            assert_eq!(
+                nonce_and_fees(&self.sent()[0]),
+                (Some(FIRST_NONCE), MAX_FEE, TIP)
+            );
+            self.assert_unsent(&tx, 1).await;
+            self.tx_db.store_transaction_by_uuid(&tx).await.unwrap();
+            tx
+        }
+
+        /// The state a failed send leaves, after `sends` send attempts in total.
+        async fn assert_unsent(&self, tx: &Transaction, sends: usize) {
+            assert_eq!(self.sent().len(), sends);
+            assert!(tx.tx_hashes.is_empty());
+            assert_eq!(tx.precursor().tx.nonce(), None);
+            assert_eq!(self.linked_nonce(tx).await, Some(FIRST_NONCE.into()));
+            assert_eq!(
+                tx.precursor().extract_gas_price(),
+                GasPrice::Eip1559 {
+                    max_fee: MAX_FEE.into(),
+                    max_priority_fee: TIP.into(),
+                }
+            );
+        }
+
+        async fn assert_deferred(&self, tx: &mut Transaction) {
+            let result = self.adapter.submit(tx).await;
+            assert!(
+                matches!(result, Err(LanderError::TxSubmissionDeferred)),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// A send that failed may still have reached the node, so the retry bumps the
+    /// stored price by 10% and resends on the nonce the failed send reserved.
+    #[tokio::test]
+    async fn unsent_tx_with_stored_price_is_resent_with_a_fee_bump_on_its_reserved_nonce() {
+        let fixture = Fixture::new();
+        let mut tx = fixture.tx_after_failed_send().await;
+        fixture.adapter.submit(&mut tx).await.unwrap();
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            nonce_and_fees(&sent[1]),
+            (Some(FIRST_NONCE), BUMPED_MAX_FEE, BUMPED_TIP)
+        );
+        assert_eq!(tx.tx_hashes.len(), 1);
+        assert_eq!(fixture.linked_nonce(&tx).await, Some(FIRST_NONCE.into()));
+    }
+
+    /// The stored price was never broadcast, so it is not resent when its bump exceeds
+    /// the balance, even though the stored price itself is affordable: submission
+    /// defers, and the transaction keeps its nonce link and stored price.
+    #[tokio::test]
+    async fn unaffordable_unsent_tx_with_stored_price_defers_without_sending() {
+        let fixture = Fixture::new();
+        let mut tx = fixture.tx_after_failed_send().await;
+        fixture.balance.store(BALANCE_BELOW_BUMP, Relaxed);
+        for _ in 0..2 {
+            fixture.assert_deferred(&mut tx).await;
+            fixture.assert_unsent(&tx, 1).await;
+        }
+    }
+
+    /// Lowered overrides put the escalation cap, 3× the fresh estimate (450 gwei max
+    /// fee, 1.5 gwei tip), below the stored price. The escalation holds the stored
+    /// price, which an unsent transaction is not sent at: submission defers.
+    #[tokio::test]
+    async fn unsent_tx_with_stored_price_above_the_escalation_cap_defers() {
+        let mut fixture = Fixture::new();
+        let mut tx = fixture.tx_after_failed_send().await;
+        fixture.adapter.transaction_overrides = fee_overrides(150 * GWEI, GWEI / 2);
+        for _ in 0..2 {
+            fixture.assert_deferred(&mut tx).await;
+            fixture.assert_unsent(&tx, 1).await;
+        }
+    }
+
+    /// The same lowered overrides, for a broadcast transaction: the escalation holds
+    /// its price, and it is rebroadcast unchanged on its nonce.
+    #[tokio::test]
+    async fn broadcast_tx_with_stored_price_above_the_escalation_cap_is_rebroadcast_unchanged() {
+        let mut fixture = Fixture::new();
+        let mut tx = fixture.new_tx().await;
+        fixture.adapter.submit(&mut tx).await.unwrap();
+        fixture.adapter.transaction_overrides = fee_overrides(150 * GWEI, GWEI / 2);
+        fixture.adapter.submit(&mut tx).await.unwrap();
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(nonce_and_fees(&sent[1]), (Some(FIRST_NONCE), MAX_FEE, TIP));
+        assert_eq!(tx.tx_hashes.len(), 2);
+    }
+
+    /// A transaction without a stored price is sent at the fresh estimate, here with a
+    /// balance that covers nothing more.
+    #[tokio::test]
+    async fn unsent_tx_without_a_stored_price_is_sent_at_the_fresh_estimate() {
+        let fixture = Fixture::new();
+        fixture.balance.store(BALANCE_BELOW_BUMP, Relaxed);
+        let mut tx = fixture.new_tx().await;
+        fixture.adapter.submit(&mut tx).await.unwrap();
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(nonce_and_fees(&sent[0]), (Some(FIRST_NONCE), MAX_FEE, TIP));
+    }
+
+    /// A deferred transaction keeps the nonce its failed send reserved, so the next
+    /// transaction is assigned the following nonce.
+    #[tokio::test]
+    async fn deferred_unsent_tx_keeps_its_reserved_nonce() {
+        let fixture = Fixture::new();
+        let mut tx = fixture.tx_after_failed_send().await;
+        fixture.balance.store(BALANCE_BELOW_BUMP, Relaxed);
+        fixture.assert_deferred(&mut tx).await;
+        fixture.tx_db.store_transaction_by_uuid(&tx).await.unwrap();
+
+        let mut next = fixture.new_tx().await;
+        fixture.adapter.submit(&mut next).await.unwrap();
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            nonce_and_fees(&sent[1]),
+            (Some(FIRST_NONCE + 1), MAX_FEE, TIP)
+        );
+        assert_eq!(fixture.linked_nonce(&tx).await, Some(FIRST_NONCE.into()));
+        assert_eq!(
+            fixture.linked_nonce(&next).await,
+            Some((FIRST_NONCE + 1).into())
+        );
+    }
+
+    /// Once the balance covers the bumped price, the deferred transaction is sent on
+    /// the nonce its failed send reserved.
+    #[tokio::test]
+    async fn deferred_unsent_tx_sends_on_its_reserved_nonce_once_affordable() {
+        let fixture = Fixture::new();
+        let mut tx = fixture.tx_after_failed_send().await;
+        fixture.balance.store(BALANCE_BELOW_BUMP, Relaxed);
+        fixture.assert_deferred(&mut tx).await;
+        fixture.assert_unsent(&tx, 1).await;
+
+        fixture.balance.store(1_400 * MILLI_ETH, Relaxed);
+        fixture.adapter.submit(&mut tx).await.unwrap();
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            nonce_and_fees(&sent[1]),
+            (Some(FIRST_NONCE), BUMPED_MAX_FEE, BUMPED_TIP)
+        );
+        assert_eq!(tx.tx_hashes.len(), 1);
+    }
+}
