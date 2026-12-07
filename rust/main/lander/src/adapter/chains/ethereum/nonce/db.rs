@@ -131,6 +131,16 @@ pub trait NonceDb: Send + Sync {
         tx_uuid: &TransactionUuid,
         nonce: &U256,
     ) -> DbResult<()>;
+
+    /// Clears, in one atomic write, the transaction tracked for the nonce
+    /// (set to the default uuid) and the nonce tracked for the transaction
+    /// (set to `U256::MAX`), so that neither link is cleared without the other.
+    async fn clear_nonce_and_tx_links(
+        &self,
+        nonce: &U256,
+        signer_address: &Address,
+        tx_uuid: &TransactionUuid,
+    ) -> DbResult<()>;
 }
 
 #[async_trait]
@@ -282,6 +292,26 @@ impl NonceDb for HyperlaneRocksDB {
             &SignerAddressAndTransactionUuid(*signer_address, tx_uuid.clone()),
             nonce,
         )
+    }
+
+    async fn clear_nonce_and_tx_links(
+        &self,
+        nonce: &U256,
+        signer_address: &Address,
+        tx_uuid: &TransactionUuid,
+    ) -> DbResult<()> {
+        let mut batch = self.batch();
+        batch.store_keyed_encodable(
+            TRANSACTION_UUID_BY_NONCE_AND_SIGNER_ADDRESS_STORAGE_PREFIX,
+            &NonceAndSignerAddress(*nonce, *signer_address),
+            &TransactionUuid::default(),
+        );
+        batch.store_keyed_encodable(
+            EVM_NONCE_BY_TRANSACTION_UUID_PREFIX,
+            &SignerAddressAndTransactionUuid(*signer_address, tx_uuid.clone()),
+            &U256::MAX,
+        );
+        batch.commit()
     }
 }
 

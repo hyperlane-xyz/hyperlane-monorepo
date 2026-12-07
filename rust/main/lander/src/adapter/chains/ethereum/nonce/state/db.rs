@@ -107,6 +107,20 @@ impl NonceManagerState {
 
         Ok(())
     }
+
+    /// Clears both the transaction tracked for the nonce and the nonce tracked
+    /// for the transaction in a single atomic write.
+    pub(super) async fn clear_nonce_and_tx_links(
+        &self,
+        nonce: &U256,
+        uuid: &TransactionUuid,
+    ) -> NonceResult<()> {
+        self.nonce_db
+            .clear_nonce_and_tx_links(nonce, &self.address, uuid)
+            .await?;
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -411,6 +411,8 @@ async fn test_release_nonce_keeps_nonce_tracked_by_another_tx() {
 
     assert_eq!(state.get_tracked_tx_uuid(&nonce).await.unwrap(), owner_uuid);
     assert_eq!(state.get_tx_nonce(&owner_uuid).await.unwrap(), Some(nonce));
+    // The calling transaction's own link to the nonce is left as it was.
+    assert_eq!(state.get_tx_nonce(&stale_uuid).await.unwrap(), Some(nonce));
     let (_, next) = assign_to_pending_tx(&state).await;
     assert_ne!(next, nonce);
 }

@@ -69,8 +69,7 @@ impl NonceManagerState {
             return Ok(());
         }
         warn!(?nonce, "Releasing nonce assigned to transaction");
-        self.clear_tracked_tx_uuid(&nonce).await?;
-        self.clear_tracked_tx_nonce(tx_uuid).await?;
+        self.clear_nonce_and_tx_links(&nonce, tx_uuid).await?;
         Ok(())
     }
 
