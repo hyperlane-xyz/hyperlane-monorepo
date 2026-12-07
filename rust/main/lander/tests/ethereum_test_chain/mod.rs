@@ -2,20 +2,23 @@
 //! the tests of one test binary.
 //!
 //! The core contracts are deployed the way the e2e harness deploys them
-//! (`utils/run-locally/src/ethereum/mod.rs`): the TypeScript infra scripts
-//! `pnpm deploy-ism` and `pnpm deploy-core` for the `test` environment, then
-//! Multicall3 from the presigned transaction the harness uses. The `test`
-//! environment's chains use `http://127.0.0.1:8545`, so there is one chain per
-//! test binary. Tests isolate themselves with their own funded signers and
-//! unique message nonces. Anvil is stopped when the last test using the chain
-//! drops its handle, including when a test panics.
+//! (`utils/run-locally/src/ethereum/mod.rs`): the TypeScript infra deploy
+//! script (`scripts/deploy.ts`, behind `pnpm deploy-ism` and `pnpm deploy-core`)
+//! for the `test` environment, then Multicall3 from the presigned transaction
+//! the harness uses. The script writes the deployed addresses relative to its
+//! working directory, so it runs in a temporary directory and leaves the
+//! checkout's `config/environments/test` untouched. The `test` environment's
+//! chains use `http://127.0.0.1:8545`, so there is one chain per test binary.
+//! Tests isolate themselves with their own funded signers and unique message
+//! nonces. Anvil is stopped when the last test using the chain drops its
+//! handle, including when a test panics.
 //!
-//! Prerequisites: `anvil` and `pnpm` on PATH, and an installed and built
-//! monorepo (`pnpm install && pnpm build` at its root). The scripts run in this
-//! repository's checkout, or in the directory `LANDER_TEST_MONOREPO_DIR` names.
+//! Prerequisites: `anvil` and `node` on PATH, and an installed and built
+//! monorepo (`pnpm install && pnpm build` at its root). The scripts come from
+//! this repository's checkout, or from the directory `LANDER_TEST_MONOREPO_DIR`
+//! names.
 
 use std::{
-    collections::BTreeMap,
     fs,
     net::TcpListener,
     ops::Deref,
@@ -52,8 +55,9 @@ const RUN_LOCALLY_MULTICALL: &str =
 const SIGNED_MULTICALL_DEPLOYMENT: &str = "SIGNED_DEPLOY_MULTICALL_TX: &str = \"";
 const MULTICALL_DEPLOYER: &str = "DEPLOYER_ADDRESS: H160 = H160([";
 
-/// Directories the deploy scripts write the `test` environment's addresses to.
-const DEPLOY_OUTPUT_DIRS: [&str; 2] = ["core", "ism"];
+/// Where the deploy script writes the `test` environment's addresses, relative
+/// to its working directory.
+const DEPLOY_OUTPUT_DIR: &str = "config/environments/test";
 
 /// Addresses on the shared local chain.
 pub struct TestChain {
@@ -135,7 +139,13 @@ impl TestChain {
             .build()
             .expect("runtime");
         let provider = Provider::<Http>::try_from(chain.rpc.as_str()).expect("provider");
-        runtime.block_on(wait_until_ready(&provider));
+        let chain_id = runtime.block_on(wait_until_ready(&provider, &mut chain.anvil));
+        assert_anvil_running(&mut chain.anvil);
+        assert_eq!(
+            chain_id,
+            u64::from(LOCAL_DOMAIN),
+            "the node on port {RPC_PORT} reports chain id {chain_id}, expected {LOCAL_DOMAIN}"
+        );
 
         let started = Instant::now();
         chain.mailbox = deploy_core_contracts(&monorepo);
@@ -158,6 +168,10 @@ impl TestChain {
                 .expect("set interval mining");
             wait_until_mining_in_real_time(&provider).await;
         });
+        // Another process may take the port between the free-port check and
+        // anvil binding it; the RPC then answers from that process while the
+        // spawned anvil fails to bind and exits. By now it has had time to.
+        assert_anvil_running(&mut chain.anvil);
         println!(
             "local chain ready in {:?}: mailbox {:?}, recipient {:?}",
             started.elapsed(),
@@ -168,17 +182,21 @@ impl TestChain {
     }
 }
 
+/// The monorepo checkout, as an absolute path: the deploy script runs in
+/// another working directory.
 fn monorepo_dir() -> PathBuf {
-    match std::env::var_os("LANDER_TEST_MONOREPO_DIR") {
+    let dir = match std::env::var_os("LANDER_TEST_MONOREPO_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
-    }
+    };
+    dir.canonicalize()
+        .unwrap_or_else(|err| panic!("monorepo directory {}: {err}", dir.display()))
 }
 
 fn check_prerequisites(monorepo: &Path) {
     for (tool, purpose) in [
         ("anvil", "runs the local chain"),
-        ("pnpm", "runs the TypeScript deploy scripts"),
+        ("node", "runs the TypeScript deploy script"),
     ] {
         let found = Command::new(tool)
             .arg("--version")
@@ -189,7 +207,7 @@ fn check_prerequisites(monorepo: &Path) {
         assert!(found, "`{tool}` is not on PATH; it {purpose}");
     }
     for built in [
-        "typescript/infra/node_modules",
+        "typescript/infra/node_modules/.bin/tsx",
         "typescript/sdk/dist",
         "solidity/dist",
     ] {
@@ -203,14 +221,26 @@ fn check_prerequisites(monorepo: &Path) {
     }
 }
 
-async fn wait_until_ready(provider: &Provider<Http>) {
+/// Waits until the node on the RPC port answers while the spawned anvil is
+/// running, and returns the chain id it reports.
+async fn wait_until_ready(provider: &Provider<Http>, anvil: &mut Child) -> u64 {
     let started = Instant::now();
-    while provider.get_chainid().await.is_err() {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "anvil did not start"
-        );
+    loop {
+        assert_anvil_running(anvil);
+        match provider.get_chainid().await {
+            Ok(chain_id) => return chain_id.as_u64(),
+            Err(err) => assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "anvil did not start: {err}"
+            ),
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn assert_anvil_running(anvil: &mut Child) {
+    if let Some(status) = anvil.try_wait().expect("anvil status") {
+        panic!("anvil exited ({status}); another process may be listening on port {RPC_PORT}");
     }
 }
 
@@ -241,87 +271,44 @@ async fn wait_until_mining_in_real_time(provider: &Provider<Http>) {
     }
 }
 
-/// Runs the infra deploy scripts and returns the local chain's Mailbox. The
-/// scripts' address output is restored to its previous state afterwards.
+/// Runs the infra deploy script for the ISM factories and then the core
+/// contracts, as `pnpm deploy-ism` and `pnpm deploy-core` do, and returns the
+/// local chain's Mailbox. The script runs in a temporary working directory,
+/// which receives its address output; the core deployment reads the ISM
+/// factory addresses from there too.
 fn deploy_core_contracts(monorepo: &Path) -> H160 {
     let infra = monorepo.join("typescript/infra");
-    let output_root = infra.join("config/environments/test");
-    let _restore = DeployOutput::snapshot(&output_root);
-    for script in ["deploy-ism", "deploy-core"] {
-        let output = Command::new("pnpm")
-            .arg(script)
-            .current_dir(&infra)
+    let workdir = tempfile::tempdir().expect("deploy output directory");
+    for module in ["ism", "core"] {
+        let output = Command::new(infra.join("node_modules/.bin/tsx"))
+            .arg("--tsconfig")
+            .arg(infra.join("tsconfig.json"))
+            .arg(infra.join("scripts/deploy.ts"))
+            .args(["-e", "test", "-m", module])
+            .current_dir(workdir.path())
             .output()
-            .expect("run pnpm");
+            .expect("run the deploy script");
         assert!(
             output.status.success(),
-            "`pnpm {script}` failed in {}:\n{}\n{}",
-            infra.display(),
+            "the {module} deployment of {} failed:\n{}\n{}",
+            infra.join("scripts/deploy.ts").display(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let core_addresses = workdir
+        .path()
+        .join(DEPLOY_OUTPUT_DIR)
+        .join("core/addresses.json");
     let addresses: serde_json::Value = serde_json::from_slice(
-        &fs::read(output_root.join("core/addresses.json")).expect("core addresses"),
+        &fs::read(&core_addresses)
+            .unwrap_or_else(|err| panic!("read {}: {err}", core_addresses.display())),
     )
     .expect("core addresses JSON");
     let mailbox = addresses[LOCAL_CHAIN]["mailbox"]
         .as_str()
         .unwrap_or_else(|| panic!("no {LOCAL_CHAIN} mailbox in {addresses}"));
     mailbox.parse().expect("mailbox address")
-}
-
-/// The files of the deploy output directories, restored on drop.
-struct DeployOutput {
-    root: PathBuf,
-    files: BTreeMap<&'static str, Option<BTreeMap<PathBuf, Vec<u8>>>>,
-}
-
-impl DeployOutput {
-    fn snapshot(root: &Path) -> Self {
-        let files = DEPLOY_OUTPUT_DIRS
-            .into_iter()
-            .map(|dir| {
-                let entries = fs::read_dir(root.join(dir)).ok().map(|entries| {
-                    entries
-                        .map(|entry| entry.expect("deploy output entry").path())
-                        .map(|path| {
-                            let contents = fs::read(&path).expect("deploy output file");
-                            (path, contents)
-                        })
-                        .collect()
-                });
-                (dir, entries)
-            })
-            .collect();
-        Self {
-            root: root.to_owned(),
-            files,
-        }
-    }
-}
-
-impl Drop for DeployOutput {
-    fn drop(&mut self) {
-        for (dir, files) in &self.files {
-            let dir = self.root.join(dir);
-            match files {
-                None => {
-                    let _ = fs::remove_dir_all(&dir);
-                }
-                Some(files) => {
-                    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                        if !files.contains_key(&entry.path()) {
-                            let _ = fs::remove_file(entry.path());
-                        }
-                    }
-                    for (path, contents) in files {
-                        let _ = fs::write(path, contents);
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Returns the text between `prefix` and the next `terminator` in the e2e
