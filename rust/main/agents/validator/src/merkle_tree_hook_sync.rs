@@ -586,7 +586,6 @@ impl MerkleTreeHookWebSocketSync {
             .expect("verified frontier count");
         let mut next = 0;
         let mut block_range = None;
-        let mut span = recovery.index_settings.chunk_size.max(1);
         while next < end {
             let result: Result<()> = async {
                 next = load_contiguous_sequence(self.db.clone(), next).await?;
@@ -607,24 +606,9 @@ impl MerkleTreeHookWebSocketSync {
                     None => recovery.rpc_bounds(sync, next, &target).await?,
                 };
                 ensure!(start <= last, "Empty historical RPC scan range");
-                let (batch_end, mut logs) = loop {
-                    let end = start.saturating_add(span.saturating_sub(1)).min(last);
-                    match fetch_rpc_logs(sync, start..=end).await {
-                        Ok(logs) => break (end, logs),
-                        Err(err)
-                            if matches!(recovery.index_settings.mode, IndexMode::Block)
-                                && start < end =>
-                        {
-                            span = end.saturating_sub(start).div_ceil(2);
-                            warn!(
-                                ?err,
-                                start, end, span, "Reducing historical RPC block range"
-                            );
-                        }
-                        Err(err) => return Err(err),
-                    }
-                };
-                // Keep a successful span; providers may enforce a fixed range limit.
+                // Like the live indexer, retry a failed batch at the configured chunk size.
+                let batch_end = recovery.batch_end(start, last);
+                let mut logs = fetch_rpc_logs(sync, start..=batch_end).await?;
                 logs.sort_unstable_by_key(|(row, _)| row.inner().index());
                 let first = next;
                 // Restart a block scan if the returned leaves expose an earlier gap.

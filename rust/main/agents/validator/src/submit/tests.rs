@@ -3094,14 +3094,6 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
         target.block_height = Some(20);
         let mut indexer = MockRecoveryIndexer::new();
         let mut calls = mockall::Sequence::new();
-        if matches!(mode, IndexMode::Block) {
-            indexer
-                .expect_fetch_logs_in_range()
-                .once()
-                .in_sequence(&mut calls)
-                .with(mockall::predicate::eq(start..=start + 2))
-                .returning(|_| Err(eyre::eyre!("one block per request").into()));
-        }
         for position in start..=start + 1 {
             let leaf = leaves[0];
             indexer
@@ -3120,9 +3112,6 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
                 });
         }
         let (mut recovery, _dir) = rpc_recovery_fixture(indexer);
-        if matches!(mode, IndexMode::Block) {
-            recovery.index_settings.chunk_size = 3;
-        }
         recovery.index_settings.mode = mode;
         let db = recovery.db.clone();
         let mut sync = MerkleTreeHookWebSocketSync::new(
@@ -3161,8 +3150,8 @@ async fn historical_backfill_rechecks_explorer_between_rpc_batches() {
     }
 }
 
-#[tokio::test]
-async fn historical_backfill_keeps_reduced_span_after_provider_limit() {
+#[tokio::test(start_paused = true)]
+async fn historical_backfill_retries_a_failed_range_at_full_chunk_size() {
     use crate::merkle_tree_hook_sync::MerkleTreeHookWebSocketSync;
 
     let (_, leaves, _, mut target, _) = three_leaf_snapshot_fixture();
@@ -3175,8 +3164,8 @@ async fn historical_backfill_keeps_reduced_span_after_provider_limit() {
         .returning(move |range| {
             let mut calls = observed.lock().expect("RPC ranges");
             calls.push(range.clone());
-            if range.start() != range.end() {
-                return Err(eyre::eyre!("one block per request").into());
+            if calls.len() == 1 {
+                return Err(eyre::eyre!("rate limited").into());
             }
             Ok(leaves
                 .iter()
@@ -3203,13 +3192,11 @@ async fn historical_backfill_keeps_reduced_span_after_provider_limit() {
         IntGauge::new("ws_span", "test").expect("gauge"),
         IntGauge::new("rpc_span", "test").expect("gauge"),
     );
-    tokio::time::timeout(Duration::from_secs(5), sync.fill_history(recovery, target))
+    tokio::time::timeout(Duration::from_secs(30), sync.fill_history(recovery, target))
         .await
         .expect("history completes");
-    assert_eq!(
-        *ranges.lock().expect("RPC ranges"),
-        vec![10..=12, 10..=10, 11..=11, 12..=12]
-    );
+    // A transient failure must not shrink later queries.
+    assert_eq!(*ranges.lock().expect("RPC ranges"), vec![10..=12, 10..=12]);
 }
 
 #[tokio::test]
