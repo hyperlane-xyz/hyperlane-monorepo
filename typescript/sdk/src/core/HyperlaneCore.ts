@@ -203,47 +203,60 @@ export class HyperlaneCore extends HyperlaneApp<CoreFactories> {
   ): {
     removeHandler: (chains?: ChainName[]) => void;
   } {
-    chains.map((originChain) => {
+    const subscriptions = new Map<ChainName, () => void>();
+    for (const originChain of new Set(chains)) {
       const mailbox = this.contractsMap[originChain].mailbox;
       this.logger.debug(`Listening for dispatch on ${originChain}`);
-      mailbox.on<DispatchEvent>(
-        mailbox.filters.Dispatch(),
-        (_sender, _destination, _recipient, message, event) => {
-          let dispatched: DispatchedMessage;
-          try {
-            dispatched = HyperlaneCore.parseDispatchedMessage(message);
+      const filter = mailbox.filters.Dispatch();
+      const listener = (
+        _sender: string,
+        _destination: number,
+        _recipient: string,
+        message: string,
+        event: DispatchEvent,
+      ) => {
+        let dispatched: DispatchedMessage;
+        try {
+          dispatched = HyperlaneCore.parseDispatchedMessage(message);
 
-            // add human readable chain names
-            dispatched.parsed.originChain = this.getOrigin(dispatched);
-            dispatched.parsed.destinationChain =
-              this.getDestination(dispatched);
-          } catch (err: unknown) {
-            this.logger.error(
-              `Failed to parse dispatched message on ${originChain}`,
-              err instanceof Error ? err.message : String(err),
-            );
-            return;
-          }
-
-          this.logger.info(
-            `Observed message ${dispatched.id} on ${originChain} to ${dispatched.parsed.destinationChain}`,
+          // add human readable chain names
+          dispatched.parsed.originChain = this.getOrigin(dispatched);
+          dispatched.parsed.destinationChain =
+            this.getDestination(dispatched);
+        } catch (err: unknown) {
+          this.logger.error(
+            `Failed to parse dispatched message on ${originChain}`,
+            err instanceof Error ? err.message : String(err),
           );
-          return handler(dispatched, event).catch((err: unknown) => {
-            this.logger.error(
-              `Error in dispatch handler on ${originChain}`,
-              err instanceof Error ? err.message : String(err),
-            );
-          });
-        },
-      );
-    });
+          return;
+        }
+
+        this.logger.info(
+          `Observed message ${dispatched.id} on ${originChain} to ${dispatched.parsed.destinationChain}`,
+        );
+        return handler(dispatched, event).catch((err: unknown) => {
+          this.logger.error(
+            `Error in dispatch handler on ${originChain}`,
+            err instanceof Error ? err.message : String(err),
+          );
+        });
+      };
+      mailbox.on<DispatchEvent>(filter, listener);
+      subscriptions.set(originChain, () => {
+        mailbox.off<DispatchEvent>(filter, listener);
+      });
+    }
 
     return {
-      removeHandler: (removeChains) =>
-        (removeChains ?? chains).map((originChain) => {
-          this.contractsMap[originChain].mailbox.removeAllListeners('Dispatch');
+      removeHandler: (removeChains) => {
+        for (const originChain of removeChains ?? [...subscriptions.keys()]) {
+          const remove = subscriptions.get(originChain);
+          if (!remove) continue;
+          remove();
+          subscriptions.delete(originChain);
           this.logger.debug(`Stopped listening for dispatch on ${originChain}`);
-        }),
+        }
+      },
     };
   }
 
