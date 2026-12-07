@@ -22,7 +22,8 @@ const GAS_PRICE_CAP_MULTIPLIER: u32 = 3;
 ///    replacement at its old tip. Flooring both keeps the tip at or below max fee.
 /// 4. Ensure result ≥ old price (RBF compatibility)
 ///
-/// Formula: Max(Min(Max(Escalate(oldGasPrice), newEstimatedGasPrice), cap_multiplier × newEstimatedGasPrice), oldGasPrice)
+/// Formula: Max(Min(Max(Escalate(oldGasPrice), newEstimatedGasPrice), cap_multiplier × Max(newEstimatedGasPrice, capFloor)), oldGasPrice)
+/// where capFloor is `priority_fee_escalation_floor` for both EIP-1559 legs and zero otherwise.
 pub fn escalate_gas_price_if_needed(
     old_gas_price: &GasPrice,
     estimated_gas_price: &GasPrice,
