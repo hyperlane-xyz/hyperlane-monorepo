@@ -10,7 +10,7 @@ use futures::FutureExt;
 use hyperlane_base::CoreMetrics;
 use hyperlane_core::KnownHyperlaneDomain;
 use migration::MigratorTrait;
-use sea_orm::{Database, DatabaseConnection};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 use testcontainers::{runners::AsyncRunner, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 
@@ -36,6 +36,7 @@ struct Chain {
     sequence: AtomicBool,
     counts: AtomicBool,
     count_values: Mutex<[u32; 2]>,
+    first_counted_block: AtomicU64,
     pruned_below: AtomicU64,
     indexing_tip: AtomicU64,
     fail_tip_counts: AtomicBool,
@@ -61,6 +62,7 @@ impl Chain {
             sequence: AtomicBool::new(false),
             counts: AtomicBool::new(true),
             count_values: Mutex::new([0; 2]),
+            first_counted_block: AtomicU64::new(0),
             pruned_below: AtomicU64::new(0),
             indexing_tip: AtomicU64::new(u64::MAX),
             fail_tip_counts: AtomicBool::new(false),
@@ -164,10 +166,13 @@ impl Source for Arc<Chain> {
             height >= self.pruned_below.load(Ordering::SeqCst),
             "Historical state pruned"
         );
-        Ok(self
-            .counts
-            .load(Ordering::SeqCst)
-            .then(|| *self.count_values.lock().unwrap()))
+        Ok(self.counts.load(Ordering::SeqCst).then(|| {
+            if height < self.first_counted_block.load(Ordering::SeqCst) {
+                [0; 2]
+            } else {
+                *self.count_values.lock().expect("counts")
+            }
+        }))
     }
 
     fn has_historical_counts(&self) -> bool {
@@ -1049,6 +1054,141 @@ async fn header_worker(
         ..Arc::into_inner(worker(db, chain).await?).expect("sole worker")
     };
     Ok((postgres, worker))
+}
+
+#[tokio::test]
+async fn forward_gap_allows_confirmation_of_a_complete_prefix() -> Result<()> {
+    let chain = Arc::new(Chain::new(2, false));
+    chain.events.lock().expect("events").push(gas_event(2, 0));
+    let (_postgres, worker) = header_worker(chain.clone(), 3).await?;
+    let mut cache = CountCache::default();
+    worker.cycle(&mut cache).await?;
+    let state = worker.store.state().await?.expect("state");
+    assert_eq!((state.indexed, state.confirmed), (2, 0));
+
+    // Block 2 becomes final while the RPC omits a dispatch at block 3.
+    chain.first_counted_block.store(3, Ordering::SeqCst);
+    *chain.count_values.lock().expect("counts") = [1, 0];
+    chain.head.store(5, Ordering::SeqCst);
+    let error = worker
+        .cycle(&mut cache)
+        .await
+        .expect_err("missing dispatch must be retried");
+    assert!(error.to_string().contains("Incomplete event range"));
+    let state = worker.store.state().await?.expect("state");
+    assert_eq!((state.indexed, state.confirmed), (2, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_recovers_missing_events_behind_an_empty_confirmed_checkpoint() -> Result<()> {
+    let chain = Arc::new(Chain::new(1, false));
+    let (_postgres, worker) = header_worker(chain.clone(), 0).await?;
+    let add_dispatch = |height, nonce| {
+        chain.events.lock().expect("events").extend([
+            dispatch_event(height, nonce),
+            gas_event(height, u64::from(nonce).saturating_add(10)),
+            Event {
+                address: H160::repeat_byte(2).into(),
+                data: EventData::Insertion {
+                    message_id: H256::from_low_u64_be(nonce.into()).into(),
+                    index: nonce,
+                },
+                ..gas_event(height, u64::from(nonce).saturating_add(20))
+            },
+        ]);
+    };
+    add_dispatch(1, 0);
+    *chain.count_values.lock().expect("counts") = [1, 1];
+    let mut cache = CountCache::default();
+    worker.cycle(&mut cache).await?;
+    chain.head.store(3, Ordering::SeqCst);
+    worker.cycle(&mut cache).await?;
+    assert_eq!(worker.store.state().await?.expect("head").confirmed, 3);
+
+    // A restart inherits the confirmed checkpoint. The corrected provider now
+    // returns nonce 1 at that checkpoint and nonce 2 in the next forward range.
+    add_dispatch(3, 1);
+    add_dispatch(4, 2);
+    chain.head.store(4, Ordering::SeqCst);
+    *chain.count_values.lock().expect("counts") = [3, 3];
+    let mut restarted = CountCache::default();
+    assert!(worker.cycle(&mut restarted).await.is_err());
+    let replay = worker.store.state().await?.expect("head");
+    assert_eq!((replay.indexed, replay.confirmed), (1, 1));
+    worker.cycle(&mut restarted).await?;
+    worker.cycle(&mut restarted).await?;
+    assert_eq!(worker.store.state().await?.expect("head").confirmed, 4);
+    let published = worker.store.state().await?.expect("head");
+    let anchor = chain.header(1.into()).await?;
+    assert!(worker
+        .store
+        .rewind(&published, Some(&anchor))
+        .await
+        .is_err());
+    let row = worker
+        .store
+        .db
+        .query_one(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT confirmed_height,leaf_count,
+           (SELECT count(*) FROM gas_payment_stream_cursor WHERE domain=1) AS payments,
+           (SELECT count(*) FROM raw_message_dispatch WHERE origin_domain=1) AS dispatches
+         FROM merkle_tree_snapshot WHERE domain=1",
+        ))
+        .await?
+        .expect("snapshot");
+    for (field, expected) in [
+        ("confirmed_height", 4),
+        ("leaf_count", 3),
+        ("payments", 3),
+        ("dispatches", 3),
+    ] {
+        assert_eq!(row.try_get::<i64>("", field)?, expected, "{field}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sequence_pages_recover_an_event_without_a_log_hash() -> Result<()> {
+    // With depth zero the missing event is confirmed; at depth two it is provisional.
+    for (depth, confirmed, anchor) in [(0, 10u64, 0), (2, 8, 8)] {
+        let chain = Arc::new(Chain::new(10, false));
+        chain.sequence.store(true, Ordering::SeqCst);
+        chain.counts.store(false, Ordering::SeqCst);
+        let (_postgres, worker) = header_worker(chain.clone(), depth).await?;
+        let worker = Worker {
+            chunk_size: 1,
+            ..worker
+        };
+        let mut cache = CountCache::default();
+        worker.cycle(&mut cache).await?;
+        assert_eq!(
+            worker.store.state().await?.expect("head").confirmed,
+            confirmed
+        );
+
+        chain.events.lock().expect("events").push(Event {
+            block_hash: H256::zero(),
+            ..dispatch_event(10, 0)
+        });
+        chain.head.store(11, Ordering::SeqCst);
+        let reads = chain.event_reads.load(Ordering::SeqCst);
+        assert!(worker.cycle(&mut cache).await.is_err());
+        // One forward page and one historical page, regardless of the slot span.
+        assert_eq!(
+            chain.event_reads.load(Ordering::SeqCst),
+            reads.saturating_add(2)
+        );
+        assert_eq!(worker.store.state().await?.expect("head").confirmed, anchor);
+        worker.cycle(&mut cache).await?;
+        assert_eq!(
+            worker.store.state().await?.expect("head").confirmed,
+            confirmed.saturating_add(1)
+        );
+        assert_eq!(worker.store.sequence_counts().await?[0], 1);
+    }
+    Ok(())
 }
 
 #[tokio::test]
