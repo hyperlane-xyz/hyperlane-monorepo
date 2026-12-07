@@ -3409,7 +3409,13 @@
       },
       "quotedCalls": "0x3F644D1ACd89848BcA7003D537ebA6Eb02417232",
       "interchainAccountRouterV3": "0xdFdf9b8B608e7d2bF7fC2E464c1cDd284ec43858",
-      "quotedCallsV3": "0xA205e9979e0beE2fBD1DD23e702cA98a118BCd5c"
+      "quotedCallsV3": "0xA205e9979e0beE2fBD1DD23e702cA98a118BCd5c",
+      "availability": {
+        "reasons": [
+          "deprecated"
+        ],
+        "status": "disabled"
+      }
     },
     "stable": {
       "blockExplorers": [

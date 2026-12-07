@@ -108,6 +108,7 @@ export enum WarpRouteIds {
   AleoETH = 'ETH/aleo',
   AleoWBTC = 'WBTC/aleo',
   AleoSOL = 'SOL/aleo',
+  AleoJitoSOL = 'jitoSOL/aleo',
   AleoUSAD = 'USAD/aleo',
   AleoALEO = 'ALEO/aleo',
   AleoBAT = 'BAT/aleo',
