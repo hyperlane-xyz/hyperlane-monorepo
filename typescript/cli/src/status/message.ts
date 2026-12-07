@@ -204,3 +204,51 @@ export function filterRelayableMessages(
 
   return { relayable, skipped };
 }
+
+export interface MessageStatusRecord {
+  id: string;
+  origin: ChainName;
+  destination: ChainName | null;
+  status: 'delivered' | 'pending' | 'unknown';
+  dispatchTx: string;
+  processedTx: string | null;
+}
+
+/** Read-only status lookup. Never prompts, obtains signers, or relays messages. */
+export async function getMessageStatusRecords({
+  context, origin, messageId, dispatchTx,
+}: {
+  context: CommandContext;
+  origin: ChainName;
+  messageId?: string;
+  dispatchTx?: string;
+}): Promise<{ status: 'ok' | 'not_found' | 'unknown'; messages: MessageStatusRecord[] }> {
+  if (!messageId && !dispatchTx) throw new Error('A message ID or dispatch transaction is required');
+  try {
+    const core = HyperlaneCore.fromAddressesMap(await context.registry.getAddresses(), context.multiProvider);
+    const receipt = dispatchTx
+      ? await context.multiProvider.getProvider(origin).getTransactionReceipt(dispatchTx)
+      : await core.getDispatchTx(origin, messageId!);
+    if (!receipt) return { status: 'not_found', messages: [] };
+    const dispatched = core.getDispatchedMessages(receipt);
+    const selected = messageId ? dispatched.filter((m) => m.id === messageId) : dispatched;
+    if (!selected.length) return { status: 'not_found', messages: [] };
+    const messages: MessageStatusRecord[] = [];
+    for (const message of selected) {
+      const record: MessageStatusRecord = {
+        id: message.id, origin, destination: message.parsed.destinationChain ?? null,
+        dispatchTx: receipt.transactionHash, status: 'unknown', processedTx: null,
+      };
+      try {
+        record.status = await core.isDelivered(message) ? 'delivered' : 'pending';
+        if (record.status === 'delivered') {
+          try { record.processedTx = (await core.getProcessedReceipt(message)).transactionHash; } catch { /* delivery is known even when receipt lookup fails */ }
+        }
+      } catch { /* RPC failure is distinct from pending */ }
+      messages.push(record);
+    }
+    return { status: messages.some((m) => m.status === 'unknown') ? 'unknown' : 'ok', messages };
+  } catch {
+    return { status: 'unknown', messages: [] };
+  }
+}
