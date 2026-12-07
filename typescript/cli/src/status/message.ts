@@ -228,7 +228,7 @@ export async function getMessageStatusRecords({
     const core = HyperlaneCore.fromAddressesMap(await context.registry.getAddresses(), context.multiProvider);
     const receipt = dispatchTx
       ? await context.multiProvider.getProvider(origin).getTransactionReceipt(dispatchTx)
-      : await core.getDispatchTx(origin, messageId!);
+      : await core.tryGetDispatchTx(origin, messageId!);
     if (!receipt) return { status: 'not_found', messages: [] };
     const dispatched = core.getDispatchedMessages(receipt);
     const selected = messageId ? dispatched.filter((m) => m.id === messageId) : dispatched;
