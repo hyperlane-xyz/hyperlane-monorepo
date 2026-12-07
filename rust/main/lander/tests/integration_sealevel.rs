@@ -487,10 +487,10 @@ async fn test_sealevel_payload_simulation_failure_results_in_dropped() {
         .returning(move |_, _| Ok(encoded_svm_transaction()));
     // The RPC responds successfully but the program fails during execution.
     client.expect_simulate_sealevel_tx().returning(|_| {
-        Ok(
-            serde_json::from_value(serde_json::json!({"err": "AccountNotFound"}))
-                .expect("valid simulation response"),
+        Ok(serde_json::from_value(
+            serde_json::json!({"err": {"InstructionError": [0, "InvalidInstructionData"]}}),
         )
+        .expect("valid simulation response"))
     });
 
     let provider = create_sealevel_provider_for_successful_tx();

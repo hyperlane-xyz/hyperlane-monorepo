@@ -13,6 +13,7 @@ use solana_sdk::{
     message::Message,
     pubkey::Pubkey,
     signature::{Signature, Signer},
+    transaction::TransactionError,
 };
 use solana_transaction_status::{
     TransactionConfirmationStatus, TransactionStatus as SealevelTransactionStatus,
@@ -407,7 +408,13 @@ impl AdaptsChain for SealevelAdapter {
                 LanderError::SimulationFailed(vec![e.to_string()])
             })?;
         if let Some(err) = result.err {
-            return Err(LanderError::SimulationFailed(vec![err.to_string()]));
+            return Err(match TransactionError::from(err) {
+                TransactionError::AccountNotFound
+                | TransactionError::ProgramAccountNotFound
+                | TransactionError::AccountInUse
+                | TransactionError::BlockhashNotFound => LanderError::TxSubmissionDeferred,
+                err => LanderError::SimulationFailed(vec![err.to_string()]),
+            });
         }
         info!(?tx, "simulated transaction successfully");
         Ok(vec![])
