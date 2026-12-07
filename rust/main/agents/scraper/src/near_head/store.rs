@@ -315,6 +315,27 @@ impl Store {
     }
 
     pub async fn rewind_to_confirmed(&self, expected: &State) -> Result<()> {
+        self.rewind(expected, None).await
+    }
+
+    /// Oldest retained checkpoint after the last stored event block. Ingestion
+    /// records a block for every event. Never replay across the initial cutover.
+    pub async fn empty_suffix_anchor(&self, through: u64) -> Result<Option<u64>> {
+        let row = self.db.query_one(sql(
+            "SELECT min(c.height) AS height FROM scraper_checkpoint c JOIN scraper_head h USING(domain)
+             WHERE c.domain=$1 AND c.height<$2 AND c.height>=h.start_height AND c.height>=COALESCE(
+               (SELECT max(height) FROM block WHERE domain=$1 AND height<=$2),h.start_height)",
+            vec![self.domain(), number(through)?],
+        )).await?.ok_or_else(|| eyre::eyre!("Missing checkpoint lookup"))?;
+        row.try_get::<Option<i64>>("", "height")?
+            .map(u64::try_from)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// A confirmed rewind is permitted only across an empty suffix, after the
+    /// caller has located a missing sequence there on the canonical chain.
+    pub async fn rewind(&self, expected: &State, empty_suffix: Option<&Header>) -> Result<()> {
         let tx = self.db.begin().await?;
         let row = tx.query_one(sql("SELECT indexed_hash,confirmed_height,halted,writer_id FROM scraper_head WHERE domain=$1 FOR UPDATE", vec![self.domain()])).await?.ok_or_else(|| eyre::eyre!("Missing head state"))?;
         ensure!(
@@ -328,10 +349,44 @@ impl Store {
                     == i64::try_from(expected.confirmed)?,
             "Head state changed"
         );
-        self.delete_suffix(&tx, expected.confirmed).await?;
+        let through = if let Some(anchor) = empty_suffix {
+            ensure!(
+                expected.indexed == expected.confirmed && anchor.height < expected.confirmed,
+                "Confirmed replay requires an empty suffix at the indexed tip"
+            );
+            let occupied = EVENTS
+                .map(|(table, domain, height)| {
+                    format!("EXISTS(SELECT 1 FROM {table} WHERE {domain}=$1 AND {height}>$2)")
+                })
+                .join(" OR ");
+            let row = tx.query_one(sql(format!(
+                "SELECT {occupied} AS occupied, EXISTS(SELECT 1 FROM scraper_checkpoint c JOIN scraper_head h USING(domain)
+                 WHERE c.domain=$1 AND c.height=$2 AND c.hash=$3 AND c.height>=h.start_height) AS anchored,
+                 EXISTS(SELECT 1 FROM merkle_tree_snapshot WHERE domain=$1) AS snapshot"
+            ), vec![self.domain(), number(anchor.height)?, bytes(anchor.hash)])).await?
+                .ok_or_else(|| eyre::eyre!("Missing replay boundary"))?;
+            ensure!(
+                row.try_get::<bool>("", "anchored")? && !row.try_get::<bool>("", "occupied")?,
+                "Replay would cross published events or an unknown checkpoint"
+            );
+            if row.try_get::<bool>("", "snapshot")? {
+                self.advance_snapshot(&tx, i64::try_from(expected.confirmed)?, anchor, false, true)
+                    .await?;
+            }
+            // Only checkpoints move. Existing events, receipts and their cursors stay intact.
+            tx.execute(sql(
+                "DELETE FROM scraper_checkpoint WHERE domain=$1 AND height>$2",
+                vec![self.domain(), number(anchor.height)?],
+            ))
+            .await?;
+            anchor.height
+        } else {
+            self.delete_suffix(&tx, expected.confirmed).await?;
+            expected.confirmed
+        };
         let result = tx.execute(sql(
-            "UPDATE scraper_head h SET indexed_height=confirmed_height,indexed_hash=c.hash,healthy=false,updated_at=clock_timestamp() FROM scraper_checkpoint c WHERE h.domain=$1 AND c.domain=h.domain AND c.height=h.confirmed_height",
-            vec![self.domain()],
+            "UPDATE scraper_head h SET confirmed_height=$2,indexed_height=$2,indexed_hash=c.hash,healthy=false,updated_at=clock_timestamp() FROM scraper_checkpoint c WHERE h.domain=$1 AND c.domain=h.domain AND c.height=$2",
+            vec![self.domain(), number(through)?],
         )).await?;
         ensure!(result.rows_affected() == 1, "Missing confirmed checkpoint");
         tx.commit().await?;
