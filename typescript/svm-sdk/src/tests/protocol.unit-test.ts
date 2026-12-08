@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { beforeEach, describe, it } from 'mocha';
+import { after, before, beforeEach, describe, it } from 'mocha';
 import sinon from 'sinon';
 
 import {
@@ -268,28 +268,42 @@ describe('SvmProtocolProvider', () => {
   });
 
   describe('readProvider', () => {
-    const signerUrl = 'https://signer.example/rpc';
-    const failoverUrlA = 'https://failover-a.example/rpc';
-    const failoverUrlB = 'https://failover-b.example/rpc';
-    const managerMetadata: ChainMetadataForAltVM = {
-      name: FAKE_METADATA.name,
-      protocol: FAKE_METADATA.protocol,
-      domainId: FAKE_METADATA.domainId,
-      chainId: FAKE_METADATA.chainId,
-      rpcUrls: [{ http: failoverUrlA }, { http: failoverUrlB }],
-    };
-    const signerMetadata: ChainMetadataForAltVM = {
-      name: FAKE_METADATA.name,
-      protocol: FAKE_METADATA.protocol,
-      domainId: FAKE_METADATA.domainId,
-      chainId: FAKE_METADATA.chainId,
-      rpcUrls: [{ http: signerUrl }],
-    };
+    // Reads can leave requests in flight after they settle, and those land in
+    // later tests. Each test therefore gets its own hosts and asserts only on
+    // them, and fetch stays stubbed for the whole block so stragglers never
+    // reach the network.
+    let nextTestId = 0;
+    function createEndpoints() {
+      const id = nextTestId++;
+      const signerUrl = `https://signer-${id}.example/rpc`;
+      const failoverUrlA = `https://failover-a-${id}.example/rpc`;
+      const failoverUrlB = `https://failover-b-${id}.example/rpc`;
+      const metadata = (urls: string[]): ChainMetadataForAltVM => ({
+        name: FAKE_METADATA.name,
+        protocol: FAKE_METADATA.protocol,
+        domainId: FAKE_METADATA.domainId,
+        chainId: FAKE_METADATA.chainId,
+        rpcUrls: urls.map((http) => ({ http })),
+      });
+      const ownUrls = new Set([signerUrl, failoverUrlA, failoverUrlB]);
+      return {
+        signerUrl,
+        failoverUrlA,
+        managerMetadata: metadata([failoverUrlA, failoverUrlB]),
+        signerMetadata: metadata([signerUrl]),
+        fetchedUrls: (): string[] =>
+          fetchStub.args
+            .map(([url]) => url)
+            .filter((url): url is string => typeof url === 'string')
+            .filter((url) => ownUrls.has(url)),
+      };
+    }
 
     interface Case {
       name: string;
       read: (
         protocolProvider: SvmProtocolProvider,
+        managerMetadata: ChainMetadataForAltVM,
         context: ArtifactManagerReadContext,
       ) => Promise<unknown>;
     }
@@ -297,42 +311,42 @@ describe('SvmProtocolProvider', () => {
     const cases: Case[] = [
       {
         name: 'ism',
-        read: async (p, context) =>
+        read: async (p, managerMetadata, context) =>
           p
             .createIsmArtifactManager(managerMetadata, context)
             .readIsm(FAKE_MAILBOX),
       },
       {
         name: 'hook',
-        read: async (p, context) =>
+        read: async (p, managerMetadata, context) =>
           p
             .createHookArtifactManager(managerMetadata, context)
             .readHook(FAKE_MAILBOX),
       },
       {
         name: 'warp',
-        read: async (p, context) =>
+        read: async (p, managerMetadata, context) =>
           p
             .createWarpArtifactManager(managerMetadata, context)
             .readWarpToken(FAKE_MAILBOX),
       },
       {
         name: 'mailbox',
-        read: async (p, context) =>
+        read: async (p, managerMetadata, context) =>
           p
             .createMailboxArtifactManager(managerMetadata, context)
             .readMailbox(FAKE_MAILBOX),
       },
       {
         name: 'validator announce',
-        read: async (p, context) =>
+        read: async (p, managerMetadata, context) =>
           p
             .createValidatorAnnounceArtifactManager(managerMetadata, context)
             .readValidatorAnnounce(FAKE_MAILBOX),
       },
       {
         name: 'fee',
-        read: async (p, context) => {
+        read: async (p, managerMetadata, context) => {
           const manager = p.createFeeArtifactManager(managerMetadata, {
             knownRoutersPerDomain: {},
             readProvider: context.readProvider,
@@ -343,13 +357,14 @@ describe('SvmProtocolProvider', () => {
       },
     ];
 
-    // Every URL answers with a non-retryable JSON-RPC error, so each read
-    // settles after the requests it made to the first endpoint it tried.
-    function stubFetch(): sinon.SinonStub<
+    // Every URL answers with a non-retryable JSON-RPC error, so a read only
+    // ever fetches from the first endpoint it tried.
+    let fetchStub: sinon.SinonStub<
       Parameters<typeof fetch>,
       ReturnType<typeof fetch>
-    > {
-      return sinon.stub(globalThis, 'fetch').callsFake(
+    >;
+    before(() => {
+      fetchStub = sinon.stub(globalThis, 'fetch').callsFake(
         async () =>
           new Response(
             JSON.stringify({
@@ -363,7 +378,8 @@ describe('SvmProtocolProvider', () => {
             },
           ),
       );
-    }
+    });
+    after(() => fetchStub.restore());
 
     async function settle(read: Promise<unknown>): Promise<void> {
       try {
@@ -375,42 +391,46 @@ describe('SvmProtocolProvider', () => {
       }
     }
 
-    afterEach(() => sinon.restore());
-
     for (const c of cases) {
       it(`${c.name} manager reads through the readProvider rpc`, async () => {
+        const { signerUrl, managerMetadata, signerMetadata, fetchedUrls } =
+          createEndpoints();
         const signer = await SvmSigner.connectWithSigner(
           signerMetadata,
           await generateKeyPairSigner(),
         );
-        const fetchStub = stubFetch();
 
         await settle(
-          c.read(new SvmProtocolProvider(), { readProvider: signer }),
+          c.read(new SvmProtocolProvider(), managerMetadata, {
+            readProvider: signer,
+          }),
         );
 
-        const urls = fetchStub.args.map(([url]) => url);
+        const urls = fetchedUrls();
         expect(urls).to.not.deep.equal([]);
         expect(urls.every((url) => url === signerUrl)).to.equal(true);
       });
 
       it(`${c.name} manager reads through the failover client without a readProvider`, async () => {
-        const fetchStub = stubFetch();
+        const { failoverUrlA, managerMetadata, fetchedUrls } =
+          createEndpoints();
 
-        await settle(c.read(new SvmProtocolProvider(), {}));
+        await settle(c.read(new SvmProtocolProvider(), managerMetadata, {}));
 
-        const urls = fetchStub.args.map(([url]) => url);
+        const urls = fetchedUrls();
         expect(urls).to.not.deep.equal([]);
         expect(urls.every((url) => url === failoverUrlA)).to.equal(true);
       });
 
       it(`${c.name} manager rejects a readProvider that is not a Sealevel provider`, async () => {
-        const fetchStub = stubFetch();
+        const { managerMetadata, fetchedUrls } = createEndpoints();
         const readProvider = await MockProvider.connect();
 
         let caught: unknown;
         try {
-          await c.read(new SvmProtocolProvider(), { readProvider });
+          await c.read(new SvmProtocolProvider(), managerMetadata, {
+            readProvider,
+          });
         } catch (error: unknown) {
           caught = error;
         }
@@ -419,7 +439,7 @@ describe('SvmProtocolProvider', () => {
         expect(caught.message).to.equal(
           'Read provider for chain solanamainnet is not a Sealevel provider',
         );
-        expect(fetchStub.called).to.equal(false);
+        expect(fetchedUrls()).to.deep.equal([]);
       });
     }
   });
