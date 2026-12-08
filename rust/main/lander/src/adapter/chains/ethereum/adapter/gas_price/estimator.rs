@@ -49,12 +49,120 @@ pub type Eip1559Fee = (
     EthersU256, // max priority fee
 );
 
-/// Estimate and escalate fees while respecting the chain's priority fee ceiling.
+/// Estimate and escalate fees within the priority fee ceiling and the signer's balance.
+/// `broadcast` is whether the transaction has been sent before (it has a hash).
+///
+/// A stored price is escalated whether or not it was broadcast: a send that failed
+/// may still have reached the node, and a retry must be able to replace it. When the
+/// escalation is held at the stored price or cannot be paid, a broadcast transaction
+/// is resent at its stored price (if affordable) and an unsent one defers. An unsent
+/// transaction is sent at its stored price only if that price is also the fresh
+/// estimate, or if the priority fee cap blocks its escalation (see
+/// `escalated_gas_price`).
 pub async fn estimate_gas_price(
     provider: &Arc<dyn EvmProviderForLander>,
     tx_precursor: &EthereumTxPrecursor,
     transaction_overrides: &TransactionOverrides,
     domain: &HyperlaneDomain,
+    broadcast: bool,
+) -> Result<GasPrice, LanderError> {
+    let price = escalated_gas_price(
+        provider,
+        tx_precursor,
+        transaction_overrides,
+        domain,
+        broadcast,
+    )
+    .await?;
+    cap_to_balance(provider, tx_precursor, price, broadcast).await
+}
+
+/// Never sends fees the signer cannot pay. An unaffordable escalation of a broadcast
+/// transaction holds the old price, so it is rebroadcast unchanged instead of dropped.
+/// An unaffordable unsent transaction defers, even if its stored price is affordable:
+/// that price was never broadcast and is not re-checked against the overrides. A first
+/// send defers before a nonce is reserved; a transaction whose send failed keeps the
+/// nonce it already holds. There is no clamp to an in-between price: nodes reject
+/// replacements with less than a 10% fee bump.
+async fn cap_to_balance(
+    provider: &Arc<dyn EvmProviderForLander>,
+    tx_precursor: &EthereumTxPrecursor,
+    price: GasPrice,
+    broadcast: bool,
+) -> Result<GasPrice, LanderError> {
+    let tx = &tx_precursor.tx;
+    let (Some(from), Some(gas_limit)) = (tx.from(), tx.gas()) else {
+        warn!(
+            ?tx,
+            "No sender or gas limit to cost the transaction against"
+        );
+        return Ok(price);
+    };
+    let value = tx.value().copied().unwrap_or_default();
+    let balance: EthersU256 = match provider.get_balance(from).await {
+        Ok(balance) => balance.into(),
+        Err(err) => {
+            warn!(?err, "Failed to read the signer balance");
+            return Err(LanderError::TxSubmissionDeferred);
+        }
+    };
+    let affordable =
+        |price: &GasPrice| max_cost(price, *gas_limit, value).is_some_and(|cost| cost <= balance);
+    if affordable(&price) {
+        return Ok(price);
+    }
+    let old = tx_precursor.extract_gas_price();
+    if broadcast && affordable(&old) {
+        warn!(
+            ?price,
+            ?old,
+            ?balance,
+            ?gas_limit,
+            "Signer balance cannot cover the escalated fees; holding the old price"
+        );
+        return Ok(old);
+    }
+    warn!(
+        ?price,
+        ?old,
+        ?balance,
+        ?gas_limit,
+        "Signer balance cannot cover the fees; deferring submission"
+    );
+    Err(LanderError::TxSubmissionDeferred)
+}
+
+/// The most the signer can be charged: max fee (or gas price) × gas limit + value.
+/// `None` if there is no price or the cost overflows.
+fn max_cost(price: &GasPrice, gas_limit: EthersU256, value: EthersU256) -> Option<EthersU256> {
+    let per_gas = match price {
+        GasPrice::None => return None,
+        GasPrice::NonEip1559 { gas_price } => *gas_price,
+        GasPrice::Eip1559 { max_fee, .. } => *max_fee,
+    };
+    EthersU256::from(per_gas)
+        .checked_mul(gas_limit)?
+        .checked_add(value)
+}
+
+/// The fresh estimate, escalated from the stored price if there is one.
+///
+/// The escalation never goes below the stored price, which replacements require. For
+/// an unsent transaction, a result equal to its stored price (both fees, for EIP-1559)
+/// defers instead, unless that price is also the fresh estimate. Without a gas price
+/// override, a legacy estimate is the stored price itself, within the minimum price
+/// and the cap.
+///
+/// Exception: when the priority fee cap blocks the escalation, the stored price is
+/// returned if its tip is within the cap, broadcast or not. Its tip may be the cap
+/// itself, since estimates are clamped to it; deferring would then repeat for as long
+/// as the estimated tip stays near the cap.
+async fn escalated_gas_price(
+    provider: &Arc<dyn EvmProviderForLander>,
+    tx_precursor: &EthereumTxPrecursor,
+    transaction_overrides: &TransactionOverrides,
+    domain: &HyperlaneDomain,
+    broadcast: bool,
 ) -> Result<GasPrice, LanderError> {
     let tx = &tx_precursor.tx;
     let old = tx_precursor.extract_gas_price();
@@ -63,8 +171,16 @@ pub async fn estimate_gas_price(
         &estimate,
         transaction_overrides,
     ) {
-        GasPrice::None => estimate,
-        price => price,
+        GasPrice::None => Ok(estimate),
+        price if !broadcast && price == old && price != estimate => {
+            warn!(
+                ?old,
+                ?estimate,
+                "Escalation holds the stored price of an unsent transaction; deferring submission"
+            );
+            Err(LanderError::TxSubmissionDeferred)
+        }
+        price => Ok(price),
     };
 
     if let Some(gas_price) = transaction_overrides.gas_price {
@@ -73,7 +189,7 @@ pub async fn estimate_gas_price(
             ?gas_price,
             "Using gas price override for transaction, which assumes a non-EIP-1559 chain",
         );
-        return Ok(escalate(GasPrice::NonEip1559 { gas_price }));
+        return escalate(GasPrice::NonEip1559 { gas_price });
     }
 
     let eip1559_fee_result = estimate_eip1559_fees(
@@ -96,10 +212,9 @@ pub async fn estimate_gas_price(
             if block.base_fee_per_gas.is_some_and(|fee| !fee.is_zero()) {
                 return Err(LanderError::TxSubmissionDeferred);
             }
-            return Ok(escalate(apply_legacy_overrides(
-                tx_precursor,
-                transaction_overrides,
-            )));
+            return escalate(
+                legacy_gas_price(provider, tx_precursor, transaction_overrides).await?,
+            );
         }
     };
 
@@ -110,8 +225,8 @@ pub async fn estimate_gas_price(
     // producers that have a lower priority fee.
     if base_fee.is_zero() {
         debug!("Base fee is zero, assuming non-EIP-1559 chain",);
-        let gas_price = apply_legacy_overrides(tx_precursor, transaction_overrides);
-        return Ok(escalate(gas_price));
+        let gas_price = legacy_gas_price(provider, tx_precursor, transaction_overrides).await?;
+        return escalate(gas_price);
     }
 
     let cap = priority_fee_cap(base_fee, transaction_overrides);
@@ -128,11 +243,12 @@ pub async fn estimate_gas_price(
     let price = escalate(GasPrice::Eip1559 {
         max_fee: max_fee.into(),
         max_priority_fee: max_priority_fee.into(),
-    });
+    })?;
     if matches!(&price, GasPrice::Eip1559 { max_priority_fee, .. } if *max_priority_fee > cap.into())
     {
-        // At the ceiling, rebroadcast unchanged fees; never resend fees above it.
-        // Clamping a replacement's tip alone can violate the required fee bump.
+        // At the ceiling, resend unchanged fees; never resend fees above it. Clamping
+        // a replacement's tip alone can violate the required fee bump. This applies
+        // to an unsent transaction too: see the exception above.
         warn!(?cap, ?price, "Priority fee cap prevents escalation");
         return match old {
             GasPrice::Eip1559 {
@@ -144,14 +260,24 @@ pub async fn estimate_gas_price(
     Ok(price)
 }
 
-fn apply_legacy_overrides(
+/// The transaction's price, or the node's for a first send, within the overrides.
+/// Resolving the node's price here, rather than leaving it to ethers at send time,
+/// applies the balance ceiling, the min price and the cap before a nonce is reserved.
+async fn legacy_gas_price(
+    provider: &Arc<dyn EvmProviderForLander>,
     tx_precursor: &EthereumTxPrecursor,
     transaction_overrides: &TransactionOverrides,
-) -> GasPrice {
-    let gas_price = tx_precursor.tx.gas_price();
-    // if no gas price was set in the tx, leave the tx as is and return early
-    let Some(mut gas_price) = gas_price else {
-        return GasPrice::None;
+) -> Result<GasPrice, LanderError> {
+    let mut gas_price = match tx_precursor.tx.gas_price() {
+        Some(gas_price) => gas_price,
+        None => provider
+            .get_gas_price()
+            .await
+            .map_err(|err| {
+                warn!(?err, "Failed to read the gas price");
+                LanderError::TxSubmissionDeferred
+            })?
+            .into(),
     };
 
     let min_price_override = transaction_overrides
@@ -161,9 +287,9 @@ fn apply_legacy_overrides(
     gas_price = gas_price.max(min_price_override);
     gas_price = apply_gas_price_cap(gas_price, transaction_overrides);
 
-    GasPrice::NonEip1559 {
+    Ok(GasPrice::NonEip1559 {
         gas_price: gas_price.into(),
-    }
+    })
 }
 
 fn apply_1559_overrides(
@@ -434,12 +560,477 @@ mod tests {
         dummy_tx_precursor, ExpectedTxType, MockEvmProvider, YieldingRpcClient,
     };
 
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
     const GWEI: u64 = 1_000_000_000;
 
     fn gwei_milli(milli_gwei: u64) -> EthersU256 {
         EthersU256::from(milli_gwei) * EthersU256::from(GWEI / 1000)
+    }
+
+    /// The 12-05 stall: one process call with this gas limit, first priced at 552 gwei.
+    const GAS_LIMIT_12_05: u64 = 2_213_892;
+
+    fn milli_eth(milli_eth: u64) -> EthersU256 {
+        EthersU256::from(milli_eth) * EthersU256::from(10u64.pow(15))
+    }
+
+    fn eip1559_gwei_milli(max_fee: u64, max_priority_fee: u64) -> GasPrice {
+        GasPrice::Eip1559 {
+            max_fee: gwei_milli(max_fee).into(),
+            max_priority_fee: gwei_milli(max_priority_fee).into(),
+        }
+    }
+
+    fn set_price(precursor: &mut EthereumTxPrecursor, price: &GasPrice) {
+        let (
+            GasPrice::Eip1559 {
+                max_fee,
+                max_priority_fee,
+            },
+            TypedTransaction::Eip1559(request),
+        ) = (price, &mut precursor.tx)
+        else {
+            panic!("expected an EIP-1559 price and transaction, got {price:?}");
+        };
+        request.max_fee_per_gas = Some((*max_fee).into());
+        request.max_priority_fee_per_gas = Some((*max_priority_fee).into());
+    }
+
+    fn precursor_12_05(old: Option<&GasPrice>) -> EthereumTxPrecursor {
+        let mut precursor = dummy_tx_precursor(ExpectedTxType::Eip1559, H160::random());
+        precursor.tx.set_gas(GAS_LIMIT_12_05);
+        if let Some(old) = old {
+            set_price(&mut precursor, old);
+        }
+        precursor
+    }
+
+    /// The base fee is read on every call. Rewards are `flat_tip`, or else 0.5% of it.
+    fn provider_with_balance(
+        base_fee: Arc<AtomicU64>,
+        flat_tip: Option<u64>,
+        balance: Result<EthersU256, ()>,
+    ) -> Arc<dyn EvmProviderForLander> {
+        let mut provider = MockEvmProvider::new();
+        let block_base_fee = base_fee.clone();
+        provider.expect_get_block().returning(move |_| {
+            Ok(Some(Block {
+                base_fee_per_gas: Some(block_base_fee.load(Ordering::Relaxed).into()),
+                ..Default::default()
+            }))
+        });
+        provider.expect_fee_history().returning(move |_, _, _| {
+            let base_fee = EthersU256::from(base_fee.load(Ordering::Relaxed));
+            Ok(FeeHistory {
+                oldest_block: 0.into(),
+                reward: vec![vec![flat_tip.map_or(base_fee / 200, Into::into)]; 10],
+                base_fee_per_gas: vec![base_fee; 11],
+                gas_used_ratio: vec![0.5; 10],
+            })
+        });
+        provider.expect_get_balance().returning(move |_| {
+            balance
+                .map(Into::into)
+                .map_err(|()| ChainCommunicationError::CustomError("RPC unavailable".into()))
+        });
+        Arc::new(provider)
+    }
+
+    /// Fixes the fresh estimate at the 12-05 first price: 552 gwei max fee, 2 gwei tip.
+    async fn estimate_12_05(
+        balance: Result<EthersU256, ()>,
+        old: Option<&GasPrice>,
+        broadcast: bool,
+    ) -> Result<GasPrice, LanderError> {
+        let provider = provider_with_balance(Arc::new(AtomicU64::new(100 * GWEI)), None, balance);
+        let overrides = TransactionOverrides {
+            max_fee_per_gas: Some((552 * GWEI).into()),
+            max_priority_fee_per_gas: Some((2 * GWEI).into()),
+            ..Default::default()
+        };
+        estimate_gas_price(
+            &provider,
+            &precursor_12_05(old),
+            &overrides,
+            &KnownHyperlaneDomain::Ethereum.into(),
+            broadcast,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_unaffordable_escalation_holds_the_old_price() {
+        // After the top-up to 3.19 ETH: the old 1,430 gwei costs 3.17 ETH, but the
+        // next +10% step to 1,573 gwei costs 3.48 ETH.
+        let old = eip1559_gwei_milli(1_430_000, 5_000);
+        let escalated = estimate_12_05(Ok(EthersU256::MAX), Some(&old), true).await;
+        assert_eq!(
+            escalated.unwrap(),
+            eip1559_gwei_milli(1_573_000, 5_500),
+            "an ample balance escalates"
+        );
+        let held = estimate_12_05(Ok(milli_eth(3_190)), Some(&old), true).await;
+        assert_eq!(held.unwrap(), old);
+    }
+
+    /// A stored price that was never broadcast is not reused when the new price is
+    /// unaffordable: the send defers, as for a transaction without a stored price.
+    #[tokio::test]
+    async fn test_unaffordable_unsent_eip1559_tx_defers_instead_of_reusing_stored_price() {
+        let old = eip1559_gwei_milli(1_430_000, 5_000);
+        let unsent = estimate_12_05(Ok(milli_eth(3_190)), Some(&old), false).await;
+        assert!(
+            matches!(unsent, Err(LanderError::TxSubmissionDeferred)),
+            "{unsent:?}"
+        );
+    }
+
+    /// Legacy counterpart of the EIP-1559 cases above, on a zero-base-fee chain.
+    #[tokio::test]
+    async fn test_unaffordable_legacy_escalation_holds_only_a_broadcast_price() {
+        let old = EthersU256::from(10 * GWEI);
+        let estimate = |balance: EthersU256, broadcast: bool| async move {
+            let mut provider = MockEvmProvider::new();
+            provider.expect_get_block().returning(|_| {
+                Ok(Some(Block {
+                    base_fee_per_gas: Some(EthersU256::zero()),
+                    ..Default::default()
+                }))
+            });
+            provider.expect_fee_history().returning(|_, _, _| {
+                Ok(FeeHistory {
+                    oldest_block: 0.into(),
+                    reward: vec![vec![GWEI.into()]; 10],
+                    base_fee_per_gas: vec![EthersU256::zero(); 11],
+                    gas_used_ratio: vec![0.5; 10],
+                })
+            });
+            provider
+                .expect_get_balance()
+                .returning(move |_| Ok(balance.into()));
+            let provider: Arc<dyn EvmProviderForLander> = Arc::new(provider);
+            let mut precursor = dummy_tx_precursor(ExpectedTxType::Legacy, H160::random());
+            precursor.tx.set_gas(GAS_LIMIT_12_05);
+            precursor.tx.set_gas_price(old);
+            estimate_gas_price(
+                &provider,
+                &precursor,
+                &TransactionOverrides::default(),
+                &KnownHyperlaneDomain::BinanceSmartChain.into(),
+                broadcast,
+            )
+            .await
+        };
+        let old_price = GasPrice::NonEip1559 {
+            gas_price: old.into(),
+        };
+        let escalated = estimate(EthersU256::MAX, true).await.unwrap();
+        let escalated_cost = max_cost(&escalated, GAS_LIMIT_12_05.into(), 0.into()).unwrap();
+        let old_cost = max_cost(&old_price, GAS_LIMIT_12_05.into(), 0.into()).unwrap();
+        assert!(escalated_cost > old_cost, "{escalated:?}");
+        // Covers the old price but not the escalated one.
+        let balance = escalated_cost - 1;
+        assert_eq!(estimate(balance, true).await.unwrap(), old_price);
+        let unsent = estimate(balance, false).await;
+        assert!(
+            matches!(unsent, Err(LanderError::TxSubmissionDeferred)),
+            "{unsent:?}"
+        );
+    }
+
+    /// With an ample balance, an unsent transaction's stored price is escalated as a
+    /// broadcast one's is. It is only sent unchanged if it is also the fresh estimate.
+    #[tokio::test]
+    async fn test_unsent_stored_price_is_sent_only_as_a_bump_or_the_fresh_estimate() {
+        let legacy = |gas_price: u64| GasPrice::NonEip1559 {
+            gas_price: gas_price.into(),
+        };
+        let price_override = |gas_price: u64| TransactionOverrides {
+            gas_price: Some(gas_price.into()),
+            ..Default::default()
+        };
+        // Without a gas price override, the estimate on this zero-base-fee chain is
+        // the stored price within the cap.
+        let price_cap = |cap: u64| TransactionOverrides {
+            gas_price_cap: Some(cap.into()),
+            ..Default::default()
+        };
+        // (overrides, stored price, broadcast, sent price or None if deferred)
+        let cases = [
+            // The escalation is capped at 3× the 10 gwei estimate, below the stored 40.
+            (
+                price_override(10 * GWEI),
+                Some(40 * GWEI),
+                true,
+                Some(40 * GWEI),
+            ),
+            (price_override(10 * GWEI), Some(40 * GWEI), false, None),
+            (price_cap(10 * GWEI), Some(40 * GWEI), true, Some(40 * GWEI)),
+            (price_cap(10 * GWEI), Some(40 * GWEI), false, None),
+            // Within the escalation cap, the stored price is bumped by 10%.
+            (
+                price_override(10 * GWEI),
+                Some(10 * GWEI),
+                true,
+                Some(11 * GWEI),
+            ),
+            (
+                price_override(10 * GWEI),
+                Some(10 * GWEI),
+                false,
+                Some(11 * GWEI),
+            ),
+            // A zero price cannot be bumped, but it is also the fresh estimate.
+            (price_override(0), Some(0), false, Some(0)),
+            // Without a stored price, the estimate is sent as is.
+            (price_override(10 * GWEI), None, false, Some(10 * GWEI)),
+        ];
+        for (overrides, stored, broadcast, expected) in cases {
+            let mut provider = MockEvmProvider::new();
+            provider.expect_get_block().returning(|_| {
+                Ok(Some(Block {
+                    base_fee_per_gas: Some(EthersU256::zero()),
+                    ..Default::default()
+                }))
+            });
+            provider.expect_fee_history().returning(|_, _, _| {
+                Ok(FeeHistory {
+                    oldest_block: 0.into(),
+                    reward: vec![vec![GWEI.into()]; 10],
+                    base_fee_per_gas: vec![EthersU256::zero(); 11],
+                    gas_used_ratio: vec![0.5; 10],
+                })
+            });
+            provider
+                .expect_get_balance()
+                .returning(|_| Ok(EthersU256::MAX.into()));
+            let provider: Arc<dyn EvmProviderForLander> = Arc::new(provider);
+            let mut precursor = dummy_tx_precursor(ExpectedTxType::Legacy, H160::random());
+            precursor.tx.set_gas(21_000);
+            if let Some(stored) = stored {
+                precursor.tx.set_gas_price(stored);
+            }
+            let result = estimate_gas_price(
+                &provider,
+                &precursor,
+                &overrides,
+                &KnownHyperlaneDomain::BinanceSmartChain.into(),
+                broadcast,
+            )
+            .await;
+            let case = format!(
+                "price {:?}, cap {:?}, stored {stored:?}, broadcast {broadcast}",
+                overrides.gas_price, overrides.gas_price_cap
+            );
+            match expected {
+                Some(expected) => assert_eq!(result.unwrap(), legacy(expected), "{case}"),
+                None => assert!(
+                    matches!(result, Err(LanderError::TxSubmissionDeferred)),
+                    "{case}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    /// The escalation holds each EIP-1559 fee separately. An unsent transaction whose
+    /// stored max fee is held, above 3× the fresh 552 gwei, while its tip is bumped, is
+    /// sent with the stored max fee.
+    #[tokio::test]
+    async fn test_unsent_tx_with_one_fee_held_is_sent() {
+        let old = eip1559_gwei_milli(1_700_000, 2_000);
+        let price = estimate_12_05(Ok(EthersU256::MAX), Some(&old), false).await;
+        assert_eq!(price.unwrap(), eip1559_gwei_milli(1_700_000, 2_200));
+    }
+
+    /// Estimates are clamped to the priority fee cap, so a first send can store a tip
+    /// equal to the cap, and its 10% bump then exceeds the cap. The retry after a failed
+    /// send keeps the stored price, as a broadcast transaction does, rather than
+    /// deferring on every pass while the estimated tip stays near the cap.
+    #[tokio::test]
+    async fn test_unsent_tx_at_the_priority_fee_cap_keeps_its_stored_price() {
+        // A 1 gwei base fee puts the default cap at its 5 gwei floor, below the 10 gwei tips.
+        let provider = provider_with_balance(
+            Arc::new(AtomicU64::new(GWEI)),
+            Some(10 * GWEI),
+            Ok(EthersU256::MAX),
+        );
+        let domain = KnownHyperlaneDomain::Ethereum.into();
+        let overrides = TransactionOverrides::default();
+        let mut precursor = precursor_12_05(None);
+        let first = estimate_gas_price(&provider, &precursor, &overrides, &domain, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&first, GasPrice::Eip1559 { max_priority_fee, .. } if *max_priority_fee == (5 * GWEI).into()),
+            "{first:?}"
+        );
+        set_price(&mut precursor, &first);
+        for broadcast in [false, true] {
+            let retry =
+                estimate_gas_price(&provider, &precursor, &overrides, &domain, broadcast).await;
+            assert_eq!(retry.unwrap(), first, "broadcast {broadcast}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unaffordable_old_price_defers() {
+        let old = eip1559_gwei_milli(1_430_000, 5_000);
+        for (balance, old) in [
+            // Before the top-up, even the first 552 gwei price (1.22 ETH) is unaffordable.
+            (Ok(milli_eth(497)), None),
+            (Ok(milli_eth(497)), Some(&old)),
+            (Ok(milli_eth(3_000)), Some(&old)),
+            (Err(()), Some(&old)),
+        ] {
+            assert!(
+                matches!(
+                    estimate_12_05(balance, old, old.is_some()).await,
+                    Err(LanderError::TxSubmissionDeferred)
+                ),
+                "{balance:?} {old:?}"
+            );
+        }
+    }
+
+    /// A legacy first send has no price until the node's is read. It is read before
+    /// nonce assignment, so the overrides and the balance ceiling apply to it.
+    #[tokio::test]
+    async fn test_unpriced_legacy_send_is_priced_and_capped_to_balance() {
+        let overrides = TransactionOverrides {
+            min_gas_price: Some((3 * GWEI).into()),
+            ..Default::default()
+        };
+        // Zero base fee, then a failed EIP-1559 estimate on a block without one.
+        for fee_history_fails in [false, true] {
+            for (balance, expected) in [
+                (Ok(EthersU256::MAX), Some(3 * GWEI)),
+                (Ok(milli_eth(1)), None),
+                (Err(()), None),
+            ] {
+                let mut provider = MockEvmProvider::new();
+                provider.expect_get_block().returning(move |_| {
+                    Ok(Some(Block {
+                        base_fee_per_gas: (!fee_history_fails).then(EthersU256::zero),
+                        ..Default::default()
+                    }))
+                });
+                provider.expect_fee_history().returning(move |_, _, _| {
+                    if fee_history_fails {
+                        return Err(ChainCommunicationError::CustomError("unsupported".into()));
+                    }
+                    Ok(FeeHistory {
+                        oldest_block: 0.into(),
+                        reward: vec![vec![GWEI.into()]; 10],
+                        base_fee_per_gas: vec![EthersU256::zero(); 11],
+                        gas_used_ratio: vec![0.5; 10],
+                    })
+                });
+                // The node's price is below the configured minimum.
+                provider
+                    .expect_get_gas_price()
+                    .once()
+                    .returning(|| Ok(GWEI.into()));
+                provider.expect_get_balance().returning(move |_| {
+                    balance.map(Into::into).map_err(|()| {
+                        ChainCommunicationError::CustomError("RPC unavailable".into())
+                    })
+                });
+                let provider: Arc<dyn EvmProviderForLander> = Arc::new(provider);
+                let mut precursor = dummy_tx_precursor(ExpectedTxType::Legacy, H160::random());
+                precursor.tx.set_gas(GAS_LIMIT_12_05);
+                let result = estimate_gas_price(
+                    &provider,
+                    &precursor,
+                    &overrides,
+                    &KnownHyperlaneDomain::BinanceSmartChain.into(),
+                    false,
+                )
+                .await;
+                match expected {
+                    Some(gas_price) => assert_eq!(
+                        result.unwrap(),
+                        GasPrice::NonEip1559 {
+                            gas_price: gas_price.into()
+                        }
+                    ),
+                    None => assert!(
+                        matches!(result, Err(LanderError::TxSubmissionDeferred)),
+                        "{balance:?}: {result:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_balance_ceiling_holds_or_bumps_by_at_least_ten_percent() {
+        let balance = milli_eth(300);
+        // Without the floor, a flat tip would hit its 3× cap in sub-10% steps, so the
+        // tip rises with the base fee. With the floor, a flat 0.1 gwei tip escalates
+        // freely: the floor raises its cap to 3 gwei.
+        for (floor, flat_tip) in [(None, None), (Some(GWEI), Some(GWEI / 10))] {
+            let overrides = TransactionOverrides {
+                priority_fee_percentile: Some(50.0),
+                min_priority_fee_per_gas: Some(gwei_milli(50).into()),
+                priority_fee_escalation_floor: floor.map(Into::into),
+                ..Default::default()
+            };
+            // Fees rise 5% a round, so uncapped escalation outgrows the balance.
+            let base_fee = Arc::new(AtomicU64::new(20 * GWEI));
+            let provider = provider_with_balance(base_fee.clone(), flat_tip, Ok(balance));
+            let mut precursor = precursor_12_05(None);
+            let (mut holds, mut bumps) = (0, 0);
+            for round in 0..40 {
+                let old = precursor.extract_gas_price();
+                // Every round after the first replaces a broadcast transaction.
+                let price = estimate_gas_price(
+                    &provider,
+                    &precursor,
+                    &overrides,
+                    &KnownHyperlaneDomain::Ethereum.into(),
+                    round > 0,
+                )
+                .await
+                .unwrap();
+                let cost = max_cost(&price, GAS_LIMIT_12_05.into(), 0.into()).unwrap();
+                assert!(cost <= balance, "{floor:?} round {round}: {price:?}");
+                if let (
+                    GasPrice::Eip1559 {
+                        max_fee: old_fee,
+                        max_priority_fee: old_tip,
+                    },
+                    GasPrice::Eip1559 {
+                        max_fee,
+                        max_priority_fee,
+                    },
+                ) = (&old, &price)
+                {
+                    if price == old {
+                        holds += 1;
+                    } else {
+                        // Geth's replacement threshold, with its integer division.
+                        let bumped = |new: &U256, old: &U256| *new >= *old * 110 / 100;
+                        assert!(
+                            bumped(max_fee, old_fee) && bumped(max_priority_fee, old_tip),
+                            "{floor:?} round {round}: {old:?} -> {price:?}"
+                        );
+                        bumps += 1;
+                    }
+                }
+                set_price(&mut precursor, &price);
+                base_fee.store(
+                    base_fee.load(Ordering::Relaxed) / 100 * 105,
+                    Ordering::Relaxed,
+                );
+            }
+            assert!(
+                bumps > 0 && holds > 0,
+                "{floor:?}: {bumps} bumps, {holds} holds"
+            );
+        }
     }
 
     #[tokio::test]
@@ -502,7 +1093,8 @@ mod tests {
                 &provider,
                 &precursor,
                 &TransactionOverrides::default(),
-                &KnownHyperlaneDomain::Ethereum.into()
+                &KnownHyperlaneDomain::Ethereum.into(),
+                true,
             )
             .await,
             Err(LanderError::TxSubmissionDeferred)
@@ -541,7 +1133,7 @@ mod tests {
                 priority_fee_cap: custom_cap.map(Into::into),
                 ..Default::default()
             };
-            let result = estimate_gas_price(&provider, &precursor, &overrides, &domain)
+            let result = estimate_gas_price(&provider, &precursor, &overrides, &domain, false)
                 .await
                 .unwrap();
             let cap = custom_cap.unwrap_or(5 * GWEI);
@@ -569,6 +1161,10 @@ mod tests {
                 ..Default::default()
             }))
         });
+        // A zero base fee prices the first send at the node's legacy gas price.
+        provider
+            .expect_get_gas_price()
+            .returning(|| Ok(GWEI.into()));
         let percentiles = if use_median_fallback {
             vec![5.0, 10.0, 15.0, 20.0, 50.0]
         } else {
@@ -595,7 +1191,7 @@ mod tests {
         }
         let provider: Arc<dyn EvmProviderForLander> = Arc::new(provider);
         let precursor = dummy_tx_precursor(ExpectedTxType::Eip1559, H160::zero());
-        estimate_gas_price(&provider, &precursor, overrides, domain).await
+        estimate_gas_price(&provider, &precursor, overrides, domain, false).await
     }
 
     /// Mocks exactly one fee history query, at the configured percentile. Any other
@@ -634,6 +1230,7 @@ mod tests {
             &precursor,
             overrides,
             &KnownHyperlaneDomain::Ethereum.into(),
+            false,
         )
         .await
         .unwrap()

@@ -177,6 +177,7 @@ impl EthereumAdapter {
         Ok(adapter)
     }
 
+    #[cfg(test)]
     async fn calculate_nonce(&self, tx: &Transaction) -> Result<U256, LanderError> {
         self.nonce_manager.calculate_next_nonce(tx).await
     }
@@ -747,7 +748,15 @@ impl AdaptsChain for EthereumAdapter {
         let provider = self.submission_provider(tx).await?;
         let protected = self.is_protected_provider(provider);
         if tx.payload_details.len() == 1 {
-            // No batching, estimate gas limit for the single payload
+            // No batching, estimate gas limit for the single payload. A deferred,
+            // never-broadcast transaction is estimated again: start from the payload's
+            // gas budget, as `from_payload` does, since the stored limit already
+            // includes the buffer.
+            let payloads = self.load_payloads(tx).await?;
+            let gas_floor = payloads.iter().fold(U256::zero(), |sum, payload| {
+                sum.saturating_add(payload.gas_limit)
+            });
+            *tx.precursor_mut().tx.gas_mut() = (!gas_floor.is_zero()).then(|| gas_floor.into());
             return self
                 .estimate_single_payload_tx(tx, provider, protected)
                 .await;
@@ -842,15 +851,20 @@ impl AdaptsChain for EthereumAdapter {
         let provider = self.submission_provider(tx).await?;
 
         // Fee estimation can defer indefinitely. Do not reserve a fresh nonce
-        // until it succeeds, or later transactions could queue behind a gap.
+        // until it succeeds, or later transactions could queue behind a gap. A
+        // transaction whose earlier send failed keeps its nonce while it defers.
         let gas_price = gas_price::estimate_gas_price(
             &self.provider,
             tx.precursor(),
             &self.transaction_overrides,
             &self.domain,
+            !tx.tx_hashes.is_empty(),
         )
         .await?;
-        let nonce = self.calculate_nonce(tx).await?;
+        let (nonce, nonce_assigned) = self
+            .nonce_manager
+            .calculate_next_nonce_with_assignment(tx)
+            .await?;
         let gas_price_unchanged =
             gas_price != GasPrice::None && tx.precursor().extract_gas_price() == gas_price;
 
@@ -894,6 +908,14 @@ impl AdaptsChain for EthereumAdapter {
                     // Signing cannot broadcast. Restore nonce and fees so a failed
                     // attempt cannot pin an unsent transaction above a later cap.
                     tx.precursor_mut().tx = previous_request;
+                    // A nonce assigned in this call was never signed for this
+                    // transaction. Release it so later transactions do not wait
+                    // behind it while this one keeps deferring.
+                    if nonce_assigned && nonce_changed {
+                        if let Err(release_err) = self.nonce_manager.release_nonce(&tx.uuid).await {
+                            warn!(?release_err, ?nonce, "Failed to release unsigned nonce");
+                        }
+                    }
                     return Err(err);
                 }
             };

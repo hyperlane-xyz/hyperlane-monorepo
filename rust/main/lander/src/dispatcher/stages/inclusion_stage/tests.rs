@@ -1513,7 +1513,8 @@ async fn owned_submission_errors_and_cancellation_do_not_notify() {
 
 #[tokio::test]
 async fn mev_deferrals_keep_state_and_retry_unfinished_simulation() {
-    for phase in ["simulation", "estimate", "send"] {
+    // "fees": submit defers before broadcasting, e.g. fees above the signer balance.
+    for phase in ["simulation", "estimate", "fees", "send"] {
         let calls = Arc::new(AtomicUsize::new(0));
         let attempts = calls.clone();
         let mut adapter = MockAdapter::new();
@@ -1534,7 +1535,13 @@ async fn mev_deferrals_keep_state_and_retry_unfinished_simulation() {
         adapter
             .expect_submit()
             .times(usize::from(phase != "estimate"))
-            .returning(|_| Err(LanderError::TxSubmissionDeferred));
+            .returning(move |tx| {
+                if phase == "send" {
+                    // A protected send records its hash before broadcasting.
+                    tx.tx_hashes.push(hyperlane_core::H512::random());
+                }
+                Err(LanderError::TxSubmissionDeferred)
+            });
         let (state, pool) = reprocess_test_state(adapter);
         let mut tx = create_random_txs_and_store_them(
             1,
@@ -1544,17 +1551,15 @@ async fn mev_deferrals_keep_state_and_retry_unfinished_simulation() {
         )
         .await
         .remove(0);
-        for pass in 0..if phase == "simulation" { 2 } else { 1 } {
+        for _ in 0..if phase == "simulation" { 2 } else { 1 } {
             InclusionStage::process_pending_tx(tx.clone(), &state, &pool, "test")
                 .await
                 .unwrap();
             tx = pool.lock().await.get(&tx.uuid).cloned().unwrap();
             assert_eq!(tx.status, TransactionStatus::PendingInclusion);
             assert!(tx.last_submission_attempt.is_some());
-            assert_eq!(
-                tx.submission_attempts,
-                u32::from(phase == "send" || pass == 1)
-            );
+            // Only a deferral after a recorded broadcast counts as an attempt.
+            assert_eq!(tx.submission_attempts, u32::from(phase == "send"));
             assert_tx_status(
                 vec![tx.clone()],
                 &state.tx_db,

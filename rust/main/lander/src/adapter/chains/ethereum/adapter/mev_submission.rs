@@ -129,7 +129,7 @@ mod tests {
     use crate::{
         adapter::{
             chains::ethereum::{
-                tests::{dummy_evm_tx, ExpectedTxType, MockEvmProvider},
+                tests::{dummy_evm_tx, mock_ample_balance, ExpectedTxType, MockEvmProvider},
                 transaction::Precursor,
             },
             AdaptsChain,
@@ -292,6 +292,7 @@ mod tests {
         mock_get_block(&mut normal);
         mock_get_next_nonce_on_finalized_block(&mut normal);
         mock_default_fee_history(&mut normal);
+        mock_ample_balance(&mut normal);
         normal
             .expect_batch()
             .returning(|_, _, precursors, _| Ok(precursors[0].clone()));
@@ -497,6 +498,7 @@ mod tests {
                         ..Default::default()
                     }))
                 });
+                mock_ample_balance(&mut estimator);
                 estimator.expect_fee_history().returning(|_, _, _| {
                     Ok(ethers::types::FeeHistory {
                         reward: vec![vec![8_000_000_000_u64.into()]],
@@ -1078,6 +1080,15 @@ mod tests {
         ) -> hyperlane_core::ChainResult<hyperlane_ethereum::ZksyncEstimateFeeResponse> {
             self.rest.zk_estimate_fee(tx).await
         }
+        async fn get_balance(
+            &self,
+            address: &ethers::types::Address,
+        ) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
+            self.rest.get_balance(address).await
+        }
+        async fn get_gas_price(&self) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
+            self.rest.get_gas_price().await
+        }
         fn get_signer(&self) -> Option<H160> {
             self.rest.get_signer()
         }
@@ -1128,6 +1139,7 @@ mod tests {
         mock_get_block(&mut rest);
         mock_get_next_nonce_on_finalized_block(&mut rest);
         mock_default_fee_history(&mut rest);
+        mock_ample_balance(&mut rest);
         // The aggregate precursor targets a separate address, so it cannot be
         // mistaken for a member.
         rest.expect_batch().returning(|_, _, precursors, _| {
@@ -1603,6 +1615,7 @@ mod tests {
         mock_finalized_block_number(&mut rest);
         mock_get_block(&mut rest);
         mock_default_fee_history(&mut rest);
+        mock_ample_balance(&mut rest);
         rest.expect_batch()
             .returning(|_, _, precursors, _| Ok(precursors[0].clone()));
         let counter = simulations.clone();
@@ -1674,5 +1687,464 @@ mod tests {
             stored_tx(&state, &single).await.status,
             TransactionStatus::Mempool
         );
+    }
+
+    type Dbs = (
+        Arc<dyn crate::dispatcher::PayloadDb>,
+        Arc<dyn crate::dispatcher::TransactionDb>,
+        Arc<dyn crate::adapter::chains::ethereum::NonceDb>,
+    );
+
+    /// Controls the protected provider's results and records the nonce of
+    /// every transaction it signs or sends.
+    #[derive(Default)]
+    struct ProtectedLane {
+        estimate_reverts: std::sync::atomic::AtomicBool,
+        signing_fails: std::sync::atomic::AtomicBool,
+        send_fails: std::sync::atomic::AtomicBool,
+        signed: std::sync::Mutex<Vec<u64>>,
+        sent: std::sync::Mutex<Vec<u64>>,
+    }
+
+    fn lane_provider(lane: &Arc<ProtectedLane>) -> MockEvmProvider {
+        let mut protected = MockEvmProvider::new();
+        mock_get_block(&mut protected);
+        let estimate_lane = lane.clone();
+        protected
+            .expect_estimate_gas_limit()
+            .returning(move |_, _| {
+                if estimate_lane.estimate_reverts.load(Ordering::SeqCst) {
+                    Err(ChainCommunicationError::SimulationFailed(
+                        "execution reverted".into(),
+                    ))
+                } else {
+                    Ok(100_000.into())
+                }
+            });
+        let sign_lane = lane.clone();
+        protected.expect_sign_transaction().returning(move |tx| {
+            sign_lane
+                .signed
+                .lock()
+                .unwrap()
+                .push(tx.nonce().unwrap().as_u64());
+            if sign_lane.signing_fails.load(Ordering::SeqCst) {
+                Err(ChainCommunicationError::CustomError(
+                    "signer unavailable".into(),
+                ))
+            } else {
+                Ok(serde_json::to_vec(tx).unwrap().into())
+            }
+        });
+        let send_lane = lane.clone();
+        protected
+            .expect_send_raw_transaction()
+            .returning(move |bytes| {
+                let tx: TypedTransaction = serde_json::from_slice(&bytes).unwrap();
+                send_lane
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .push(tx.nonce().unwrap().as_u64());
+                if send_lane.send_fails.load(Ordering::SeqCst) {
+                    Err(ChainCommunicationError::CustomError(
+                        "relay unavailable".into(),
+                    ))
+                } else {
+                    Ok(ethers::utils::keccak256(bytes).into())
+                }
+            });
+        protected
+    }
+
+    /// Unprotected provider whose finalized next nonce is read from
+    /// `next_nonce`. Records the nonce of every transaction it sends; every
+    /// sent transaction is included.
+    fn recording_provider(
+        next_nonce: &Arc<std::sync::atomic::AtomicU64>,
+        sent: &Arc<std::sync::Mutex<Vec<u64>>>,
+    ) -> MockEvmProvider {
+        let mut normal = MockEvmProvider::new();
+        mock_finalized_block_number(&mut normal);
+        mock_get_block(&mut normal);
+        mock_default_fee_history(&mut normal);
+        mock_ample_balance(&mut normal);
+        let next_nonce = next_nonce.clone();
+        normal
+            .expect_get_next_nonce_on_finalized_block()
+            .returning(move |_, _| Ok(next_nonce.load(Ordering::SeqCst).into()));
+        normal
+            .expect_estimate_gas_limit()
+            .returning(|_, _| Ok(100_000.into()));
+        normal.expect_get_transaction_receipt().returning(|_| {
+            Ok(Some(ethers::types::TransactionReceipt {
+                block_number: Some(40.into()),
+                ..Default::default()
+            }))
+        });
+        let sent = sent.clone();
+        normal.expect_send().returning(move |tx, _| {
+            sent.lock().unwrap().push(tx.nonce().unwrap().as_u64());
+            Ok(H256::random())
+        });
+        normal
+    }
+
+    /// Protected adapter whose nonce manager uses `dbs`, so it sees the
+    /// transactions the dispatcher stores. With a zero block time every pass
+    /// resubmits and updates the nonce boundaries.
+    fn shared_db_adapter(
+        dbs: &Dbs,
+        normal: MockEvmProvider,
+        protected: MockEvmProvider,
+    ) -> EthereumAdapter {
+        let (payload_db, tx_db, nonce_db) = dbs.clone();
+        let mut adapter = mock_ethereum_adapter(
+            normal,
+            payload_db,
+            tx_db,
+            nonce_db,
+            wallet().address(),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        adapter.mev_submission = Some(MevSubmission {
+            mailbox: MAILBOX,
+            policy: MevSubmissionConfig {
+                rpc_urls: vec![].into(),
+                ica_router: ROUTER,
+                additional_ica_routers: vec![],
+            },
+            provider: Arc::new(protected),
+        });
+        adapter
+    }
+
+    async fn tracked_uuid(dbs: &Dbs, nonce: u64) -> crate::transaction::TransactionUuid {
+        dbs.2
+            .retrieve_transaction_uuid_by_nonce_and_signer_address(
+                &nonce.into(),
+                &wallet().address(),
+            )
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// The nonce the database tracks for the transaction, if any.
+    async fn tracked_nonce(dbs: &Dbs, tx: &Transaction) -> Option<u64> {
+        dbs.2
+            .retrieve_nonce_by_transaction_uuid(&wallet().address(), &tx.uuid)
+            .await
+            .unwrap()
+            .filter(|nonce| *nonce != hyperlane_core::U256::MAX)
+            .map(|nonce| nonce.as_u64())
+    }
+
+    async fn inclusion_pass(
+        pool: &crate::dispatcher::InclusionStagePool,
+        state: &crate::dispatcher::DispatcherState,
+        finality: &tokio::sync::mpsc::Sender<Transaction>,
+    ) {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::dispatcher::InclusionStage::process_txs_step(pool, finality, state, "test"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    /// A protected transaction whose signing fails, and whose estimate then
+    /// keeps reverting, does not hold the nonce it was assigned: a later
+    /// transaction is sent with it. The first transaction is sent with a
+    /// different nonce once its estimate succeeds.
+    #[tokio::test]
+    async fn signing_failure_releases_nonce_for_later_transactions() {
+        use crate::dispatcher::{DispatcherState, InclusionStagePool};
+        use crate::DispatcherMetrics;
+
+        let dbs = tmp_dbs();
+        let lane = Arc::new(ProtectedLane::default());
+        let normal_sent = Arc::default();
+        let next_nonce = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let adapter = shared_db_adapter(
+            &dbs,
+            recording_provider(&next_nonce, &normal_sent),
+            lane_provider(&lane),
+        );
+        let reveal = transaction(&adapter, vec![payload(2, ROUTER, MAILBOX)]).await;
+        let mut later = transaction(&adapter, vec![payload(1, ROUTER, MAILBOX)]).await;
+        later.creation_timestamp = reveal.creation_timestamp + chrono::Duration::seconds(1);
+        let state = DispatcherState::new(
+            dbs.0.clone(),
+            dbs.1.clone(),
+            Arc::new(adapter),
+            DispatcherMetrics::dummy_instance(),
+            "test".into(),
+        );
+        let pool = InclusionStagePool::default();
+        let (finality, _finality_receiver) = tokio::sync::mpsc::channel(10);
+        pool.lock()
+            .await
+            .insert(reveal.uuid.clone(), reveal.clone());
+
+        // Signing fails: nothing is sent and the nonce is released.
+        lane.signing_fails.store(true, Ordering::SeqCst);
+        inclusion_pass(&pool, &state, &finality).await;
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1]);
+        let stored = stored_tx(&state, &reveal).await;
+        assert_eq!(stored.status, TransactionStatus::PendingInclusion);
+        assert!(stored.tx_hashes.is_empty());
+        assert_eq!(stored.precursor().tx.nonce(), None);
+        assert_eq!(stored.submission_attempts, 0);
+        assert_eq!(tracked_nonce(&dbs, &reveal).await, None);
+        assert_eq!(
+            tracked_uuid(&dbs, 1).await,
+            crate::transaction::TransactionUuid::default()
+        );
+
+        // The estimate now reverts, so the transaction defers before submission.
+        lane.signing_fails.store(false, Ordering::SeqCst);
+        lane.estimate_reverts.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            inclusion_pass(&pool, &state, &finality).await;
+        }
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1]);
+
+        // A later transaction is sent with the released nonce.
+        pool.lock().await.insert(later.uuid.clone(), later.clone());
+        inclusion_pass(&pool, &state, &finality).await;
+        assert_eq!(*normal_sent.lock().unwrap(), vec![1]);
+        assert_eq!(
+            stored_tx(&state, &later).await.status,
+            TransactionStatus::Mempool
+        );
+        assert_eq!(tracked_uuid(&dbs, 1).await, later.uuid);
+        assert_eq!(tracked_nonce(&dbs, &reveal).await, None);
+        assert_eq!(
+            stored_tx(&state, &reveal).await.status,
+            TransactionStatus::PendingInclusion
+        );
+
+        // Once the estimate succeeds, the first transaction gets the next nonce.
+        lane.estimate_reverts.store(false, Ordering::SeqCst);
+        inclusion_pass(&pool, &state, &finality).await;
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*lane.sent.lock().unwrap(), vec![2]);
+        assert_eq!(*normal_sent.lock().unwrap(), vec![1]);
+        let stored = stored_tx(&state, &reveal).await;
+        assert_eq!(stored.status, TransactionStatus::Mempool);
+        assert_eq!(stored.precursor().tx.nonce(), Some(&2.into()));
+        assert_eq!(stored.tx_hashes.len(), 1);
+        assert_eq!(stored.submission_attempts, 1);
+        assert_eq!(tracked_uuid(&dbs, 2).await, reveal.uuid);
+        assert_eq!(tracked_nonce(&dbs, &reveal).await, Some(2));
+    }
+
+    /// After a signing failure, the next pass sends the transaction once, with
+    /// the first nonce. A later transaction gets the following nonce.
+    #[tokio::test]
+    async fn signing_failure_then_success_sends_once_without_nonce_gap() {
+        use crate::dispatcher::{DispatcherState, InclusionStagePool};
+        use crate::DispatcherMetrics;
+
+        let dbs = tmp_dbs();
+        let lane = Arc::new(ProtectedLane::default());
+        let normal_sent = Arc::default();
+        let next_nonce = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let adapter = shared_db_adapter(
+            &dbs,
+            recording_provider(&next_nonce, &normal_sent),
+            lane_provider(&lane),
+        );
+        let reveal = transaction(&adapter, vec![payload(2, ROUTER, MAILBOX)]).await;
+        let mut later = transaction(&adapter, vec![payload(1, ROUTER, MAILBOX)]).await;
+        later.creation_timestamp = reveal.creation_timestamp + chrono::Duration::seconds(1);
+        let state = DispatcherState::new(
+            dbs.0.clone(),
+            dbs.1.clone(),
+            Arc::new(adapter),
+            DispatcherMetrics::dummy_instance(),
+            "test".into(),
+        );
+        let pool = InclusionStagePool::default();
+        let (finality, _finality_receiver) = tokio::sync::mpsc::channel(10);
+        pool.lock()
+            .await
+            .insert(reveal.uuid.clone(), reveal.clone());
+
+        lane.signing_fails.store(true, Ordering::SeqCst);
+        inclusion_pass(&pool, &state, &finality).await;
+        lane.signing_fails.store(false, Ordering::SeqCst);
+        inclusion_pass(&pool, &state, &finality).await;
+
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1, 1]);
+        assert_eq!(*lane.sent.lock().unwrap(), vec![1]);
+        let stored = stored_tx(&state, &reveal).await;
+        assert_eq!(stored.status, TransactionStatus::Mempool);
+        assert_eq!(stored.precursor().tx.nonce(), Some(&1.into()));
+        assert_eq!(stored.tx_hashes.len(), 1);
+        assert_eq!(stored.submission_attempts, 1);
+        assert_eq!(tracked_uuid(&dbs, 1).await, reveal.uuid);
+        assert_eq!(tracked_nonce(&dbs, &reveal).await, Some(1));
+
+        pool.lock().await.insert(later.uuid.clone(), later.clone());
+        inclusion_pass(&pool, &state, &finality).await;
+        assert_eq!(*normal_sent.lock().unwrap(), vec![2]);
+        assert_eq!(*lane.sent.lock().unwrap(), vec![1]);
+        assert_eq!(tracked_uuid(&dbs, 2).await, later.uuid);
+    }
+
+    /// A transaction reassigned a new nonce after its first nonce was used on
+    /// chain keeps its earlier hash. If signing for the new nonce fails, that
+    /// nonce is released for a later transaction, and the first transaction
+    /// gets the next free nonce.
+    #[tokio::test]
+    async fn signing_failure_after_nonce_reassignment_releases_new_nonce() {
+        let dbs = tmp_dbs();
+        let lane = Arc::new(ProtectedLane::default());
+        let normal_sent = Arc::default();
+        let next_nonce = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let adapter = shared_db_adapter(
+            &dbs,
+            recording_provider(&next_nonce, &normal_sent),
+            lane_provider(&lane),
+        );
+        let mut reveal = transaction(&adapter, vec![payload(2, ROUTER, MAILBOX)]).await;
+        let mut later = transaction(&adapter, vec![payload(1, ROUTER, MAILBOX)]).await;
+        dbs.1.store_transaction_by_uuid(&later).await.unwrap();
+
+        adapter.submit(&mut reveal).await.unwrap();
+        reveal.status = TransactionStatus::Mempool;
+        dbs.1.store_transaction_by_uuid(&reveal).await.unwrap();
+        let first_hashes = reveal.tx_hashes.clone();
+        assert_eq!(*lane.sent.lock().unwrap(), vec![1]);
+
+        // Nonce 1 is finalized without this transaction: it gets nonce 2.
+        next_nonce.store(2, Ordering::SeqCst);
+        lane.signing_fails.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            adapter.submit(&mut reveal).await,
+            Err(LanderError::TxSubmissionDeferred)
+        ));
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1, 2]);
+        assert_eq!(reveal.precursor().tx.nonce(), Some(&1.into()));
+        assert_eq!(reveal.tx_hashes, first_hashes);
+        assert_eq!(tracked_nonce(&dbs, &reveal).await, None);
+        assert_eq!(
+            tracked_uuid(&dbs, 2).await,
+            crate::transaction::TransactionUuid::default()
+        );
+
+        adapter.submit(&mut later).await.unwrap();
+        assert_eq!(*normal_sent.lock().unwrap(), vec![2]);
+        assert_eq!(tracked_uuid(&dbs, 2).await, later.uuid);
+
+        lane.signing_fails.store(false, Ordering::SeqCst);
+        adapter.submit(&mut reveal).await.unwrap();
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(*lane.sent.lock().unwrap(), vec![1, 3]);
+        assert!(reveal.tx_hashes.starts_with(&first_hashes));
+        assert_eq!(reveal.tx_hashes.len(), 2);
+        assert_eq!(tracked_uuid(&dbs, 3).await, reveal.uuid);
+        assert_eq!(tracked_nonce(&dbs, &reveal).await, Some(3));
+    }
+
+    /// A nonce that was already signed for the transaction stays reserved when
+    /// a later signing fails, whether the earlier send succeeded or returned an
+    /// error. A later transaction gets the next nonce, and the first
+    /// transaction signs its nonce again.
+    #[tokio::test]
+    async fn signing_failure_keeps_previously_signed_nonce() {
+        for first_send_fails in [false, true] {
+            let dbs = tmp_dbs();
+            let lane = Arc::new(ProtectedLane::default());
+            let normal_sent = Arc::default();
+            let next_nonce = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let adapter = shared_db_adapter(
+                &dbs,
+                recording_provider(&next_nonce, &normal_sent),
+                lane_provider(&lane),
+            );
+            let mut reveal = transaction(&adapter, vec![payload(2, ROUTER, MAILBOX)]).await;
+            let mut later = transaction(&adapter, vec![payload(1, ROUTER, MAILBOX)]).await;
+            dbs.1.store_transaction_by_uuid(&later).await.unwrap();
+
+            lane.send_fails.store(first_send_fails, Ordering::SeqCst);
+            let first = adapter.submit(&mut reveal).await;
+            assert_eq!(first.is_err(), first_send_fails, "{first:?}");
+            assert_eq!(reveal.tx_hashes.len(), 1);
+            // No receipt yet, so the next pass rebroadcasts.
+            reveal.status = TransactionStatus::PendingInclusion;
+            dbs.1.store_transaction_by_uuid(&reveal).await.unwrap();
+
+            lane.send_fails.store(false, Ordering::SeqCst);
+            lane.signing_fails.store(true, Ordering::SeqCst);
+            assert!(matches!(
+                adapter.submit(&mut reveal).await,
+                Err(LanderError::TxSubmissionDeferred)
+            ));
+            let case = format!("first send fails: {first_send_fails}");
+            assert_eq!(*lane.signed.lock().unwrap(), vec![1, 1], "{case}");
+            assert_eq!(tracked_uuid(&dbs, 1).await, reveal.uuid, "{case}");
+            assert_eq!(tracked_nonce(&dbs, &reveal).await, Some(1), "{case}");
+
+            adapter.submit(&mut later).await.unwrap();
+            assert_eq!(*normal_sent.lock().unwrap(), vec![2], "{case}");
+
+            lane.signing_fails.store(false, Ordering::SeqCst);
+            adapter.submit(&mut reveal).await.unwrap();
+            assert_eq!(*lane.signed.lock().unwrap(), vec![1, 1, 1], "{case}");
+            assert_eq!(*lane.sent.lock().unwrap(), vec![1, 1], "{case}");
+            assert_eq!(tracked_uuid(&dbs, 1).await, reveal.uuid, "{case}");
+            assert_eq!(tracked_uuid(&dbs, 2).await, later.uuid, "{case}");
+        }
+    }
+
+    /// A transaction signed with a nonce whose links were cleared by an upper
+    /// nonce overwrite is assigned the same nonce again. If signing then fails,
+    /// the nonce stays reserved: it was signed before.
+    #[tokio::test]
+    async fn signing_failure_keeps_signed_nonce_reassigned_after_overwrite() {
+        use crate::{AdaptsChainAction, TransactionUuid};
+
+        let dbs = tmp_dbs();
+        let lane = Arc::new(ProtectedLane::default());
+        let normal_sent = Arc::default();
+        let next_nonce = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let adapter = shared_db_adapter(
+            &dbs,
+            recording_provider(&next_nonce, &normal_sent),
+            lane_provider(&lane),
+        );
+        let mut reveal = transaction(&adapter, vec![payload(2, ROUTER, MAILBOX)]).await;
+        let mut later = transaction(&adapter, vec![payload(1, ROUTER, MAILBOX)]).await;
+        dbs.1.store_transaction_by_uuid(&later).await.unwrap();
+
+        adapter.submit(&mut reveal).await.unwrap();
+        dbs.1.store_transaction_by_uuid(&reveal).await.unwrap();
+        adapter
+            .run_command(AdaptsChainAction::OverwriteUpperNonce { nonce: None })
+            .await
+            .unwrap();
+        assert_eq!(tracked_uuid(&dbs, 1).await, TransactionUuid::default());
+
+        lane.signing_fails.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            adapter.submit(&mut reveal).await,
+            Err(LanderError::TxSubmissionDeferred)
+        ));
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1, 1]);
+        assert_eq!(tracked_uuid(&dbs, 1).await, reveal.uuid);
+        assert_eq!(tracked_nonce(&dbs, &reveal).await, Some(1));
+
+        adapter.submit(&mut later).await.unwrap();
+        assert_eq!(*normal_sent.lock().unwrap(), vec![2]);
+
+        lane.signing_fails.store(false, Ordering::SeqCst);
+        adapter.submit(&mut reveal).await.unwrap();
+        assert_eq!(*lane.signed.lock().unwrap(), vec![1, 1, 1]);
+        assert_eq!(*lane.sent.lock().unwrap(), vec![1, 1]);
     }
 }

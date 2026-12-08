@@ -333,6 +333,12 @@ pub trait EvmProviderForLander: Send + Sync {
         reorg_period: &EthereumReorgPeriod,
     ) -> ChainResult<U256>;
 
+    /// Get the native balance of an address at the latest block
+    async fn get_balance(&self, address: &Address) -> ChainResult<U256>;
+
+    /// Get the node's legacy gas price, as ethers fills it for an unpriced send
+    async fn get_gas_price(&self) -> ChainResult<U256>;
+
     /// Get the fee history
     async fn fee_history(
         &self,
@@ -512,6 +518,22 @@ where
                     finalized_block_number.into(),
                 ))),
             )
+            .await
+            .map_err(ChainCommunicationError::from_other)
+            .map(Into::into)
+    }
+
+    async fn get_balance(&self, address: &Address) -> ChainResult<U256> {
+        self.provider
+            .get_balance(*address, None)
+            .await
+            .map_err(ChainCommunicationError::from_other)
+            .map(Into::into)
+    }
+
+    async fn get_gas_price(&self) -> ChainResult<U256> {
+        self.provider
+            .get_gas_price()
             .await
             .map_err(ChainCommunicationError::from_other)
             .map(Into::into)

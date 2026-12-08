@@ -264,3 +264,155 @@ async fn test_assign_next_nonce_all_taken_extends_upper() {
     let upper = state.get_upper_nonce().await.unwrap();
     assert_eq!(upper, U256::from(4));
 }
+
+/// Assigns the next nonce to a new pending transaction stored in the database.
+async fn assign_to_pending_tx(state: &NonceManagerState) -> (TransactionUuid, U256) {
+    let uuid = TransactionUuid::random();
+    let nonce = state.assign_next_nonce(&uuid, &None).await.unwrap();
+    let tx = create_tx(uuid.clone(), TransactionStatus::PendingInclusion);
+    state.tx_db.store_transaction_by_uuid(&tx).await.unwrap();
+    (uuid, nonce)
+}
+
+#[tokio::test]
+async fn test_release_nonce_clears_both_links_and_frees_nonce() {
+    let (_, tx_db, nonce_db) = tmp_dbs();
+    let address = Address::random();
+    let metrics = EthereumAdapterMetrics::dummy_instance();
+    let state = Arc::new(NonceManagerState::new(nonce_db, tx_db, address, metrics));
+    state.set_finalized_nonce(&U256::from(0)).await.unwrap();
+    state.set_upper_nonce(&U256::from(1)).await.unwrap();
+
+    let (released_uuid, nonce) = assign_to_pending_tx(&state).await;
+    assert_eq!(nonce, U256::from(1));
+    let (held_uuid, held_nonce) = assign_to_pending_tx(&state).await;
+    assert_eq!(held_nonce, U256::from(2));
+
+    state.release_nonce(&released_uuid).await.unwrap();
+
+    assert_eq!(
+        state.get_tracked_tx_uuid(&nonce).await.unwrap(),
+        TransactionUuid::default()
+    );
+    assert_eq!(
+        state.get_tx_nonce(&released_uuid).await.unwrap(),
+        Some(U256::MAX)
+    );
+    // Other links are kept.
+    assert_eq!(
+        state.get_tracked_tx_uuid(&held_nonce).await.unwrap(),
+        held_uuid
+    );
+    assert_eq!(
+        state.get_tx_nonce(&held_uuid).await.unwrap(),
+        Some(held_nonce)
+    );
+
+    // The released nonce is the next one assigned, then assignment continues
+    // above the held nonce.
+    let (_, reused) = assign_to_pending_tx(&state).await;
+    assert_eq!(reused, nonce);
+    let (_, next) = assign_to_pending_tx(&state).await;
+    assert_eq!(next, U256::from(3));
+}
+
+#[tokio::test]
+async fn test_release_nonce_then_boundary_update_reassigns_released_nonce() {
+    let (_, tx_db, nonce_db) = tmp_dbs();
+    let address = Address::random();
+    let metrics = EthereumAdapterMetrics::dummy_instance();
+    let state = Arc::new(NonceManagerState::new(nonce_db, tx_db, address, metrics));
+    state.update_boundary_nonces(&U256::from(0)).await.unwrap();
+
+    // The released nonce is the highest assigned one: the boundary update
+    // lowers the upper nonce to it.
+    let (released_uuid, nonce) = assign_to_pending_tx(&state).await;
+    assert_eq!(nonce, U256::from(1));
+    state.release_nonce(&released_uuid).await.unwrap();
+    state.update_boundary_nonces(&U256::from(0)).await.unwrap();
+    assert_eq!(state.get_upper_nonce().await.unwrap(), nonce);
+    let (_, reused) = assign_to_pending_tx(&state).await;
+    assert_eq!(reused, nonce);
+    assert_eq!(state.get_upper_nonce().await.unwrap(), U256::from(2));
+
+    // The released nonce is below a held one: the upper nonce is kept.
+    let (released_uuid, nonce) = assign_to_pending_tx(&state).await;
+    assert_eq!(nonce, U256::from(2));
+    let (_, held_nonce) = assign_to_pending_tx(&state).await;
+    assert_eq!(held_nonce, U256::from(3));
+    state.release_nonce(&released_uuid).await.unwrap();
+    state.update_boundary_nonces(&U256::from(0)).await.unwrap();
+    assert_eq!(state.get_upper_nonce().await.unwrap(), U256::from(4));
+    let (_, reused) = assign_to_pending_tx(&state).await;
+    assert_eq!(reused, nonce);
+    let (_, next) = assign_to_pending_tx(&state).await;
+    assert_eq!(next, U256::from(4));
+}
+
+#[tokio::test]
+async fn test_release_nonce_without_tracked_nonce_is_noop() {
+    let (_, tx_db, nonce_db) = tmp_dbs();
+    let address = Address::random();
+    let metrics = EthereumAdapterMetrics::dummy_instance();
+    let state = Arc::new(NonceManagerState::new(nonce_db, tx_db, address, metrics));
+    state.set_finalized_nonce(&U256::from(0)).await.unwrap();
+    state.set_upper_nonce(&U256::from(1)).await.unwrap();
+    let (held_uuid, held_nonce) = assign_to_pending_tx(&state).await;
+
+    // Never assigned.
+    let untracked_uuid = TransactionUuid::random();
+    state.release_nonce(&untracked_uuid).await.unwrap();
+    assert_eq!(state.get_tx_nonce(&untracked_uuid).await.unwrap(), None);
+
+    // Already released.
+    let (released_uuid, released_nonce) = assign_to_pending_tx(&state).await;
+    state.release_nonce(&released_uuid).await.unwrap();
+    state.release_nonce(&released_uuid).await.unwrap();
+    assert_eq!(
+        state.get_tx_nonce(&released_uuid).await.unwrap(),
+        Some(U256::MAX)
+    );
+    assert_eq!(
+        state.get_tracked_tx_uuid(&released_nonce).await.unwrap(),
+        TransactionUuid::default()
+    );
+
+    assert_eq!(
+        state.get_tracked_tx_uuid(&held_nonce).await.unwrap(),
+        held_uuid
+    );
+    assert_eq!(
+        state.get_tx_nonce(&held_uuid).await.unwrap(),
+        Some(held_nonce)
+    );
+}
+
+#[tokio::test]
+async fn test_release_nonce_keeps_nonce_tracked_by_another_tx() {
+    let (_, tx_db, nonce_db) = tmp_dbs();
+    let address = Address::random();
+    let metrics = EthereumAdapterMetrics::dummy_instance();
+    let state = Arc::new(NonceManagerState::new(nonce_db, tx_db, address, metrics));
+    state.set_finalized_nonce(&U256::from(0)).await.unwrap();
+    state.set_upper_nonce(&U256::from(1)).await.unwrap();
+
+    // The first transaction still records the nonce, but it is now tracked by
+    // another transaction.
+    let (stale_uuid, nonce) = assign_to_pending_tx(&state).await;
+    let owner_uuid = TransactionUuid::random();
+    state
+        .set_tracked_tx_uuid(&nonce, &owner_uuid)
+        .await
+        .unwrap();
+    let owner = create_tx(owner_uuid.clone(), TransactionStatus::PendingInclusion);
+    state.tx_db.store_transaction_by_uuid(&owner).await.unwrap();
+
+    state.release_nonce(&stale_uuid).await.unwrap();
+
+    assert_eq!(state.get_tracked_tx_uuid(&nonce).await.unwrap(), owner_uuid);
+    assert_eq!(state.get_tx_nonce(&owner_uuid).await.unwrap(), Some(nonce));
+    // The calling transaction's own link to the nonce is left as it was.
+    assert_eq!(state.get_tx_nonce(&stale_uuid).await.unwrap(), Some(nonce));
+    let (_, next) = assign_to_pending_tx(&state).await;
+    assert_ne!(next, nonce);
+}
