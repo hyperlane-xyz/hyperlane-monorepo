@@ -46,9 +46,10 @@ use super::{
 mod cache_types;
 
 pub const DEFAULT_TIMEOUT: u64 = 30;
-/// Requests sent per offchain lookup. URLs refused by local validation or the
-/// allowlist are not requests and do not count.
-const MAX_LOOKUP_REQUESTS: usize = 10;
+/// URLs requested per offchain lookup. URLs refused by local validation or the
+/// allowlist do not count. Each requested URL is sent up to 11 times: once,
+/// then up to 10 more while it answers pending (see `MAX_PENDING_RETRIES`).
+const MAX_REQUESTED_LOOKUP_URLS: usize = 10;
 /// URLs checked per offchain lookup, including those refused locally.
 const MAX_LOOKUP_URLS: usize = 20;
 
@@ -553,16 +554,16 @@ async fn fetch_metadata(
     let mut requested_urls = 0usize;
     let mut denied_by_allowlist = false;
     for (endpoint, url) in info.urls.iter().take(MAX_LOOKUP_URLS).enumerate() {
-        if requested_urls == MAX_LOOKUP_REQUESTS {
+        if requested_urls == MAX_REQUESTED_LOOKUP_URLS {
             warn!(
                 ?ism_address,
                 message_id = ?message.id(),
-                max = MAX_LOOKUP_REQUESTS,
-                "Offchain lookup reached its request limit"
+                max = MAX_REQUESTED_LOOKUP_URLS,
+                "Offchain lookup reached its requested URL limit"
             );
             break;
         }
-        // Retry this URL while attestation is pending (transient), up to 10 attempts at 1s intervals.
+        // Retry this URL while attestation is pending (transient), up to 10 retries at 1s intervals.
         // Move to the next URL only on hard failures.
         const MAX_PENDING_RETRIES: u32 = 10;
         let mut pending_attempts = 0u32;
@@ -1546,7 +1547,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn lookup_sends_at_most_the_request_cap() {
+    async fn lookup_requests_at_most_the_requested_url_cap() {
         let (ism, sender) = queried_ism();
         let (domain, format_revert) = ccip_read_destinations()
             .into_iter()
@@ -1563,24 +1564,24 @@ mod test {
             .iter()
             .filter(|state| *state == "\"request_failed\"")
             .count();
-        assert_eq!(requested, MAX_LOOKUP_REQUESTS);
+        assert_eq!(requested, MAX_REQUESTED_LOOKUP_URLS);
     }
 
     #[tokio::test]
-    async fn lookup_requests_an_allowed_url_after_more_disallowed_ones_than_the_request_cap() {
+    async fn lookup_requests_an_allowed_url_after_more_disallowed_ones_than_requested_url_cap() {
         let (ism, sender) = queried_ism();
         let (domain, format_revert) = ccip_read_destinations()
             .into_iter()
             .next()
             .expect("an EVM destination");
-        let urls = (0..MAX_LOOKUP_REQUESTS)
+        let urls = (0..MAX_REQUESTED_LOOKUP_URLS)
             .map(|i| format!("https://lookup.example/{i}"))
             .chain([format!("https://{ALLOWED_LOOKUP_HOST}/lookup")])
             .collect();
 
         let (error, states) = lookup_with_urls(domain, format_revert, ism, sender, urls).await;
 
-        // Refused URLs are not requests, so the allowed one is still requested,
+        // Refused URLs are not requested, so the allowed one still is,
         // and the message is retried rather than dropped.
         assert_eq!(error, MetadataBuildError::CouldNotFetch);
         assert_eq!(
@@ -1591,7 +1592,7 @@ mod test {
             .iter()
             .filter(|state| *state == "\"domain_not_allowed\"")
             .count();
-        assert_eq!(denied, MAX_LOOKUP_REQUESTS);
+        assert_eq!(denied, MAX_REQUESTED_LOOKUP_URLS);
     }
 
     #[tokio::test]
