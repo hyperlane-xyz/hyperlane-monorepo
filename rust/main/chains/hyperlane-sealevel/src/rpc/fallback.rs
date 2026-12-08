@@ -11,7 +11,6 @@ use solana_commitment_config::CommitmentConfig;
 use solana_sdk::hash::Hash;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
-use solana_sdk::transaction::{Transaction, VersionedTransaction};
 use solana_sdk::{account::Account, clock::Slot};
 use solana_transaction_status::{
     EncodedConfirmedTransactionWithStatusMeta, TransactionConfirmationStatus, TransactionStatus,
@@ -461,41 +460,6 @@ impl SealevelFallbackRpcClient {
             .call(move |client| {
                 let hash = hash;
                 let future = async move { client.is_blockhash_valid(&hash).await };
-                Box::pin(future)
-            })
-            .await
-    }
-
-    /// send legacy transaction
-    pub async fn send_transaction(
-        &self,
-        transaction: &Transaction,
-        skip_preflight: bool,
-    ) -> ChainResult<Signature> {
-        self.fallback_provider
-            .call(move |client| {
-                let transaction = transaction.clone();
-                let future =
-                    async move { client.send_transaction(&transaction, skip_preflight).await };
-                Box::pin(future)
-            })
-            .await
-    }
-
-    /// send versioned transaction
-    pub async fn send_versioned_transaction(
-        &self,
-        transaction: &VersionedTransaction,
-        skip_preflight: bool,
-    ) -> ChainResult<Signature> {
-        self.fallback_provider
-            .call(move |client| {
-                let transaction = transaction.clone();
-                let future = async move {
-                    client
-                        .send_versioned_transaction(&transaction, skip_preflight)
-                        .await
-                };
                 Box::pin(future)
             })
             .await

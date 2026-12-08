@@ -310,12 +310,16 @@ impl SealevelProviderForLander for SealevelProvider {
 
         // If there was an error in the simulation result, return an error.
         if simulation_result.err.is_some() {
-            // Log base58-encoded transaction for debugging/replay
-            let tx_bytes = simulation_tx.wire_bytes()?;
-            let tx_base58 = solana_sdk::bs58::encode(&tx_bytes).into_string();
+            // Log the wire tx for replay. Base64 is linear and is the encoding
+            // simulateTransaction accepts; base58 is quadratic in tx size.
+            // A serialization error must not replace the simulation error.
+            let tx_base64 = simulation_tx
+                .wire_bytes()
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+                .unwrap_or_else(|e| format!("<wire_bytes failed: {e}>"));
             tracing::error!(
                 ?simulation_result,
-                tx_base58,
+                tx_base64,
                 "Simulation failed - transaction for replay"
             );
             return Err(ChainCommunicationError::from_other_str(
@@ -1436,58 +1440,70 @@ mod tests {
 
     #[tokio::test]
     async fn vam_simulations_reuse_instruction_data_without_fetching_blockhashes() {
-        let payer = Pubkey::new_unique();
-        let ism = Pubkey::new_unique();
-        let (vam, _) = Pubkey::find_program_address(VERIFY_ACCOUNT_METAS_PDA_SEEDS, &ism);
-        // Same key, different writable flag: convergence must compare flags too.
-        let expected = vec![AccountMeta::new_readonly(vam, false)];
-        let sender = RecordingRpcSender {
-            simulation_accounts: expected.clone(),
-            ..Default::default()
-        };
-        let provider = recording_provider(sender.clone());
-        let metadata = vec![1, 2, 3];
-        let message = vec![4, 5, 6];
-        let encoded = InterchainSecurityModuleInstruction::VerifyAccountMetas(VerifyInstruction {
-            metadata: metadata.clone(),
-            message: message.clone(),
-        })
-        .encode()
-        .expect("test fixture should be valid");
-        assert_eq!(
-            provider
-                .get_ism_verify_account_metas(&payer, ism, metadata, message)
-                .await
-                .expect("test fixture should be valid"),
-            expected
-        );
-        let calls = sender.calls.lock().expect("test fixture should be valid");
-        assert!(!calls
-            .iter()
-            .any(|(r, _)| *r == RpcRequest::GetLatestBlockhash));
-        let simulations = calls
-            .iter()
-            .filter(|(r, _)| *r == RpcRequest::SimulateTransaction)
-            .map(|(_, p)| p)
-            .collect::<Vec<_>>();
-        assert_eq!(simulations.len(), 2);
-        for params in simulations {
-            assert_eq!(params[1]["replaceRecentBlockhash"], true);
-            assert_eq!(params[1]["sigVerify"], false);
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(params[0].as_str().expect("test fixture should be valid"))
+        // Solana uses v1; other SVM chains must keep simulating legacy views.
+        for use_v1 in [true, false] {
+            let payer = Pubkey::new_unique();
+            let ism = Pubkey::new_unique();
+            let (vam, _) = Pubkey::find_program_address(VERIFY_ACCOUNT_METAS_PDA_SEEDS, &ism);
+            // Same key, different writable flag: convergence must compare flags too.
+            let expected = vec![AccountMeta::new_readonly(vam, false)];
+            let sender = RecordingRpcSender {
+                simulation_accounts: expected.clone(),
+                ..Default::default()
+            };
+            let mut provider = recording_provider(sender.clone());
+            provider.use_v1_transactions = use_v1;
+            let metadata = vec![1, 2, 3];
+            let message = vec![4, 5, 6];
+            let encoded =
+                InterchainSecurityModuleInstruction::VerifyAccountMetas(VerifyInstruction {
+                    metadata: metadata.clone(),
+                    message: message.clone(),
+                })
+                .encode()
                 .expect("test fixture should be valid");
-            let tx: solana_transaction_v1::versioned::VersionedTransaction =
-                wincode::deserialize(&bytes).expect("valid v1 transaction");
-            assert!(matches!(
-                tx.message,
-                solana_message_v1::VersionedMessage::V1(_)
-            ));
             assert_eq!(
-                tx.message.recent_blockhash().to_bytes(),
-                Hash::default().to_bytes()
+                provider
+                    .get_ism_verify_account_metas(&payer, ism, metadata, message)
+                    .await
+                    .expect("test fixture should be valid"),
+                expected
             );
-            assert_eq!(tx.message.instructions()[0].data, encoded);
+            let calls = sender.calls.lock().expect("test fixture should be valid");
+            assert!(!calls
+                .iter()
+                .any(|(r, _)| *r == RpcRequest::GetLatestBlockhash));
+            let simulations = calls
+                .iter()
+                .filter(|(r, _)| *r == RpcRequest::SimulateTransaction)
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>();
+            assert_eq!(simulations.len(), 2);
+            for params in simulations {
+                assert_eq!(params[1]["replaceRecentBlockhash"], true);
+                assert_eq!(params[1]["sigVerify"], false);
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(params[0].as_str().expect("test fixture should be valid"))
+                    .expect("test fixture should be valid");
+                if use_v1 {
+                    let tx: solana_transaction_v1::versioned::VersionedTransaction =
+                        wincode::deserialize(&bytes).expect("valid v1 transaction");
+                    assert!(matches!(
+                        tx.message,
+                        solana_message_v1::VersionedMessage::V1(_)
+                    ));
+                    assert_eq!(
+                        tx.message.recent_blockhash().to_bytes(),
+                        Hash::default().to_bytes()
+                    );
+                    assert_eq!(tx.message.instructions()[0].data, encoded);
+                } else {
+                    let tx: Transaction =
+                        bincode::deserialize(&bytes).expect("valid legacy transaction");
+                    assert_eq!(tx.message.recent_blockhash, Hash::default());
+                    assert_eq!(tx.message.instructions[0].data, encoded);
+                }
+            }
         }
     }
 

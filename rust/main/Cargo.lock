@@ -690,7 +690,7 @@ dependencies = [
  "aws-types",
  "bytes",
  "fastrand",
- "hex 0.4.3",
+ "hex",
  "http 0.2.12",
  "hyper 0.14.30",
  "ring 0.17.8",
@@ -782,7 +782,7 @@ dependencies = [
  "aws-types",
  "bytes",
  "fastrand",
- "hex 0.4.3",
+ "hex",
  "hmac 0.12.1",
  "http 0.2.12",
  "http-body 0.4.6",
@@ -876,7 +876,7 @@ dependencies = [
  "bytes",
  "crypto-bigint 0.5.5",
  "form_urlencoded",
- "hex 0.4.3",
+ "hex",
  "hmac 0.12.1",
  "http 0.2.12",
  "http 1.2.0",
@@ -913,7 +913,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "crc32fast",
- "hex 0.4.3",
+ "hex",
  "http 0.2.12",
  "http-body 0.4.6",
  "md-5 0.10.6",
@@ -1597,7 +1597,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
- "hex 0.4.3",
+ "hex",
  "home",
  "http 1.2.0",
  "http-body-util",
@@ -2182,7 +2182,7 @@ dependencies = [
  "bitvec 0.17.4",
  "coins-bip32",
  "getrandom 0.2.15",
- "hex 0.4.3",
+ "hex",
  "hmac 0.12.1",
  "pbkdf2",
  "rand 0.8.5",
@@ -2202,7 +2202,7 @@ dependencies = [
  "blake2",
  "digest 0.10.7",
  "generic-array 0.14.7",
- "hex 0.4.3",
+ "hex",
  "ripemd",
  "serde",
  "serde_derive",
@@ -2769,7 +2769,7 @@ dependencies = [
  "cosmwasm-derive 1.5.7",
  "derivative",
  "forward_ref",
- "hex 0.4.3",
+ "hex",
  "schemars",
  "serde",
  "serde-json-wasm 0.5.2",
@@ -2791,7 +2791,7 @@ dependencies = [
  "cosmwasm-crypto 2.1.3",
  "cosmwasm-derive 2.1.3",
  "derive_more 1.0.0",
- "hex 0.4.3",
+ "hex",
  "rand_core 0.6.4",
  "schemars",
  "serde",
@@ -2922,7 +2922,7 @@ name = "crypto"
 version = "4.0.0"
 dependencies = [
  "elliptic-curve 0.13.8",
- "hex 0.4.3",
+ "hex",
  "k256 0.13.4",
  "thiserror 1.0.63",
 ]
@@ -3677,7 +3677,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c8465edc8ee7436ffea81d21a019b16676ee3db267aa8d5a8d729581ecf998b"
 dependencies = [
  "curve25519-dalek-ng",
- "hex 0.4.3",
+ "hex",
  "rand_core 0.6.4",
  "sha2 0.9.9",
  "zeroize",
@@ -3718,7 +3718,7 @@ checksum = "7c24f403d068ad0b359e577a77f92392118be3f3c927538f2bb544a5ecd828c6"
 dependencies = [
  "curve25519-dalek 3.2.2",
  "hashbrown 0.12.3",
- "hex 0.4.3",
+ "hex",
  "rand_core 0.6.4",
  "serde",
  "sha2 0.9.9",
@@ -3734,7 +3734,7 @@ dependencies = [
  "curve25519-dalek 4.1.3",
  "ed25519",
  "hashbrown 0.14.5",
- "hex 0.4.3",
+ "hex",
  "rand_core 0.6.4",
  "sha2 0.10.8",
  "zeroize",
@@ -3905,7 +3905,7 @@ dependencies = [
  "aes",
  "ctr",
  "digest 0.10.7",
- "hex 0.4.3",
+ "hex",
  "hmac 0.12.1",
  "pbkdf2",
  "rand 0.8.5",
@@ -3925,7 +3925,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7413c5f74cc903ea37386a8965a936cbeb334bd270862fdece542c1b2dcbc898"
 dependencies = [
  "ethereum-types",
- "hex 0.4.3",
+ "hex",
  "once_cell",
  "regex",
  "serde",
@@ -4001,7 +4001,7 @@ dependencies = [
  "ethers-core",
  "ethers-providers",
  "futures-util",
- "hex 0.4.3",
+ "hex",
  "once_cell",
  "pin-project",
  "serde",
@@ -4020,7 +4020,7 @@ dependencies = [
  "ethers-core",
  "eyre",
  "getrandom 0.2.15",
- "hex 0.4.3",
+ "hex",
  "proc-macro2",
  "quote 1.0.47",
  "regex",
@@ -4040,7 +4040,7 @@ source = "git+https://github.com/hyperlane-xyz/ethers-rs?rev=66bd6198d8952adfd93
 dependencies = [
  "ethers-contract-abigen",
  "ethers-core",
- "hex 0.4.3",
+ "hex",
  "proc-macro2",
  "quote 1.0.47",
  "serde_json",
@@ -4060,7 +4060,7 @@ dependencies = [
  "elliptic-curve 0.12.3",
  "ethabi",
  "generic-array 0.14.7",
- "hex 0.4.3",
+ "hex",
  "k256 0.11.6",
  "once_cell",
  "open-fastrlp",
@@ -4159,7 +4159,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.15",
  "hashers",
- "hex 0.4.3",
+ "hex",
  "http 0.2.12",
  "once_cell",
  "parking_lot 0.11.2",
@@ -4191,7 +4191,7 @@ dependencies = [
  "elliptic-curve 0.12.3",
  "eth-keystore",
  "ethers-core",
- "hex 0.4.3",
+ "hex",
  "rand 0.8.5",
  "rusoto_core",
  "rusoto_kms",
@@ -4749,7 +4749,7 @@ dependencies = [
  "bytes",
  "chrono",
  "google-cloud-gax",
- "hex 0.4.3",
+ "hex",
  "hmac 0.13.0",
  "http 1.2.0",
  "reqwest 0.13.4",
@@ -5184,13 +5184,6 @@ checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
 name = "hex"
-version = "0.1.0"
-dependencies = [
- "crunchy",
-]
-
-[[package]]
-name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
@@ -5403,7 +5396,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73b7d8abf35697b81a825e386fc151e0d503e8cb5fcb93cc8669c376dfd6f278"
 dependencies = [
- "hex 0.4.3",
+ "hex",
  "hyper 1.11.0",
  "hyper-util",
  "pin-project-lite",
@@ -5536,7 +5529,7 @@ dependencies = [
  "base64 0.21.7",
  "derive-new",
  "futures",
- "hex 0.4.3",
+ "hex",
  "hyperlane-core",
  "hyperlane-metric",
  "hyperlane-operation-verifier",
@@ -5602,7 +5595,7 @@ dependencies = [
  "futures",
  "futures-util",
  "google-cloud-kms-v1",
- "hex 0.4.3",
+ "hex",
  "hyper 0.14.30",
  "hyper-rustls 0.24.2",
  "hyperlane-aleo",
@@ -5677,7 +5670,7 @@ dependencies = [
  "fixed-hash 0.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "getrandom 0.2.15",
- "hex 0.4.3",
+ "hex",
  "hyperlane-application",
  "itertools 0.14.0",
  "num 0.4.3",
@@ -5717,7 +5710,7 @@ dependencies = [
  "crypto",
  "derive-new",
  "futures",
- "hex 0.4.3",
+ "hex",
  "http 1.2.0",
  "hyper 0.14.30",
  "hyper-tls 0.5.0",
@@ -5801,7 +5794,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "google-cloud-kms-v1",
- "hex 0.4.3",
+ "hex",
  "hex-literal",
  "hyperlane-core",
  "hyperlane-metric",
@@ -5863,7 +5856,7 @@ dependencies = [
  "derive-new",
  "futures",
  "gateway-api-client",
- "hex 0.4.3",
+ "hex",
  "http 1.2.0",
  "hyper 0.14.30",
  "hyper-tls 0.5.0",
@@ -5913,7 +5906,7 @@ dependencies = [
  "ed25519-dalek",
  "eyre",
  "futures-util",
- "hex 0.4.3",
+ "hex",
  "hyperlane-core",
  "hyperlane-metric",
  "hyperlane-operation-verifier",
@@ -6140,7 +6133,7 @@ dependencies = [
  "ethers-signers",
  "eyre",
  "futures-util",
- "hex 0.4.3",
+ "hex",
  "hex-literal",
  "hyperlane-core",
  "hyperlane-ethereum",
@@ -6181,7 +6174,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "986c5ce3b994526b3cd75578e62554abd09f0899d6206de48b3e96ab34ccc8c7"
 dependencies = [
- "hex 0.4.3",
+ "hex",
  "http-body-util",
  "hyper 1.11.0",
  "hyper-util",
@@ -6239,7 +6232,7 @@ checksum = "73b17f1a5bd7d12ad30a21445cfa5f52fd7651cb3243ba866f9916b1ec112f12"
 dependencies = [
  "anyhow",
  "bytes",
- "hex 0.4.3",
+ "hex",
  "informalsystems-pbjson",
  "prost 0.13.4",
  "serde",
@@ -8712,7 +8705,7 @@ dependencies = [
  "blst",
  "bnum 0.11.0",
  "ed25519-dalek",
- "hex 0.4.3",
+ "hex",
  "lazy_static",
  "num-bigint 0.4.6",
  "num-integer",
@@ -8747,7 +8740,7 @@ source = "git+https://github.com/hyperlane-xyz/radixdlt-scrypto.git?branch=hyper
 dependencies = [
  "bitflags 1.3.2",
  "const-sha1",
- "hex 0.4.3",
+ "hex",
  "lazy_static",
  "paste",
  "radix-blueprint-schema-init",
@@ -8786,7 +8779,7 @@ name = "radix-substate-store-interface"
 version = "1.3.0"
 source = "git+https://github.com/hyperlane-xyz/radixdlt-scrypto.git?branch=hyperlane#0ff82f3ba44cd848d178b5b3ec780ea43ea03bba"
 dependencies = [
- "hex 0.4.3",
+ "hex",
  "itertools 0.10.5",
  "radix-common",
  "radix-rust",
@@ -8800,7 +8793,7 @@ source = "git+https://github.com/hyperlane-xyz/radixdlt-scrypto.git?branch=hyper
 dependencies = [
  "annotate-snippets",
  "bech32 0.9.1",
- "hex 0.4.3",
+ "hex",
  "lazy_static",
  "paste",
  "radix-common",
@@ -9085,7 +9078,7 @@ dependencies = [
  "eyre",
  "futures",
  "futures-util",
- "hex 0.4.3",
+ "hex",
  "http-body-util",
  "hyper 0.14.30",
  "hyperlane-aleo",
@@ -9499,7 +9492,7 @@ dependencies = [
  "ethers-core",
  "eyre",
  "gateway-api-client",
- "hex 0.4.3",
+ "hex",
  "hyperlane-base",
  "hyperlane-core",
  "hyperlane-cosmos",
@@ -9606,7 +9599,7 @@ dependencies = [
  "chrono",
  "digest 0.9.0",
  "futures",
- "hex 0.4.3",
+ "hex",
  "hmac 0.11.0",
  "http 0.2.12",
  "hyper 0.14.30",
@@ -9937,7 +9930,7 @@ version = "1.3.0"
 source = "git+https://github.com/hyperlane-xyz/radixdlt-scrypto.git?branch=hyperlane#0ff82f3ba44cd848d178b5b3ec780ea43ea03bba"
 dependencies = [
  "const-sha1",
- "hex 0.4.3",
+ "hex",
  "lazy_static",
  "paste",
  "radix-rust",
@@ -10091,7 +10084,7 @@ source = "git+https://github.com/hyperlane-xyz/radixdlt-scrypto.git?branch=hyper
 dependencies = [
  "bech32 0.9.1",
  "const-sha1",
- "hex 0.4.3",
+ "hex",
  "num-bigint 0.4.6",
  "num-traits",
  "paste",
@@ -10565,7 +10558,7 @@ checksum = "d6b6f7f2fcb69f747921f79f3926bd1e203fce4fef62c268dd3abfb6d86029aa"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "hex 0.4.3",
+ "hex",
  "indexmap 1.9.3",
  "indexmap 2.12.0",
  "serde",
@@ -10689,7 +10682,7 @@ checksum = "18278f6a914fa3070aa316493f7d2ddfb9ac86ebc06fa3b83bffda487e9065b0"
 dependencies = [
  "async-trait",
  "bytes",
- "hex 0.4.3",
+ "hex",
  "sha2 0.10.8",
  "tokio",
 ]
@@ -10850,7 +10843,7 @@ dependencies = [
  "cfg-if",
  "fxhash",
  "hashbrown 0.15.2",
- "hex 0.4.3",
+ "hex",
  "indexmap 2.12.0",
  "itertools 0.14.0",
  "num-traits",
@@ -11084,7 +11077,7 @@ version = "4.11.0"
 source = "git+https://github.com/hyperlane-xyz/snarkVM.git?rev=6c5b8762d8058287d1d2ca27c391aeb0eccdf9fa#6c5b8762d8058287d1d2ca27c391aeb0eccdf9fa"
 dependencies = [
  "blake2s_simd",
- "hex 0.4.3",
+ "hex",
  "k256 0.14.0",
  "rayon",
  "serde",
@@ -11543,7 +11536,7 @@ dependencies = [
  "anyhow",
  "cfg-if",
  "colored",
- "hex 0.4.3",
+ "hex",
  "lazy_static",
  "parking_lot 0.12.3",
  "paste",
@@ -14913,7 +14906,7 @@ dependencies = [
  "dotenvy",
  "either",
  "heck 0.5.0",
- "hex 0.4.3",
+ "hex",
  "once_cell",
  "proc-macro2",
  "quote 1.0.47",
@@ -14952,7 +14945,7 @@ dependencies = [
  "futures-io",
  "futures-util",
  "generic-array 0.14.7",
- "hex 0.4.3",
+ "hex",
  "hkdf",
  "hmac 0.12.1",
  "itoa",
@@ -14995,7 +14988,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
- "hex 0.4.3",
+ "hex",
  "hkdf",
  "hmac 0.12.1",
  "home",
@@ -15109,7 +15102,7 @@ dependencies = [
  "crypto-bigint 0.5.5",
  "flate2",
  "foldhash 0.1.5",
- "hex 0.4.3",
+ "hex",
  "indexmap 2.12.0",
  "num-traits",
  "serde",
@@ -15140,7 +15133,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1004a16c25dc6113c19d4f9d0c19ff97d85804829894bba22c0d0e9e7b249812"
 dependencies = [
  "crypto-bigint 0.5.5",
- "hex 0.4.3",
+ "hex",
  "hmac 0.12.1",
  "num-bigint 0.4.6",
  "num-integer",
@@ -16482,7 +16475,7 @@ checksum = "76f64bba2c53b04fcab63c01a7d7427eadc821e3bc48c34dc9ba29c501164b52"
 dependencies = [
  "byteorder",
  "crunchy",
- "hex 0.4.3",
+ "hex",
  "static_assertions",
 ]
 
@@ -16730,7 +16723,7 @@ dependencies = [
  "eyre",
  "futures",
  "futures-util",
- "hex 0.4.3",
+ "hex",
  "http-body-util",
  "hyperlane-base",
  "hyperlane-core",
