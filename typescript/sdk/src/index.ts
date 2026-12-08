@@ -705,6 +705,7 @@ export {
   RoutingBucketKind,
   RoutingSenderSubmissionError,
   RoutingSenderSubmitter,
+  eqSenderAddress,
 } from './providers/transactions/submitter/RoutingSenderSubmitter.js';
 export {
   SubmitterBuilderSettings,
