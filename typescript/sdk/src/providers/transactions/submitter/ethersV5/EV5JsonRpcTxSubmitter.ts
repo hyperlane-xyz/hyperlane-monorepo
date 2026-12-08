@@ -84,11 +84,8 @@ export class EV5JsonRpcTxSubmitter implements EV5TxSubmitterInterface {
       );
     }
 
-    const provider = this.multiProvider.getProvider(this.props.chain);
     const signer = this.signer
-      ? this.signer.provider === provider
-        ? this.signer
-        : this.signer.connect(provider)
+      ? this.connectExplicitSigner(this.signer)
       : this.multiProvider.getSigner(this.props.chain);
     const signerAddress = await signer.getAddress();
 
@@ -131,5 +128,17 @@ export class EV5JsonRpcTxSubmitter implements EV5TxSubmitterInterface {
     }
 
     return receipts;
+  }
+
+  /**
+   * Connects an explicit signer to the chain's provider and wraps it for the
+   * chain as the MultiProvider wraps its own signer (e.g. as a SeismicSigner
+   * on Seismic chains), without changing the chain's signer.
+   */
+  private connectExplicitSigner(signer: Signer): Signer {
+    const provider = this.multiProvider.getProvider(this.props.chain);
+    const connected =
+      signer.provider === provider ? signer : signer.connect(provider);
+    return this.multiProvider.wrapSeismicSigner(this.props.chain, connected);
   }
 }
