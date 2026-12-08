@@ -62,6 +62,8 @@ Mailbox.InboxProcess
 call accounts. The mailbox prepends its process authority. Writable flags are
 merged for the outer instruction; each CPI uses the order and privileges encoded
 in the authenticated message. Only the ICA may be requested as a CPI signer.
+The 1,024-byte return-data limit fits 29 distinct account metas, including the
+config, ICA authority, and target program IDs (5 bytes of framing plus 34 per meta).
 
 The mailbox provides replay protection. Any failed call rolls back the entire
 batch and mailbox delivery, so the message can be retried. There is no separate
@@ -171,7 +173,9 @@ From `rust/sealevel`:
 ```sh
 cargo test -p hyperlane-sealevel-interchain-account-router
 cargo clippy -p hyperlane-sealevel-interchain-account-router --all-targets --no-deps -- -D warnings
-cargo build-sbf --manifest-path programs/interchain-account-router/Cargo.toml
+source programs/toolchain.env
+cargo build-sbf --tools-version "$SBF_TOOLS_VERSION" --manifest-path programs/mailbox/Cargo.toml -- --locked
+cargo build-sbf --tools-version "$SBF_TOOLS_VERSION" --manifest-path programs/interchain-account-router/Cargo.toml -- --locked
 BPF_OUT_DIR="$PWD/target/deploy" cargo test -p hyperlane-sealevel-interchain-account-router --test functional
 ```
 
