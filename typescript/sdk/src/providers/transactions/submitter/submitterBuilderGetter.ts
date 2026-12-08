@@ -23,6 +23,10 @@ import { EV5GnosisSafeTxSubmitter } from './ethersV5/EV5GnosisSafeTxSubmitter.js
 import { EV5ImpersonatedAccountTxSubmitter } from './ethersV5/EV5ImpersonatedAccountTxSubmitter.js';
 import { EV5JsonRpcTxSubmitter } from './ethersV5/EV5JsonRpcTxSubmitter.js';
 import { EV5TimelockSubmitter } from './ethersV5/EV5TimelockSubmitter.js';
+import {
+  assertJsonRpcSignerSettings,
+  parseHttpSignerUrl,
+} from './httpSignerUrl.js';
 import type { SubmitterGetter } from './types.js';
 import { SubmitterMetadata } from './types.js';
 
@@ -92,6 +96,7 @@ const EVM_SUBMITTERS_FACTORIES: Record<string, SubmitterFactory> = {
       metadata.type === TxSubmitterType.JSON_RPC,
       `Invalid metadata type: ${metadata.type}, expected ${TxSubmitterType.JSON_RPC}`,
     );
+    assertJsonRpcSignerSettings(metadata);
     // The chain signer sends the transactions, so a privateKey or signerUrl
     // is only accepted when it is the one of that signer.
     if (!isNullish(metadata.privateKey)) {
@@ -102,6 +107,16 @@ const EVM_SUBMITTERS_FACTORIES: Record<string, SubmitterFactory> = {
       assert(
         eqAddress(keyAddress, signerAddress),
         `${TxSubmitterType.JSON_RPC} submitter on ${metadata.chain} has a privateKey for ${keyAddress}, but transactions on ${metadata.chain} are signed by ${signerAddress}`,
+      );
+    }
+    if (!isNullish(metadata.signerUrl)) {
+      const { expectedAddress } = parseHttpSignerUrl(metadata.signerUrl);
+      const signerAddress = await multiProvider.getSignerAddress(
+        metadata.chain,
+      );
+      assert(
+        eqAddress(expectedAddress, signerAddress),
+        `${TxSubmitterType.JSON_RPC} submitter on ${metadata.chain} has a signerUrl for ${expectedAddress}, but transactions on ${metadata.chain} are signed by ${signerAddress}`,
       );
     }
     return new EV5JsonRpcTxSubmitter(multiProvider, metadata);

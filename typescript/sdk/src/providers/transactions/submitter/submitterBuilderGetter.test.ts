@@ -131,11 +131,32 @@ describe(`the default ${TxSubmitterType.JSON_RPC} submitter factory`, () => {
   interface Case {
     name: string;
     privateKey?: string;
+    signerUrl?: string;
     expectedError?: string;
   }
 
   const cases: Case[] = [
     { name: 'builds the submitter when no privateKey is set' },
+    {
+      name: 'builds the submitter when the signerUrl is for the chain signer',
+      signerUrl: `http://127.0.0.1:3333/#${SIGNER_ADDRESS.toLowerCase()}`,
+    },
+    {
+      name: 'rejects a signerUrl for another account than the chain signer',
+      signerUrl: `http://127.0.0.1:3333/#${OTHER_ADDRESS}`,
+      expectedError: `${TxSubmitterType.JSON_RPC} submitter on ${chain} has a signerUrl for ${OTHER_ADDRESS}, but transactions on ${chain} are signed by ${SIGNER_ADDRESS}`,
+    },
+    {
+      name: 'rejects both a privateKey and a signerUrl',
+      privateKey: SIGNER_KEY,
+      signerUrl: `http://127.0.0.1:3333/#${SIGNER_ADDRESS}`,
+      expectedError: `${TxSubmitterType.JSON_RPC} submitter on ${chain} has both a privateKey and a signerUrl`,
+    },
+    {
+      name: 'rejects an HTTP signer URL as the privateKey',
+      privateKey: `http://127.0.0.1:3333/#${SIGNER_ADDRESS}`,
+      expectedError: `${TxSubmitterType.JSON_RPC} submitter on ${chain}: privateKey must not be an HTTP signer URL, set it as the signerUrl instead`,
+    },
     {
       name: 'builds the submitter when the privateKey is the chain signer key',
       privateKey: SIGNER_KEY,
@@ -152,14 +173,14 @@ describe(`the default ${TxSubmitterType.JSON_RPC} submitter factory`, () => {
     },
   ];
 
-  for (const { name, privateKey, expectedError } of cases) {
+  for (const { name, privateKey, signerUrl, expectedError } of cases) {
     it(name, async () => {
       const multiProvider = MultiProvider.createTestMultiProvider({
         signer: new Wallet(SIGNER_KEY),
       });
       const build = getSubmitter<ProtocolType.Ethereum>(
         multiProvider,
-        { type: TxSubmitterType.JSON_RPC, chain, privateKey },
+        { type: TxSubmitterType.JSON_RPC, chain, privateKey, signerUrl },
         {},
       );
 
