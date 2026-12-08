@@ -2548,6 +2548,58 @@ async function submitWarpApplyTransactions(
 }
 
 /**
+ * The submission strategy getSubmitterByStrategy builds the submitter of
+ * `chain` from: the chain's entry of the strategy file, or the default
+ * jsonRpc submitter without one and for an extended chain.
+ */
+function getChainSubmissionStrategy({
+  chain,
+  strategyUrl,
+  isExtendedChain,
+}: {
+  chain: ChainName;
+  strategyUrl?: string;
+  isExtendedChain?: boolean;
+}): ExtendedSubmissionStrategy {
+  const defaultSubmitter: ExtendedSubmissionStrategy = {
+    submitter: {
+      chain,
+      type: TxSubmitterType.JSON_RPC,
+    },
+  };
+
+  // if the requested chain is not defined in the config, transaction submission will crash
+  const submissionStrategy: ExtendedSubmissionStrategy | undefined =
+    strategyUrl && !isExtendedChain
+      ? readChainSubmissionStrategy(strategyUrl)[chain]
+      : defaultSubmitter;
+
+  return submissionStrategy ?? defaultSubmitter;
+}
+
+/**
+ * Asserts the signers of the submitter getSubmitterByStrategy builds for
+ * `chain` (see assertStrategySigners), for the commands that deploy before
+ * they submit, so that a signer error aborts them before anything is sent.
+ */
+export async function assertSubmitterStrategySigners({
+  chain,
+  context,
+  strategyUrl,
+}: {
+  chain: ChainName;
+  context: WriteCommandContext;
+  strategyUrl?: string;
+}): Promise<void> {
+  const strategy = getChainSubmissionStrategy({ chain, strategyUrl });
+  await assertStrategySigners(
+    context.multiProvider,
+    strategy.submitter,
+    createSubmitterSignerResolver(chain, context, strategy),
+  );
+}
+
+/**
  * Helper function to get warp apply specific submitter.
  *
  * @returns the warp apply submitter
@@ -2568,20 +2620,11 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
 }> {
   const { multiProvider, registry } = context;
 
-  const defaultSubmitter: ExtendedSubmissionStrategy = {
-    submitter: {
-      chain,
-      type: TxSubmitterType.JSON_RPC,
-    },
-  };
-
-  // if the requested chain is not defined in the config, transaction submission will crash
-  const submissionStrategy: ExtendedSubmissionStrategy | undefined =
-    strategyUrl && !isExtendedChain
-      ? readChainSubmissionStrategy(strategyUrl)[chain]
-      : defaultSubmitter;
-
-  const strategyToUse = submissionStrategy ?? defaultSubmitter;
+  const strategyToUse = getChainSubmissionStrategy({
+    chain,
+    strategyUrl,
+    isExtendedChain,
+  });
   const resolver = createSubmitterSignerResolver(chain, context, strategyToUse);
   await assertStrategySigners(multiProvider, strategyToUse.submitter, resolver);
 
