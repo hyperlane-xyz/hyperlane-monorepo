@@ -7,9 +7,16 @@ import {
 } from 'ethers';
 import sinon from 'sinon';
 
+import { ProtocolType, assert } from '@hyperlane-xyz/utils';
+
 import { TestChainName } from '../../../../consts/testChains.js';
+import {
+  ChainMetadata,
+  ChainTechnicalStack,
+} from '../../../../metadata/chainMetadataTypes.js';
 import { randomAddress } from '../../../../test/testUtils.js';
 import { MultiProvider } from '../../../MultiProvider.js';
+import { SeismicSigner } from '../../../SeismicSigner.js';
 import { EV5TransactionWithMetadata } from '../../../ProviderType.js';
 
 import {
@@ -232,6 +239,73 @@ describe('hasSubmittedTransactions', () => {
     });
   }
 });
+
+for (const sharedSigner of [false, true]) {
+  describe(`EV5JsonRpcTxSubmitter on a Seismic chain with ${sharedSigner ? 'a shared' : 'a per-chain'} MultiProvider signer`, () => {
+    const chain = 'seismictest';
+    const chainId = 5124;
+    const metadata: ChainMetadata = {
+      name: chain,
+      chainId,
+      domainId: chainId,
+      protocol: ProtocolType.Ethereum,
+      technicalStack: ChainTechnicalStack.Seismic,
+      rpcUrls: [{ http: 'http://127.0.0.1:8545' }],
+    };
+    const tx: EV5TransactionWithMetadata = {
+      chain,
+      sender: undefined,
+      transaction: { chainId, to: randomAddress() },
+    };
+
+    let multiProvider: MultiProvider;
+    let mainSigner: Wallet;
+    let seismicSenders: string[];
+
+    beforeEach(() => {
+      const provider = new providers.JsonRpcProvider('http://127.0.0.1:8545');
+      mainSigner = Wallet.createRandom().connect(provider);
+      multiProvider = new MultiProvider({ [chain]: metadata });
+      multiProvider.setProvider(chain, provider);
+      if (sharedSigner) multiProvider.setSharedSigner(mainSigner);
+      else multiProvider.setSigner(chain, mainSigner);
+      seismicSenders = [];
+      sinon
+        .stub(SeismicSigner.prototype, 'sendTransaction')
+        .callsFake(async function (this: SeismicSigner) {
+          seismicSenders.push(await this.getAddress());
+          return transactionResponse('0x07');
+        });
+      sinon.stub(multiProvider, 'prepareTx').callsFake(async (_, r) => r);
+      sinon
+        .stub(multiProvider, 'handleTx')
+        .resolves(transactionReceipt('0x07', 1));
+    });
+
+    afterEach(() => sinon.restore());
+
+    it('sends with the chain signer wrapped in a SeismicSigner', async () => {
+      await new EV5JsonRpcTxSubmitter(multiProvider, { chain }).submit(tx);
+
+      expect(seismicSenders).to.deep.equal([mainSigner.address]);
+    });
+
+    it('sends with an explicit signer wrapped in a SeismicSigner, keeping the chain signer', async () => {
+      const explicitSigner = Wallet.createRandom();
+
+      await new EV5JsonRpcTxSubmitter(
+        multiProvider,
+        { chain },
+        explicitSigner,
+      ).submit(tx);
+
+      expect(seismicSenders).to.deep.equal([explicitSigner.address]);
+      const chainSigner = multiProvider.getSigner(chain);
+      assert(SeismicSigner.is(chainSigner), 'Expected a SeismicSigner');
+      expect(await chainSigner.getAddress()).to.equal(mainSigner.address);
+    });
+  });
+}
 
 async function captureSubmissionError(
   submission: Promise<unknown>,
