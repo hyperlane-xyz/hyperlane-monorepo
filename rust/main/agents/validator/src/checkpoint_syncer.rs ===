@@ -1,0 +1,17 @@
+    pub async fn submit_checkpoint(&self, checkpoint: Checkpoint) -> Result<(), anyhow::Error> {
+        let url = self.config.checkpoint_storage_url.as_str();
+        if url.starts_with("onchain://") {
+            let parts: Vec<&str> = url.split("://").collect();
+            let url_parts: Vec<&str> = parts[1].split('/').collect();
+            if url_parts.len() != 2 {
+                return Err(anyhow::anyhow!("Invalid onchain URL format"));
+            }
+            let chain_name = url_parts[0];
+            let contract_address = url_parts[1];
+            self.onchain_client
+                .submit_checkpoint(checkpoint, chain_name, contract_address)
+                .await
+        } else {
+            self.storage.write_checkpoint(checkpoint).await
+        }
+    }
