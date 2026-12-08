@@ -68,6 +68,9 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
     type: T,
     signer: SvmSigner,
   ): ArtifactWriter<FeeArtifactConfigs[T], DeployedFeeAddress> {
+    // Writers read through the signer's RPC so tx contents derive from
+    // the endpoint that submits them, never a failover endpoint that may lag.
+    const rpc = signer.getRpc();
     const program = { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee };
     const { domainId } = this.chainConfig;
 
@@ -78,17 +81,11 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
       >;
     } = {
       [FeeType.linear]: () =>
-        new SvmLinearFeeWriter(
-          { program },
-          this.rpc,
-          domainId,
-          signer,
-          this.salt,
-        ),
+        new SvmLinearFeeWriter({ program }, rpc, domainId, signer, this.salt),
       [FeeType.regressive]: () =>
         new SvmRegressiveFeeWriter(
           { program },
-          this.rpc,
+          rpc,
           domainId,
           signer,
           this.salt,
@@ -96,7 +93,7 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
       [FeeType.progressive]: () =>
         new SvmProgressiveFeeWriter(
           { program },
-          this.rpc,
+          rpc,
           domainId,
           signer,
           this.salt,
@@ -104,7 +101,7 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
       [FeeType.offchainQuotedLinear]: () =>
         new SvmOffchainQuotedLinearFeeWriter(
           { program },
-          this.rpc,
+          rpc,
           domainId,
           signer,
           this.salt,
@@ -112,7 +109,7 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
       [FeeType.routing]: () =>
         new SvmRoutingFeeWriter(
           { program },
-          this.rpc,
+          rpc,
           domainId,
           signer,
           this.context,
@@ -121,7 +118,7 @@ export class SvmFeeArtifactManager implements IRawFeeArtifactManager {
       [FeeType.crossCollateralRouting]: () =>
         new SvmCrossCollateralRoutingFeeWriter(
           { program },
-          this.rpc,
+          rpc,
           domainId,
           signer,
           this.context,

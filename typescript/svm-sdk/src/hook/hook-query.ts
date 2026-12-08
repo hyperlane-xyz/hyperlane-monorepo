@@ -64,13 +64,15 @@ export async function fetchOverheadIgpAccount(
  *
  * Uses the IGP owner as the simulation fee payer when present, falling
  * back to a known-funded mainnet address when the owner is null or the
- * owner-paid simulation fails (e.g. production owner has no SOL).
+ * owner-paid simulation itself fails (e.g. production owner has no SOL).
+ * RPC/transport failures of the owner-paid probe do not fall back.
  *
- * With the default `allowFailure: true`, returns null when both attempts
- * fail (e.g. fallback payer absent on this chain), so reads never break.
- * When `allowFailure` is false, the last infra error propagates so writers
- * can distinguish a failed probe from a genuinely pre-versioned program —
- * pre-versioned still yields `null` because `queryProgramVersion`
+ * With the default `allowFailure: true`, returns null on an RPC/transport
+ * failure of either the owner-paid or the fallback probe, and when the
+ * fallback simulation fails (e.g. fallback payer absent on this chain), so
+ * reads never break. When `allowFailure` is false, those errors propagate
+ * so writers can distinguish a failed probe from a genuinely pre-versioned
+ * program — pre-versioned still yields `null` because `queryProgramVersion`
  * classifies that case itself.
  */
 export async function fetchIgpProgramVersion(

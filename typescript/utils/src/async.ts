@@ -70,6 +70,30 @@ export function sleep(ms: number): Promise<void> {
 }
 
 /**
+ * Like {@link sleep}, but cancellable: if `signal` is already aborted, or
+ * aborts while waiting, the timer is cleared and the promise rejects with
+ * `signal.reason` unchanged.
+ * @param ms Time to wait
+ * @param signal Optional abort signal
+ */
+export async function sleepWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+  signal?.throwIfAborted();
+}
+
+/**
  * Wait up to a given amount of time, and throw an error if the promise does not resolve in time.
  * @param promise The promise to timeout on.
  * @param timeoutMs How long to wait for the promise in milliseconds.

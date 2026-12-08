@@ -20,7 +20,7 @@ import type {
   TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
 import { type IRawWarpArtifactManager } from '@hyperlane-xyz/provider-sdk/warp';
-import { type NonEmptyArray, assert } from '@hyperlane-xyz/utils';
+import { type NonEmptyArray, assert, rootLogger } from '@hyperlane-xyz/utils';
 import { address as parseAddress } from '@solana/kit';
 
 import { type IRawMailboxArtifactManager } from '@hyperlane-xyz/provider-sdk/mailbox';
@@ -35,13 +35,33 @@ import { SvmFeeArtifactManager } from '../fee/fee-artifact-manager.js';
 import { resolveFeeSalt } from '../fee/types.js';
 import { SvmHookArtifactManager } from '../hook/hook-artifact-manager.js';
 import { SvmIsmArtifactManager } from '../ism/ism-artifact-manager.js';
-import { createRpc } from '../rpc.js';
+import { RpcEndpointCooldowns } from '../rpc-failover.js';
+import { createResilientRpc } from '../rpc.js';
+import type { SvmRpc } from '../types.js';
 import { SvmWarpArtifactManager } from '../warp/warp-artifact-manager.js';
 import { SvmImpersonatingSigner } from './impersonating-signer.js';
 import { SvmProvider, WARP_DEPLOY_BASE_LAMPORTS } from './provider.js';
 import { SvmSigner } from './signer.js';
 
+/**
+ * Artifact managers read through a multi-URL resilient RPC client. Low-level
+ * writers created by these managers read through the signer's RPC.
+ *
+ * Known limitation: orchestration layers that read through a manager before
+ * delegating to its writers (e.g. deploy-sdk's WarpTokenWriter, HookWriter and
+ * CoreWriter, whose inherited `read()` and nested ISM/hook/fee readers build
+ * managers from chain metadata alone) still read through the resilient client.
+ * If the first RPC URL fails mid-apply and the fallback endpoint lags behind
+ * the one the signer submits to, those reads can be stale and lead to wrong
+ * orchestration decisions — e.g. a failed immutable-type check, or creating a
+ * nested ISM/hook/fee instead of updating it. These orchestration decisions can
+ * still change which transactions the low-level writers build. To be fixed
+ * separately by letting writer flows build managers that read through the signer.
+ */
 export class SvmProtocolProvider implements ProtocolProvider {
+  /** Shared by the read clients of this provider instance only. */
+  private readonly rpcCooldowns = new RpcEndpointCooldowns();
+
   createProvider(chainMetadata: ChainMetadataForAltVM): Promise<IProvider> {
     return SvmProvider.connect(chainMetadata);
   }
@@ -90,7 +110,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context?: { knownDomainIds?: NonEmptyArray<number> },
   ): IRawIsmArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmIsmArtifactManager(rpc, context?.knownDomainIds);
   }
 
@@ -98,7 +118,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context?: { mailbox?: string },
   ): IRawHookArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = this.createReadRpc(chainMetadata);
     const mailbox = context?.mailbox
       ? parseAddress(context.mailbox)
       : undefined;
@@ -109,7 +129,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     _context?: { mailbox?: string },
   ): IRawWarpArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmWarpArtifactManager(rpc, {
       chainName: chainMetadata.name,
     });
@@ -118,14 +138,14 @@ export class SvmProtocolProvider implements ProtocolProvider {
   createMailboxArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
   ): IRawMailboxArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmMailboxArtifactManager(rpc, chainMetadata.domainId);
   }
 
   createValidatorAnnounceArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
   ): IRawValidatorAnnounceArtifactManager {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmValidatorAnnounceArtifactManager(rpc, chainMetadata.domainId);
   }
 
@@ -133,7 +153,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
     context: FeeReadContext,
   ): IRawFeeArtifactManager | null {
-    const rpc = createRpc(this.getRpcUrl(chainMetadata));
+    const rpc = this.createReadRpc(chainMetadata);
     return new SvmFeeArtifactManager(
       rpc,
       context,
@@ -157,9 +177,68 @@ export class SvmProtocolProvider implements ProtocolProvider {
     };
   }
 
-  private getRpcUrl(chainMetadata: ChainMetadataForAltVM): string {
-    const rpcUrl = chainMetadata.rpcUrls?.[0]?.http;
-    assert(rpcUrl, 'At least one RPC URL is required');
-    return rpcUrl;
+  /**
+   * Read client over every RPC URL of the chain, sharing this provider's
+   * cooldowns. Its logger is created with the client, not at module load or
+   * provider construction, so a root logger reconfigured after either (e.g.
+   * by the CLI) is honored.
+   */
+  private createReadRpc(chainMetadata: ChainMetadataForAltVM): SvmRpc {
+    return createResilientRpc(
+      this.getRpcUrls(chainMetadata),
+      this.rpcCooldowns,
+      rootLogger.child({ module: 'svm-resilient-rpc' }),
+    );
   }
+
+  /**
+   * The first URL must be a valid http(s) URL without embedded credentials
+   * (`user:pass@`, which fetch rejects). Invalid backup URLs are skipped with a
+   * warning, so configs that only ever used the first URL keep working.
+   * Exact duplicate URLs keep only their first occurrence, so a repeated URL
+   * doesn't take several failover slots. Messages name the chain and the
+   * URL's index in the chain metadata `rpcUrls`, never the URL (it may embed
+   * keys). The logger is created per call, as in `createReadRpc`.
+   */
+  private getRpcUrls(
+    chainMetadata: ChainMetadataForAltVM,
+  ): NonEmptyArray<string> {
+    const [firstUrl, ...backupUrls] = (chainMetadata.rpcUrls ?? []).map(
+      (rpc) => rpc.http,
+    );
+    assert(firstUrl !== undefined, 'At least one RPC URL is required');
+    assert(
+      isHttpUrl(firstUrl),
+      `The first RPC URL must be a valid http(s) URL for chain ${chainMetadata.name}`,
+    );
+    const logger = rootLogger.child({ module: 'SvmProtocolProvider' });
+    const validBackupUrls: string[] = [];
+    backupUrls.forEach((url, i) => {
+      if (isHttpUrl(url)) {
+        validBackupUrls.push(url);
+        return;
+      }
+      logger.warn(
+        { chain: chainMetadata.name, metadataRpcUrlIndex: i + 1 },
+        'Skipping backup RPC URL that is not a valid http(s) URL',
+      );
+    });
+    const uniqueBackupUrls = [...new Set(validBackupUrls)].filter(
+      (url) => url !== firstUrl,
+    );
+    return [firstUrl, ...uniqueBackupUrls];
+  }
+}
+
+function isHttpUrl(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch (error: unknown) {
+    if (error instanceof TypeError) return false;
+    throw error;
+  }
+  // fetch refuses URLs with userinfo; credentials in the path/query are fine.
+  if (url.username !== '' || url.password !== '') return false;
+  return url.protocol === 'http:' || url.protocol === 'https:';
 }
