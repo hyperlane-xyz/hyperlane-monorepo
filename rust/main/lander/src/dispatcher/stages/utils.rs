@@ -390,7 +390,12 @@ mod tests {
 
         let result: Result<(), _> = call_until_success_or_attempts_exhausted(
             || async {
-                calls.fetch_add(1, Ordering::SeqCst);
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                // Fail fast instead of retrying forever if the bound is not applied.
+                assert!(
+                    call <= MAX_ATTEMPTS as usize,
+                    "call {call} exceeds the bound of {MAX_ATTEMPTS} attempts"
+                );
                 Err(retryable_error())
             },
             "bounded",
