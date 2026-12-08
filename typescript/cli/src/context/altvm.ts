@@ -11,6 +11,7 @@ import {
   type AnnotatedTx,
   type TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
+import { isHttpSignerUrl } from '@hyperlane-xyz/sdk';
 import { assert, ProtocolType } from '@hyperlane-xyz/utils';
 import { SealevelSigner } from '@hyperlane-xyz/sealevel-sdk';
 
@@ -57,6 +58,9 @@ async function loadPrivateKey(
       if (rawConfig.privateKey) {
         return rawConfig.privateKey;
       }
+      if (rawConfig.signerUrl) {
+        return rawConfig.signerUrl;
+      }
       strategyRequiresKey = protocol !== ProtocolType.Starknet;
     } else {
       unsupportedSubmitterType = rawConfig.type;
@@ -93,6 +97,25 @@ async function loadPrivateKey(
   });
   promptedKeyByProtocol[protocol] = fallbackKey;
   return fallbackKey;
+}
+
+/**
+ * The signer source a chain is configured with, without prompting: its
+ * strategy jsonRpc privateKey or signerUrl, then its protocol's --key, as
+ * loadPrivateKey resolves them.
+ */
+function getConfiguredSignerSource(
+  keyByProtocol: SignerKeyProtocolMap,
+  strategyConfig: Partial<ExtendedChainSubmissionStrategy>,
+  protocol: ProtocolType,
+  chain: string,
+): string | undefined {
+  const submitter = strategyConfig[chain]?.submitter;
+  if (submitter?.type === JSON_RPC_SUBMITTER_TYPE) {
+    if (submitter.privateKey) return submitter.privateKey;
+    if (submitter.signerUrl) return submitter.signerUrl;
+  }
+  return keyByProtocol[protocol] || undefined;
 }
 
 function assertHttpSigningSupported(protocol: ProtocolType): void {
@@ -213,6 +236,18 @@ export async function createAltVMSigners(
 
     if (!protocolRegistry.hasProtocol(metadata.protocol)) {
       continue;
+    }
+
+    // Rejected before any prompt, so the user is not asked for an account
+    // address that cannot be used.
+    const configuredSource = getConfiguredSignerSource(
+      keyByProtocol,
+      strategyConfig,
+      metadata.protocol,
+      chain,
+    );
+    if (configuredSource && isHttpSignerUrl(configuredSource)) {
+      assertHttpSigningSupported(metadata.protocol);
     }
 
     const accountAddress = await loadAccountAddress(
