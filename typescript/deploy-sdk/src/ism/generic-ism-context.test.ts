@@ -3,6 +3,7 @@ import sinon from 'sinon';
 
 import {
   ChainMetadataForAltVM,
+  MockSigner,
   ProtocolType,
   hasProtocol,
   registerProtocol,
@@ -80,22 +81,43 @@ describe('ISM artifact manager context', () => {
     ]);
   });
 
-  it('createIsmWriter passes the unique known domain ids', () => {
-    // CAST: test double, the writer only stores the signer.
-    const signer = {} as unknown as ISigner<AnnotatedTx, TxReceipt>;
+  it('createIsmWriter passes the unique known domain ids and the signer as read provider', async () => {
+    const signer = await MockSigner.connectWithSigner();
 
     createIsmWriter(chainMetadata, chainLookup, signer);
 
     expect(createIsmArtifactManager.calledOnce).to.equal(true);
     expect(createIsmArtifactManager.firstCall.args).to.deep.equal([
       chainMetadata,
-      { knownDomainIds: [1399811149, 1, 137] },
+      { knownDomainIds: [1399811149, 1, 137], readProvider: signer },
     ]);
+    sinon.assert.calledWith(
+      createIsmArtifactManager,
+      chainMetadata,
+      sinon.match.has('readProvider', sinon.match.same(signer)),
+    );
+  });
+
+  it('createIsmReader passes the given read provider', async () => {
+    const readProvider = await MockSigner.connectWithSigner();
+
+    createIsmReader(chainMetadata, chainLookup, { readProvider });
+
+    expect(createIsmArtifactManager.calledOnce).to.equal(true);
+    expect(createIsmArtifactManager.firstCall.args).to.deep.equal([
+      chainMetadata,
+      { knownDomainIds: [1399811149, 1, 137], readProvider },
+    ]);
+    sinon.assert.calledWith(
+      createIsmArtifactManager,
+      chainMetadata,
+      sinon.match.has('readProvider', sinon.match.same(readProvider)),
+    );
   });
 });
 
 describe('ISM artifact manager context without known domains', () => {
-  it('creates managers without a context when the lookup has no domains', () => {
+  it('creates the reader manager without a context and the writer manager with only the read provider when the lookup has no domains', async () => {
     createIsmArtifactManager.reset();
     createIsmArtifactManager.returns({});
     const emptyLookup: ChainLookup = {
@@ -105,16 +127,25 @@ describe('ISM artifact manager context without known domains', () => {
       getKnownChainNames: () => [],
       getKnownDomainIds: () => new Set(),
     };
-    // CAST: test double, the writer only stores the signer.
-    const signer = {} as unknown as ISigner<AnnotatedTx, TxReceipt>;
+    const signer = await MockSigner.connectWithSigner();
 
     createIsmReader(chainMetadata, emptyLookup);
     createIsmWriter(chainMetadata, emptyLookup, signer);
 
     expect(createIsmArtifactManager.callCount).to.equal(2);
-    for (const call of createIsmArtifactManager.getCalls()) {
-      expect(call.args).to.deep.equal([chainMetadata, undefined]);
-    }
+    expect(createIsmArtifactManager.firstCall.args).to.deep.equal([
+      chainMetadata,
+      undefined,
+    ]);
+    expect(createIsmArtifactManager.secondCall.args).to.deep.equal([
+      chainMetadata,
+      { readProvider: signer },
+    ]);
+    sinon.assert.calledWith(
+      createIsmArtifactManager,
+      chainMetadata,
+      sinon.match.has('readProvider', sinon.match.same(signer)),
+    );
   });
 });
 

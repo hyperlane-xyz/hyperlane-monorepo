@@ -1,5 +1,6 @@
 import {
   ChainMetadataForAltVM,
+  FeeArtifactManagerContext,
   getProtocolProvider,
 } from '@hyperlane-xyz/provider-sdk';
 import { ArtifactReader } from '@hyperlane-xyz/provider-sdk/artifact';
@@ -16,12 +17,13 @@ import {
  * Returns null if the protocol does not support fee programs.
  *
  * @param chainMetadata Chain metadata for the target chain
- * @param context Required fee read context with domains and routers to check
+ * @param context Required fee read context with domains and routers to check.
+ * See `ArtifactManagerReadContext` (provider-sdk) for `readProvider`
  * @returns A FeeReader instance, or null if the protocol does not support fees
  */
 export function createFeeReader(
   chainMetadata: ChainMetadataForAltVM,
-  context: FeeReadContext,
+  context: FeeArtifactManagerContext,
 ): FeeReader | null {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
   const artifactManager: IRawFeeArtifactManager | null =
@@ -31,7 +33,9 @@ export function createFeeReader(
     return null;
   }
 
-  return new FeeReader(artifactManager, context);
+  return new FeeReader(artifactManager, {
+    knownRoutersPerDomain: context.knownRoutersPerDomain,
+  });
 }
 
 /**

@@ -55,11 +55,18 @@ export function createCoreWriter(
 ): CoreWriter {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
 
-  const mailboxArtifactManager =
-    protocolProvider.createMailboxArtifactManager(chainMetadata);
+  const readContext = { readProvider: signer.getProvider() };
+
+  const mailboxArtifactManager = protocolProvider.createMailboxArtifactManager(
+    chainMetadata,
+    readContext,
+  );
 
   const validatorAnnounceArtifactManager =
-    protocolProvider.createValidatorAnnounceArtifactManager(chainMetadata);
+    protocolProvider.createValidatorAnnounceArtifactManager(
+      chainMetadata,
+      readContext,
+    );
 
   return new CoreWriter(
     mailboxArtifactManager,
@@ -93,7 +100,9 @@ export class CoreWriter extends CoreArtifactReader {
     chainLookup: ChainLookup,
     protected readonly signer: ISigner<AnnotatedTx, TxReceipt>,
   ) {
-    super(mailboxArtifactManager, chainMetadata, chainLookup);
+    super(mailboxArtifactManager, chainMetadata, chainLookup, {
+      readProvider: signer.getProvider(),
+    });
 
     this.ismWriter = createIsmWriter(
       this.chainMetadata,
