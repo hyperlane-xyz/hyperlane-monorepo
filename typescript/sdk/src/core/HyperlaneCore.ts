@@ -495,6 +495,19 @@ export class HyperlaneCore extends HyperlaneApp<CoreFactories> {
     messageId: string,
     blockNumber?: number,
   ): Promise<TransactionReceipt> {
+    const receipt = await this.tryGetDispatchTx(originChain, messageId, blockNumber);
+    if (!receipt) {
+      throw new Error(`No dispatch event found for message ${messageId}`);
+    }
+    return receipt;
+  }
+
+  /** Return null for no matching dispatch event; propagate RPC errors. */
+  async tryGetDispatchTx(
+    originChain: ChainName,
+    messageId: string,
+    blockNumber?: number,
+  ): Promise<TransactionReceipt | null> {
     const mailbox = this.contractsMap[originChain].mailbox;
     const filter = mailbox.filters.DispatchId(messageId);
 
@@ -503,9 +516,7 @@ export class HyperlaneCore extends HyperlaneApp<CoreFactories> {
       : await this.multiProvider.getLatestBlockRange(originChain);
 
     const matching = await mailbox.queryFilter(filter, fromBlock, toBlock);
-    if (matching.length === 0) {
-      throw new Error(`No dispatch event found for message ${messageId}`);
-    }
+    if (matching.length === 0) return null;
 
     assert(matching.length === 1, 'Multiple dispatch events found');
     const event = matching[0]; // only 1 event per message ID

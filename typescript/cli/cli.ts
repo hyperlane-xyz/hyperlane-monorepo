@@ -4,7 +4,7 @@ import 'zod/compile';
 import chalk from 'chalk';
 import yargs from 'yargs';
 
-import type { LogFormat, LogLevel } from '@hyperlane-xyz/utils';
+import { LogLevel, type LogFormat } from '@hyperlane-xyz/utils';
 
 import { avsCommand } from './src/commands/avs.js';
 import { configCommand } from './src/commands/config.js';
@@ -50,9 +50,19 @@ function ignoreBrokenPipe(stream: NodeJS.WriteStream) {
 ignoreBrokenPipe(process.stdout);
 ignoreBrokenPipe(process.stderr);
 
-console.log(chalk.blue('Hyperlane'), chalk.magentaBright('CLI'));
+// Avoid startup text and version notices in machine-readable status mode.
+const args = process.argv.slice(2);
+const jsonStatusRequested =
+  args.includes('status') &&
+  (args.includes('--json') || args.includes('--json=true')) &&
+  !args.includes('--no-json') &&
+  !args.includes('--json=false');
 
-if (!process.env.CI && process.env.HYPERLANE_SKIP_VERSION_CHECK !== '1') {
+if (!jsonStatusRequested) {
+  console.log(chalk.blue('Hyperlane'), chalk.magentaBright('CLI'));
+}
+
+if (!jsonStatusRequested && !process.env.CI && process.env.HYPERLANE_SKIP_VERSION_CHECK !== '1') {
   await checkVersion();
 }
 
@@ -71,7 +81,14 @@ try {
     .global(['log', 'verbosity', 'registry', 'overrides', 'yes'])
     .middleware([
       (argv) => {
-        configureLogger(argv.log as LogFormat, argv.verbosity as LogLevel);
+        const jsonStatus = argv._[0] === 'status' && argv.json === true;
+        if (jsonStatus && (argv.relay || !argv.origin || (!argv.id && !argv.dispatchTx))) {
+          throw new Error('--json requires --origin and --id or --dispatchTx, and cannot be combined with --relay');
+        }
+        configureLogger(
+          argv.log as LogFormat,
+          jsonStatus ? LogLevel.Off : (argv.verbosity as LogLevel),
+        );
       },
       contextMiddleware,
       signerMiddleware,
@@ -103,6 +120,10 @@ try {
     })
     .showHelpOnFail(false).argv;
 } catch (error: any) {
-  errorRed('Error: ' + error.message);
+  if (jsonStatusRequested) {
+    console.error('Error: ' + error.message);
+  } else {
+    errorRed('Error: ' + error.message);
+  }
   process.exit(1);
 }

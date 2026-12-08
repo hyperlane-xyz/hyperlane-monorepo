@@ -83,18 +83,23 @@ function toOptionalSignerKey(value: unknown): ContextSettings['key'] {
   return SignerKeyProtocolMapSchema.parse(value);
 }
 
+function isJsonStatusCommand(argv: ContextMiddlewareArgv): boolean {
+  return Array.isArray(argv._) && argv._[0] === 'status' && argv.json === true;
+}
+
 export async function contextMiddleware(argv: ContextMiddlewareArgv) {
+  const jsonStatus = isJsonStatusCommand(argv);
   const signerConfig = toOptionalString(argv.signerConfig);
   assert(
     !(signerConfig && toOptionalString(argv.strategy)),
     '--strategy cannot be combined with --signer-config',
   );
-  const skipLocalSigner = Boolean(signerConfig);
+  const skipLocalSigner = jsonStatus || Boolean(signerConfig);
   const requiresKey = isSignCommand(argv) && !skipLocalSigner;
 
   const settings: ContextSettings = {
     registryUris: parseRegistryUris(argv.registry),
-    key: toOptionalSignerKey(argv.key),
+    key: jsonStatus ? undefined : toOptionalSignerKey(argv.key),
     requiresKey,
     disableProxy: toOptionalBoolean(argv.disableProxy),
     skipConfirmation: toOptionalBoolean(argv.yes),
@@ -117,6 +122,9 @@ export async function signerMiddleware(argv: ContextMiddlewareArgv) {
     hasCommandContext(argv),
     'Expected command context in signerMiddleware',
   );
+  // JSON status is provider-only: do not load signer strategies or resolve
+  // chains through the signer setup path.
+  if (isJsonStatusCommand(argv)) return;
   const { key, requiresKey, strategyPath, multiProtocolProvider } =
     argv.context;
 
