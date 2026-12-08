@@ -1619,7 +1619,7 @@ impl ChainConf {
         cfg
     }
 
-    fn locator(&self, address: H256) -> ContractLocator {
+    fn locator(&self, address: H256) -> ContractLocator<'_> {
         ContractLocator {
             domain: &self.domain,
             address,

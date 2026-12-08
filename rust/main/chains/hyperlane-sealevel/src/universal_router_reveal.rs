@@ -47,7 +47,7 @@ use tracing::{debug, error, info, warn, Instrument};
 
 use crate::{
     priority_fee::PriorityFeeOracle, rpc::fallback::SealevelFallbackRpcClient, SealevelKeypair,
-    SealevelTxType,
+    SealevelProvider, SealevelTxType,
 };
 
 const REVEAL_COMPUTE_UNITS: u32 = 600_000;
@@ -375,7 +375,7 @@ struct CcsRevealAccount {
 pub fn maybe_spawn_reveal(
     message: &HyperlaneMessage,
     config: &UniversalRouterRevealConfig,
-    rpc_client: SealevelFallbackRpcClient,
+    provider: Arc<SealevelProvider>,
     priority_fee_oracle: Arc<dyn PriorityFeeOracle>,
     fee_payer: SealevelKeypair,
     ccs_signer: Arc<dyn HyperlaneSigner>,
@@ -408,6 +408,7 @@ pub fn maybe_spawn_reveal(
     let recipient: [u8; 32] = message.body[64..96]
         .try_into()
         .expect("body is exactly 96 bytes");
+
     let origin = message.origin;
     let sender = message.sender.0;
     let commitment_hex = hex::encode(commitment);
@@ -428,12 +429,14 @@ pub fn maybe_spawn_reveal(
     let ccs_url = config.ccs_url.trim_end_matches('/').to_owned();
 
     tokio::spawn(async move {
+        let rpc_client = provider.rpc_client();
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(CCS_REQUEST_TIMEOUT_SECS))
             .build()
             .expect("HTTP client build failed — invalid configuration");
         let ctx = RevealContext {
+            use_v1: provider.use_v1_transactions,
             ccs_url: &ccs_url,
             program_id,
             commitment,
@@ -441,7 +444,7 @@ pub fn maybe_spawn_reveal(
             sender,
             user_salt,
             recipient,
-            rpc_client: &rpc_client,
+            rpc_client,
             priority_fee_oracle,
             fee_payer: &fee_payer,
             ccs_signer: ccs_signer.as_ref(),
@@ -655,7 +658,7 @@ pub fn maybe_spawn_reveal(
 pub async fn try_recover_duplicate_commit(
     message: &HyperlaneMessage,
     config: &UniversalRouterRevealConfig,
-    rpc_client: &SealevelFallbackRpcClient,
+    provider: &SealevelProvider,
     priority_fee_oracle: Arc<dyn PriorityFeeOracle>,
     fee_payer: &SealevelKeypair,
     ccs_signer: &dyn HyperlaneSigner,
@@ -678,6 +681,7 @@ pub async fn try_recover_duplicate_commit(
     let recipient: [u8; 32] = message.body[64..96]
         .try_into()
         .expect("body is exactly 96 bytes");
+    let rpc_client = provider.rpc_client();
     let origin = message.origin;
     let sender = message.sender.0;
 
@@ -754,6 +758,7 @@ pub async fn try_recover_duplicate_commit(
     );
 
     let ctx = RevealContext {
+        use_v1: provider.use_v1_transactions,
         ccs_url: &ccs_url,
         program_id,
         commitment,
@@ -780,6 +785,7 @@ pub async fn try_recover_duplicate_commit(
 }
 
 struct RevealContext<'a> {
+    use_v1: bool,
     ccs_url: &'a str,
     program_id: Pubkey,
     commitment: [u8; 32],
@@ -793,6 +799,48 @@ struct RevealContext<'a> {
     ccs_signer: &'a dyn HyperlaneSigner,
     ccs_signature: OnceCell<String>,
     http_client: reqwest::Client,
+}
+
+impl RevealContext<'_> {
+    fn transaction(
+        &self,
+        instructions: &[Instruction],
+        compute_units: u32,
+        price: u64,
+        blockhash: Option<solana_sdk::hash::Hash>,
+    ) -> Result<SealevelTxType> {
+        let payer = self.fee_payer;
+        if self.use_v1 {
+            let signers = [payer.keypair()];
+            return Ok(crate::v1::build(
+                &payer.pubkey(),
+                instructions,
+                blockhash.unwrap_or_default(),
+                compute_units,
+                Some(price),
+                blockhash.map(|_| signers.as_slice()),
+            )?);
+        }
+        let Some(blockhash) = blockhash else {
+            return Ok(Transaction::new_unsigned(Message::new(
+                instructions,
+                Some(&payer.pubkey()),
+            ))
+            .into());
+        };
+        let mut ixs = vec![
+            ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
+            ComputeBudgetInstruction::set_compute_unit_price(price),
+        ];
+        ixs.extend_from_slice(instructions);
+        Ok(Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&payer.pubkey()),
+            &[payer.keypair()],
+            blockhash,
+        )
+        .into())
+    }
 }
 
 async fn submit_reveal(ctx: &RevealContext<'_>) -> Result<()> {
@@ -816,10 +864,7 @@ async fn submit_reveal(ctx: &RevealContext<'_>) -> Result<()> {
     // program's 1-minute expiry has passed, so an early attempt here simply
     // fails harmlessly with SwapNotExpired and the outer retry loop tries
     // again later.
-    let sim_tx = SealevelTxType::Legacy(Transaction::new_unsigned(Message::new(
-        &built,
-        Some(&ctx.fee_payer.pubkey()),
-    )));
+    let sim_tx = ctx.transaction(&built, REVEAL_COMPUTE_UNITS, 0, None)?;
     match ctx.rpc_client.simulate_sealevel_tx(&sim_tx).await {
         Ok(result) if result.err.is_some() => {
             warn!(
@@ -929,10 +974,7 @@ async fn send_and_confirm(
 ) -> Result<()> {
     // Build a probe tx from the real instructions so the oracle can price based
     // on the actual hot accounts rather than a global estimate.
-    let probe = SealevelTxType::Legacy(Transaction::new_unsigned(Message::new(
-        instructions,
-        Some(&ctx.fee_payer.pubkey()),
-    )));
+    let probe = ctx.transaction(instructions, compute_units, 0, None)?;
     let priority_fee = ctx
         .priority_fee_oracle
         .get_priority_fee(&probe)
@@ -951,19 +993,12 @@ async fn send_and_confirm(
             .await
             .map_err(|e| eyre!("get_latest_blockhash: {e}"))?;
 
-        let mut full_instructions = vec![
-            ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
-            ComputeBudgetInstruction::set_compute_unit_price(priority_fee),
-        ];
-        full_instructions.extend_from_slice(instructions);
-
-        let message = Message::new(&full_instructions, Some(&ctx.fee_payer.pubkey()));
-        let tx = Transaction::new(&[ctx.fee_payer.keypair()], message, blockhash);
+        let tx = ctx.transaction(instructions, compute_units, priority_fee, Some(blockhash))?;
 
         // skip_preflight=true to avoid BlockhashNotFound race on multi-RPC setups.
         let signature = ctx
             .rpc_client
-            .send_transaction(&tx, true)
+            .send_sealevel_tx(&tx, true)
             .await
             .map_err(|e| eyre!("send_transaction (attempt {send_attempt}): {e}"))?;
 
@@ -975,7 +1010,7 @@ async fn send_and_confirm(
 
             // Resend periodically to keep the tx in the leader queue within the validity window.
             if poll % RESEND_INTERVAL_POLLS == 0 {
-                if let Err(e) = ctx.rpc_client.send_transaction(&tx, true).await {
+                if let Err(e) = ctx.rpc_client.send_sealevel_tx(&tx, true).await {
                     debug!(%signature, error = ?e, "Resend error (non-fatal)");
                 }
             }

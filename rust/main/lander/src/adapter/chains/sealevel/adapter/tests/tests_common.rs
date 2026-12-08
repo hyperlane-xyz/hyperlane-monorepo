@@ -11,10 +11,7 @@ use solana_sdk::{
     message::Message,
     pubkey::Pubkey,
     signature::{Signature, Signer},
-    transaction::{
-        Transaction as SealevelLegacyTransaction,
-        VersionedTransaction as SealevelVersionedTransaction,
-    },
+    transaction::Transaction as SealevelLegacyTransaction,
 };
 use solana_transaction_status::{
     option_serializer::OptionSerializer, EncodedConfirmedTransactionWithStatusMeta,
@@ -65,15 +62,7 @@ mock! {
             signatures: &[Signature],
         ) -> Vec<ChainResult<Option<SealevelTransactionStatus>>>;
 
-        async fn simulate_transaction(
-            &self,
-            transaction: &SealevelLegacyTransaction,
-        ) -> ChainResult<RpcSimulateTransactionResult>;
-
-        async fn simulate_versioned_transaction(
-            &self,
-            transaction: &SealevelVersionedTransaction,
-        ) -> ChainResult<RpcSimulateTransactionResult>;
+        async fn simulate_sealevel_tx(&self, transaction: &SealevelTxType) -> ChainResult<RpcSimulateTransactionResult>;
     }
 }
 
@@ -277,12 +266,8 @@ fn mock_client() -> MockClient {
     client
         .expect_get_signature_statuses_with_history()
         .returning(move |_| signature_status_response(Some(finalized_signature_status())));
-    let result_clone = result.clone();
     client
-        .expect_simulate_transaction()
-        .returning(move |_| Ok(result_clone.clone()));
-    client
-        .expect_simulate_versioned_transaction()
+        .expect_simulate_sealevel_tx()
         .returning(move |_| Ok(result.clone()));
     client
 }

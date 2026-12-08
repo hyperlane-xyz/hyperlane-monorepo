@@ -13,6 +13,7 @@ use solana_sdk::{
     message::Message,
     pubkey::Pubkey,
     signature::{Signature, Signer},
+    transaction::TransactionError,
 };
 use solana_transaction_status::{
     TransactionConfirmationStatus, TransactionStatus as SealevelTransactionStatus,
@@ -398,16 +399,24 @@ impl AdaptsChain for SealevelAdapter {
         let precursor = tx.precursor();
         let svm_transaction = self.create_unsigned_transaction(precursor).await?;
 
-        // Simulate based on transaction type
-        let result = match &svm_transaction {
-            SealevelTxType::Legacy(t) => self.client.simulate_transaction(t).await,
-            SealevelTxType::Versioned(t) => self.client.simulate_versioned_transaction(t).await,
-        };
-
-        result.map_err(|e| {
-            error!(?tx, ?e, "failed to simulate transaction");
-            LanderError::SimulationFailed(vec![e.to_string()])
-        })?;
+        let result = self
+            .client
+            .simulate_sealevel_tx(&svm_transaction)
+            .await
+            .map_err(|e| {
+                error!(?tx, ?e, "failed to simulate transaction");
+                LanderError::SimulationFailed(vec![e.to_string()])
+            })?;
+        if let Some(err) = result.err {
+            return Err(match TransactionError::from(err) {
+                TransactionError::AccountNotFound
+                | TransactionError::InsufficientFundsForFee
+                | TransactionError::ProgramAccountNotFound
+                | TransactionError::AccountInUse
+                | TransactionError::BlockhashNotFound => LanderError::TxSubmissionDeferred,
+                err => LanderError::SimulationFailed(vec![err.to_string()]),
+            });
+        }
         info!(?tx, "simulated transaction successfully");
         Ok(vec![])
     }
