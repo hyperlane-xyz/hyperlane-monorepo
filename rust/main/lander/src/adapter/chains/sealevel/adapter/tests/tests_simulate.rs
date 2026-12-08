@@ -21,6 +21,7 @@ async fn test_simulate_tx() {
 async fn defers_simulation_when_rpc_state_is_temporarily_unavailable() {
     for err in [
         "AccountNotFound",
+        "InsufficientFundsForFee",
         "ProgramAccountNotFound",
         "AccountInUse",
         "BlockhashNotFound",

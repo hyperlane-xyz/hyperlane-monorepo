@@ -410,6 +410,7 @@ impl AdaptsChain for SealevelAdapter {
         if let Some(err) = result.err {
             return Err(match TransactionError::from(err) {
                 TransactionError::AccountNotFound
+                | TransactionError::InsufficientFundsForFee
                 | TransactionError::ProgramAccountNotFound
                 | TransactionError::AccountInUse
                 | TransactionError::BlockhashNotFound => LanderError::TxSubmissionDeferred,
