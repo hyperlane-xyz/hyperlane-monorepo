@@ -4,7 +4,7 @@ import { stringify as yamlStringify } from 'yaml';
 import { IPostDispatchHook__factory } from '@hyperlane-xyz/core';
 import { buildArtifact as coreBuildArtifact } from '@hyperlane-xyz/core/buildArtifact.js';
 import {
-  AltVMJsonRpcSubmitter,
+  type AltVMJsonRpcSubmitter,
   createWarpTokenWriter,
 } from '@hyperlane-xyz/deploy-sdk';
 import { AltVMFileSubmitter } from '@hyperlane-xyz/deploy-sdk/AltVMFileSubmitter';
@@ -128,6 +128,13 @@ import {
 } from '@hyperlane-xyz/utils';
 
 import { requestAndSaveApiKeys } from '../context/apiKeys.js';
+import {
+  SubmitterSignerResolver,
+  assertStrategySigners,
+  buildAltVmJsonRpcSubmitterFactory,
+  buildEvmJsonRpcSubmitterFactory,
+  toKeyedJsonRpcSubmitter,
+} from '../context/strategies/signer/submitterSigners.js';
 import { type WriteCommandContext } from '../context/types.js';
 import {
   errorRed,
@@ -766,26 +773,119 @@ export function withIntermediateWarpOwner(
 }
 
 /**
- * Rejects the routingSender submitters of the route's chains whose sender keys
- * are not addresses of the chain's protocol, clash, or whose jsonRpc and
- * impersonatedAccount children have a userAddress other than their key, before
- * warp apply plans or submits anything.
+ * Whether warp apply plans and submits the transactions of `chain`: an
+ * EVM-like chain, or an AltVM chain the CLI has a signer for. Apply skips
+ * every other chain of the route, and so do its preflight checks.
+ */
+function isWarpApplyCompatibleChain(
+  multiProvider: MultiProvider,
+  altVmSigners: WriteCommandContext['altVmSigners'],
+  chain: ChainName,
+): boolean {
+  return (
+    isEVMLike(multiProvider.getProtocol(chain)) ||
+    !isNullish(altVmSigners[chain])
+  );
+}
+
+/**
+ * Whether the chain's main submitter is the source of its deployer: a jsonRpc
+ * submitter with a privateKey or signerUrl, which the CLI signer of the chain
+ * is built from.
+ */
+function isDeployerSourceSubmitter({
+  submitter,
+}: ExtendedSubmissionStrategy): boolean {
+  return (
+    submitter.type === TxSubmitterType.JSON_RPC &&
+    (!isNullish(submitter.privateKey) || !isNullish(submitter.signerUrl))
+  );
+}
+
+/**
+ * The configured submitters warp apply submits through on the route's chains.
+ * An extended chain submits its main transactions through the default jsonRpc
+ * submitter (see getSubmitterByStrategy), so only its feeSubmitter is used,
+ * and its main submitter only when it is a jsonRpc one with a privateKey or
+ * signerUrl, which the chain's deployer is built from.
+ */
+function getUsedStrategySubmitters(
+  strategy: ExtendedChainSubmissionStrategy,
+  chains: ChainName[],
+  extendedChains: ChainName[],
+): Array<{
+  chain: ChainName;
+  entry: ExtendedSubmissionStrategy;
+  submitter: ExtendedSubmissionStrategy['submitter'];
+}> {
+  const used: Array<{
+    chain: ChainName;
+    entry: ExtendedSubmissionStrategy;
+    submitter: ExtendedSubmissionStrategy['submitter'];
+  }> = [];
+  for (const chain of chains) {
+    const entry = strategy[chain];
+    if (!entry) continue;
+    const submitters =
+      extendedChains.includes(chain) && !isDeployerSourceSubmitter(entry)
+        ? [entry.feeSubmitter]
+        : [entry.submitter, entry.feeSubmitter];
+    for (const submitter of submitters) {
+      if (submitter) used.push({ chain, entry, submitter });
+    }
+  }
+  return used;
+}
+
+/**
+ * Rejects the routingSender submitters warp apply submits through on the
+ * route's chains whose sender keys are not addresses of the chain's protocol,
+ * clash, or whose jsonRpc and impersonatedAccount children have a userAddress
+ * other than their key, before warp apply plans or submits anything.
  */
 export function assertValidRoutingSenderStrategy(
   multiProvider: MultiProvider,
   strategy: ExtendedChainSubmissionStrategy,
   chains: ChainName[],
+  extendedChains: ChainName[],
 ): void {
-  for (const chain of chains) {
-    const entry = strategy[chain];
-    if (!entry) continue;
-    for (const config of [entry.submitter, entry.feeSubmitter]) {
-      if (config?.type !== TxSubmitterType.ROUTING_SENDER) continue;
-      RoutingSenderSubmitter.assertValidSenderKeys(
-        config,
-        multiProvider.getProtocol(config.chain),
-      );
+  for (const { submitter } of getUsedStrategySubmitters(
+    strategy,
+    chains,
+    extendedChains,
+  )) {
+    if (submitter.type !== TxSubmitterType.ROUTING_SENDER) continue;
+    RoutingSenderSubmitter.assertValidSenderKeys(
+      submitter,
+      multiProvider.getProtocol(submitter.chain),
+    );
+  }
+}
+
+/**
+ * Asserts the signers of the jsonRpc submitters with a privateKey or
+ * signerUrl that warp apply submits through on the route's chains, at any
+ * depth, before warp apply plans or submits anything (see
+ * assertStrategySigners).
+ */
+async function assertRouteStrategySigners(
+  context: WriteCommandContext,
+  strategy: ExtendedChainSubmissionStrategy,
+  chains: ChainName[],
+  extendedChains: ChainName[],
+): Promise<void> {
+  const resolvers = new Map<ChainName, SubmitterSignerResolver>();
+  for (const { chain, entry, submitter } of getUsedStrategySubmitters(
+    strategy,
+    chains,
+    extendedChains,
+  )) {
+    let resolver = resolvers.get(chain);
+    if (!resolver) {
+      resolver = createSubmitterSignerResolver(chain, context, entry);
+      resolvers.set(chain, resolver);
     }
+    await assertStrategySigners(context.multiProvider, submitter, resolver);
   }
 }
 
@@ -798,10 +898,25 @@ export async function runWarpRouteApply(
   WarpRouteDeployConfigSchema.parse(warpDeployConfig);
   WarpCoreConfigSchema.parse(warpCoreConfig);
   if (params.strategyUrl) {
+    const strategy = readChainSubmissionStrategy(params.strategyUrl);
+    const routeChains = Object.keys(warpDeployConfig).filter((chain) =>
+      isWarpApplyCompatibleChain(multiProvider, context.altVmSigners, chain),
+    );
+    const { extendedChains } = getWarpRouteExtensionDetails(
+      warpCoreConfig,
+      warpDeployConfig,
+    );
     assertValidRoutingSenderStrategy(
       multiProvider,
-      readChainSubmissionStrategy(params.strategyUrl),
-      Object.keys(warpDeployConfig),
+      strategy,
+      routeChains,
+      extendedChains,
+    );
+    await assertRouteStrategySigners(
+      context,
+      strategy,
+      routeChains,
+      extendedChains,
     );
   }
   assertWarpApplyTimelocksSupportedByProtocols({
@@ -1383,7 +1498,7 @@ async function updateExistingWarpRoute(
   await promiseObjAll(
     objMap(expandedWarpDeployConfig, async (chain, config) => {
       const protocolType = multiProvider.getProtocol(chain);
-      if (!isEVMLike(protocolType) && !altVmSigners[chain]) {
+      if (!isWarpApplyCompatibleChain(multiProvider, altVmSigners, chain)) {
         logBlue(`Skipping non-compatible chain ${chain}`);
         return;
       }
@@ -1864,7 +1979,10 @@ function transformCompositeIsmNodeForDisplay(
 }
 
 type AltVmSubmitterFactories = {
-  jsonRpc: () => AltVMJsonRpcSubmitter;
+  jsonRpc: (
+    multiProvider: MultiProvider,
+    metadata: SubmitterMetadata,
+  ) => Promise<AltVMJsonRpcSubmitter>;
   [CustomTxSubmitterType.IMPERSONATED_ACCOUNT]: (
     multiProvider: MultiProvider,
     metadata: SubmitterMetadata,
@@ -1881,14 +1999,16 @@ function buildAltVmSubmitterFactories({
   chain,
   multiProvider,
   signer,
+  resolver,
 }: {
   protocol: ProtocolType;
   chain: ChainName;
   multiProvider: MultiProvider;
   signer: AltVM.ISigner<AnnotatedTx, TxReceipt>;
+  resolver: SubmitterSignerResolver;
 }): AltVmSubmitterFactories {
   return {
-    jsonRpc: () => new AltVMJsonRpcSubmitter(signer, { chain }),
+    jsonRpc: buildAltVmJsonRpcSubmitterFactory(resolver, signer),
     [CustomTxSubmitterType.IMPERSONATED_ACCOUNT]: (
       _multiProvider: MultiProvider,
       metadata: SubmitterMetadata,
@@ -1915,24 +2035,58 @@ function buildAltVmSubmitterFactories({
 }
 
 /**
- * The CLI-only submitter factories: `file` for EVM chains, and the AltVM
- * submitters of the chain's protocol when it is not EVM.
+ * The signer resolver of the submitters of `chain`. When the chain's
+ * submitter is a jsonRpc one with a privateKey or signerUrl, the AltVM chain
+ * signer was created from it, so it is reused for it.
+ */
+function createSubmitterSignerResolver(
+  chain: ChainName,
+  context: WriteCommandContext,
+  chainStrategy: ExtendedSubmissionStrategy | undefined,
+): SubmitterSignerResolver {
+  const { multiProvider, multiProtocolProvider, altVmSigners } = context;
+  const resolver = new SubmitterSignerResolver(
+    multiProvider,
+    multiProtocolProvider,
+  );
+  const submitter = chainStrategy?.submitter;
+  if (
+    isEVMLike(multiProvider.getProtocol(chain)) ||
+    submitter?.type !== TxSubmitterType.JSON_RPC
+  ) {
+    return resolver;
+  }
+  const keyed = toKeyedJsonRpcSubmitter(submitter);
+  if (keyed) {
+    resolver.registerAltVmChainSigner(keyed, mustGet(altVmSigners, chain));
+  }
+  return resolver;
+}
+
+/**
+ * The CLI-only submitter factories: `file` and the jsonRpc submitter that
+ * signs with its own privateKey or signerUrl for EVM chains, and the AltVM submitters of
+ * the chain's protocol when it is not EVM.
  */
 function buildAdditionalSubmitterFactories(
   chain: ChainName,
   context: WriteCommandContext,
+  resolver: SubmitterSignerResolver,
 ): ProtocolMap<Record<string, SubmitterFactory>> {
   const { multiProvider, altVmSigners } = context;
   const protocol = multiProvider.getProtocol(chain);
+  const evmJsonRpcFactory = buildEvmJsonRpcSubmitterFactory(resolver);
 
   const additionalSubmitterFactories: any = {
     [ProtocolType.Tron]: {
       file: (_multiProvider: MultiProvider, metadata: any) =>
         new EV5FileSubmitter(metadata),
+      [TxSubmitterType.JSON_RPC]: evmJsonRpcFactory,
     },
     [ProtocolType.Ethereum]: {
       file: (_multiProvider: MultiProvider, metadata: any) =>
         new EV5FileSubmitter(metadata),
+      [TxSubmitterType.JSON_RPC]: evmJsonRpcFactory,
     },
   };
 
@@ -1944,6 +2098,7 @@ function buildAdditionalSubmitterFactories(
       chain,
       multiProvider,
       signer,
+      resolver,
     });
   }
 
@@ -1974,6 +2129,16 @@ async function getFeeSubmitterByStrategy<T extends ProtocolType>({
   const auxiliaryStrategy: ExtendedSubmissionStrategy = {
     submitter: submissionStrategy.feeSubmitter,
   };
+  const resolver = createSubmitterSignerResolver(
+    chain,
+    context,
+    submissionStrategy,
+  );
+  await assertStrategySigners(
+    multiProvider,
+    auxiliaryStrategy.submitter,
+    resolver,
+  );
 
   return getSubmitterBuilder<T>({
     submissionStrategy: auxiliaryStrategy as SubmissionStrategy,
@@ -1982,6 +2147,7 @@ async function getFeeSubmitterByStrategy<T extends ProtocolType>({
     additionalSubmitterFactories: buildAdditionalSubmitterFactories(
       chain,
       context,
+      resolver,
     ),
   });
 }
@@ -2382,6 +2548,58 @@ async function submitWarpApplyTransactions(
 }
 
 /**
+ * The submission strategy getSubmitterByStrategy builds the submitter of
+ * `chain` from: the chain's entry of the strategy file, or the default
+ * jsonRpc submitter without one and for an extended chain.
+ */
+function getChainSubmissionStrategy({
+  chain,
+  strategyUrl,
+  isExtendedChain,
+}: {
+  chain: ChainName;
+  strategyUrl?: string;
+  isExtendedChain?: boolean;
+}): ExtendedSubmissionStrategy {
+  const defaultSubmitter: ExtendedSubmissionStrategy = {
+    submitter: {
+      chain,
+      type: TxSubmitterType.JSON_RPC,
+    },
+  };
+
+  // if the requested chain is not defined in the config, transaction submission will crash
+  const submissionStrategy: ExtendedSubmissionStrategy | undefined =
+    strategyUrl && !isExtendedChain
+      ? readChainSubmissionStrategy(strategyUrl)[chain]
+      : defaultSubmitter;
+
+  return submissionStrategy ?? defaultSubmitter;
+}
+
+/**
+ * Asserts the signers of the submitter getSubmitterByStrategy builds for
+ * `chain` (see assertStrategySigners), for the commands that deploy before
+ * they submit, so that a signer error aborts them before anything is sent.
+ */
+export async function assertSubmitterStrategySigners({
+  chain,
+  context,
+  strategyUrl,
+}: {
+  chain: ChainName;
+  context: WriteCommandContext;
+  strategyUrl?: string;
+}): Promise<void> {
+  const strategy = getChainSubmissionStrategy({ chain, strategyUrl });
+  await assertStrategySigners(
+    context.multiProvider,
+    strategy.submitter,
+    createSubmitterSignerResolver(chain, context, strategy),
+  );
+}
+
+/**
  * Helper function to get warp apply specific submitter.
  *
  * @returns the warp apply submitter
@@ -2402,20 +2620,13 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
 }> {
   const { multiProvider, registry } = context;
 
-  const defaultSubmitter: ExtendedSubmissionStrategy = {
-    submitter: {
-      chain,
-      type: TxSubmitterType.JSON_RPC,
-    },
-  };
-
-  // if the requested chain is not defined in the config, transaction submission will crash
-  const submissionStrategy: ExtendedSubmissionStrategy | undefined =
-    strategyUrl && !isExtendedChain
-      ? readChainSubmissionStrategy(strategyUrl)[chain]
-      : defaultSubmitter;
-
-  const strategyToUse = submissionStrategy ?? defaultSubmitter;
+  const strategyToUse = getChainSubmissionStrategy({
+    chain,
+    strategyUrl,
+    isExtendedChain,
+  });
+  const resolver = createSubmitterSignerResolver(chain, context, strategyToUse);
+  await assertStrategySigners(multiProvider, strategyToUse.submitter, resolver);
 
   return {
     submitter: await getSubmitterBuilder<T>({
@@ -2425,6 +2636,7 @@ export async function getSubmitterByStrategy<T extends ProtocolType>({
       additionalSubmitterFactories: buildAdditionalSubmitterFactories(
         chain,
         context,
+        resolver,
       ),
     }),
     config: strategyToUse,

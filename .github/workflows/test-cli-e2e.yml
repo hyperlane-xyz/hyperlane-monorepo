@@ -588,6 +588,7 @@ jobs:
           - http-signer
           - hook-igp
           - warp-alt
+          - warp-apply-routing-sender
           - warp-composite-ism
           - warp-cross-collateral
           - warp-fee

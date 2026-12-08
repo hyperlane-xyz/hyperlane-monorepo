@@ -274,6 +274,19 @@ export class MultiProvider<MetaExt = {}> extends ChainMetadataManager<MetaExt> {
    * signed reads. No-op for non-Seismic chains or already-wrapped signers.
    */
   maybeWrapSeismicSigner(chainName: ChainName, signer: Signer): Signer {
+    const wrapped = this.wrapSeismicSigner(chainName, signer);
+    if (wrapped !== signer && !this.useSharedSigner) {
+      this.signers[chainName] = wrapped;
+    }
+    return wrapped;
+  }
+
+  /**
+   * Wraps a connected signer in a SeismicSigner for Seismic chains, like
+   * `maybeWrapSeismicSigner`, without making it the chain's signer. For
+   * signers other than the chain's, such as one a submitter signs with.
+   */
+  wrapSeismicSigner(chainName: ChainName, signer: Signer): Signer {
     const metadata = this.tryGetChainMetadata(chainName);
     if (
       metadata?.technicalStack !== ChainTechnicalStack.Seismic ||
@@ -284,15 +297,11 @@ export class MultiProvider<MetaExt = {}> extends ChainMetadataManager<MetaExt> {
     }
     const rpcUrl = metadata.rpcUrls?.[0]?.http;
     if (!rpcUrl) return signer;
-    const wrapped = new SeismicSigner(signer, {
+    return new SeismicSigner(signer, {
       chainId: Number(metadata.chainId),
       rpcUrl,
       name: metadata.name,
     });
-    if (!this.useSharedSigner) {
-      this.signers[chainName] = wrapped;
-    }
-    return wrapped;
   }
 
   /**

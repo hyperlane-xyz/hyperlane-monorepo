@@ -17,6 +17,7 @@ import {
   TimelockController__factory,
   TokenRouter__factory,
 } from '@hyperlane-xyz/core';
+import { type HttpServer } from '@hyperlane-xyz/http-registry-server';
 import { type ChainAddresses } from '@hyperlane-xyz/registry';
 import {
   type CallData,
@@ -75,6 +76,11 @@ import {
   hyperlaneSubmit,
   increaseEvmTime,
 } from '../../commands/helpers.js';
+import { IS_TRON_TEST } from '../../consts.js';
+import {
+  LocalWalletSignerBackend,
+  startSignerServer,
+} from '../../../helpers/http-signer-backends.js';
 import { WarpTestFixture } from '../../fixtures/warp-test-fixture.js';
 
 const SAFE_TX_TYPES = {
@@ -2087,6 +2093,304 @@ describe('hyperlane warp apply with submitters', async function () {
           updatedConfig[CHAIN_3].destinationGas?.[chain2DomainId],
         ).to.equal(expectedChain2Gas);
         expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+      });
+
+      describe(`${TxSubmitterType.JSON_RPC} children with a privateKey`, () => {
+        // Deterministic, pre-funded anvil accounts 1 and 2, so neither owner
+        // is the deployer whose key the CLI signs with by default.
+        const ROUTER_OWNER_KEY =
+          '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+        const FEE_OWNER_KEY =
+          '0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a';
+        const keyedRouterOwner = new Wallet(ROUTER_OWNER_KEY).address;
+        const keyedFeeOwner = new Wallet(FEE_OWNER_KEY).address;
+
+        before(function () {
+          // Anvil accounts 1 and 2 are not known to be funded on the Tron
+          // stack, whose other pre-funded keys deploy the cores of other
+          // suites, so these owners only exist on anvil.
+          if (IS_TRON_TEST) this.skip();
+        });
+
+        function keyedChild(
+          privateKey: string,
+          userAddress: Address,
+        ): ExtendedNestedSubmitterMetadata {
+          return {
+            type: TxSubmitterType.JSON_RPC,
+            chain: CHAIN_3,
+            privateKey,
+            userAddress,
+          };
+        }
+
+        function keyedRoutingStrategy(
+          routerOwnerKey: string,
+          feeOwnerKey: string,
+        ): ExtendedChainSubmissionStrategy {
+          return {
+            [CHAIN_3]: {
+              submitter: {
+                type: TxSubmitterType.ROUTING_SENDER,
+                chain: CHAIN_3,
+                submitters: {
+                  [keyedRouterOwner]: {
+                    type: TxSubmitterType.JSON_RPC,
+                    chain: CHAIN_3,
+                    privateKey: routerOwnerKey,
+                  },
+                  [keyedFeeOwner]: keyedChild(feeOwnerKey, keyedFeeOwner),
+                },
+                fallbackSubmitter: fileSubmitter(
+                  ROUTING_SENDER_FALLBACK_OUTPUT_PATH,
+                ),
+              },
+            },
+          };
+        }
+
+        async function readNonces(): Promise<number[]> {
+          const provider = chain3Signer.provider;
+          assert(provider, 'Expected the chain3 signer to have a provider');
+          return Promise.all(
+            [keyedRouterOwner, keyedFeeOwner].map((owner) =>
+              provider.getTransactionCount(owner),
+            ),
+          );
+        }
+
+        it('sends the txs of each owner with the privateKey of its child', async () => {
+          await deployFeeRouteAndStageChange(keyedRouterOwner, keyedFeeOwner);
+          const [routerOwnerNonce, feeOwnerNonce] = await readNonces();
+
+          await applyWithStrategy(
+            keyedRoutingStrategy(ROUTER_OWNER_KEY, FEE_OWNER_KEY),
+          );
+
+          const config = (
+            await evmWarpCommands.readConfig(CHAIN_3, WARP_CORE_CONFIG_PATH)
+          )[CHAIN_3];
+          expect(config.destinationGas?.[chain2DomainId]).to.equal('46000');
+          const { tokenFee } = config;
+          assert(
+            tokenFee?.type === TokenFeeType.RoutingFee,
+            'expected a RoutingFee token fee',
+          );
+          const subFee =
+            tokenFee.feeContracts?.[
+              TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2
+            ];
+          assert(
+            subFee?.type === TokenFeeType.LinearFee,
+            'expected a LinearFee sub-fee',
+          );
+          expect(subFee.bps).to.equal(25);
+          const [routerOwnerNonceAfter, feeOwnerNonceAfter] =
+            await readNonces();
+          expect(routerOwnerNonceAfter).to.be.greaterThan(routerOwnerNonce);
+          expect(feeOwnerNonceAfter).to.be.greaterThan(feeOwnerNonce);
+          expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+        });
+
+        it('rejects a child whose privateKey is not the key of its sender before submitting anything', async () => {
+          await deployFeeRouteAndStageChange(keyedRouterOwner, keyedFeeOwner);
+          const noncesBefore = await readNonces();
+          writeYamlOrJson(
+            ROUTING_SENDER_STRATEGY_PATH,
+            keyedRoutingStrategy(FEE_OWNER_KEY, FEE_OWNER_KEY),
+          );
+
+          const res = await evmWarpCommands
+            .applyRaw({
+              warpRouteId: WARP_ROUTE_ID,
+              strategyUrl: ROUTING_SENDER_STRATEGY_PATH,
+              hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
+            })
+            .nothrow();
+
+          expect(res.exitCode).to.not.equal(0);
+          expect(res.text()).to.include(
+            `routingSender submitter on ${CHAIN_3} has a ${TxSubmitterType.JSON_RPC} submitter for ${keyedRouterOwner} whose privateKey is for ${keyedFeeOwner}`,
+          );
+          expect(res.text()).to.not.include(FEE_OWNER_KEY.slice(2));
+          expect(await readNonces()).to.deep.equal(noncesBefore);
+          expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+        });
+      });
+
+      describe(`${TxSubmitterType.JSON_RPC} children with a signerUrl`, () => {
+        // Deterministic, pre-funded anvil accounts 3 and 4, each signing
+        // through its own HTTP signer server.
+        const ROUTER_OWNER_KEY =
+          '0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6';
+        const FEE_OWNER_KEY =
+          '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a';
+        const SIGNER_TOKEN = 'ab'.repeat(32);
+        const routerOwnerWallet = new Wallet(ROUTER_OWNER_KEY);
+        const feeOwnerWallet = new Wallet(FEE_OWNER_KEY);
+        const httpRouterOwner = routerOwnerWallet.address;
+        const httpFeeOwner = feeOwnerWallet.address;
+        const previousToken = process.env.HYP_HTTP_SIGNER_TOKEN;
+        const routerOwnerBackend = new LocalWalletSignerBackend(
+          routerOwnerWallet,
+        );
+        const feeOwnerBackend = new LocalWalletSignerBackend(feeOwnerWallet);
+        const signerServers: HttpServer[] = [];
+        let routerOwnerServerUrl: string;
+        let feeOwnerServerUrl: string;
+
+        before(async function () {
+          // HTTP signers do not support Tron.
+          if (IS_TRON_TEST) this.skip();
+          process.env.HYP_HTTP_SIGNER_TOKEN = SIGNER_TOKEN;
+          const routerOwnerServer = await startSignerServer({
+            registryPath: REGISTRY_PATH,
+            token: SIGNER_TOKEN,
+            protocol: ProtocolType.Ethereum,
+            backend: routerOwnerBackend,
+          });
+          signerServers.push(routerOwnerServer.server);
+          routerOwnerServerUrl = routerOwnerServer.url;
+          const feeOwnerServer = await startSignerServer({
+            registryPath: REGISTRY_PATH,
+            token: SIGNER_TOKEN,
+            protocol: ProtocolType.Ethereum,
+            backend: feeOwnerBackend,
+          });
+          signerServers.push(feeOwnerServer.server);
+          feeOwnerServerUrl = feeOwnerServer.url;
+        });
+
+        after(async () => {
+          for (const server of signerServers) await server.stop();
+          if (previousToken === undefined) {
+            delete process.env.HYP_HTTP_SIGNER_TOKEN;
+          } else {
+            process.env.HYP_HTTP_SIGNER_TOKEN = previousToken;
+          }
+        });
+
+        beforeEach(() => {
+          routerOwnerBackend.signCount = 0;
+          feeOwnerBackend.signCount = 0;
+        });
+
+        function httpRoutingStrategy(
+          routerOwnerSignerUrl: string,
+          feeOwnerSignerUrl: string,
+        ): ExtendedChainSubmissionStrategy {
+          return {
+            [CHAIN_3]: {
+              submitter: {
+                type: TxSubmitterType.ROUTING_SENDER,
+                chain: CHAIN_3,
+                submitters: {
+                  [httpRouterOwner]: {
+                    type: TxSubmitterType.JSON_RPC,
+                    chain: CHAIN_3,
+                    signerUrl: routerOwnerSignerUrl,
+                  },
+                  [httpFeeOwner]: {
+                    type: TxSubmitterType.JSON_RPC,
+                    chain: CHAIN_3,
+                    signerUrl: feeOwnerSignerUrl,
+                    userAddress: httpFeeOwner,
+                  },
+                },
+                fallbackSubmitter: fileSubmitter(
+                  ROUTING_SENDER_FALLBACK_OUTPUT_PATH,
+                ),
+              },
+            },
+          };
+        }
+
+        function applyHttpStrategy(strategy: ExtendedChainSubmissionStrategy) {
+          writeYamlOrJson(ROUTING_SENDER_STRATEGY_PATH, strategy);
+          return evmWarpCommands
+            .applyRaw({
+              warpRouteId: WARP_ROUTE_ID,
+              strategyUrl: ROUTING_SENDER_STRATEGY_PATH,
+              hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
+            })
+            .nothrow();
+        }
+
+        async function readNonces(): Promise<number[]> {
+          const provider = chain3Signer.provider;
+          assert(provider, 'Expected the chain3 signer to have a provider');
+          return Promise.all(
+            [httpRouterOwner, httpFeeOwner].map((owner) =>
+              provider.getTransactionCount(owner),
+            ),
+          );
+        }
+
+        it('sends the txs of each owner with the HTTP signer of its child', async () => {
+          await deployFeeRouteAndStageChange(httpRouterOwner, httpFeeOwner);
+          const [routerOwnerNonce, feeOwnerNonce] = await readNonces();
+
+          const res = await applyHttpStrategy(
+            httpRoutingStrategy(
+              `${routerOwnerServerUrl}/#${httpRouterOwner}`,
+              `${feeOwnerServerUrl}/#${httpFeeOwner}`,
+            ),
+          );
+
+          expect(res.exitCode).to.equal(0);
+          expect(res.text()).to.not.include(SIGNER_TOKEN);
+          const config = (
+            await evmWarpCommands.readConfig(CHAIN_3, WARP_CORE_CONFIG_PATH)
+          )[CHAIN_3];
+          expect(config.destinationGas?.[chain2DomainId]).to.equal('46000');
+          const { tokenFee } = config;
+          assert(
+            tokenFee?.type === TokenFeeType.RoutingFee,
+            'expected a RoutingFee token fee',
+          );
+          const subFee =
+            tokenFee.feeContracts?.[
+              TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2
+            ];
+          assert(
+            subFee?.type === TokenFeeType.LinearFee,
+            'expected a LinearFee sub-fee',
+          );
+          expect(subFee.bps).to.equal(25);
+          const [routerOwnerNonceAfter, feeOwnerNonceAfter] =
+            await readNonces();
+          expect(routerOwnerNonceAfter).to.be.greaterThan(routerOwnerNonce);
+          expect(feeOwnerNonceAfter).to.be.greaterThan(feeOwnerNonce);
+          expect(routerOwnerBackend.signCount).to.equal(
+            routerOwnerNonceAfter - routerOwnerNonce,
+          );
+          expect(feeOwnerBackend.signCount).to.equal(
+            feeOwnerNonceAfter - feeOwnerNonce,
+          );
+          expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+        });
+
+        it('rejects a child whose signerUrl is not for its sender before submitting anything', async () => {
+          await deployFeeRouteAndStageChange(httpRouterOwner, httpFeeOwner);
+          const noncesBefore = await readNonces();
+
+          const res = await applyHttpStrategy(
+            httpRoutingStrategy(
+              `${feeOwnerServerUrl}/#${httpFeeOwner}`,
+              `${feeOwnerServerUrl}/#${httpFeeOwner}`,
+            ),
+          );
+
+          expect(res.exitCode).to.not.equal(0);
+          expect(res.text()).to.include(
+            `routingSender submitter on ${CHAIN_3} has a ${TxSubmitterType.JSON_RPC} submitter for ${httpRouterOwner} whose signerUrl is for ${httpFeeOwner}`,
+          );
+          expect(res.text()).to.not.include(SIGNER_TOKEN);
+          expect(await readNonces()).to.deep.equal(noncesBefore);
+          expect(routerOwnerBackend.signCount).to.equal(0);
+          expect(feeOwnerBackend.signCount).to.equal(0);
+          expect(existsSync(ROUTING_SENDER_FALLBACK_OUTPUT_PATH)).to.be.false;
+        });
       });
 
       it('rejects submitters keyed by the same sender before planning or submitting anything', async () => {

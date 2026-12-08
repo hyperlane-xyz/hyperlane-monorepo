@@ -37,6 +37,7 @@ import {
   RoutingBucketKind,
   RoutingSenderSubmissionError,
   RoutingSenderSubmitter,
+  eqSenderAddress,
 } from './RoutingSenderSubmitter.js';
 import { TxSubmitterInterface } from './TxSubmitterInterface.js';
 import { TxSubmitterType } from './TxSubmitterTypes.js';
@@ -1611,4 +1612,65 @@ describe('RoutingSenderSubmitter', () => {
       expect(attempts).to.have.lengthOf(ROUTING_SENDER_SUBMIT_ATTEMPTS);
     });
   });
+});
+
+describe('eqSenderAddress', () => {
+  interface Case {
+    name: string;
+    protocol: ProtocolType;
+    a: Address;
+    b: Address;
+    expected: boolean;
+  }
+
+  const cases: Case[] = [
+    {
+      name: 'matches EVM addresses in another casing',
+      protocol: ProtocolType.Ethereum,
+      a: OWNER_A,
+      b: OWNER_A.toLowerCase(),
+      expected: true,
+    },
+    {
+      name: 'rejects different EVM addresses',
+      protocol: ProtocolType.Ethereum,
+      a: OWNER_A,
+      b: OWNER_B,
+      expected: false,
+    },
+    {
+      name: 'matches a Tron base58 address and its EVM hex form',
+      protocol: ProtocolType.Tron,
+      a: TRON_OWNER_BASE58,
+      b: TRON_OWNER,
+      expected: true,
+    },
+    {
+      name: 'rejects a Tron base58 address and the hex form of another',
+      protocol: ProtocolType.Tron,
+      a: TRON_OTHER_BASE58,
+      b: TRON_OWNER,
+      expected: false,
+    },
+    {
+      name: 'matches a Starknet address padded to another length',
+      protocol: ProtocolType.Starknet,
+      a: STARKNET_UNPADDED,
+      b: STARKNET_PADDED,
+      expected: true,
+    },
+    {
+      name: 'rejects different Sealevel addresses that differ only in casing',
+      protocol: ProtocolType.Sealevel,
+      a: SEALEVEL_OWNER,
+      b: SEALEVEL_OTHER,
+      expected: false,
+    },
+  ];
+
+  for (const { name, protocol, a, b, expected } of cases) {
+    it(name, () => {
+      expect(eqSenderAddress(protocol, a, b)).to.equal(expected);
+    });
+  }
 });

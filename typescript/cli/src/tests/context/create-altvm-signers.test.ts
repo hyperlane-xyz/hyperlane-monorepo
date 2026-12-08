@@ -11,9 +11,16 @@ import {
   type AnnotatedTx,
   type TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
-import { TxSubmitterType } from '@hyperlane-xyz/sdk';
+import { TxSubmitterType, testSealevelChain } from '@hyperlane-xyz/sdk';
+import { SealevelSigner } from '@hyperlane-xyz/sealevel-sdk';
+import { assert } from '@hyperlane-xyz/utils';
 
-import { altVmPrompts, createAltVMSigners } from '../../context/altvm.js';
+import {
+  altVmPrompts,
+  createAltVMSigners,
+  createAltVmSignerFromKey,
+} from '../../context/altvm.js';
+import { type HttpSignerClient } from '../../context/strategies/signer/HttpSignerClient.js';
 import { type SignerKeyProtocolMap } from '../../context/types.js';
 import {
   CustomTxSubmitterType,
@@ -412,5 +419,168 @@ describe('createAltVMSigners', () => {
     expect(capturedConfigs).to.have.length(2);
     expect(capturedConfigs[0].accountAddress).to.equal('0xaaa');
     expect(capturedConfigs[1].accountAddress).to.equal('0xbbb');
+  });
+
+  describe('a strategy signerUrl', () => {
+    const SEALEVEL_ADDRESS = 'DDeK1sBSsLLsuDiknEtMuUuXLmMKovVUhvXfCTxkWTVB';
+    const previousToken = process.env.HYP_HTTP_SIGNER_TOKEN;
+
+    beforeEach(() => {
+      process.env.HYP_HTTP_SIGNER_TOKEN = 'ab'.repeat(32);
+    });
+
+    afterEach(() => {
+      if (previousToken === undefined) delete process.env.HYP_HTTP_SIGNER_TOKEN;
+      else process.env.HYP_HTTP_SIGNER_TOKEN = previousToken;
+    });
+
+    it('signs with the HTTP signer of the signerUrl instead of --key', async () => {
+      const strategy: Partial<ExtendedChainSubmissionStrategy> = {
+        [testSealevelChain.name]: {
+          submitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: testSealevelChain.name,
+            signerUrl: `http://127.0.0.1:3333/#${SEALEVEL_ADDRESS}`,
+          },
+        },
+      };
+
+      const signers = await createAltVMSigners(
+        getMetadataManager(() => testSealevelChain),
+        [testSealevelChain.name],
+        { [ProtocolType.Sealevel]: '0xexplicit-key' },
+        strategy,
+        getProtocolRegistry(),
+      );
+
+      const signer = signers[testSealevelChain.name];
+      assert(
+        signer instanceof SealevelSigner,
+        'Expected an HTTP signer backed Sealevel signer',
+      );
+      expect(signer.getSignerAddress()).to.equal(SEALEVEL_ADDRESS);
+      expect(capturedConfigs).to.deep.equal([]);
+    });
+
+    it('rejects a signerUrl on a chain other than Sealevel instead of using --key', async () => {
+      const strategy: Partial<ExtendedChainSubmissionStrategy> = {
+        radix: {
+          submitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: 'radix',
+            signerUrl: 'http://127.0.0.1:3333/#account_address',
+          },
+        },
+      };
+
+      const error = await createAltVMSigners(
+        getMetadataManager(() => getRadixMetadata('radix')),
+        ['radix'],
+        { [ProtocolType.Radix]: '0xexplicit-key' },
+        strategy,
+        getProtocolRegistry(),
+      ).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+
+      assert(error instanceof Error, 'Expected the signer creation to fail');
+      expect(error.message).to.equal(
+        `HTTP signing is not supported for ${ProtocolType.Radix} chains`,
+      );
+      expect(capturedConfigs).to.deep.equal([]);
+    });
+  });
+
+  describe('an HTTP signer source on a Starknet chain', () => {
+    interface Case {
+      name: string;
+      keys: SignerKeyProtocolMap;
+      strategy: Partial<ExtendedChainSubmissionStrategy>;
+    }
+
+    const cases: Case[] = [
+      {
+        name: 'a strategy signerUrl',
+        keys: {},
+        strategy: {
+          starknetsepolia: {
+            submitter: {
+              type: TxSubmitterType.JSON_RPC,
+              chain: 'starknetsepolia',
+              signerUrl: 'http://127.0.0.1:3333/#0xaaa',
+            },
+          },
+        },
+      },
+      {
+        name: 'an HTTP --key',
+        keys: { [ProtocolType.Starknet]: 'http://127.0.0.1:3333/#0xaaa' },
+        strategy: {},
+      },
+    ];
+
+    for (const { name, keys, strategy } of cases) {
+      it(`rejects ${name} before prompting for anything`, async () => {
+        const accountPrompt = sinon.stub(altVmPrompts, 'input');
+        const privateKeyPrompt = sinon.stub(altVmPrompts, 'password');
+
+        const error = await createAltVMSigners(
+          getMetadataManager(() => getStarknetMetadata('starknetsepolia')),
+          ['starknetsepolia'],
+          keys,
+          strategy,
+          getProtocolRegistry(),
+        ).then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+
+        assert(error instanceof Error, 'Expected the signer creation to fail');
+        expect(error.message).to.equal(
+          `HTTP signing is not supported for ${ProtocolType.Starknet} chains`,
+        );
+        expect(accountPrompt.called).to.equal(false);
+        expect(privateKeyPrompt.called).to.equal(false);
+        expect(capturedConfigs).to.deep.equal([]);
+      });
+    }
+  });
+
+  describe('createAltVmSignerFromKey', () => {
+    it('creates the signer of a private key with the protocol provider', async () => {
+      await createAltVmSignerFromKey({
+        metadata: getStarknetMetadata('starknetsepolia'),
+        key: '0x1234',
+        accountAddress: '0xaaa',
+        httpClients: new Map<string, HttpSignerClient>(),
+        protocolRegistry: getProtocolRegistry(),
+      });
+
+      expect(capturedConfigs).to.deep.equal([
+        { privateKey: '0x1234', accountAddress: '0xaaa' },
+      ]);
+    });
+
+    it('rejects an HTTP signer source on a chain other than Sealevel', async () => {
+      const httpClients = new Map<string, HttpSignerClient>();
+
+      const error = await createAltVmSignerFromKey({
+        metadata: getRadixMetadata('radixtestnet'),
+        key: 'http://127.0.0.1:3333#account_address',
+        httpClients,
+        protocolRegistry: getProtocolRegistry(),
+      }).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+
+      assert(error instanceof Error, 'Expected the signer creation to fail');
+      expect(error.message).to.equal(
+        `HTTP signing is not supported for ${ProtocolType.Radix} chains`,
+      );
+      expect(capturedConfigs).to.deep.equal([]);
+      expect(httpClients.size).to.equal(0);
+    });
   });
 });
