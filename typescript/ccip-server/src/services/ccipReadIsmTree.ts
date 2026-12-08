@@ -52,9 +52,12 @@ async function readIsm<T>(
  *
  * The walk is level-order and reads each ISM once, so each is reached at its
  * smallest depth. Like the relayer, it does not read ISMs beyond its limits
- * (depth 13 and beyond, or after 100 ISMs). An ISM whose read no RPC provider
- * answered is skipped; if `ism` is not found, the first such failure is thrown
- * instead of answering `false`, since that ISM might have led to it.
+ * (depth 13 and beyond, or after 100 ISMs), nor the route or modules of an ISM
+ * when no ISM they name would be read: at the deepest walked depth, or once
+ * the ISMs read and those already due to be read reach 100. An ISM whose read
+ * no RPC provider answered is skipped; if `ism` is not found, the first such
+ * failure is thrown instead of answering `false`, since that ISM might have
+ * led to it.
  */
 export async function treeContainsCcipReadIsm({
   provider,
@@ -88,11 +91,17 @@ export async function treeContainsCcipReadIsm({
     const pending = new Set(level.map((ism) => normalizeAddressEvm(ism)));
     const next: string[] = [];
     const queued = new Set<string>();
+    // The ISMs of a level are distinct and unread when it starts, and all are
+    // read before any ISM they queue.
+    const readByLevelEnd = visited.size + level.length;
+    const canQueueChild = () =>
+      depth + 1 < CCIP_READ_ISM_MAX_DEPTH &&
+      readByLevelEnd + queued.size < CCIP_READ_ISM_MAX_COUNT;
     // ISMs of this level are not queued, so no queued ISM is also read in this
     // level and counted twice toward the limit.
     const enqueue = (isms: readonly string[]) => {
       for (const ism of isms) {
-        if (visited.size + queued.size >= CCIP_READ_ISM_MAX_COUNT) break;
+        if (!canQueueChild()) break;
         const key = normalizeAddressEvm(ism);
         if (visited.has(key) || pending.has(key) || queued.has(key)) continue;
         queued.add(key);
@@ -116,14 +125,14 @@ export async function treeContainsCcipReadIsm({
         );
         if (moduleType === ModuleType.CCIP_READ) {
           if (eqAddress(ism, target)) return true;
-        } else if (moduleType === ModuleType.ROUTING) {
+        } else if (canQueueChild() && moduleType === ModuleType.ROUTING) {
           const routed = await readIsm(
             () => IRoutingIsm__factory.connect(ism, provider).route(message),
             ism,
             log,
           );
           if (routed !== undefined) enqueue([routed]);
-        } else if (moduleType === ModuleType.AGGREGATION) {
+        } else if (canQueueChild() && moduleType === ModuleType.AGGREGATION) {
           const aggregation = await readIsm(
             () =>
               IAggregationIsm__factory.connect(

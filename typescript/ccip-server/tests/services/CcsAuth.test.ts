@@ -603,6 +603,7 @@ describe('CCS authenticated reveal recovery integration', () => {
     Module: 'module',
     Reverts: 'reverts',
     Unavailable: 'unavailable',
+    ChildReadsUnavailable: 'childReadsUnavailable',
   } as const;
 
   type FakeIsmFailure =
@@ -615,7 +616,12 @@ describe('CCS authenticated reveal recovery integration', () => {
     | { kind: typeof FakeIsmKind.Aggregation; modules: string[] }
     | { kind: typeof FakeIsmKind.Module; moduleType: ModuleType }
     | { kind: typeof FakeIsmKind.Reverts }
-    | { kind: typeof FakeIsmKind.Unavailable };
+    | { kind: typeof FakeIsmKind.Unavailable }
+    /** Answers `moduleType`; its route and modules reads are unavailable. */
+    | {
+        kind: typeof FakeIsmKind.ChildReadsUnavailable;
+        moduleType: ModuleType;
+      };
 
   const abiWord = (value: string) => utils.hexZeroPad(value, 32).slice(2);
   /**
@@ -814,6 +820,9 @@ describe('CCS authenticated reveal recovery integration', () => {
               ? ModuleType.AGGREGATION
               : ism.moduleType;
         return ismInterface.encodeFunctionResult('moduleType', [moduleType]);
+      }
+      if (ism.kind === FakeIsmKind.ChildReadsUnavailable) {
+        throw unavailableRpc();
       }
       if (ism.kind === FakeIsmKind.Routing) {
         routingInterface.decodeFunctionData('route', data);
@@ -1873,6 +1882,67 @@ describe('CCS authenticated reveal recovery integration', () => {
       await f.app.close();
     }
   });
+
+  interface WalkLimitCase {
+    name: string;
+    revealIsm: string;
+    /** The tree; `limitIsm` is replaced by a routing ISM. */
+    isms: Record<string, FakeIsm>;
+    /**
+     * A routing ISM within the walk's limits whose route is beyond them, and
+     * whose route read is unavailable: only its module type is read.
+     */
+    limitIsm: string;
+  }
+
+  const walkLimitCases: WalkLimitCase[] = [
+    {
+      name: 'denies without reading the route of a routing ISM at the deepest walked depth (12)',
+      revealIsm: ismAt(0),
+      isms: routingChain(12),
+      limitIsm: ismAt(11),
+    },
+    {
+      name: 'denies without reading the route of a routing ISM that is the 100th ISM read',
+      revealIsm: aggregationIsm,
+      isms: wideAggregation(97),
+      limitIsm: customLeaf,
+    },
+    {
+      name: 'denies without reading the route of a routing ISM whose level holds the 100th ISM read',
+      revealIsm: aggregationIsm,
+      isms: wideAggregation(97),
+      limitIsm: ismAt(0),
+    },
+  ];
+
+  for (const c of walkLimitCases) {
+    it(c.name, async () => {
+      const isms = c.isms;
+      isms[c.limitIsm] = {
+        kind: FakeIsmKind.ChildReadsUnavailable,
+        moduleType: ModuleType.ROUTING,
+      };
+      const f = await fixture({
+        revealIsm: c.revealIsm,
+        lookupSender: otherLeaf,
+        isms,
+      });
+      try {
+        const response = await f.app.inject({
+          method: 'POST',
+          url: postPath,
+          payload: f.payload,
+        });
+        expect(response.statusCode).to.equal(403);
+        expect(response.json()).to.deep.equal({ error: notInTree });
+        expect(f.ismReads.get(c.limitIsm)).to.equal(1);
+        sinon.assert.notCalled(f.updateMany);
+      } finally {
+        await f.app.close();
+      }
+    });
+  }
 
   it('serves a CCIP-read ISM of an aggregation listing 150,000 modules', async function () {
     // Decoding the response checksums every module address.
