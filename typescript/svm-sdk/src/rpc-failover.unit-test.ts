@@ -1509,6 +1509,10 @@ describe('createResilientRpcTransport', () => {
       {
         wallStartMs: EPOCH_NOW_MS,
         sleep: async (ms) => {
+          // A regression to wall-clock timing would retry forever here, as
+          // each wake moves the wall clock back; fail on a second sleep
+          // instead of spinning without yielding to Mocha's timeout.
+          if (h.sleeps.length > 0) throw new Error('unexpected second sleep');
           h.sleeps.push(ms);
           h.clock.ms += ms;
           h.wallClock.ms -= 3_600_000;
