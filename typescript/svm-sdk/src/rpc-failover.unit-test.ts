@@ -1963,7 +1963,12 @@ describe('createResilientRpc', () => {
     const logger = rootLogger.child({ module: 'resilient-rpc-test' });
     const warn = sinon.stub(logger, 'warn');
     const fetchStub = sinon.stub(globalThis, 'fetch');
-    fetchStub.onFirstCall().resolves(new Response('', { status: 429 }));
+    // Retry-After proves the real transport forwards the response headers.
+    fetchStub
+      .onFirstCall()
+      .resolves(
+        new Response('', { status: 429, headers: { 'retry-after': '1' } }),
+      );
     fetchStub.onSecondCall().resolves(
       new Response(
         JSON.stringify({
@@ -1992,6 +1997,8 @@ describe('createResilientRpc', () => {
       host: 'rpc-a.example',
       nextUrlIndex: 1,
       nextHost: 'rpc-b.example:8443',
+      waitMs: 1_000,
+      waitSource: 'retry-after',
     });
     const logged = JSON.stringify(warn.args);
     for (const secret of ['KEY_IN_PATH', 'KEY_IN_QUERY', 'KEY_B_IN_PATH']) {
