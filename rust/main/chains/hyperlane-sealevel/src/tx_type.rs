@@ -63,16 +63,6 @@ impl SealevelTxType {
             }
         }
     }
-
-    /// Check if this is a legacy transaction.
-    pub fn is_legacy(&self) -> bool {
-        matches!(self, SealevelTxType::Legacy(_))
-    }
-
-    /// Check if this is a versioned transaction.
-    pub fn is_versioned(&self) -> bool {
-        !self.is_legacy()
-    }
 }
 
 impl From<Transaction> for SealevelTxType {

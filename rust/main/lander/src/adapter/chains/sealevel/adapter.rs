@@ -409,11 +409,14 @@ impl AdaptsChain for SealevelAdapter {
             })?;
         if let Some(err) = result.err {
             return Err(match TransactionError::from(err) {
-                TransactionError::AccountNotFound
+                err @ (TransactionError::AccountNotFound
                 | TransactionError::InsufficientFundsForFee
                 | TransactionError::ProgramAccountNotFound
                 | TransactionError::AccountInUse
-                | TransactionError::BlockhashNotFound => LanderError::TxSubmissionDeferred,
+                | TransactionError::BlockhashNotFound) => {
+                    warn!(?tx, ?err, "deferring transaction after simulation error");
+                    LanderError::TxSubmissionDeferred
+                }
                 err => LanderError::SimulationFailed(vec![err.to_string()]),
             });
         }

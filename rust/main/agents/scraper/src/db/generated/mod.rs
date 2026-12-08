@@ -7,7 +7,6 @@ pub mod cursor;
 pub mod delivered_message;
 pub mod domain;
 pub mod gas_payment;
-#[allow(dead_code, reason = "The scraper accesses this table through SQL.")]
 pub mod merkle_tree_insertion;
 pub mod message;
 pub mod raw_message_dispatch;
