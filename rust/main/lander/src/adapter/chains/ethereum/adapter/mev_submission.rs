@@ -111,14 +111,20 @@ impl EthereumAdapter {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     use ethers::{
         abi::AbiParser,
+        middleware::SignerMiddleware,
+        providers::{HttpClientError, JsonRpcClient, Provider},
         signers::{LocalWallet, Signer},
         types::TransactionRequest,
     };
-    use hyperlane_core::{ChainCommunicationError, Encode, H256};
+    use hyperlane_core::{ChainCommunicationError, Encode, HyperlaneDomain, H256};
+    use hyperlane_ethereum::{EthereumProvider, Signers};
 
     use crate::{
         adapter::{
@@ -146,6 +152,108 @@ mod tests {
     fn wallet() -> LocalWallet {
         LocalWallet::from(ethers::core::k256::SecretKey::from_be_bytes(&[1; 32]).unwrap())
             .with_chain_id(1_u64)
+    }
+
+    /// JSON-RPC client whose `eth_estimateGas` fails with `error`. With
+    /// `reverting_calldata` set, only calls with that calldata fail; the others
+    /// are estimated at `MEMBER_GAS`.
+    #[derive(Debug)]
+    struct EstimateRpc {
+        error: serde_json::Value,
+        estimates: Arc<AtomicUsize>,
+        reverting_calldata: Vec<ethers::types::Bytes>,
+    }
+
+    const MEMBER_GAS: u64 = 100_000;
+
+    #[async_trait::async_trait]
+    impl JsonRpcClient for EstimateRpc {
+        type Error = HttpClientError;
+
+        async fn request<T, R>(&self, method: &str, _params: T) -> Result<R, Self::Error>
+        where
+            T: std::fmt::Debug + serde::Serialize + Send + Sync,
+            R: serde::de::DeserializeOwned,
+        {
+            match method {
+                "eth_estimateGas" => {
+                    self.estimates.fetch_add(1, Ordering::SeqCst);
+                    let calldata = &serde_json::to_value(&_params).unwrap()[0]["data"];
+                    let reverts = self.reverting_calldata.is_empty()
+                        || self
+                            .reverting_calldata
+                            .iter()
+                            .any(|data| *calldata == serde_json::to_value(data).unwrap());
+                    if !reverts {
+                        return Ok(serde_json::from_value(serde_json::json!(
+                            ethers::types::U256::from(MEMBER_GAS)
+                        ))
+                        .unwrap());
+                    }
+                    Err(HttpClientError::JsonRpcError(
+                        serde_json::from_value(self.error.clone()).unwrap(),
+                    ))
+                }
+                "eth_getBlockByNumber" => Ok(serde_json::from_value(
+                    serde_json::to_value(ethers::types::Block::<ethers::types::H256> {
+                        gas_limit: 30_000_000_u64.into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .unwrap()),
+                _ => panic!("Unexpected RPC call before terminal preflight: {method}"),
+            }
+        }
+    }
+
+    /// A real `EthereumProvider` whose gas estimates fail with the given JSON-RPC
+    /// error. `reason` is ABI-encoded as `Error(string)` revert data.
+    fn estimate_error_provider(
+        code: i64,
+        message: &str,
+        reason: Option<&str>,
+        estimates: &Arc<AtomicUsize>,
+        domain: &HyperlaneDomain,
+    ) -> Arc<dyn EvmProviderForLander> {
+        member_estimate_provider(code, message, reason, vec![], estimates, domain)
+    }
+
+    /// Like [`estimate_error_provider`], but only the estimates of the given
+    /// payloads fail.
+    fn member_estimate_provider(
+        code: i64,
+        message: &str,
+        reason: Option<&str>,
+        reverting: Vec<&FullPayload>,
+        estimates: &Arc<AtomicUsize>,
+        domain: &HyperlaneDomain,
+    ) -> Arc<dyn EvmProviderForLander> {
+        let reverting_calldata = reverting
+            .into_iter()
+            .map(|payload| {
+                let (tx, _): (TypedTransaction, Function) =
+                    serde_json::from_slice(&payload.data).unwrap();
+                tx.data().unwrap().clone()
+            })
+            .collect();
+        let data = reason.map(|reason| {
+            let mut encoded = ethers::utils::id("Error(string)").to_vec();
+            encoded.extend(ethers::abi::encode(&[Token::String(reason.into())]));
+            serde_json::to_value(ethers::types::Bytes::from(encoded)).unwrap()
+        });
+        let rpc = EstimateRpc {
+            error: serde_json::json!({ "code": code, "message": message, "data": data }),
+            estimates: estimates.clone(),
+            reverting_calldata,
+        };
+        Arc::new(EthereumProvider::new(
+            Arc::new(SignerMiddleware::new(
+                Provider::new(rpc),
+                Signers::Local(wallet()),
+            )),
+            domain.clone(),
+        ))
     }
 
     fn payload(message_type: u8, router: H256, mailbox: H160) -> FullPayload {
@@ -458,48 +566,6 @@ mod tests {
             dispatcher::{DispatcherState, InclusionStage, InclusionStagePool},
             DispatcherMetrics, PayloadStatus, TransactionDropReason,
         };
-        use ethers::{
-            middleware::SignerMiddleware,
-            providers::{HttpClientError, JsonRpcClient, Provider},
-        };
-        use hyperlane_ethereum::{EthereumProvider, Signers};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[derive(Debug)]
-        struct EstimateRpc {
-            error: serde_json::Value,
-            estimates: Arc<AtomicUsize>,
-        }
-
-        #[async_trait::async_trait]
-        impl JsonRpcClient for EstimateRpc {
-            type Error = HttpClientError;
-
-            async fn request<T, R>(&self, method: &str, _params: T) -> Result<R, Self::Error>
-            where
-                T: std::fmt::Debug + serde::Serialize + Send + Sync,
-                R: serde::de::DeserializeOwned,
-            {
-                match method {
-                    "eth_estimateGas" => {
-                        self.estimates.fetch_add(1, Ordering::SeqCst);
-                        Err(HttpClientError::JsonRpcError(
-                            serde_json::from_value(self.error.clone()).unwrap(),
-                        ))
-                    }
-                    "eth_getBlockByNumber" => Ok(serde_json::from_value(
-                        serde_json::to_value(ethers::types::Block::<ethers::types::H256> {
-                            gas_limit: 30_000_000_u64.into(),
-                            ..Default::default()
-                        })
-                        .unwrap(),
-                    )
-                    .unwrap()),
-                    _ => panic!("Unexpected RPC call before terminal preflight: {method}"),
-                }
-            }
-        }
-
         for (code, message, reason, terminal) in [
             (
                 3,
@@ -528,22 +594,8 @@ mod tests {
         ] {
             let mut adapter = adapter(0, 0, false);
             let estimates = Arc::new(AtomicUsize::new(0));
-            let data = reason.map(|reason| {
-                let mut encoded = ethers::utils::id("Error(string)").to_vec();
-                encoded.extend(ethers::abi::encode(&[Token::String(reason.into())]));
-                serde_json::to_value(ethers::types::Bytes::from(encoded)).unwrap()
-            });
-            let rpc = EstimateRpc {
-                error: serde_json::json!({ "code": code, "message": message, "data": data }),
-                estimates: estimates.clone(),
-            };
-            adapter.mev_submission.as_mut().unwrap().provider = Arc::new(EthereumProvider::new(
-                Arc::new(SignerMiddleware::new(
-                    Provider::new(rpc),
-                    Signers::Local(wallet()),
-                )),
-                adapter.domain.clone(),
-            ));
+            adapter.mev_submission.as_mut().unwrap().provider =
+                estimate_error_provider(code, message, reason, &estimates, &adapter.domain);
             let reveal = payload(2, ROUTER, MAILBOX);
             adapter
                 .payload_db
@@ -596,6 +648,125 @@ mod tests {
                         .unwrap(),
                     Some(PayloadStatus::InTransaction(stored.status.clone())),
                 );
+            }
+        }
+    }
+
+    /// An execution revert during an unprotected estimate reports the destination
+    /// contracts' state, and the recipient chooses its text. It must drop the
+    /// transaction, handing the message back to the relayer, instead of being
+    /// retried in place: that retry holds every later transaction to the chain.
+    #[tokio::test]
+    async fn execution_reverts_drop_unprotected_transactions_without_retrying() {
+        use crate::{
+            dispatcher::{DispatcherState, InclusionStage, InclusionStagePool},
+            DispatcherMetrics, PayloadStatus, TransactionDropReason,
+        };
+
+        // Each reason contains a string `LanderError::is_retryable` treats as transient.
+        for (code, message, reason, expected) in [
+            (
+                3,
+                "execution reverted: already known",
+                None,
+                "already known",
+            ),
+            (
+                3,
+                "execution reverted: replacement transaction underpriced",
+                None,
+                "replacement transaction underpriced",
+            ),
+            (
+                3,
+                "execution reverted: Fair pubdata price too high",
+                None,
+                "Fair pubdata price too high",
+            ),
+            (
+                3,
+                "execution reverted: insufficient fee",
+                None,
+                "insufficient fee",
+            ),
+            (
+                3,
+                "execution reverted: block hash ends in 0",
+                None,
+                "block hash ends in 0",
+            ),
+            (
+                -32000,
+                "execution reverted",
+                Some("prefix already known suffix"),
+                "prefix already known suffix",
+            ),
+        ] {
+            let mut adapter = adapter(0, 0, false);
+            let estimates = Arc::new(AtomicUsize::new(0));
+            adapter.provider =
+                estimate_error_provider(code, message, reason, &estimates, &adapter.domain);
+            // Two transactions, so the test also shows the first does not hold the second.
+            let mut txs = Vec::new();
+            for _ in 0..2 {
+                // Not an ICA reveal, so it uses the normal, unprotected provider.
+                let unprotected = payload(1, ROUTER, MAILBOX);
+                adapter
+                    .payload_db
+                    .store_payload_by_uuid(&unprotected)
+                    .await
+                    .unwrap();
+                let built = adapter.build_transactions(&[unprotected]).await;
+                txs.push(built[0].maybe_tx.clone().unwrap());
+            }
+            let (_, tx_db, _) = tmp_dbs();
+            let state = DispatcherState::new(
+                adapter.payload_db.clone(),
+                tx_db,
+                Arc::new(adapter),
+                DispatcherMetrics::dummy_instance(),
+                "test".into(),
+            );
+            let pool = InclusionStagePool::default();
+            for tx in &txs {
+                pool.lock().await.insert(tx.uuid.clone(), tx.clone());
+            }
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                InclusionStage::process_txs_step(&pool, &sender, &state, "test"),
+            )
+            .await
+            .expect("an estimate revert must not be retried in place")
+            .unwrap();
+
+            assert_eq!(estimates.load(Ordering::SeqCst), 2, "{message}");
+            assert!(receiver.try_recv().is_err());
+            assert!(pool.lock().await.is_empty(), "{message}");
+            for tx in &txs {
+                let stored = state
+                    .tx_db
+                    .retrieve_transaction_by_uuid(&tx.uuid)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(&stored.status,
+                        TransactionStatus::Dropped(TransactionDropReason::Other(dropped))
+                            if dropped.contains(expected)),
+                    "{message}: {:?}",
+                    stored.status
+                );
+                for detail in &tx.payload_details {
+                    assert_eq!(
+                        state
+                            .payload_db
+                            .retrieve_payload_status_by_uuid(&detail.uuid)
+                            .await
+                            .unwrap(),
+                        Some(PayloadStatus::InTransaction(stored.status.clone())),
+                    );
+                }
             }
         }
     }
@@ -796,5 +967,712 @@ mod tests {
             statuses.as_slice(),
             [Ok(TransactionStatus::Finalized)]
         ));
+    }
+
+    /// Routes gas estimates to `estimates` and every other call to `rest`.
+    struct SplitEstimates {
+        estimates: Arc<dyn EvmProviderForLander>,
+        rest: MockEvmProvider,
+    }
+
+    #[async_trait::async_trait]
+    impl EvmProviderForLander for SplitEstimates {
+        async fn get_transaction_receipt(
+            &self,
+            hash: H256,
+        ) -> hyperlane_core::ChainResult<Option<ethers::types::TransactionReceipt>> {
+            self.rest.get_transaction_receipt(hash).await
+        }
+        async fn get_finalized_block_number(
+            &self,
+            reorg_period: &hyperlane_ethereum::EthereumReorgPeriod,
+        ) -> hyperlane_core::ChainResult<u32> {
+            self.rest.get_finalized_block_number(reorg_period).await
+        }
+        async fn get_block(
+            &self,
+            block_number: ethers::types::BlockNumber,
+        ) -> hyperlane_core::ChainResult<Option<ethers::types::Block<ethers::types::H256>>>
+        {
+            self.rest.get_block(block_number).await
+        }
+        async fn estimate_gas_limit(
+            &self,
+            tx: &TypedTransaction,
+            function: &Function,
+        ) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
+            self.estimates.estimate_gas_limit(tx, function).await
+        }
+        async fn batch(
+            &self,
+            cache: Arc<tokio::sync::Mutex<hyperlane_ethereum::multicall::BatchCache>>,
+            batch_contract_address: H256,
+            precursors: Vec<(TypedTransaction, Function)>,
+            signer: H160,
+        ) -> hyperlane_core::ChainResult<(TypedTransaction, Function)> {
+            self.rest
+                .batch(cache, batch_contract_address, precursors, signer)
+                .await
+        }
+        async fn simulate_batch(
+            &self,
+            multi_precursor: (TypedTransaction, Function),
+        ) -> hyperlane_core::ChainResult<(Vec<usize>, Vec<(usize, String)>)> {
+            self.rest.simulate_batch(multi_precursor).await
+        }
+        async fn estimate_batch(
+            &self,
+            multi_precursor: (TypedTransaction, Function),
+            precursors: Vec<(TypedTransaction, Function)>,
+        ) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
+            self.rest.estimate_batch(multi_precursor, precursors).await
+        }
+        async fn send(
+            &self,
+            tx: &TypedTransaction,
+            function: &Function,
+        ) -> hyperlane_core::ChainResult<H256> {
+            self.rest.send(tx, function).await
+        }
+        async fn sign_transaction(
+            &self,
+            tx: &TypedTransaction,
+        ) -> hyperlane_core::ChainResult<ethers::types::Bytes> {
+            self.rest.sign_transaction(tx).await
+        }
+        async fn send_raw_transaction(
+            &self,
+            tx: ethers::types::Bytes,
+        ) -> hyperlane_core::ChainResult<H256> {
+            self.rest.send_raw_transaction(tx).await
+        }
+        async fn check(
+            &self,
+            tx: &TypedTransaction,
+            function: &Function,
+        ) -> hyperlane_core::ChainResult<bool> {
+            self.rest.check(tx, function).await
+        }
+        async fn get_next_nonce_on_finalized_block(
+            &self,
+            address: &H160,
+            reorg_period: &hyperlane_ethereum::EthereumReorgPeriod,
+        ) -> hyperlane_core::ChainResult<hyperlane_core::U256> {
+            self.rest
+                .get_next_nonce_on_finalized_block(address, reorg_period)
+                .await
+        }
+        async fn fee_history(
+            &self,
+            block_count: hyperlane_core::U256,
+            last_block: ethers::types::BlockNumber,
+            reward_percentiles: &[f64],
+        ) -> hyperlane_core::ChainResult<ethers::types::FeeHistory> {
+            self.rest
+                .fee_history(block_count, last_block, reward_percentiles)
+                .await
+        }
+        async fn zk_estimate_fee(
+            &self,
+            tx: &TypedTransaction,
+        ) -> hyperlane_core::ChainResult<hyperlane_ethereum::ZksyncEstimateFeeResponse> {
+            self.rest.zk_estimate_fee(tx).await
+        }
+        fn get_signer(&self) -> Option<H160> {
+            self.rest.get_signer()
+        }
+        async fn get_chain_id(&self) -> hyperlane_core::ChainResult<u64> {
+            self.rest.get_chain_id().await
+        }
+    }
+
+    const BATCH_GAS: u64 = 300_000;
+
+    /// A Mailbox.process payload for a type 1 message with the given nonce.
+    /// Distinct nonces give distinct calldata.
+    fn member_payload(nonce: u32) -> FullPayload {
+        let message = HyperlaneMessage {
+            nonce,
+            sender: ROUTER,
+            recipient: ROUTER,
+            body: [vec![1], vec![0; 64]].concat(),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        message.write_to(&mut bytes).unwrap();
+        envelope_payload(bytes, MAILBOX)
+    }
+
+    /// Mocks every unprotected call except gas estimates. Simulation reports
+    /// every member of a `simulated_members` batch as successful. The member
+    /// count of each aggregate estimate is recorded in `aggregate_estimates`.
+    fn rest_provider(
+        sends: usize,
+        simulated_members: usize,
+        aggregate_estimates: &Arc<std::sync::Mutex<Vec<usize>>>,
+    ) -> MockEvmProvider {
+        rest_provider_with_aggregate(sends, simulated_members, aggregate_estimates, || {
+            Ok(BATCH_GAS.into())
+        })
+    }
+
+    /// Like [`rest_provider`], with the given aggregate estimate result.
+    fn rest_provider_with_aggregate(
+        sends: usize,
+        simulated_members: usize,
+        aggregate_estimates: &Arc<std::sync::Mutex<Vec<usize>>>,
+        aggregate: fn() -> hyperlane_core::ChainResult<hyperlane_core::U256>,
+    ) -> MockEvmProvider {
+        let mut rest = MockEvmProvider::new();
+        mock_finalized_block_number(&mut rest);
+        mock_get_block(&mut rest);
+        mock_get_next_nonce_on_finalized_block(&mut rest);
+        mock_default_fee_history(&mut rest);
+        // The aggregate precursor targets a separate address, so it cannot be
+        // mistaken for a member.
+        rest.expect_batch().returning(|_, _, precursors, _| {
+            let (mut tx, function) = precursors[0].clone();
+            tx.set_to(H160([9; 20]));
+            Ok((tx, function))
+        });
+        rest.expect_simulate_batch()
+            .returning(move |_| Ok(((0..simulated_members).collect(), vec![])));
+        let aggregate_estimates = aggregate_estimates.clone();
+        rest.expect_estimate_batch()
+            .returning(move |multi_precursor, precursors| {
+                assert_eq!(multi_precursor.0.to(), Some(&H160([9; 20]).into()));
+                aggregate_estimates.lock().unwrap().push(precursors.len());
+                aggregate()
+            });
+        rest.expect_send()
+            .times(sends)
+            .returning(|_, _| Ok(H256::zero()));
+        rest
+    }
+
+    /// Unprotected adapter whose member estimates go through a real
+    /// `EthereumProvider`; the estimates of `reverting` fail with the given error.
+    fn split_adapter(
+        code: i64,
+        message: &str,
+        reason: Option<&str>,
+        reverting: Vec<&FullPayload>,
+        estimates: &Arc<AtomicUsize>,
+        rest: MockEvmProvider,
+    ) -> EthereumAdapter {
+        let mut adapter = adapter(0, 0, false);
+        adapter.provider = Arc::new(SplitEstimates {
+            estimates: member_estimate_provider(
+                code,
+                message,
+                reason,
+                reverting,
+                estimates,
+                &adapter.domain,
+            ),
+            rest,
+        });
+        adapter
+    }
+
+    async fn built_transaction(adapter: &EthereumAdapter, payloads: &[FullPayload]) -> Transaction {
+        for payload in payloads {
+            adapter
+                .payload_db
+                .store_payload_by_uuid(payload)
+                .await
+                .unwrap();
+        }
+        let built = adapter.build_transactions(payloads).await;
+        assert_eq!(built.len(), 1);
+        built[0].maybe_tx.clone().unwrap()
+    }
+
+    /// Runs one inclusion stage pass over `txs`, failing if it does not finish
+    /// within a second.
+    async fn run_inclusion_pass(
+        adapter: EthereumAdapter,
+        txs: &[Transaction],
+    ) -> (
+        crate::dispatcher::DispatcherState,
+        crate::dispatcher::InclusionStagePool,
+    ) {
+        use crate::{
+            dispatcher::{DispatcherState, InclusionStage, InclusionStagePool},
+            DispatcherMetrics,
+        };
+        let (_, tx_db, _) = tmp_dbs();
+        let state = DispatcherState::new(
+            adapter.payload_db.clone(),
+            tx_db,
+            Arc::new(adapter),
+            DispatcherMetrics::dummy_instance(),
+            "test".into(),
+        );
+        let pool = InclusionStagePool::default();
+        for tx in txs {
+            pool.lock().await.insert(tx.uuid.clone(), tx.clone());
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            InclusionStage::process_txs_step(&pool, &sender, &state, "test"),
+        )
+        .await
+        .expect("a reverting estimate must not be retried in place")
+        .unwrap();
+        assert!(receiver.try_recv().is_err());
+        (state, pool)
+    }
+
+    async fn payload_status(
+        state: &crate::dispatcher::DispatcherState,
+        payload: &FullPayload,
+    ) -> Option<crate::PayloadStatus> {
+        state
+            .payload_db
+            .retrieve_payload_status_by_uuid(&payload.details.uuid)
+            .await
+            .unwrap()
+    }
+
+    async fn stored_tx(
+        state: &crate::dispatcher::DispatcherState,
+        tx: &Transaction,
+    ) -> Transaction {
+        state
+            .tx_db
+            .retrieve_transaction_by_uuid(&tx.uuid)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Strings `LanderError::is_retryable` matches as transient node errors.
+    const RETRY_LIST_REASONS: [&str; 6] = [
+        "already known",
+        "replacement transaction underpriced",
+        "Fair pubdata price too high",
+        "insufficient fee",
+        "Blockhash not found",
+        "block hash ends in 0",
+    ];
+
+    /// The JSON-RPC error shapes of a revert: the reason in the message, or only
+    /// in `Error(string)` revert data.
+    fn revert_shapes(reason: &str) -> [(i64, String, Option<&str>); 2] {
+        [
+            (3, format!("execution reverted: {reason}"), None),
+            (-32000, "execution reverted".to_owned(), Some(reason)),
+        ]
+    }
+
+    /// A batch member whose own estimate reverts is removed from the batch and
+    /// dropped. The other members stay in one transaction that is submitted, and
+    /// a later transaction is not held.
+    #[tokio::test]
+    async fn reverting_batch_member_is_removed_and_the_rest_proceeds() {
+        use crate::{payload::DropReason, PayloadStatus};
+
+        for reason in RETRY_LIST_REASONS {
+            for (code, message, data_reason) in revert_shapes(reason) {
+                let estimates = Arc::new(AtomicUsize::new(0));
+                let aggregate_estimates = Arc::default();
+                let [first, reverting, last, later] = [1, 2, 3, 4].map(member_payload);
+                let adapter = split_adapter(
+                    code,
+                    &message,
+                    data_reason,
+                    vec![&reverting],
+                    &estimates,
+                    rest_provider(2, 3, &aggregate_estimates),
+                );
+                let batch =
+                    built_transaction(&adapter, &[first.clone(), reverting.clone(), last.clone()])
+                        .await;
+                let single = built_transaction(&adapter, &[later.clone()]).await;
+
+                let (state, pool) =
+                    run_inclusion_pass(adapter, &[batch.clone(), single.clone()]).await;
+
+                // Three members of the batch, then the later transaction: no member
+                // estimate is repeated.
+                assert_eq!(estimates.load(Ordering::SeqCst), 4, "{message}");
+                assert_eq!(*aggregate_estimates.lock().unwrap(), vec![2], "{message}");
+                assert_eq!(
+                    payload_status(&state, &reverting).await,
+                    Some(PayloadStatus::Dropped(DropReason::FailedSimulation)),
+                    "{message}"
+                );
+                let batch = stored_tx(&state, &batch).await;
+                assert_eq!(batch.status, TransactionStatus::Mempool, "{message}");
+                assert_eq!(
+                    batch.payload_details,
+                    vec![first.details.clone(), last.details.clone()],
+                    "{message}"
+                );
+                assert_eq!(
+                    batch.precursor().tx.gas().copied(),
+                    Some(BATCH_GAS.into()),
+                    "{message}"
+                );
+                for payload in [&first, &last, &later] {
+                    assert_eq!(
+                        payload_status(&state, payload).await,
+                        Some(PayloadStatus::InTransaction(TransactionStatus::Mempool)),
+                        "{message}"
+                    );
+                }
+                assert_eq!(
+                    stored_tx(&state, &single).await.status,
+                    TransactionStatus::Mempool,
+                    "{message}"
+                );
+                assert_eq!(pool.lock().await.len(), 2);
+            }
+        }
+    }
+
+    /// When every batch member's own estimate reverts, the transaction is
+    /// dropped without being retried in place, and a later transaction is not
+    /// held.
+    #[tokio::test]
+    async fn batch_whose_members_all_revert_is_dropped() {
+        use crate::{PayloadStatus, TransactionDropReason};
+
+        for reason in RETRY_LIST_REASONS {
+            for (code, message, data_reason) in revert_shapes(reason) {
+                let estimates = Arc::new(AtomicUsize::new(0));
+                let aggregate_estimates = Arc::default();
+                let [first, second, later] = [1, 2, 3].map(member_payload);
+                let adapter = split_adapter(
+                    code,
+                    &message,
+                    data_reason,
+                    vec![&first, &second],
+                    &estimates,
+                    rest_provider(1, 2, &aggregate_estimates),
+                );
+                let batch = built_transaction(&adapter, &[first.clone(), second.clone()]).await;
+                let single = built_transaction(&adapter, &[later.clone()]).await;
+
+                let (state, pool) =
+                    run_inclusion_pass(adapter, &[batch.clone(), single.clone()]).await;
+
+                assert_eq!(estimates.load(Ordering::SeqCst), 3, "{message}");
+                assert!(aggregate_estimates.lock().unwrap().is_empty());
+                let dropped = stored_tx(&state, &batch).await;
+                assert!(
+                    matches!(&dropped.status,
+                        TransactionStatus::Dropped(TransactionDropReason::Other(dropped))
+                            if dropped.contains(reason)),
+                    "{message}: {:?}",
+                    dropped.status
+                );
+                for payload in [&first, &second] {
+                    assert_eq!(
+                        payload_status(&state, payload).await,
+                        Some(PayloadStatus::InTransaction(dropped.status.clone())),
+                        "{message}"
+                    );
+                }
+                assert_eq!(
+                    stored_tx(&state, &single).await.status,
+                    TransactionStatus::Mempool
+                );
+                assert_eq!(pool.lock().await.len(), 1);
+            }
+        }
+    }
+
+    /// With one member left, the transaction becomes a single-payload
+    /// transaction, estimated with the single-payload rules: the payload's gas
+    /// floor and the gas limit buffer apply.
+    #[tokio::test]
+    async fn batch_with_one_remaining_member_proceeds_as_single_payload_transaction() {
+        use crate::{payload::DropReason, PayloadStatus};
+
+        const GAS_FLOOR: u64 = 150_000;
+        let estimates = Arc::new(AtomicUsize::new(0));
+        let aggregate_estimates = Arc::default();
+        let mut survivor = member_payload(1);
+        survivor.gas_limit = GAS_FLOOR.into();
+        let reverting = member_payload(2);
+        let adapter = split_adapter(
+            3,
+            "execution reverted: already known",
+            None,
+            vec![&reverting],
+            &estimates,
+            rest_provider(1, 2, &aggregate_estimates),
+        );
+        let batch = built_transaction(&adapter, &[survivor.clone(), reverting.clone()]).await;
+        let expected_gas = super::super::gas_limit_estimator::apply_gas_estimate_buffer(
+            GAS_FLOOR.into(),
+            &adapter.domain,
+        )
+        .unwrap();
+
+        let (state, _) = run_inclusion_pass(adapter, &[batch.clone()]).await;
+
+        // Both members, then the remaining payload with the single-payload rules.
+        assert_eq!(estimates.load(Ordering::SeqCst), 3);
+        assert!(aggregate_estimates.lock().unwrap().is_empty());
+        assert_eq!(
+            payload_status(&state, &reverting).await,
+            Some(PayloadStatus::Dropped(DropReason::FailedSimulation))
+        );
+        let stored = stored_tx(&state, &batch).await;
+        assert_eq!(stored.status, TransactionStatus::Mempool);
+        assert_eq!(stored.payload_details, vec![survivor.details.clone()]);
+        assert!(expected_gas > GAS_FLOOR.into());
+        assert_eq!(
+            stored.precursor().tx.gas().copied(),
+            Some(expected_gas.into())
+        );
+        assert_eq!(
+            stored.precursor().tx.to(),
+            Some(&MAILBOX.into()),
+            "the remaining payload is sent to the Mailbox directly"
+        );
+    }
+
+    /// If the aggregate estimate of the rebuilt batch then fails, the whole
+    /// transaction is dropped; the members are not estimated again.
+    #[tokio::test]
+    async fn rebuilt_batch_whose_aggregate_estimate_fails_is_dropped() {
+        use crate::{payload::DropReason, PayloadStatus, TransactionDropReason};
+
+        let estimates = Arc::new(AtomicUsize::new(0));
+        let aggregate_estimates = Arc::default();
+        let [first, reverting, last] = [1, 2, 3].map(member_payload);
+        let adapter = split_adapter(
+            3,
+            "execution reverted: already known",
+            None,
+            vec![&reverting],
+            &estimates,
+            rest_provider_with_aggregate(0, 3, &aggregate_estimates, || {
+                Err(ChainCommunicationError::CustomError(
+                    "execution reverted: Multicall3: value mismatch".into(),
+                ))
+            }),
+        );
+        let batch =
+            built_transaction(&adapter, &[first.clone(), reverting.clone(), last.clone()]).await;
+
+        let (state, pool) = run_inclusion_pass(adapter, &[batch.clone()]).await;
+
+        assert_eq!(estimates.load(Ordering::SeqCst), 3);
+        assert_eq!(*aggregate_estimates.lock().unwrap(), vec![2]);
+        let dropped = stored_tx(&state, &batch).await;
+        assert!(
+            matches!(&dropped.status,
+                TransactionStatus::Dropped(TransactionDropReason::Other(reason))
+                    if reason.contains("Multicall3: value mismatch")),
+            "{:?}",
+            dropped.status
+        );
+        // The failed estimate is discarded with its rebuilt transaction, so the
+        // whole original transaction is dropped and every payload is re-prepared.
+        for payload in [&first, &reverting, &last] {
+            assert_eq!(
+                payload_status(&state, payload).await,
+                Some(PayloadStatus::InTransaction(dropped.status.clone()))
+            );
+        }
+        assert_ne!(
+            payload_status(&state, &reverting).await,
+            Some(PayloadStatus::Dropped(DropReason::FailedSimulation))
+        );
+        assert!(pool.lock().await.is_empty());
+    }
+
+    /// A member estimate that fails for a reason other than a revert fails the
+    /// whole transaction, as before; no member is removed.
+    #[tokio::test]
+    async fn non_revert_member_estimate_error_fails_the_whole_batch() {
+        use crate::{PayloadStatus, TransactionDropReason};
+
+        let estimates = Arc::new(AtomicUsize::new(0));
+        let aggregate_estimates = Arc::default();
+        let [first, failing, last] = [1, 2, 3].map(member_payload);
+        let adapter = split_adapter(
+            -32602,
+            "invalid argument 0: json: cannot unmarshal",
+            None,
+            vec![&failing],
+            &estimates,
+            rest_provider(0, 3, &aggregate_estimates),
+        );
+        let batch =
+            built_transaction(&adapter, &[first.clone(), failing.clone(), last.clone()]).await;
+
+        let (state, pool) = run_inclusion_pass(adapter, &[batch.clone()]).await;
+
+        assert!(aggregate_estimates.lock().unwrap().is_empty());
+        let dropped = stored_tx(&state, &batch).await;
+        assert!(
+            matches!(&dropped.status,
+                TransactionStatus::Dropped(TransactionDropReason::Other(reason))
+                    if reason.contains("invalid argument")),
+            "{:?}",
+            dropped.status
+        );
+        assert_eq!(dropped.payload_details, batch.payload_details);
+        for payload in [&first, &failing, &last] {
+            assert_eq!(
+                payload_status(&state, payload).await,
+                Some(PayloadStatus::InTransaction(dropped.status.clone()))
+            );
+        }
+        assert!(pool.lock().await.is_empty());
+    }
+
+    /// Members are only removed before the first broadcast. A transaction that
+    /// has been broadcast fails as a whole and keeps its payloads.
+    #[tokio::test]
+    async fn broadcast_batch_is_not_rebuilt() {
+        let estimates = Arc::new(AtomicUsize::new(0));
+        let aggregate_estimates = Arc::default();
+        let [first, reverting] = [1, 2].map(member_payload);
+        let adapter = split_adapter(
+            3,
+            "execution reverted: already known",
+            None,
+            vec![&reverting],
+            &estimates,
+            rest_provider(0, 2, &aggregate_estimates),
+        );
+        let mut batch = built_transaction(&adapter, &[first.clone(), reverting.clone()]).await;
+        batch.tx_hashes.push(H256::zero().into());
+        let original = batch.clone();
+
+        let result = adapter.estimate_tx(&mut batch).await;
+
+        assert!(
+            matches!(&result, Err(LanderError::NonRetryableError(reason))
+                if reason.contains("already known")),
+            "{result:?}"
+        );
+        assert_eq!(batch, original);
+    }
+
+    /// A protected batch keeps deferring when a member's estimate reverts; no
+    /// member is removed.
+    #[tokio::test]
+    async fn protected_batch_member_revert_still_defers() {
+        let mut adapter = adapter(0, 0, false);
+        let estimates = Arc::new(AtomicUsize::new(0));
+        let reveal = payload(2, ROUTER, MAILBOX);
+        let reverting = member_payload(7);
+        adapter.mev_submission.as_mut().unwrap().provider = member_estimate_provider(
+            3,
+            "execution reverted: already known",
+            None,
+            vec![&reverting],
+            &estimates,
+            &adapter.domain,
+        );
+        let mut batch = transaction(&adapter, vec![reveal, reverting]).await;
+        let original = batch.clone();
+
+        let result = adapter.estimate_tx(&mut batch).await;
+
+        assert!(
+            matches!(result, Err(LanderError::TxSubmissionDeferred)),
+            "{result:?}"
+        );
+        assert_eq!(batch, original);
+    }
+
+    /// When batch simulation fails for every member with the test contracts'
+    /// simulated delivery failure, the transaction is retried in place only in
+    /// builds with the `integration_test` feature, and at most
+    /// `MAX_PREFLIGHT_ATTEMPTS` times. A later transaction is not held.
+    #[tokio::test(start_paused = true)]
+    async fn batch_simulation_failing_for_every_member_is_not_retried_in_production_builds() {
+        use crate::dispatcher::{
+            DispatcherState, InclusionStage, InclusionStagePool, MAX_PREFLIGHT_ATTEMPTS,
+        };
+        use crate::{DispatcherMetrics, TransactionDropReason};
+
+        let simulations = Arc::new(AtomicUsize::new(0));
+        let estimates = Arc::new(AtomicUsize::new(0));
+        let mut rest = MockEvmProvider::new();
+        mock_finalized_block_number(&mut rest);
+        mock_get_block(&mut rest);
+        mock_default_fee_history(&mut rest);
+        rest.expect_batch()
+            .returning(|_, _, precursors, _| Ok(precursors[0].clone()));
+        let counter = simulations.clone();
+        rest.expect_simulate_batch().returning(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                vec![],
+                vec![
+                    (0, "block hash ends in 0".to_owned()),
+                    (1, "block hash ends in 0".to_owned()),
+                ],
+            ))
+        });
+        rest.expect_send()
+            .times(1)
+            .returning(|_, _| Ok(H256::zero()));
+        // Only an unrelated payload's estimate reverts: the later transaction's
+        // estimate succeeds.
+        let unrelated = member_payload(99);
+        let adapter = split_adapter(
+            3,
+            "execution reverted: unused",
+            None,
+            vec![&unrelated],
+            &estimates,
+            rest,
+        );
+        let [first, second, later] = [1, 2, 3].map(member_payload);
+        let batch = built_transaction(&adapter, &[first, second]).await;
+        let single = built_transaction(&adapter, &[later]).await;
+
+        let (_, tx_db, _) = tmp_dbs();
+        let state = DispatcherState::new(
+            adapter.payload_db.clone(),
+            tx_db,
+            Arc::new(adapter),
+            DispatcherMetrics::dummy_instance(),
+            "test".into(),
+        );
+        let pool = InclusionStagePool::default();
+        for tx in [&batch, &single] {
+            pool.lock().await.insert(tx.uuid.clone(), tx.clone());
+        }
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            InclusionStage::process_txs_step(&pool, &sender, &state, "test"),
+        )
+        .await
+        .expect("batch simulation retries must be bounded")
+        .unwrap();
+
+        let expected_simulations = if cfg!(feature = "integration_test") {
+            MAX_PREFLIGHT_ATTEMPTS as usize
+        } else {
+            1
+        };
+        assert_eq!(simulations.load(Ordering::SeqCst), expected_simulations);
+        let dropped = stored_tx(&state, &batch).await;
+        assert!(
+            matches!(
+                dropped.status,
+                TransactionStatus::Dropped(TransactionDropReason::Other(_))
+            ),
+            "{:?}",
+            dropped.status
+        );
+        assert_eq!(
+            stored_tx(&state, &single).await.status,
+            TransactionStatus::Mempool
+        );
     }
 }

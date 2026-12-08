@@ -125,19 +125,58 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, LanderError>>,
 {
+    call_with_retries(f, action, state, None).await
+}
+
+/// Calls `f` until it succeeds, returns a non-retryable error, or has been
+/// called `max_attempts` times.
+///
+/// Behaves like [`call_until_success_or_nonretryable_error`], except that a
+/// retryable error on the last attempt is returned as
+/// [`LanderError::NonRetryableError`].
+pub async fn call_until_success_or_attempts_exhausted<F, T, Fut>(
+    f: F,
+    action: &str,
+    state: &DispatcherState,
+    max_attempts: u32,
+) -> Result<T, LanderError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, LanderError>>,
+{
+    call_with_retries(f, action, state, Some(max_attempts)).await
+}
+
+async fn call_with_retries<F, T, Fut>(
+    f: F,
+    action: &str,
+    state: &DispatcherState,
+    max_attempts: Option<u32>,
+) -> Result<T, LanderError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, LanderError>>,
+{
+    let mut attempts: u32 = 0;
     loop {
+        attempts = attempts.saturating_add(1);
         match f().await {
             Ok(result) => return Ok(result),
             Err(err) => {
                 if matches!(err, LanderError::TxSubmissionDeferred) {
                     return Err(err);
                 }
-                if err.is_retryable() {
-                    error!(?err, ?action, "Error making call. Retrying...");
-                    sleep(Duration::from_secs(1)).await;
-                } else {
+                if !err.is_retryable() {
                     return Err(LanderError::NonRetryableError(err.to_string()));
                 }
+                if max_attempts.is_some_and(|max_attempts| attempts >= max_attempts) {
+                    error!(?err, ?action, attempts, "Error making call. Giving up");
+                    return Err(LanderError::NonRetryableError(format!(
+                        "{action} failed after {attempts} attempts: {err}"
+                    )));
+                }
+                error!(?err, ?action, "Error making call. Retrying...");
+                sleep(Duration::from_secs(1)).await;
                 state.metrics.update_call_retries_metric(
                     &err.to_metrics_label(),
                     action,
@@ -199,11 +238,19 @@ mod tests {
     use hyperlane_core::identifiers::UniqueIdentifier;
     use uuid::Uuid;
 
-    use crate::{tests::test_utils::dummy_tx, transaction::TransactionStatus};
+    use crate::{
+        dispatcher::{metrics::DispatcherMetrics, DispatcherState},
+        error::LanderError,
+        tests::test_utils::{dummy_tx, tmp_dbs, MockAdapter},
+        transaction::TransactionStatus,
+    };
 
     use futures_util::StreamExt;
 
-    use super::{buffer_ordered_bounded, sort_transactions_for_mutation};
+    use super::{
+        buffer_ordered_bounded, call_until_success_or_attempts_exhausted,
+        call_until_success_or_nonretryable_error, sort_transactions_for_mutation,
+    };
 
     #[test]
     fn transactions_are_sorted_by_creation_then_uuid() {
@@ -310,6 +357,146 @@ mod tests {
             collection.await.unwrap(),
             (0..ITEM_COUNT).collect::<Vec<_>>()
         );
+    }
+
+    fn retry_test_state() -> DispatcherState {
+        let (payload_db, tx_db, _) = tmp_dbs();
+        DispatcherState::new(
+            payload_db,
+            tx_db,
+            Arc::new(MockAdapter::new()),
+            DispatcherMetrics::dummy_instance(),
+            "test".to_owned(),
+        )
+    }
+
+    fn retryable_error() -> LanderError {
+        LanderError::TxSubmissionError("transient".to_owned())
+    }
+
+    fn call_retries(state: &DispatcherState, action: &str) -> u64 {
+        state
+            .metrics
+            .call_retries
+            .with_label_values(&["test", "TxSubmissionError", action])
+            .get()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_calls_stop_after_max_attempts() {
+        const MAX_ATTEMPTS: u32 = 5;
+        let state = retry_test_state();
+        let calls = AtomicUsize::new(0);
+
+        let result: Result<(), _> = call_until_success_or_attempts_exhausted(
+            || async {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                // Fail fast instead of retrying forever if the bound is not applied.
+                assert!(
+                    call <= MAX_ATTEMPTS as usize,
+                    "call {call} exceeds the bound of {MAX_ATTEMPTS} attempts"
+                );
+                Err(retryable_error())
+            },
+            "bounded",
+            &state,
+            MAX_ATTEMPTS,
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(LanderError::NonRetryableError(reason))
+                if reason.contains("bounded failed after 5 attempts")),
+            "{result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_ATTEMPTS as usize);
+        // Every attempt except the last one is followed by a retry.
+        assert_eq!(call_retries(&state, "bounded"), u64::from(MAX_ATTEMPTS - 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_calls_succeed_on_the_last_attempt() {
+        let state = retry_test_state();
+        let calls = AtomicUsize::new(0);
+
+        let result = call_until_success_or_attempts_exhausted(
+            || async {
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(retryable_error())
+                } else {
+                    Ok(7)
+                }
+            },
+            "bounded",
+            &state,
+            3,
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_calls_pass_deferral_and_non_retryable_errors_through() {
+        let state = retry_test_state();
+        let calls = AtomicUsize::new(0);
+
+        let deferred: Result<(), _> = call_until_success_or_attempts_exhausted(
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(LanderError::TxSubmissionDeferred)
+            },
+            "bounded",
+            &state,
+            5,
+        )
+        .await;
+        assert!(matches!(deferred, Err(LanderError::TxSubmissionDeferred)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let non_retryable: Result<(), _> = call_until_success_or_attempts_exhausted(
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(LanderError::EstimationFailed)
+            },
+            "bounded",
+            &state,
+            5,
+        )
+        .await;
+        assert!(
+            matches!(&non_retryable, Err(LanderError::NonRetryableError(reason))
+                if reason == "Transaction estimation failed"),
+            "{non_retryable:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Submission, finality and building keep retrying in place: dropping there
+    /// could lose a nonce or a payload.
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_calls_keep_retrying_past_the_preflight_bound() {
+        const FAILURES: usize = 50;
+        let state = retry_test_state();
+        let calls = AtomicUsize::new(0);
+
+        let result = call_until_success_or_nonretryable_error(
+            || async {
+                if calls.fetch_add(1, Ordering::SeqCst) < FAILURES {
+                    Err(retryable_error())
+                } else {
+                    Ok(())
+                }
+            },
+            "unbounded",
+            &state,
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), FAILURES + 1);
+        assert_eq!(call_retries(&state, "unbounded"), FAILURES as u64);
     }
 }
 

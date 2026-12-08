@@ -21,7 +21,7 @@ use crate::transaction::{DropReason as TxDropReason, Transaction, TransactionSta
 use crate::FullPayload;
 
 use super::{
-    SubmitOutcome, MAX_REPROCESS_TXS_POLL_RATE, MAX_TX_STATUS_CHECK_DELAY,
+    SubmitOutcome, MAX_PREFLIGHT_ATTEMPTS, MAX_REPROCESS_TXS_POLL_RATE, MAX_TX_STATUS_CHECK_DELAY,
     REPROCESS_TXS_LIVENESS_RATE, STAGE_NAME,
 };
 
@@ -1568,4 +1568,177 @@ async fn mev_deferrals_keep_state_and_retry_unfinished_simulation() {
             if phase == "simulation" { 2 } else { 1 }
         );
     }
+}
+
+fn preflight_test_adapter() -> MockAdapter {
+    let mut mock_adapter = MockAdapter::new();
+    mock_adapter
+        .expect_estimated_block_time()
+        .return_const(Duration::from_millis(400));
+    mock_adapter
+        .expect_tx_status()
+        .returning(|_| Ok(TransactionStatus::PendingInclusion));
+    mock_adapter
+        .expect_tx_ready_for_resubmission()
+        .returning(|_| true);
+    mock_adapter
+}
+
+/// A retryable simulation or estimation error is retried in place a bounded
+/// number of times. The transaction is then dropped, so it does not hold later
+/// transactions in the sequential inclusion stage.
+#[tokio::test(start_paused = true)]
+async fn preflight_retries_stop_after_max_attempts() {
+    for simulation_fails in [true, false] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut mock_adapter = preflight_test_adapter();
+        let simulate_calls = calls.clone();
+        mock_adapter.expect_simulate_tx().returning(move |_| {
+            if simulation_fails {
+                simulate_calls.fetch_add(1, Ordering::SeqCst);
+                Err(LanderError::TxSubmissionError("transient".to_owned()))
+            } else {
+                Ok(vec![])
+            }
+        });
+        let estimate_calls = calls.clone();
+        mock_adapter.expect_estimate_tx().returning(move |_| {
+            estimate_calls.fetch_add(1, Ordering::SeqCst);
+            Err(LanderError::TxSubmissionError("transient".to_owned()))
+        });
+        let (state, pool) = reprocess_test_state(mock_adapter);
+        let txs = create_random_txs_and_store_them(
+            1,
+            &state.payload_db,
+            &state.tx_db,
+            TransactionStatus::PendingInclusion,
+        )
+        .await;
+        pool.lock()
+            .await
+            .insert(txs[0].uuid.clone(), txs[0].clone());
+        let (sender, _receiver) = mpsc::channel(1);
+
+        // Paused time advances through the retry sleeps; an unbounded retry
+        // loop reaches this timeout instead.
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            InclusionStage::process_txs_step(&pool, &sender, &state, "test"),
+        )
+        .await
+        .expect("preflight retries must be bounded")
+        .unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            MAX_PREFLIGHT_ATTEMPTS as usize,
+            "simulation_fails: {simulation_fails}"
+        );
+        assert!(pool.lock().await.is_empty());
+        let stored = state
+            .tx_db
+            .retrieve_transaction_by_uuid(&txs[0].uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&stored.status, TransactionStatus::Dropped(TxDropReason::Other(reason))
+                if reason.contains(&format!("failed after {MAX_PREFLIGHT_ATTEMPTS} attempts"))),
+            "{:?}",
+            stored.status
+        );
+    }
+}
+
+/// Payloads that the adapter removes from a transaction while estimating it
+/// are marked dropped; the rest of the transaction proceeds.
+#[tokio::test]
+async fn payloads_removed_by_estimation_are_dropped() {
+    let mut mock_adapter = preflight_test_adapter();
+    mock_adapter.expect_simulate_tx().returning(|_| Ok(vec![]));
+    mock_adapter.expect_estimate_tx().returning(|tx| {
+        tx.payload_details.truncate(1);
+        Ok(())
+    });
+    mock_adapter.expect_submit().returning(|_| Ok(()));
+    mock_adapter
+        .expect_update_vm_specific_metrics()
+        .returning(|_, _| ());
+    let (state, pool) = reprocess_test_state(mock_adapter);
+    let payloads = vec![FullPayload::random(), FullPayload::random()];
+    for payload in &payloads {
+        initialize_payload_db(&state.payload_db, payload).await;
+    }
+    let tx = dummy_tx(payloads.clone(), TransactionStatus::PendingInclusion);
+    state.tx_db.store_transaction_by_uuid(&tx).await.unwrap();
+    pool.lock().await.insert(tx.uuid.clone(), tx.clone());
+    let (sender, _receiver) = mpsc::channel(1);
+
+    InclusionStage::process_txs_step(&pool, &sender, &state, "test")
+        .await
+        .unwrap();
+
+    let stored = pool.lock().await.get(&tx.uuid).cloned().unwrap();
+    assert_eq!(stored.status, TransactionStatus::Mempool);
+    assert_eq!(stored.payload_details, vec![payloads[0].details.clone()]);
+    assert_eq!(
+        state
+            .payload_db
+            .retrieve_payload_status_by_uuid(&payloads[0].details.uuid)
+            .await
+            .unwrap(),
+        Some(PayloadStatus::InTransaction(TransactionStatus::Mempool))
+    );
+    assert_eq!(
+        state
+            .payload_db
+            .retrieve_payload_status_by_uuid(&payloads[1].details.uuid)
+            .await
+            .unwrap(),
+        Some(PayloadStatus::Dropped(PayloadDropReason::FailedSimulation))
+    );
+}
+
+/// Estimation errors of a transaction that has been broadcast keep being
+/// retried in place: dropping it could lose its nonce.
+#[tokio::test(start_paused = true)]
+async fn broadcast_transaction_estimate_retries_are_not_bounded() {
+    const FAILURES: usize = 2 * MAX_PREFLIGHT_ATTEMPTS as usize;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut mock_adapter = preflight_test_adapter();
+    mock_adapter.expect_simulate_tx().returning(|_| Ok(vec![]));
+    let estimate_calls = calls.clone();
+    mock_adapter.expect_estimate_tx().returning(move |_| {
+        if estimate_calls.fetch_add(1, Ordering::SeqCst) < FAILURES {
+            Err(LanderError::TxSubmissionError("transient".to_owned()))
+        } else {
+            Ok(())
+        }
+    });
+    mock_adapter.expect_submit().returning(|_| Ok(()));
+    mock_adapter
+        .expect_update_vm_specific_metrics()
+        .returning(|_, _| ());
+    let (state, pool) = reprocess_test_state(mock_adapter);
+    let mut txs = create_random_txs_and_store_them(
+        1,
+        &state.payload_db,
+        &state.tx_db,
+        TransactionStatus::PendingInclusion,
+    )
+    .await;
+    let mut tx = txs.remove(0);
+    tx.tx_hashes.push(hyperlane_core::H512::zero());
+    pool.lock().await.insert(tx.uuid.clone(), tx.clone());
+    let (sender, _receiver) = mpsc::channel(1);
+
+    InclusionStage::process_txs_step(&pool, &sender, &state, "test")
+        .await
+        .unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), FAILURES + 1);
+    assert_eq!(
+        pool.lock().await.get(&tx.uuid).map(|tx| tx.status.clone()),
+        Some(TransactionStatus::Mempool)
+    );
 }

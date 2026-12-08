@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod mock;
+pub(super) mod mock;
 #[cfg(test)]
 mod tests;
 
