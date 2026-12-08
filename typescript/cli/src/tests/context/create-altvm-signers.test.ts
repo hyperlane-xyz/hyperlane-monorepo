@@ -12,8 +12,14 @@ import {
   type TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
 import { TxSubmitterType } from '@hyperlane-xyz/sdk';
+import { assert } from '@hyperlane-xyz/utils';
 
-import { altVmPrompts, createAltVMSigners } from '../../context/altvm.js';
+import {
+  altVmPrompts,
+  createAltVMSigners,
+  createAltVmSignerFromKey,
+} from '../../context/altvm.js';
+import { type HttpSignerClient } from '../../context/strategies/signer/HttpSignerClient.js';
 import { type SignerKeyProtocolMap } from '../../context/types.js';
 import {
   CustomTxSubmitterType,
@@ -412,5 +418,42 @@ describe('createAltVMSigners', () => {
     expect(capturedConfigs).to.have.length(2);
     expect(capturedConfigs[0].accountAddress).to.equal('0xaaa');
     expect(capturedConfigs[1].accountAddress).to.equal('0xbbb');
+  });
+
+  describe('createAltVmSignerFromKey', () => {
+    it('creates the signer of a private key with the protocol provider', async () => {
+      await createAltVmSignerFromKey({
+        metadata: getStarknetMetadata('starknetsepolia'),
+        key: '0x1234',
+        accountAddress: '0xaaa',
+        httpClients: new Map<string, HttpSignerClient>(),
+        protocolRegistry: getProtocolRegistry(),
+      });
+
+      expect(capturedConfigs).to.deep.equal([
+        { privateKey: '0x1234', accountAddress: '0xaaa' },
+      ]);
+    });
+
+    it('rejects an HTTP signer source on a chain other than Sealevel', async () => {
+      const httpClients = new Map<string, HttpSignerClient>();
+
+      const error = await createAltVmSignerFromKey({
+        metadata: getRadixMetadata('radixtestnet'),
+        key: 'http://127.0.0.1:3333#account_address',
+        httpClients,
+        protocolRegistry: getProtocolRegistry(),
+      }).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+
+      assert(error instanceof Error, 'Expected the signer creation to fail');
+      expect(error.message).to.equal(
+        `HTTP signing is not supported for ${ProtocolType.Radix} chains`,
+      );
+      expect(capturedConfigs).to.deep.equal([]);
+      expect(httpClients.size).to.equal(0);
+    });
   });
 });
