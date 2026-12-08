@@ -183,6 +183,10 @@ export class AleoSigner
     return programs.reduce((acc, p) => ({ ...acc, [p.name]: p.id }), {});
   }
 
+  getProvider(): AltVM.IProvider<AleoTransaction> {
+    return this;
+  }
+
   getSignerAddress(): string {
     return this.programManager.account!.address().to_string();
   }

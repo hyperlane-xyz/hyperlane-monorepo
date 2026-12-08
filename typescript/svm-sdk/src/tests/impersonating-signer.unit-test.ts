@@ -162,6 +162,15 @@ function decodeSignatureSlots(rawTxBase64: string): Uint8Array[] {
 }
 
 describe('SvmImpersonatingSigner', () => {
+  it('getProvider returns the signer itself', async () => {
+    const signer = await SvmImpersonatingSigner.create(
+      TEST_CHAIN_METADATA,
+      IMPERSONATED_USER,
+    );
+
+    expect(signer.getProvider()).to.equal(signer);
+  });
+
   it('signs a transaction whose only required signer is the impersonated account', async () => {
     const sent: SentTransaction[] = [];
     const signer = await createTestSigner(
