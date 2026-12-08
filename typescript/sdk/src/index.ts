@@ -710,6 +710,12 @@ export {
   eqSenderAddress,
 } from './providers/transactions/submitter/RoutingSenderSubmitter.js';
 export {
+  HttpSignerUrl,
+  assertJsonRpcSignerSettings,
+  isHttpSignerUrl,
+  parseHttpSignerUrl,
+} from './providers/transactions/submitter/httpSignerUrl.js';
+export {
   SubmitterBuilderSettings,
   SubmitterFactory,
   getSubmitterBuilder,
