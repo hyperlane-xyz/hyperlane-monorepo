@@ -6,13 +6,16 @@ import {
   SOLANA_ERROR__JSON_RPC__INVALID_PARAMS,
   isSolanaError,
 } from '@solana/errors';
+import { generateKeyPairSigner } from '@solana/kit';
 
 import {
   AltVMImpersonatedSubmitter,
   AltVMJsonRpcSubmitter,
+  type ArtifactManagerReadContext,
   type ChainMetadataForAltVM,
   type ImpersonatedAccountSubmitterConfig,
   type JsonRpcSubmitterConfig,
+  MockProvider,
   ProtocolType,
   SubmitterType,
 } from '@hyperlane-xyz/provider-sdk';
@@ -28,6 +31,7 @@ import { SvmHookArtifactManager } from '../hook/hook-artifact-manager.js';
 import { SvmIsmArtifactManager } from '../ism/ism-artifact-manager.js';
 import { SvmWarpArtifactManager } from '../warp/warp-artifact-manager.js';
 import { SvmProtocolProvider } from '../clients/protocol.js';
+import { SvmSigner } from '../clients/signer.js';
 
 const FAKE_METADATA: ChainMetadataForAltVM = {
   name: 'solanamainnet',
@@ -261,6 +265,163 @@ describe('SvmProtocolProvider', () => {
         sinon.restore();
       }
     });
+  });
+
+  describe('readProvider', () => {
+    const signerUrl = 'https://signer.example/rpc';
+    const failoverUrlA = 'https://failover-a.example/rpc';
+    const failoverUrlB = 'https://failover-b.example/rpc';
+    const managerMetadata: ChainMetadataForAltVM = {
+      name: FAKE_METADATA.name,
+      protocol: FAKE_METADATA.protocol,
+      domainId: FAKE_METADATA.domainId,
+      chainId: FAKE_METADATA.chainId,
+      rpcUrls: [{ http: failoverUrlA }, { http: failoverUrlB }],
+    };
+    const signerMetadata: ChainMetadataForAltVM = {
+      name: FAKE_METADATA.name,
+      protocol: FAKE_METADATA.protocol,
+      domainId: FAKE_METADATA.domainId,
+      chainId: FAKE_METADATA.chainId,
+      rpcUrls: [{ http: signerUrl }],
+    };
+
+    interface Case {
+      name: string;
+      read: (
+        protocolProvider: SvmProtocolProvider,
+        context: ArtifactManagerReadContext,
+      ) => Promise<unknown>;
+    }
+
+    const cases: Case[] = [
+      {
+        name: 'ism',
+        read: async (p, context) =>
+          p
+            .createIsmArtifactManager(managerMetadata, context)
+            .readIsm(FAKE_MAILBOX),
+      },
+      {
+        name: 'hook',
+        read: async (p, context) =>
+          p
+            .createHookArtifactManager(managerMetadata, context)
+            .readHook(FAKE_MAILBOX),
+      },
+      {
+        name: 'warp',
+        read: async (p, context) =>
+          p
+            .createWarpArtifactManager(managerMetadata, context)
+            .readWarpToken(FAKE_MAILBOX),
+      },
+      {
+        name: 'mailbox',
+        read: async (p, context) =>
+          p
+            .createMailboxArtifactManager(managerMetadata, context)
+            .readMailbox(FAKE_MAILBOX),
+      },
+      {
+        name: 'validator announce',
+        read: async (p, context) =>
+          p
+            .createValidatorAnnounceArtifactManager(managerMetadata, context)
+            .readValidatorAnnounce(FAKE_MAILBOX),
+      },
+      {
+        name: 'fee',
+        read: async (p, context) => {
+          const manager = p.createFeeArtifactManager(managerMetadata, {
+            knownRoutersPerDomain: {},
+            readProvider: context.readProvider,
+          });
+          assert(manager, 'Expected a Sealevel fee artifact manager');
+          return manager.readFee(FAKE_MAILBOX, { knownRoutersPerDomain: {} });
+        },
+      },
+    ];
+
+    // Every URL answers with a non-retryable JSON-RPC error, so each read
+    // settles after the requests it made to the first endpoint it tried.
+    function stubFetch(): sinon.SinonStub<
+      Parameters<typeof fetch>,
+      ReturnType<typeof fetch>
+    > {
+      return sinon.stub(globalThis, 'fetch').callsFake(
+        async () =>
+          new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: '0',
+              error: { code: -32602, message: 'invalid params' },
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            },
+          ),
+      );
+    }
+
+    async function settle(read: Promise<unknown>): Promise<void> {
+      try {
+        await read;
+      } catch (error: unknown) {
+        expect(
+          isSolanaError(error, SOLANA_ERROR__JSON_RPC__INVALID_PARAMS),
+        ).to.equal(true);
+      }
+    }
+
+    afterEach(() => sinon.restore());
+
+    for (const c of cases) {
+      it(`${c.name} manager reads through the readProvider rpc`, async () => {
+        const signer = await SvmSigner.connectWithSigner(
+          signerMetadata,
+          await generateKeyPairSigner(),
+        );
+        const fetchStub = stubFetch();
+
+        await settle(
+          c.read(new SvmProtocolProvider(), { readProvider: signer }),
+        );
+
+        const urls = fetchStub.args.map(([url]) => url);
+        expect(urls).to.not.deep.equal([]);
+        expect(urls.every((url) => url === signerUrl)).to.equal(true);
+      });
+
+      it(`${c.name} manager reads through the failover client without a readProvider`, async () => {
+        const fetchStub = stubFetch();
+
+        await settle(c.read(new SvmProtocolProvider(), {}));
+
+        const urls = fetchStub.args.map(([url]) => url);
+        expect(urls).to.not.deep.equal([]);
+        expect(urls.every((url) => url === failoverUrlA)).to.equal(true);
+      });
+
+      it(`${c.name} manager rejects a readProvider that is not a Sealevel provider`, async () => {
+        const fetchStub = stubFetch();
+        const readProvider = await MockProvider.connect();
+
+        let caught: unknown;
+        try {
+          await c.read(new SvmProtocolProvider(), { readProvider });
+        } catch (error: unknown) {
+          caught = error;
+        }
+
+        assert(caught instanceof Error, 'Expected the read to throw');
+        expect(caught.message).to.equal(
+          'Read provider for chain solanamainnet is not a Sealevel provider',
+        );
+        expect(fetchStub.called).to.equal(false);
+      });
+    }
   });
 
   describe('createSubmitter', () => {
