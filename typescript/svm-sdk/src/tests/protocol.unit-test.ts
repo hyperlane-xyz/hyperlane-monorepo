@@ -16,7 +16,13 @@ import {
   ProtocolType,
   SubmitterType,
 } from '@hyperlane-xyz/provider-sdk';
-import { assert } from '@hyperlane-xyz/utils';
+import {
+  LogFormat,
+  assert,
+  createHyperlanePinoLogger,
+  rootLogger,
+  setRootLogger,
+} from '@hyperlane-xyz/utils';
 
 import { SvmHookArtifactManager } from '../hook/hook-artifact-manager.js';
 import { SvmIsmArtifactManager } from '../ism/ism-artifact-manager.js';
@@ -179,7 +185,13 @@ describe('SvmProtocolProvider', () => {
       const urlA = 'https://a.example/key-a';
       const urlB = 'https://b.example/key-b';
       const freshProvider = new SvmProtocolProvider();
-      const warn = sinon.stub(freshProvider['logger'], 'warn');
+      // Installed after the provider is constructed: the warning must go to
+      // the root logger current at read time.
+      const capturingRoot = createHyperlanePinoLogger('silent', LogFormat.JSON);
+      // sinon types the stubbed generic `child` as returning Logger<string>.
+      const capturingChild = capturingRoot.child<string>({});
+      const warn = sinon.stub(capturingChild, 'warn');
+      const child = sinon.stub(capturingRoot, 'child').returns(capturingChild);
       // url A throttles; url B answers with a non-retryable JSON-RPC error.
       const fetchStub = sinon
         .stub(globalThis, 'fetch')
@@ -212,6 +224,8 @@ describe('SvmProtocolProvider', () => {
         ],
       };
 
+      const previousRoot = rootLogger;
+      setRootLogger(capturingRoot);
       try {
         // Warp token type detection is a single getMultipleAccounts request,
         // so the read settles only after every fetch it made.
@@ -227,14 +241,23 @@ describe('SvmProtocolProvider', () => {
         ).to.equal(true);
 
         expect(fetchStub.args.map(([url]) => url)).to.deep.equal([urlA, urlB]);
-        expect(warn.args.map(([fields]) => fields)).to.deep.equal([
+        const skipWarnings = warn.args.filter(
+          ([, message]) =>
+            message ===
+            'Skipping backup RPC URL that is not a valid http(s) URL',
+        );
+        expect(skipWarnings.map(([fields]) => fields)).to.deep.equal([
           { chain: 'solanamainnet', metadataRpcUrlIndex: 1 },
           { chain: 'solanamainnet', metadataRpcUrlIndex: 2 },
           { chain: 'solanamainnet', metadataRpcUrlIndex: 3 },
         ]);
         expect(JSON.stringify(warn.args)).to.not.include('key-c');
         expect(JSON.stringify(warn.args)).to.not.include('secret-d');
+        expect(child.calledWith({ module: 'SvmProtocolProvider' })).to.equal(
+          true,
+        );
       } finally {
+        setRootLogger(previousRoot);
         sinon.restore();
       }
     });

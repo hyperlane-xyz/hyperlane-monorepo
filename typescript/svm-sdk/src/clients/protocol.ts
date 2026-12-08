@@ -20,12 +20,7 @@ import type {
   TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
 import { type IRawWarpArtifactManager } from '@hyperlane-xyz/provider-sdk/warp';
-import {
-  type Logger,
-  type NonEmptyArray,
-  assert,
-  rootLogger,
-} from '@hyperlane-xyz/utils';
+import { type NonEmptyArray, assert, rootLogger } from '@hyperlane-xyz/utils';
 import { address as parseAddress } from '@solana/kit';
 
 import { type IRawMailboxArtifactManager } from '@hyperlane-xyz/provider-sdk/mailbox';
@@ -66,9 +61,6 @@ import { SvmSigner } from './signer.js';
 export class SvmProtocolProvider implements ProtocolProvider {
   /** Shared by the read clients of this provider instance only. */
   private readonly rpcCooldowns = new RpcEndpointCooldowns();
-  private readonly logger: Logger = rootLogger.child({
-    module: 'SvmProtocolProvider',
-  });
 
   createProvider(chainMetadata: ChainMetadataForAltVM): Promise<IProvider> {
     return SvmProvider.connect(chainMetadata);
@@ -206,7 +198,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
    * Exact duplicate URLs keep only their first occurrence, so a repeated URL
    * doesn't take several failover slots. Messages name the chain and the
    * URL's index in the chain metadata `rpcUrls`, never the URL (it may embed
-   * keys).
+   * keys). The logger is created per call, as in `createReadRpc`.
    */
   private getRpcUrls(
     chainMetadata: ChainMetadataForAltVM,
@@ -219,13 +211,14 @@ export class SvmProtocolProvider implements ProtocolProvider {
       isHttpUrl(firstUrl),
       `The first RPC URL must be a valid http(s) URL for chain ${chainMetadata.name}`,
     );
+    const logger = rootLogger.child({ module: 'SvmProtocolProvider' });
     const validBackupUrls: string[] = [];
     backupUrls.forEach((url, i) => {
       if (isHttpUrl(url)) {
         validBackupUrls.push(url);
         return;
       }
-      this.logger.warn(
+      logger.warn(
         { chain: chainMetadata.name, metadataRpcUrlIndex: i + 1 },
         'Skipping backup RPC URL that is not a valid http(s) URL',
       );
