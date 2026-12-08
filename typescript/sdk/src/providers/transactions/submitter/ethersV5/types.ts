@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { PublicKey } from '@solana/web3.js';
 
 import { Address } from '@hyperlane-xyz/utils';
 
@@ -12,18 +11,6 @@ import {
 import { ChainName } from '../../../../types.js';
 import { isCompliant } from '../../../../utils/schemas.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
-
-const ZSealevelPublicKey = z
-  .string()
-  .regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/)
-  .refine((value) => {
-    try {
-      new PublicKey(value);
-      return true;
-    } catch {
-      return false;
-    }
-  }, 'Invalid Sealevel public key');
 
 export const EV5GnosisSafeTxSubmitterPropsSchema = z.object({
   chain: ZChainName,
@@ -77,7 +64,6 @@ export type EvmIcaTxSubmitterProps = {
   originInterchainAccountRouter?: Address;
   destinationInterchainAccountRouter?: Address;
   interchainSecurityModule?: Address;
-  gasLimit?: string;
   refundAddress?: Address;
   internalSubmitter: EvmSubmitterMetadata;
 };
@@ -98,14 +84,8 @@ export const buildEvmIcaTxSubmitterPropsSchema = <TInternalSubmitter>(
       owner: ZHash,
       destinationChain: ZChainName,
       originInterchainAccountRouter: ZHash.optional(),
-      destinationInterchainAccountRouter: z
-        .union([
-          ZHash.refine((value) => value.startsWith('0x')),
-          ZSealevelPublicKey,
-        ])
-        .optional(),
+      destinationInterchainAccountRouter: ZHash.optional(),
       interchainSecurityModule: ZHash.optional(),
-      gasLimit: z.string().regex(/^\d+$/).optional(),
       refundAddress: ZHash.optional(),
       internalSubmitter: getInternalSubmitterSchema(),
     }),

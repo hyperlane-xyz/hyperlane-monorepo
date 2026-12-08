@@ -41,7 +41,7 @@ type FileSubmitterMetadata = z.infer<typeof FileSubmitterMetadataSchema>;
 // The wrapper field lists and zod suppressions live once in the SDK builders — the
 // CLI only substitutes the nested submitter union (the Omit/intersection here is
 // because TS recursion rules reject a generic alias in this recursive position).
-export type ExtendedIcaSubmitterMetadata = Omit<
+type ExtendedIcaSubmitterMetadata = Omit<
   EvmIcaTxSubmitterProps,
   'internalSubmitter'
 > & { internalSubmitter: ExtendedSubmitterMetadata };

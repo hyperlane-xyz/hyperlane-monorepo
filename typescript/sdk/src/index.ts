@@ -533,18 +533,6 @@ export {
 export { InterchainAccountChecker } from './middleware/account/InterchainAccountChecker.js';
 export { InterchainAccountDeployer } from './middleware/account/InterchainAccountDeployer.js';
 export {
-  buildSealevelIcaCall,
-  buildSealevelToEvmIcaInstruction,
-  deriveSealevelInterchainAccount,
-  encodeEvmToSealevelIcaCallRemote,
-  getEvmInterchainAccountForSealevelOwner,
-} from './middleware/account/SealevelInterchainAccount.js';
-export type {
-  EvmIcaCall,
-  SealevelIcaCall,
-  SealevelIcaIdentity,
-} from './middleware/account/SealevelInterchainAccount.js';
-export {
   AccountConfig,
   AccountConfigSchema,
   GetCallRemoteSettings,
@@ -663,7 +651,6 @@ export {
 export { deployTestAccessManager } from './test/accessManager.js';
 
 export { TxSubmitterInterface } from './providers/transactions/submitter/TxSubmitterInterface.js';
-export type { SubmitterGetter } from './providers/transactions/submitter/types.js';
 export { TxSubmitterType } from './providers/transactions/submitter/TxSubmitterTypes.js';
 export {
   SubmitterMetadata,

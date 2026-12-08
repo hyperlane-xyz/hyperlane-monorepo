@@ -1,5 +1,4 @@
 import { input, password } from '@inquirer/prompts';
-import { type TransactionPartialSigner, address } from '@solana/kit';
 
 import {
   type AltVM,
@@ -14,10 +13,8 @@ import {
 } from '@hyperlane-xyz/provider-sdk/module';
 import { assert, ProtocolType } from '@hyperlane-xyz/utils';
 import { SealevelSigner } from '@hyperlane-xyz/sealevel-sdk';
-import { TxSubmitterType } from '@hyperlane-xyz/sdk';
 
 import { type ExtendedChainSubmissionStrategy } from '../submitters/types.js';
-import { deriveSvmIcaForStrategy } from '../submitters/SvmIcaTxSubmitter.js';
 
 import {
   JSON_RPC_SUBMITTER_TYPE,
@@ -146,39 +143,6 @@ export async function createAltVMSigners(
     const metadata = metadataManager.getChainMetadata(chain);
 
     if (!protocolRegistry.hasProtocol(metadata.protocol)) {
-      continue;
-    }
-
-    const submitter = strategyConfig[chain]?.submitter;
-    if (
-      metadata.protocol === ProtocolType.Sealevel &&
-      submitter?.type === TxSubmitterType.INTERCHAIN_ACCOUNT
-    ) {
-      assert(
-        !strategyConfig[chain]?.feeSubmitter,
-        'SVM ICA strategy does not support a separate feeSubmitter',
-      );
-      assert(
-        submitter.destinationChain === chain,
-        `SVM ICA destinationChain must be ${chain}`,
-      );
-      const originMetadata = metadataManager.getChainMetadata(submitter.chain);
-      assert(
-        originMetadata.protocol === ProtocolType.Ethereum &&
-          typeof originMetadata.domainId === 'number',
-        'SVM ICA strategy requires an EVM origin domain',
-      );
-      const ica = deriveSvmIcaForStrategy(submitter, originMetadata.domainId);
-      const plannerSigner: TransactionPartialSigner = {
-        address: address(ica.toBase58()),
-        async signTransactions() {
-          throw new Error('SVM ICA planner cannot sign transactions directly');
-        },
-      };
-      signers[chain] = await SealevelSigner.connectWithSigner(
-        metadata,
-        plannerSigner,
-      );
       continue;
     }
 
