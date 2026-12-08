@@ -1579,9 +1579,33 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
     let balance = Arc::new(AtomicU64::new(1));
     let mut mock_evm_provider = MockEvmProvider::new();
     mock_finalized_block_number(&mut mock_evm_provider);
-    mock_get_block(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
-    // The estimate changes after the top-up: the send must not reuse a stale one.
+    // The fee inputs change at the top-up: the send must use the new quote, not the
+    // one computed while the transaction was deferred. Before the top-up, the surged
+    // base fee floor and the default tip give a max fee of 200_000 (tip 100_000).
+    // After it, a base fee of 100_000 surges to 200_000 and the observed tip is
+    // 300_000, so the max fee is 500_000.
+    let block_balance = balance.clone();
+    mock_evm_provider.expect_get_block().returning(move |_| {
+        let base_fee = match block_balance.load(Ordering::Relaxed) {
+            1 => 100,
+            _ => 100_000,
+        };
+        Ok(Some(mock_block(42, base_fee)))
+    });
+    let fee_history_balance = balance.clone();
+    mock_evm_provider
+        .expect_fee_history()
+        .returning(move |_, _, _| {
+            let tip = match fee_history_balance.load(Ordering::Relaxed) {
+                1 => 0,
+                _ => 300_000,
+            };
+            Ok(mock_fee_history(0, tip))
+        });
+    let fresh_max_fee = EthersU256::from(500_000);
+    let fresh_priority_fee = EthersU256::from(300_000);
+    // The gas limit estimate changes after the top-up: the send must not reuse a stale one.
     let estimate_balance = balance.clone();
     mock_evm_provider
         .expect_estimate_gas_limit()
@@ -1600,9 +1624,6 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
         .withf(move |address| *address == signer)
         .returning(move |_| Ok(observed_balance.load(Ordering::Relaxed).into()));
     mock_evm_provider
-        .expect_fee_history()
-        .returning(|_, _, _| Ok(mock_fee_history(0, 0)));
-    mock_evm_provider
         .expect_get_transaction_receipt()
         .returning(|_| Ok(None));
     mock_evm_provider
@@ -1611,7 +1632,11 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
         .returning(move |tx, _| {
             assert_eq!(tx.nonce(), Some(&EthersU256::from(1)));
             assert_eq!(tx.gas(), Some(&fresh_gas_limit));
-            assert_eq!(tx.gas_price(), Some(EthersU256::from(200000)));
+            let TypedTransaction::Eip1559(tx) = tx else {
+                panic!("Expected an EIP-1559 transaction, got {tx:?}");
+            };
+            assert_eq!(tx.max_fee_per_gas, Some(fresh_max_fee));
+            assert_eq!(tx.max_priority_fee_per_gas, Some(fresh_priority_fee));
             Ok(H256::random())
         });
 
@@ -1686,10 +1711,8 @@ async fn test_unaffordable_tx_stays_pending_without_a_nonce_until_top_up() {
     .unwrap();
     let sent = ExpectedEvmTxState {
         nonce: Some(EthersU256::from(1)),
-        gas_price: Some(EthersU256::from(200000)),
-        priority_fee: Some(EthersU256::from(
-            EIP1559_FEE_ESTIMATION_DEFAULT_PRIORITY_FEE,
-        )),
+        gas_price: Some(fresh_max_fee),
+        priority_fee: Some(fresh_priority_fee),
         status: TransactionStatus::Mempool,
         gas_limit: Some(fresh_gas_limit),
         retries: 1,
