@@ -1095,6 +1095,29 @@ describe('buildWarpRouteDiff', () => {
     };
   }
 
+  it('checks a pinned amount-routing tree by address and a type-only tree by type', () => {
+    const actual = onChainConfig(zeroAddress);
+    const expected = expectedConfig();
+    const routing = {
+      type: HookType.AMOUNT_ROUTING,
+      threshold: 10000,
+      lowerHook: { type: HookType.PAUSABLE, owner: OWNER, paused: true },
+      upperHook: { type: HookType.MERKLE_TREE, address: REAL_HOOK },
+    } as const;
+    actual[CHAIN].hook = { ...routing, address: MAILBOX };
+    const diff = () =>
+      buildWarpRouteDiff({
+        onChainWarpConfig: actual,
+        warpRouteConfig: expected,
+      });
+    expected[CHAIN].hook = { ...routing, upperHook: TOKEN_A };
+    expect(diff()).to.have.nested.property(`${CHAIN}.hook.upperHook`);
+    expected[CHAIN].hook.upperHook = REAL_HOOK;
+    expect(diff()).to.deep.equal({});
+    expected[CHAIN].hook.upperHook = { type: HookType.MERKLE_TREE };
+    expect(diff()).to.deep.equal({});
+  });
+
   it('treats an on-chain zero-address hook as unset when the deploy config omits it', () => {
     const diff = buildWarpRouteDiff({
       onChainWarpConfig: onChainConfig(zeroAddress),

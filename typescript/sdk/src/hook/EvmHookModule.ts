@@ -86,6 +86,7 @@ import { DeployedHook, HookFactories, hookFactories } from './contracts.js';
 import {
   collapseMatchingCombinedHookIsmNodes,
   isCombinedHookIsmHookNode,
+  pinAmountRoutingMerkleTrees,
   resolveCombinedHookIsmNodesToAddress,
 } from './utils.js';
 import {
@@ -274,6 +275,15 @@ export class EvmHookModule extends HyperlaneModule<
     const derivedTargetConfig = await this.reader.deriveHookConfig(
       deepCopy(targetConfig),
     );
+    let currentConfig: HookConfig = await this.read();
+    if (
+      typeof targetConfig === 'object' &&
+      targetConfig.type === HookType.AMOUNT_ROUTING
+    ) {
+      if (typeof currentConfig === 'object')
+        currentConfig = { ...currentConfig };
+      pinAmountRoutingMerkleTrees(currentConfig, derivedTargetConfig);
+    }
     let normalizedTargetConfig: HookConfig =
       typeof targetConfig === 'string' &&
       isCombinedHookIsmHookNode(derivedTargetConfig)
@@ -286,7 +296,6 @@ export class EvmHookModule extends HyperlaneModule<
       );
     }
     normalizedTargetConfig = normalizeConfig(normalizedTargetConfig);
-    let currentConfig: HookConfig = await this.read();
     for (const address of opaqueCombinedHookIsmAddresses) {
       currentConfig = collapseMatchingCombinedHookIsmNodes(
         currentConfig,
