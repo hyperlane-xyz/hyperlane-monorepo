@@ -30,8 +30,8 @@ use hyperlane_sealevel_token_lib::{
 };
 use hyperlane_sealevel_token_native::plugin::NativePlugin;
 use hyperlane_test_utils::{
-    get_process_account_metas, get_recipient_ism, initialize_mailbox, mailbox_id,
-    process_instruction, simulate_instruction, MailboxAccounts,
+    assert_transaction_error, get_process_account_metas, get_recipient_ism, initialize_mailbox,
+    mailbox_id, process_instruction, simulate_instruction, MailboxAccounts,
 };
 use serializable_account_meta::SimulationReturnData;
 use solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoaderState};
@@ -488,18 +488,17 @@ async fn handle_executes_warp_calls_and_mailbox_prevents_replay() {
 }
 
 #[tokio::test]
-async fn failed_handle_rolls_back_calls_and_mailbox_delivery() {
+async fn executes_calls_in_order_and_rolls_back_a_failed_batch() {
     let mut test = TestContext::new().await;
-    let message = message(body(vec![
-        native_call(
-            transfer_ownership_instruction(WARP, ica(), Some(Pubkey::new_unique())).unwrap(),
-        ),
-        native_call(
-            set_interchain_security_module_instruction(WARP, ica(), Some(Pubkey::new_unique()))
-                .unwrap(),
-        ),
-    ]));
-    let delivery = test.delivery_instruction(&message).await;
+    let new_owner = Pubkey::new_unique();
+    let new_ism = Pubkey::new_unique();
+    let transfer =
+        native_call(transfer_ownership_instruction(WARP, ica(), Some(new_owner)).unwrap());
+    let set_ism = native_call(
+        set_interchain_security_module_instruction(WARP, ica(), Some(new_ism)).unwrap(),
+    );
+    let revoked = message(body(vec![transfer.clone(), set_ism.clone()]));
+    let delivery = test.delivery_instruction(&revoked).await;
     assert!(test.submit(delivery).await.is_err());
     let state = test.token_state().await;
     assert_eq!(state.owner, Some(ica()));
@@ -507,7 +506,15 @@ async fn failed_handle_rolls_back_calls_and_mailbox_delivery() {
         state.interchain_security_module,
         Some(hyperlane_sealevel_test_ism::id())
     );
-    assert!(!test.delivered(&message).await);
+    assert!(!test.delivered(&revoked).await);
+
+    let ordered = message(body(vec![set_ism, transfer]));
+    let delivery = test.delivery_instruction(&ordered).await;
+    test.submit(delivery).await.unwrap();
+    let state = test.token_state().await;
+    assert_eq!(state.interchain_security_module, Some(new_ism));
+    assert_eq!(state.owner, Some(new_owner));
+    assert!(test.delivered(&ordered).await);
 }
 
 #[tokio::test]
@@ -677,17 +684,17 @@ async fn requires_mailbox_authentication_and_ism_acceptance() {
 #[tokio::test]
 async fn handle_rejects_a_substituted_ica_authority() {
     let mut test = TestContext::new().await;
-    let message = message(body(vec![native_call(
-        transfer_ownership_instruction(WARP, ica(), Some(Pubkey::new_unique())).unwrap(),
-    )]));
+    let message = message(body(vec![]));
     let mut delivery = test.delivery_instruction(&message).await;
     for meta in &mut delivery.accounts {
         if meta.pubkey == ica() {
             meta.pubkey = test.context.payer.pubkey();
         }
     }
-    assert!(test.submit(delivery).await.is_err());
-    assert_eq!(test.token_state().await.owner, Some(ica()));
+    assert_transaction_error(
+        test.submit(delivery).await,
+        TransactionError::InstructionError(0, InstructionError::InvalidArgument),
+    );
     assert!(!test.delivered(&message).await);
 }
 
@@ -962,6 +969,14 @@ async fn enrollment_matches_evm_immutability_and_unenrollment() {
 #[tokio::test]
 async fn configuration_requires_owner_signature_and_supports_ownership_transfer() {
     let mut test = TestContext::new().await;
+    let enrolled_domain = 3;
+    let enrolled_router = H256::repeat_byte(3);
+    test.configure(RouterInstruction::EnrollRemoteRouter(
+        enrolled_domain,
+        enrolled_router,
+    ))
+    .await
+    .unwrap();
     for instruction in [
         RouterInstruction::EnrollRemoteRouter(1, [1; 32].into()),
         RouterInstruction::EnrollRemoteRouters(vec![]),
@@ -971,7 +986,7 @@ async fn configuration_requires_owner_signature_and_supports_ownership_transfer(
             ism: [3; 32].into(),
         }),
         RouterInstruction::EnrollRemoteRouterAndIsms(vec![]),
-        RouterInstruction::UnenrollRemoteRouter(1),
+        RouterInstruction::UnenrollRemoteRouter(enrolled_domain),
         RouterInstruction::UnenrollRemoteRouters(vec![]),
         RouterInstruction::TransferOwnership(None),
     ] {
@@ -979,11 +994,19 @@ async fn configuration_requires_owner_signature_and_supports_ownership_transfer(
             router_config_instruction(ROUTER, test.upgrade_authority.pubkey(), instruction)
                 .unwrap();
         unsigned.accounts[2].is_signer = false;
-        assert!(test.submit(unsigned.clone()).await.is_err());
+        assert_transaction_error(
+            test.submit(unsigned.clone()).await,
+            TransactionError::InstructionError(0, InstructionError::MissingRequiredSignature),
+        );
         unsigned.accounts[2] = AccountMeta::new(test.context.payer.pubkey(), true);
-        assert!(test.submit(unsigned).await.is_err());
+        assert_transaction_error(
+            test.submit(unsigned).await,
+            TransactionError::InstructionError(0, InstructionError::InvalidArgument),
+        );
     }
-    assert!(test.router_config().await.routers.is_empty());
+    let config = test.router_config().await;
+    assert_eq!(config.routers.len(), 1);
+    assert_eq!(config.router(enrolled_domain), enrolled_router);
     let mut wrong_config = router_config_instruction(
         ROUTER,
         test.upgrade_authority.pubkey(),

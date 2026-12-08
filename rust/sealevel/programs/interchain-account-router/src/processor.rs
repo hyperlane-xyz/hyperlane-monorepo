@@ -30,9 +30,7 @@ use crate::{
     accounts::{
         config_address, interchain_account_address, RouterConfig, RouterConfigAccount, CONFIG_SEED,
     },
-    instruction::{
-        CallRemote, CallRemoteWithOverrides, Instruction as RouterInstruction, RemoteRouterAndIsm,
-    },
+    instruction::{CallRemote, CallRemoteWithOverrides, Instruction as RouterInstruction},
     interchain_account_seeds,
     message::{Call, InterchainAccountMessage, SealevelCallData},
 };
@@ -76,33 +74,15 @@ pub fn process_instruction(
         RouterInstruction::Init => initialize(program_id, accounts),
         RouterInstruction::CallRemote(call) => call_remote(program_id, accounts, call),
         RouterInstruction::CallRemoteWithOverrides(call) => {
-            call_remote_with_overrides(program_id, accounts, call)
-        }
-        RouterInstruction::EnrollRemoteRouter(domain, router) => {
-            enroll_remote_router(program_id, accounts, domain, router)
-        }
-        RouterInstruction::EnrollRemoteRouters(routers) => {
-            enroll_remote_routers(program_id, accounts, routers)
-        }
-        RouterInstruction::EnrollRemoteRouterAndIsm(remote) => {
-            enroll_remote_router_and_ism(program_id, accounts, remote)
-        }
-        RouterInstruction::EnrollRemoteRouterAndIsms(remotes) => {
-            enroll_remote_router_and_isms(program_id, accounts, remotes)
-        }
-        RouterInstruction::UnenrollRemoteRouter(domain) => {
-            unenroll_remote_router(program_id, accounts, domain)
-        }
-        RouterInstruction::UnenrollRemoteRouters(domains) => {
-            unenroll_remote_routers(program_id, accounts, domains)
-        }
-        RouterInstruction::TransferOwnership(new_owner) => {
-            transfer_ownership(program_id, accounts, new_owner)
+            let config = accounts.first().ok_or(ProgramError::NotEnoughAccountKeys)?;
+            let mailbox = RouterConfig::load_mailbox(program_id, config)?;
+            dispatch(program_id, accounts, mailbox, call)
         }
         instruction @ (RouterInstruction::GetOwner
         | RouterInstruction::Routers(_)
         | RouterInstruction::Isms(_)
         | RouterInstruction::Domains) => query_router(program_id, accounts, instruction),
+        instruction => update_router(program_id, accounts, instruction),
     }
 }
 
@@ -152,57 +132,11 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     Ok(())
 }
 
-/// Enrolls a remote router with a zero ISM, matching EVM.
-/// Accounts: system, writable config, signer/writable owner.
-fn enroll_remote_router(
+/// Updates router configuration atomically. The current owner funds any additional rent.
+fn update_router(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
-    domain: u32,
-    router: H256,
-) -> ProgramResult {
-    enroll_remote_router_and_ism(
-        program_id,
-        accounts,
-        RemoteRouterAndIsm {
-            domain,
-            router,
-            ism: H256::zero(),
-        },
-    )
-}
-
-/// Enrolls remote routers with zero ISMs. Same accounts as `enroll_remote_router`.
-fn enroll_remote_routers(
-    program_id: &Pubkey,
-    accounts: &[AccountInfo],
-    routers: Vec<(u32, H256)>,
-) -> ProgramResult {
-    let remotes = routers
-        .into_iter()
-        .map(|(domain, router)| RemoteRouterAndIsm {
-            domain,
-            router,
-            ism: H256::zero(),
-        })
-        .collect();
-    enroll_remote_router_and_isms(program_id, accounts, remotes)
-}
-
-/// Enrolls a router/ISM pair. Same accounts as `enroll_remote_router`.
-fn enroll_remote_router_and_ism(
-    program_id: &Pubkey,
-    accounts: &[AccountInfo],
-    remote: RemoteRouterAndIsm,
-) -> ProgramResult {
-    enroll_remote_router_and_isms(program_id, accounts, vec![remote])
-}
-
-/// Enrolls router/ISM pairs atomically, following the Hyp token enrollment pattern.
-/// Accounts: system, writable config, signer/writable owner (funds additional rent).
-fn enroll_remote_router_and_isms(
-    program_id: &Pubkey,
-    accounts: &[AccountInfo],
-    remotes: Vec<RemoteRouterAndIsm>,
+    instruction: RouterInstruction,
 ) -> ProgramResult {
     let [system, config_info, owner] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -211,67 +145,36 @@ fn enroll_remote_router_and_isms(
         return Err(ProgramError::IncorrectProgramId);
     }
     let mut config = RouterConfig::load(program_id, config_info)?;
-    config.ensure_owner_signer(owner)?;
-    for remote in remotes {
-        config.enroll(remote.domain, remote.router, remote.ism)?;
+    if let RouterInstruction::TransferOwnership(new_owner) = instruction {
+        config.transfer_ownership(owner, new_owner)?;
+    } else {
+        config.ensure_owner_signer(owner)?;
+        match instruction {
+            RouterInstruction::EnrollRemoteRouter(domain, router) => {
+                config.enroll(domain, router, H256::zero())?;
+            }
+            RouterInstruction::EnrollRemoteRouters(routers) => {
+                for (domain, router) in routers {
+                    config.enroll(domain, router, H256::zero())?;
+                }
+            }
+            RouterInstruction::EnrollRemoteRouterAndIsm(remote) => {
+                config.enroll(remote.domain, remote.router, remote.ism)?;
+            }
+            RouterInstruction::EnrollRemoteRouterAndIsms(remotes) => {
+                for remote in remotes {
+                    config.enroll(remote.domain, remote.router, remote.ism)?;
+                }
+            }
+            RouterInstruction::UnenrollRemoteRouter(domain) => config.unenroll(domain)?,
+            RouterInstruction::UnenrollRemoteRouters(domains) => {
+                for domain in domains {
+                    config.unenroll(domain)?;
+                }
+            }
+            _ => return Err(ProgramError::InvalidInstructionData),
+        }
     }
-    RouterConfigAccount::from(config).store_with_rent_exempt_realloc(
-        config_info,
-        &Rent::get()?,
-        owner,
-        system,
-    )
-}
-
-/// Removes one router while retaining its ISM. Same accounts as `enroll_remote_router`.
-fn unenroll_remote_router(
-    program_id: &Pubkey,
-    accounts: &[AccountInfo],
-    domain: u32,
-) -> ProgramResult {
-    unenroll_remote_routers(program_id, accounts, vec![domain])
-}
-
-/// Removes routers atomically. Accounts: system, writable config, signer/writable owner.
-fn unenroll_remote_routers(
-    program_id: &Pubkey,
-    accounts: &[AccountInfo],
-    domains: Vec<u32>,
-) -> ProgramResult {
-    let [system, config_info, owner] = accounts else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    if system.key != &system_program::ID {
-        return Err(ProgramError::IncorrectProgramId);
-    }
-    let mut config = RouterConfig::load(program_id, config_info)?;
-    config.ensure_owner_signer(owner)?;
-    for domain in domains {
-        config.unenroll(domain)?;
-    }
-    RouterConfigAccount::from(config).store_with_rent_exempt_realloc(
-        config_info,
-        &Rent::get()?,
-        owner,
-        system,
-    )
-}
-
-/// Transfers or renounces router ownership using shared access control.
-/// Accounts: system, writable config, signer/writable current owner.
-fn transfer_ownership(
-    program_id: &Pubkey,
-    accounts: &[AccountInfo],
-    new_owner: Option<Pubkey>,
-) -> ProgramResult {
-    let [system, config_info, owner] = accounts else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    if system.key != &system_program::ID {
-        return Err(ProgramError::IncorrectProgramId);
-    }
-    let mut config = RouterConfig::load(program_id, config_info)?;
-    config.transfer_ownership(owner, new_owner)?;
     RouterConfigAccount::from(config).store_with_rent_exempt_realloc(
         config_info,
         &Rent::get()?,
@@ -438,9 +341,10 @@ fn handle_message(
 fn call_remote(program_id: &Pubkey, accounts: &[AccountInfo], call: CallRemote) -> ProgramResult {
     let config_info = accounts.first().ok_or(ProgramError::NotEnoughAccountKeys)?;
     let config = RouterConfig::load(program_id, config_info)?;
-    call_remote_with_overrides(
+    dispatch(
         program_id,
         accounts,
+        config.mailbox,
         CallRemoteWithOverrides {
             destination: call.destination,
             router: config.router(call.destination),
@@ -452,18 +356,18 @@ fn call_remote(program_id: &Pubkey, accounts: &[AccountInfo], call: CallRemote) 
 }
 
 /// Accounts: config, owner (signer), mailbox, followed by the seven mailbox
-/// dispatch accounts. Explicit overrides bypass enrollment, matching EVM.
-fn call_remote_with_overrides(
+/// dispatch accounts. Both outbound instructions use the configured mailbox.
+fn dispatch(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
+    configured_mailbox: Pubkey,
     call: CallRemoteWithOverrides,
 ) -> ProgramResult {
-    let [config, owner, mailbox, outbox, dispatch_authority, system, noop, payer, unique, dispatched] =
+    let [_, owner, mailbox, outbox, dispatch_authority, system, noop, payer, unique, dispatched] =
         accounts
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let configured_mailbox = RouterConfig::load_mailbox(program_id, config)?;
     if call.router == H256::zero() {
         return Err(ProgramError::InvalidArgument);
     }
