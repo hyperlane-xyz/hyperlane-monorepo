@@ -1438,9 +1438,9 @@ async fn unaffordable_first_send_defers_without_a_nonce_or_price() {
     }
 }
 
-/// Retries of a transaction whose first, unprotected send failed. The failure leaves
-/// its nonce linked in the nonce db, no nonce on the request, the price it was sent
-/// at stored, and no hashes.
+/// Retries of a transaction whose first, unprotected send failed with a retryable
+/// error. The failure leaves its nonce linked in the nonce db, no nonce on the
+/// request, the price it was sent at stored, and no hashes.
 mod failed_first_send {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::sync::Mutex;
@@ -1452,10 +1452,13 @@ mod failed_first_send {
     use crate::adapter::chains::ethereum::tests::{dummy_evm_tx, ExpectedTxType};
     use crate::adapter::chains::ethereum::{EthereumAdapter, NonceDb};
     use crate::dispatcher::TransactionDb;
+    use crate::error::IsRetryable;
     use crate::tests::evm::test_utils::mock_fee_history;
     use crate::transaction::Transaction;
     use crate::TransactionStatus;
 
+    /// A send error the dispatcher retries rather than drops.
+    const RETRYABLE_SEND_ERROR: &str = "replacement transaction underpriced";
     const GWEI: u64 = 1_000_000_000;
     const MILLI_ETH: u64 = 1_000_000_000_000_000;
     const GAS_LIMIT: u64 = 2_213_892;
@@ -1535,7 +1538,7 @@ mod failed_first_send {
                 sent_requests.lock().unwrap().push(tx.clone());
                 if fails.load(Relaxed) {
                     Err(ChainCommunicationError::CustomError(
-                        "connection reset by peer".into(),
+                        RETRYABLE_SEND_ERROR.into(),
                     ))
                 } else {
                     Ok(H256::random())
@@ -1586,7 +1589,8 @@ mod failed_first_send {
             self.sent.lock().unwrap().clone()
         }
 
-        /// Submits a new transaction whose send fails, and checks the state it leaves.
+        /// Submits a new transaction whose send fails with an error the dispatcher
+        /// retries, and checks the state it leaves.
         async fn tx_after_failed_send(&self) -> Transaction {
             let mut tx = self.new_tx().await;
             self.send_fails.store(true, Relaxed);
@@ -1594,6 +1598,10 @@ mod failed_first_send {
             self.send_fails.store(false, Relaxed);
             assert!(
                 result.is_err() && !matches!(result, Err(LanderError::TxSubmissionDeferred)),
+                "{result:?}"
+            );
+            assert!(
+                result.as_ref().is_err_and(|error| error.is_retryable()),
                 "{result:?}"
             );
             assert_eq!(
