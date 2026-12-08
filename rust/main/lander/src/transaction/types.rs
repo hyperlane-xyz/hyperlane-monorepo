@@ -144,6 +144,8 @@ pub enum DropReason {
     DroppedByChain,
     /// dropped by the submitter
     FailedSimulation,
+    /// dropped by an operator through the relayer API; never resubmitted
+    OperatorRequest,
     /// dropped because of some other reason we are not aware of
     Other(String),
 }
@@ -153,6 +155,7 @@ impl DropReason {
         match self {
             Self::DroppedByChain => "DroppedByChain".to_string(),
             Self::FailedSimulation => "FailedSimulation".to_string(),
+            Self::OperatorRequest => "OperatorRequest".to_string(),
             Self::Other(_) => "Other".to_string(),
         }
     }

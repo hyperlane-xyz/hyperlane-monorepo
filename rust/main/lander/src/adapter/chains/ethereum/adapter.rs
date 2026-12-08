@@ -40,7 +40,10 @@ use crate::{
     adapter::{core::TxBuildingResult, AdaptsChain, GasLimit},
     dispatcher::{PayloadDb, PostInclusionMetricsSource, TransactionDb},
     payload::{FullPayload, PayloadDetails},
-    transaction::{Transaction, TransactionStatus, TransactionUuid, VmSpecificTxData},
+    transaction::{
+        DropReason as TxDropReason, Transaction, TransactionStatus, TransactionUuid,
+        VmSpecificTxData,
+    },
     DispatcherMetrics, LanderError,
 };
 
@@ -948,7 +951,17 @@ impl AdaptsChain for EthereumAdapter {
                     "No tracked transaction UUID for nonce in reorg range"
                 );
             } else if let Some(tx) = self.nonce_manager.state.get_tracked_tx(&tx_uuid).await? {
-                txs.push(tx);
+                // An operator drop is final. Its nonce can still map to the dropped
+                // transaction when another transaction filled it outside Lander.
+                if tx.status == TransactionStatus::Dropped(TxDropReason::OperatorRequest) {
+                    debug!(
+                        ?nonce,
+                        ?tx_uuid,
+                        "Not reprocessing transaction dropped on operator request"
+                    );
+                } else {
+                    txs.push(tx);
+                }
             } else {
                 debug!(
                     ?nonce,
