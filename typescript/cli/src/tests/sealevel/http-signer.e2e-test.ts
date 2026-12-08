@@ -1,22 +1,14 @@
 import { expect } from 'chai';
-import {
-  type KeyPairSigner,
-  createKeyPairSignerFromPrivateKeyBytes,
-  createSignableMessage,
-  getTransactionDecoder,
-  getTransactionEncoder,
-} from '@solana/kit';
+import { createKeyPairSignerFromPrivateKeyBytes } from '@solana/kit';
 
 import { loadProtocolProviders } from '@hyperlane-xyz/deploy-sdk';
-import {
-  HttpServer,
-  type TransactionSignerBackend,
-} from '@hyperlane-xyz/http-registry-server';
+import { HttpServer } from '@hyperlane-xyz/http-registry-server';
 import { FileSystemRegistry } from '@hyperlane-xyz/registry/fs';
 import { SealevelSigner } from '@hyperlane-xyz/sealevel-sdk';
 import { ProtocolType, assert, fromHexString } from '@hyperlane-xyz/utils';
 
 import { createAltVMSigners } from '../../context/altvm.js';
+import { LocalKitSignerBackend } from '../helpers/http-signer-backends.js';
 import {
   HYP_KEY_BY_PROTOCOL,
   REGISTRY_PATH,
@@ -25,37 +17,6 @@ import {
 
 const TOKEN = 'cd'.repeat(32);
 const CHAIN = TEST_CHAIN_METADATA_BY_PROTOCOL.sealevel.CHAIN_NAME_1.name;
-const transactionDecoder = getTransactionDecoder();
-const transactionEncoder = getTransactionEncoder();
-
-class LocalKitSignerBackend implements TransactionSignerBackend {
-  constructor(private readonly signer: KeyPairSigner) {}
-
-  async getAccount() {
-    return { address: this.signer.address, curve: 'ed25519' as const };
-  }
-
-  async healthCheck(): Promise<void> {}
-
-  async signTransaction(
-    protocol: ProtocolType,
-    unsignedTransaction: Uint8Array,
-  ) {
-    assert(protocol === ProtocolType.Sealevel, 'Expected Sealevel transaction');
-    const transaction = transactionDecoder.decode(unsignedTransaction);
-    const [signature] = await this.signer.signMessages([
-      createSignableMessage(Uint8Array.from(transaction.messageBytes)),
-    ]);
-    return {
-      signedTransaction: Uint8Array.from(
-        transactionEncoder.encode({
-          ...transaction,
-          signatures: { ...transaction.signatures, ...signature },
-        }),
-      ),
-    };
-  }
-}
 
 describe('HTTP signer Sealevel e2e', function () {
   this.timeout(120_000);
