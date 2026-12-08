@@ -103,6 +103,10 @@ This monorepo uses [pnpm workspaces](https://pnpm.io/workspaces). Installing dep
 
 If you are using [VSCode](https://code.visualstudio.com/), you can launch the [multi-root workspace](https://code.visualstudio.com/docs/editor/multi-root-workspaces) with `code mono.code-workspace`, install the recommended workspace extensions, and use the editor settings.
 
+### Offline EVM replay
+
+See [Replay Hyperlane transactions with evm2](docs/evm-replay/README.md) for captured Ethereum Mailbox and Warp transactions.
+
 ### Logging
 
 The typescript tooling uses [Pino](https://github.com/pinojs/pino) based logging, which outputs structured JSON logs by default.
