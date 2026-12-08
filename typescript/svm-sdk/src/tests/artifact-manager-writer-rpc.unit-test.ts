@@ -89,6 +89,19 @@ const cases: Case[] = [
       new SvmIsmArtifactManager(rpc).createWriter(IsmType.TEST_ISM, signer),
   },
   {
+    name: 'composite ism',
+    createWriter: (rpc, signer) =>
+      new SvmIsmArtifactManager(rpc).createWriter(IsmType.COMPOSITE, signer),
+  },
+  {
+    name: 'routing message id multisig ism',
+    createWriter: (rpc, signer) =>
+      new SvmIsmArtifactManager(rpc, [DOMAIN_ID]).createWriter(
+        IsmType.ROUTING_MESSAGE_ID_MULTISIG,
+        signer,
+      ),
+  },
+  {
     name: 'hook',
     createWriter: (rpc, signer) =>
       new SvmHookArtifactManager(rpc, DOMAIN_ID).createWriter(
