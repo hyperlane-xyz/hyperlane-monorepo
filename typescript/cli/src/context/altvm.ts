@@ -132,6 +132,13 @@ export type AltVmProtocolRegistry = {
   hasProtocol: (protocol: ProtocolType) => boolean;
 };
 
+function redactKey(text: string, key: string): string {
+  const unprefixedKey = key.replace(/^0x/i, '');
+  if (!unprefixedKey) return text;
+  const escapedKey = unprefixedKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(escapedKey, 'gi'), '[REDACTED]');
+}
+
 /**
  * Creates the AltVM signer of a chain from a private key or an HTTP signer
  * source. `httpClients` is shared across calls so an HTTP signer URL keeps a
@@ -166,12 +173,20 @@ export async function createAltVmSignerFromKey({
       return SealevelSigner.connectWithSigner(metadata, remoteSigner);
     }
     case SignerSourceType.PRIVATE_KEY:
-      return protocolRegistry
-        .getProtocolProvider(metadata.protocol)
-        .createSigner(metadata, {
-          privateKey: source.privateKey,
-          accountAddress,
-        });
+      try {
+        return await protocolRegistry
+          .getProtocolProvider(metadata.protocol)
+          .createSigner(metadata, {
+            privateKey: source.privateKey,
+            accountAddress,
+          });
+      } catch (error: unknown) {
+        // The protocol SDKs may quote an invalid key in their errors.
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `Failed to create the ${metadata.protocol} signer of chain ${metadata.name} from its private key: ${redactKey(message, source.privateKey)}`,
+        );
+      }
     default: {
       const _exhaustive: never = source;
       throw new Error(`Unhandled signer source: ${String(_exhaustive)}`);
