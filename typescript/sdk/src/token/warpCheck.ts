@@ -44,10 +44,7 @@ import {
 } from '../combinedHookIsm/config.js';
 import { isProxy, proxyAdmin } from '../deploy/proxy.js';
 import { HookConfig } from '../hook/types.js';
-import {
-  collectHookTreeNodes,
-  pinAmountRoutingMerkleTrees,
-} from '../hook/utils.js';
+import { collectHookTreeNodes } from '../hook/utils.js';
 import { IsmConfig, IsmType } from '../ism/types.js';
 import { altVmChainLookup } from '../metadata/ChainMetadataManager.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
@@ -1145,10 +1142,6 @@ export function buildWarpRouteDiff({
           );
       }
 
-      pinAmountRoutingMerkleTrees(
-        currentDeployedConfig.hook,
-        expectedDeployedConfig.hook,
-      );
       if (typeof expectedDeployedConfig.hook === 'string') {
         currentDeployedConfig.hook = derivedHookAddress(currentDeployedConfig);
       } else if (isNullish(expectedDeployedConfig.hook)) {

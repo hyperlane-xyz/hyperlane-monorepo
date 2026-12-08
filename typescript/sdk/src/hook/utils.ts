@@ -23,31 +23,6 @@ import {
   WormholeHookConfig,
 } from './types.js';
 
-function merkleTreeReference(hook: HookConfig): Address | undefined {
-  if (typeof hook === 'string') return hook;
-  return hook.type === HookType.MERKLE_TREE ? hook.address : undefined;
-}
-
-// Preserve explicitly pinned tree identities before normalization strips addresses.
-export function pinAmountRoutingMerkleTrees(
-  current: HookConfig | undefined,
-  target: HookConfig | undefined,
-): void {
-  if (typeof target !== 'object' || target.type !== HookType.AMOUNT_ROUTING)
-    return;
-  for (const key of ['lowerHook', 'upperHook'] as const) {
-    const pinned = merkleTreeReference(target[key]);
-    if (!pinned) continue;
-    target[key] = pinned;
-    if (
-      typeof current === 'object' &&
-      current.type === HookType.AMOUNT_ROUTING
-    ) {
-      current[key] = merkleTreeReference(current[key]) ?? current[key];
-    }
-  }
-}
-
 /**
  * Strips the PREDICATE sub-hook from an aggregation hook config.
  * If the aggregation contains exactly one non-predicate hook, unwraps it.

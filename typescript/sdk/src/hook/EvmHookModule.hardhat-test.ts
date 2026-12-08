@@ -4,7 +4,6 @@ import { Signer, ethers } from 'ethers';
 import hre from 'hardhat';
 
 import {
-  AmountRoutingHook__factory,
   CONTRACTS_PACKAGE_VERSION,
   DefaultHook__factory,
   DomainRoutingHook__factory,
@@ -635,12 +634,12 @@ describe('EvmHookModule', async () => {
       expect(initialHookAddress).to.be.equal(hook.serialize().deployedHook);
     });
 
-    it('reuses matching amount-routing hooks and repairs a mismatched validator tree', async () => {
+    it('should not update if a amount routing hook includes an address of an existing hook', async () => {
       const config: AmountRoutingHookConfig = {
         type: HookType.AMOUNT_ROUTING,
         threshold: 1,
         lowerHook: randomHookConfig(0, 2),
-        upperHook: { type: HookType.MERKLE_TREE },
+        upperHook: randomHookConfig(0, 2),
       };
       // create a new hook
       const { hook, initialHookAddress } = await createHook(config);
@@ -657,22 +656,6 @@ describe('EvmHookModule', async () => {
       await expectTxsAndUpdate(hook, expectedConfig, 0);
       expect(eqAddress(initialHookAddress, hook.serialize().deployedHook)).to.be
         .true;
-
-      const tree = await new MerkleTreeHook__factory(signer).deploy(
-        coreAddresses.mailbox,
-      );
-      const reader = new EvmHookReader(multiProvider, chain);
-      // warp apply expands the YAML before updating the router.
-      const expanded = await reader.deriveHookConfig({
-        ...config,
-        upperHook: tree.address,
-      });
-      await hook.update(expanded);
-      const repaired = hook.serialize().deployedHook;
-      const routing = AmountRoutingHook__factory.connect(repaired, signer);
-      expect(await routing.upper()).to.equal(tree.address);
-      await hook.update(expanded);
-      expect(hook.serialize().deployedHook).to.equal(repaired);
     });
 
     const createDeployerOwnedIgpHookConfig =
