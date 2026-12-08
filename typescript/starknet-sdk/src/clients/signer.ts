@@ -80,6 +80,10 @@ export class StarknetSigner
     return this.signerAddress;
   }
 
+  getProvider(): AltVM.IProvider<StarknetAnnotatedTx> {
+    return this;
+  }
+
   getSignerAddress(): string {
     return this.signerAddress;
   }

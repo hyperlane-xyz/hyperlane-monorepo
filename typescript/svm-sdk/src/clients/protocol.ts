@@ -1,6 +1,8 @@
 import type {
   AltVM,
+  ArtifactManagerReadContext,
   ChainMetadataForAltVM,
+  FeeArtifactManagerContext,
   ITransactionSubmitter,
   MinimumRequiredGasByAction,
   ProtocolProvider,
@@ -20,14 +22,16 @@ import type {
   TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
 import { type IRawWarpArtifactManager } from '@hyperlane-xyz/provider-sdk/warp';
-import { type NonEmptyArray, assert, rootLogger } from '@hyperlane-xyz/utils';
+import {
+  type NonEmptyArray,
+  assert,
+  isNullish,
+  rootLogger,
+} from '@hyperlane-xyz/utils';
 import { address as parseAddress } from '@solana/kit';
 
 import { type IRawMailboxArtifactManager } from '@hyperlane-xyz/provider-sdk/mailbox';
-import {
-  type FeeReadContext,
-  type IRawFeeArtifactManager,
-} from '@hyperlane-xyz/provider-sdk/fee';
+import { type IRawFeeArtifactManager } from '@hyperlane-xyz/provider-sdk/fee';
 import { type IRawValidatorAnnounceArtifactManager } from '@hyperlane-xyz/provider-sdk/validator-announce';
 import { SvmMailboxArtifactManager } from '../core/mailbox-artifact-manager.js';
 import { SvmValidatorAnnounceArtifactManager } from '../core/validator-announce-artifact-manager.js';
@@ -44,19 +48,12 @@ import { SvmProvider, WARP_DEPLOY_BASE_LAMPORTS } from './provider.js';
 import { SvmSigner } from './signer.js';
 
 /**
- * Artifact managers read through a multi-URL resilient RPC client. Low-level
- * writers created by these managers read through the signer's RPC.
- *
- * Known limitation: orchestration layers that read through a manager before
- * delegating to its writers (e.g. deploy-sdk's WarpTokenWriter, HookWriter and
- * CoreWriter, whose inherited `read()` and nested ISM/hook/fee readers build
- * managers from chain metadata alone) still read through the resilient client.
- * If the first RPC URL fails mid-apply and the fallback endpoint lags behind
- * the one the signer submits to, those reads can be stale and lead to wrong
- * orchestration decisions — e.g. a failed immutable-type check, or creating a
- * nested ISM/hook/fee instead of updating it. These orchestration decisions can
- * still change which transactions the low-level writers build. To be fixed
- * separately by letting writer flows build managers that read through the signer.
+ * Artifact managers read through a multi-URL resilient RPC client, unless the
+ * caller passes a `readProvider`: then they read through that provider's RPC.
+ * Write flows (e.g. deploy-sdk's writer factories) pass the signer, so their
+ * reads never come from a failover endpoint that may lag behind the one the
+ * signer submits to. Low-level writers created by these managers always read
+ * through the signer's RPC.
  */
 export class SvmProtocolProvider implements ProtocolProvider {
   /** Shared by the read clients of this provider instance only. */
@@ -108,17 +105,19 @@ export class SvmProtocolProvider implements ProtocolProvider {
 
   createIsmArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    context?: { knownDomainIds?: NonEmptyArray<number> },
+    context?: {
+      knownDomainIds?: NonEmptyArray<number>;
+    } & ArtifactManagerReadContext,
   ): IRawIsmArtifactManager {
-    const rpc = this.createReadRpc(chainMetadata);
+    const rpc = this.resolveReadRpc(chainMetadata, context);
     return new SvmIsmArtifactManager(rpc, context?.knownDomainIds);
   }
 
   createHookArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    context?: { mailbox?: string },
+    context?: { mailbox?: string } & ArtifactManagerReadContext,
   ): IRawHookArtifactManager {
-    const rpc = this.createReadRpc(chainMetadata);
+    const rpc = this.resolveReadRpc(chainMetadata, context);
     const mailbox = context?.mailbox
       ? parseAddress(context.mailbox)
       : undefined;
@@ -127,9 +126,9 @@ export class SvmProtocolProvider implements ProtocolProvider {
 
   createWarpArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    _context?: { mailbox?: string },
+    context?: { mailbox?: string } & ArtifactManagerReadContext,
   ): IRawWarpArtifactManager {
-    const rpc = this.createReadRpc(chainMetadata);
+    const rpc = this.resolveReadRpc(chainMetadata, context);
     return new SvmWarpArtifactManager(rpc, {
       chainName: chainMetadata.name,
     });
@@ -137,26 +136,28 @@ export class SvmProtocolProvider implements ProtocolProvider {
 
   createMailboxArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
+    context?: ArtifactManagerReadContext,
   ): IRawMailboxArtifactManager {
-    const rpc = this.createReadRpc(chainMetadata);
+    const rpc = this.resolveReadRpc(chainMetadata, context);
     return new SvmMailboxArtifactManager(rpc, chainMetadata.domainId);
   }
 
   createValidatorAnnounceArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
+    context?: ArtifactManagerReadContext,
   ): IRawValidatorAnnounceArtifactManager {
-    const rpc = this.createReadRpc(chainMetadata);
+    const rpc = this.resolveReadRpc(chainMetadata, context);
     return new SvmValidatorAnnounceArtifactManager(rpc, chainMetadata.domainId);
   }
 
   createFeeArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    context: FeeReadContext,
+    context: FeeArtifactManagerContext,
   ): IRawFeeArtifactManager | null {
-    const rpc = this.createReadRpc(chainMetadata);
+    const rpc = this.resolveReadRpc(chainMetadata, context);
     return new SvmFeeArtifactManager(
       rpc,
-      context,
+      { knownRoutersPerDomain: context.knownRoutersPerDomain },
       { domainId: chainMetadata.domainId, chainName: chainMetadata.name },
       resolveFeeSalt(chainMetadata.name),
     );
@@ -175,6 +176,24 @@ export class SvmProtocolProvider implements ProtocolProvider {
       ISM_DEPLOY_GAS: 0n,
       HOOK_DEPLOY_GAS: 0n,
     };
+  }
+
+  /**
+   * The RPC of the caller's `readProvider` when one is given, else the
+   * failover read client. A `readProvider` that is not a Sealevel provider is
+   * rejected rather than silently replaced by the failover client.
+   */
+  private resolveReadRpc(
+    chainMetadata: ChainMetadataForAltVM,
+    context: ArtifactManagerReadContext | undefined,
+  ): SvmRpc {
+    const readProvider = context?.readProvider;
+    if (isNullish(readProvider)) return this.createReadRpc(chainMetadata);
+    assert(
+      readProvider instanceof SvmProvider,
+      `Read provider for chain ${chainMetadata.name} is not a Sealevel provider`,
+    );
+    return readProvider.getRpc();
   }
 
   /**

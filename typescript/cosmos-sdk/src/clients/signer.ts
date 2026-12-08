@@ -140,6 +140,10 @@ export class CosmosNativeSigner
     this.options = options;
   }
 
+  getProvider(): AltVM.IProvider<EncodeObject> {
+    return this;
+  }
+
   getSignerAddress(): string {
     return this.account.address;
   }
