@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { Wallet } from 'ethers';
 
 import { ProtocolType, assert } from '@hyperlane-xyz/utils';
 
@@ -115,4 +116,67 @@ describe('getSubmitter additionalSubmitterFactories threading', () => {
     expect(builtChildren).to.deep.equal([TxSubmitterType.GNOSIS_TX_BUILDER]);
     expect(submittedSenders).to.deep.equal([sender]);
   });
+});
+
+describe(`the default ${TxSubmitterType.JSON_RPC} submitter factory`, () => {
+  const chain = TestChainName.test1;
+  // Deterministic hardhat/anvil accounts 0 and 1.
+  const SIGNER_KEY =
+    '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
+  const SIGNER_ADDRESS = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
+  const OTHER_KEY =
+    '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+  const OTHER_ADDRESS = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
+
+  interface Case {
+    name: string;
+    privateKey?: string;
+    expectedError?: string;
+  }
+
+  const cases: Case[] = [
+    { name: 'builds the submitter when no privateKey is set' },
+    {
+      name: 'builds the submitter when the privateKey is the chain signer key',
+      privateKey: SIGNER_KEY,
+    },
+    {
+      name: 'rejects a privateKey of another account than the chain signer',
+      privateKey: OTHER_KEY,
+      expectedError: `${TxSubmitterType.JSON_RPC} submitter on ${chain} has a privateKey for ${OTHER_ADDRESS}, but transactions on ${chain} are signed by ${SIGNER_ADDRESS}`,
+    },
+    {
+      name: 'rejects a malformed privateKey',
+      privateKey: `${OTHER_KEY}1`,
+      expectedError: `${TxSubmitterType.JSON_RPC} submitter on ${chain} has an invalid privateKey`,
+    },
+  ];
+
+  for (const { name, privateKey, expectedError } of cases) {
+    it(name, async () => {
+      const multiProvider = MultiProvider.createTestMultiProvider({
+        signer: new Wallet(SIGNER_KEY),
+      });
+      const build = getSubmitter<ProtocolType.Ethereum>(
+        multiProvider,
+        { type: TxSubmitterType.JSON_RPC, chain, privateKey },
+        {},
+      );
+
+      if (!expectedError) {
+        const submitter = await build;
+        expect(submitter).to.be.instanceOf(EV5JsonRpcTxSubmitter);
+        return;
+      }
+
+      const error = await build.then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      assert(error instanceof Error, 'Expected the build to fail');
+      expect(error.message).to.equal(expectedError);
+      expect(error.message.includes(OTHER_KEY)).to.equal(false);
+      expect(error.message.includes(OTHER_KEY.slice(2))).to.equal(false);
+    });
+  }
 });

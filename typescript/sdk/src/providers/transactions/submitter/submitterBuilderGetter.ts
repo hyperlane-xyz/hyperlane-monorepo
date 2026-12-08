@@ -1,6 +1,14 @@
-import { ProtocolType, assert } from '@hyperlane-xyz/utils';
+import { Wallet } from 'ethers';
 
-import { ChainMap, ProtocolMap } from '../../../types.js';
+import {
+  Address,
+  ProtocolType,
+  assert,
+  eqAddress,
+  isNullish,
+} from '@hyperlane-xyz/utils';
+
+import { ChainMap, ChainName, ProtocolMap } from '../../../types.js';
 import { MultiProvider } from '../../MultiProvider.js';
 
 import { EvmIcaTxSubmitter } from './IcaTxSubmitter.js';
@@ -66,12 +74,36 @@ export const routingSenderSubmitterFactory: SubmitterFactory = (
   );
 };
 
+// The errors of an invalid key quote it, so they are replaced by one that
+// names the chain only.
+function getKeyAddress(chain: ChainName, privateKey: string): Address {
+  try {
+    return new Wallet(privateKey).address;
+  } catch {
+    throw new Error(
+      `${TxSubmitterType.JSON_RPC} submitter on ${chain} has an invalid privateKey`,
+    );
+  }
+}
+
 const EVM_SUBMITTERS_FACTORIES: Record<string, SubmitterFactory> = {
-  [TxSubmitterType.JSON_RPC]: (multiProvider, metadata) => {
+  [TxSubmitterType.JSON_RPC]: async (multiProvider, metadata) => {
     assert(
       metadata.type === TxSubmitterType.JSON_RPC,
       `Invalid metadata type: ${metadata.type}, expected ${TxSubmitterType.JSON_RPC}`,
     );
+    // The chain signer sends the transactions, so a privateKey or signerUrl
+    // is only accepted when it is the one of that signer.
+    if (!isNullish(metadata.privateKey)) {
+      const keyAddress = getKeyAddress(metadata.chain, metadata.privateKey);
+      const signerAddress = await multiProvider.getSignerAddress(
+        metadata.chain,
+      );
+      assert(
+        eqAddress(keyAddress, signerAddress),
+        `${TxSubmitterType.JSON_RPC} submitter on ${metadata.chain} has a privateKey for ${keyAddress}, but transactions on ${metadata.chain} are signed by ${signerAddress}`,
+      );
+    }
     return new EV5JsonRpcTxSubmitter(multiProvider, metadata);
   },
   [TxSubmitterType.IMPERSONATED_ACCOUNT]: (multiProvider, metadata) => {
