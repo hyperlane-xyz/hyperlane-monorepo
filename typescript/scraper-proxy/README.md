@@ -330,7 +330,10 @@ The range stores heights and IDs. Full rows are read only for IDs that at least
 one browser needs, in batches of 64 with at most two fact queries in flight.
 Block-only subscriptions skip message reads. Explorer outbound queues share
 a 32 MiB limit across sockets. When this budget fills, the subscriber holding
-the most queued bytes not shared with other sockets is disconnected first.
+the most queued bytes not shared with other sockets is disconnected first. If
+no other subscriber holds more unshared bytes than the one enqueueing, the
+subscriber with the largest total backlog goes instead, even if every frame it
+holds is shared.
 Queued scans recheck subscriber interest before issuing database work.
 
 Range reads run on at most four domains concurrently. The source retains at
