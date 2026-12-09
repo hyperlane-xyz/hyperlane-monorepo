@@ -220,9 +220,14 @@ export class MessageSource {
   }
 
   private invalidate(entry: Entry) {
-    // A queued encoding keeps its row's whole rows map reachable; empty it so
-    // only that row outlives the facts.
-    if (entry.facts) this.projections.get(entry.facts)?.deref()?.clear();
+    // A queued encoding keeps its frame's row, that row's frames and its
+    // fact's rows reachable; drop both so only the queued frame outlives the
+    // facts.
+    const rows = entry.facts && this.projections.get(entry.facts)?.deref();
+    if (rows) {
+      for (const row of rows.values()) if (row) this.frames.delete(row.data);
+      rows.clear();
+    }
     this.bytes -= entry.bytes;
     entry.bytes = 0;
     entry.value = undefined;

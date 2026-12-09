@@ -1056,9 +1056,9 @@ function exposeGc() {
   };
 }
 
-function cachedSource() {
+function cachedSource(messageHeads = initialHeads) {
   return new MessageSource({
-    messageHeads: initialHeads,
+    messageHeads,
     async *messageChanges() {
       yield [];
     },
@@ -1101,34 +1101,47 @@ void it('lets other frames go while their encodings are queued', async () => {
   assert.equal(queued.length, 3);
 });
 
-void it('frees sibling rows of invalidated facts while one encoding is queued', async () => {
-  const collect = exposeGc();
-  const source = cachedSource();
-  await source.currentHeads();
-  const encode = sharedEncoder(true);
-  const queued: Buffer[] = [];
-  const siblings: WeakRef<object>[] = [];
-  for (const confirmations of [0, 1])
-    source.subscribe(
-      policy(confirmations),
-      undefined,
-      (frame) => {
-        const message = encode(frame);
-        // One stalled socket keeps its encoding; the other drained.
-        if (confirmations === 0) queued.push(message);
-        else siblings.push(new WeakRef(frame), new WeakRef(message));
-      },
-      assert.fail,
-    );
-  await source.refresh(['a']);
-  assert.equal(queued.length, 1);
-  assert.equal(siblings.length, 2);
-  source.invalidateIds(['a']);
-  const live = () => siblings.filter((ref) => ref.deref()).length;
-  await collect(() => live() === 0);
-  assert.equal(live(), 0);
-  assert.equal(queued.length, 1);
-});
+// Confirmations 0 and 1 project separate rows, unless indexing lags far
+// enough that both resolve to the same frontier and share one row.
+const lagging = async () =>
+  new Map(
+    [1, 2].map((domain) => [
+      domain,
+      { head: 10n, indexed: 8n, confirmed: 5n, hash: undefined },
+    ]),
+  );
+for (const [name, heads] of [
+  ['separate rows', initialHeads],
+  ['a shared row', lagging],
+] as const)
+  void it(`frees sibling frames of invalidated facts with ${name} while one encoding is queued`, async () => {
+    const collect = exposeGc();
+    const source = cachedSource(heads);
+    await source.currentHeads();
+    const encode = sharedEncoder(true);
+    const queued: Buffer[] = [];
+    const siblings: WeakRef<object>[] = [];
+    for (const confirmations of [0, 1])
+      source.subscribe(
+        policy(confirmations),
+        undefined,
+        (frame) => {
+          const message = encode(frame);
+          // One stalled socket keeps its encoding; the other drained.
+          if (confirmations === 0) queued.push(message);
+          else siblings.push(new WeakRef(frame), new WeakRef(message));
+        },
+        assert.fail,
+      );
+    await source.refresh(['a']);
+    assert.equal(queued.length, 1);
+    assert.equal(siblings.length, 2);
+    source.invalidateIds(['a']);
+    const live = () => siblings.filter((ref) => ref.deref()).length;
+    await collect(() => live() === 0);
+    assert.equal(live(), 0);
+    assert.equal(queued.length, 1);
+  });
 
 void it('keeps no rows, frames or encodings for cached facts once nothing holds them', async () => {
   const collect = exposeGc();
