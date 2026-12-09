@@ -451,8 +451,10 @@ impl Debug for MessageDbLoader {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "MessageDbLoader {{ filters: {:?}, migration_iterator: {:?}, destination_iterators: {:?}}}",
-            self.filters,
+            "MessageDbLoader {{ message_whitelist: {:?}, message_blacklist: {:?}, address_blacklist: {:?}, migration_iterator: {:?}, destination_iterators: {:?}}}",
+            self.filters.whitelist,
+            self.filters.blacklist,
+            self.filters.address_blacklist,
             self.migration_iterator,
             self.destination_iterators,
         )
