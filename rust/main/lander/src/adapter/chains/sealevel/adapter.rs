@@ -30,7 +30,7 @@ use hyperlane_base::{
             client_builder::SealevelRpcClientBuilder, ConnectionConf, PriorityFeeOracle,
             SealevelKeypair, TransactionSubmitter,
         },
-        BuildableWithSignerConf, ChainConf, ChainConnectionConf, RawChainConf, SignerConf,
+        BuildableWithSignerConf, ChainConf, ChainConnectionConf, SignerConf,
     },
     CoreMetrics,
 };
@@ -49,7 +49,7 @@ use crate::{
             SealevelTxPrecursor,
         },
         core::TxBuildingResult,
-        AdaptsChain, GasLimit,
+        AdaptsChain,
     },
     error::{self, LanderError},
     payload::{FullPayload, PayloadDetails},
@@ -82,11 +82,7 @@ pub struct SealevelAdapter {
 }
 
 impl SealevelAdapter {
-    pub fn new(
-        conf: ChainConf,
-        raw_conf: RawChainConf,
-        metrics: &CoreMetrics,
-    ) -> eyre::Result<Self> {
+    pub fn new(conf: ChainConf, metrics: &CoreMetrics) -> eyre::Result<Self> {
         let connection_conf = get_connection_conf(&conf);
         let urls = connection_conf.urls.expose_secret();
         let chain_info = conf.metrics_conf().chain;
@@ -119,7 +115,6 @@ impl SealevelAdapter {
 
         Self::new_internal(
             conf,
-            raw_conf,
             Arc::new(client),
             Arc::new(provider),
             oracle,
@@ -129,7 +124,6 @@ impl SealevelAdapter {
 
     fn new_internal(
         conf: ChainConf,
-        _raw_conf: RawChainConf,
         client: Arc<dyn SubmitSealevelRpc>,
         provider: Arc<dyn SealevelProviderForLander>,
         oracle: Arc<dyn PriorityFeeOracle>,
@@ -362,17 +356,6 @@ impl SealevelAdapter {
 
 #[async_trait]
 impl AdaptsChain for SealevelAdapter {
-    async fn estimate_gas_limit(
-        &self,
-        payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError> {
-        info!(?payload, "estimating payload");
-        let not_estimated = SealevelTxPrecursor::from_payload(payload);
-        let estimated = self.estimate(&not_estimated).await?;
-        info!(?payload, ?estimated, "estimated payload");
-        Ok(Some(estimated.estimate.compute_units.into()))
-    }
-
     async fn build_transactions(&self, payloads: &[FullPayload]) -> Vec<TxBuildingResult> {
         info!(?payloads, "building transactions for payloads");
         let payloads_and_precursors = payloads

@@ -1,23 +1,21 @@
 #![allow(clippy::enum_variant_names)]
 #![allow(missing_docs)]
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use ethers::middleware::gas_escalator::InitialSendFailurePolicy;
 use ethers::providers::Middleware;
 use ethers_contract::builders::ContractCall;
 use hyperlane_core::{
-    Announcement, ChainResult, ContractLocator, HyperlaneAbi, HyperlaneChain, HyperlaneContract,
-    HyperlaneDomain, HyperlaneProvider, SignedType, TxOutcome, ValidatorAnnounce,
-    ValidatorAnnounceSubmission, H160, H256, U256,
+    Announcement, ChainResult, ContractLocator, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
+    HyperlaneProvider, SignedType, TxOutcome, ValidatorAnnounce, ValidatorAnnounceSubmission, H160,
+    H256, U256,
 };
 use tracing::{instrument, trace};
 
 use crate::{
-    interfaces::i_validator_announce::{
-        IValidatorAnnounce as EthereumValidatorAnnounceInternal, IVALIDATORANNOUNCE_ABI,
-    },
+    interfaces::i_validator_announce::IValidatorAnnounce as EthereumValidatorAnnounceInternal,
     tx::{
         fill_tx_gas_params, fill_tx_nonce, report_tx, report_tx_with_status,
         TransactionDispatchOutcome,
@@ -243,16 +241,6 @@ where
                 }
             }
         })
-    }
-}
-
-pub struct EthereumValidatorAnnounceAbi;
-
-impl HyperlaneAbi for EthereumValidatorAnnounceAbi {
-    const SELECTOR_SIZE_BYTES: usize = 4;
-
-    fn fn_map() -> HashMap<Vec<u8>, &'static str> {
-        crate::extract_fn_map(&IVALIDATORANNOUNCE_ABI)
     }
 }
 

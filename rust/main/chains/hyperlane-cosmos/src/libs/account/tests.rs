@@ -1,5 +1,3 @@
-use std::str::FromStr;
-
 use cosmrs::crypto::PublicKey;
 
 use crypto::decompress_public_key;

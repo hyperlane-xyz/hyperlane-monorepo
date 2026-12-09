@@ -4,7 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
-use crate::adapter::{AdaptsChain, GasLimit, TxBuildingResult};
+use crate::adapter::{AdaptsChain, TxBuildingResult};
 use crate::dispatcher::{DispatcherMetrics, DispatcherState};
 use crate::tests::test_utils::{dummy_tx, tmp_dbs};
 use crate::transaction::{Transaction, TransactionStatus, TransactionUuid};
@@ -22,9 +22,6 @@ struct BatchAdapter {
 
 #[async_trait]
 impl AdaptsChain for BatchAdapter {
-    async fn estimate_gas_limit(&self, _: &FullPayload) -> Result<Option<GasLimit>, LanderError> {
-        unimplemented!()
-    }
     async fn build_transactions(&self, _: &[FullPayload]) -> Vec<TxBuildingResult> {
         unimplemented!()
     }

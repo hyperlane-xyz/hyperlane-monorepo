@@ -19,7 +19,7 @@ use solana_transaction_status::{
     TransactionStatus as SealevelTransactionStatus, UiConfirmedBlock, UiTransactionStatusMeta,
 };
 
-use hyperlane_base::settings::{ChainConf, RawChainConf};
+use hyperlane_base::settings::ChainConf;
 use hyperlane_core::{ChainResult, H512};
 use hyperlane_sealevel::{
     fallback::SubmitSealevelRpc, PriorityFeeOracle, SealevelKeypair, SealevelProviderForLander,
@@ -148,7 +148,6 @@ pub fn adapter() -> SealevelAdapter {
 }
 
 pub fn adapter_config(conf: ChainConf) -> SealevelAdapter {
-    let raw_conf = RawChainConf::default();
     let client = mock_client();
     let oracle = MockOracle::new();
     let provider = create_default_mock_svm_provider();
@@ -156,7 +155,6 @@ pub fn adapter_config(conf: ChainConf) -> SealevelAdapter {
 
     SealevelAdapter::new_internal(
         conf,
-        raw_conf,
         Arc::new(client),
         Arc::new(provider),
         Arc::new(oracle),

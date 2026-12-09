@@ -11,7 +11,7 @@ use crate::adapter::chains::tron::{
     conf::create_signer, precursor::Precursor, submit::submit_transaction,
 };
 use crate::{
-    adapter::{chains::tron::TronTxPrecursor, AdaptsChain, GasLimit, TxBuildingResult},
+    adapter::{chains::tron::TronTxPrecursor, AdaptsChain, TxBuildingResult},
     payload::PayloadDetails,
     transaction::Transaction,
     DispatcherMetrics, FullPayload, LanderError, TransactionStatus,
@@ -56,14 +56,6 @@ impl TronAdapter<TronProvider> {
 
 #[async_trait]
 impl<P: TronProviderForLander> AdaptsChain for TronAdapter<P> {
-    /// Simulates Payload and returns its gas limit. Called in the Building Stage (PayloadDispatcher)
-    async fn estimate_gas_limit(
-        &self,
-        _payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError> {
-        todo!()
-    }
-
     /// Performs batching if available. Internally estimates gas limit for batch as well. Called in the Building Stage (PayloadDispatcher)
     async fn build_transactions(&self, payloads: &[FullPayload]) -> Vec<TxBuildingResult> {
         // we only support single payload transactions for now

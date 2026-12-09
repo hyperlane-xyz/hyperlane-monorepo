@@ -270,7 +270,6 @@ impl Harness {
             DispatcherMetrics::new(registry.clone()).expect("dispatcher metrics");
         let settings = DispatcherSettings {
             chain_conf: conf,
-            raw_chain_conf: Default::default(),
             domain: domain(),
             db: DatabaseOrPath::Path(db_path.to_path_buf()),
             metrics: core_metrics,

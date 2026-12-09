@@ -39,12 +39,6 @@ pub struct TxBuildingResult {
 /// The `AdaptsChain` trait is implemented by adapters for different VMs, stacks and chains, allowing the `PayloadDispatcher` to interact with them in a generic way.
 #[async_trait]
 pub trait AdaptsChain: Send + Sync {
-    /// Simulates Payload and returns its gas limit. Called in the Building Stage (PayloadDispatcher)
-    async fn estimate_gas_limit(
-        &self,
-        payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError>;
-
     /// Performs batching if available. Internally estimates gas limit for batch as well. Called in the Building Stage (PayloadDispatcher)
     async fn build_transactions(&self, payloads: &[FullPayload]) -> Vec<TxBuildingResult>;
 
@@ -139,18 +133,6 @@ pub trait AdaptsChain: Send + Sync {
     /// NOP as a default implementation.
     async fn post_finalized(&self) -> Result<(), LanderError> {
         Ok(())
-    }
-
-    // methods below are excluded from the MVP
-
-    /// Checks if a nonce gap exists in transactions submitted by the PayloadDispatcher via this adapter
-    async fn nonce_gap_exists(&self) -> bool {
-        todo!()
-    }
-
-    /// Replaces calldata in this tx with a transfer-to-self, to use its payload(s) for filling a nonce gap
-    async fn replace_tx(&self, _tx: &Transaction) -> Result<(), LanderError> {
-        todo!()
     }
 
     /// Returns the polling interval for checking if transactions need reprocessing.

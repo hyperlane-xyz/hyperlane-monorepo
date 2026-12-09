@@ -1,7 +1,6 @@
 #![allow(clippy::enum_variant_names)]
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -14,17 +13,14 @@ use tracing::{instrument, warn};
 
 use futures_util::future::{join_all, try_join};
 use hyperlane_core::{
-    ChainResult, ContractLocator, HyperlaneAbi, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
+    ChainResult, ContractLocator, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
     HyperlaneMessage, HyperlaneProvider, InterchainSecurityModule, Metadata, ModuleType,
     RawHyperlaneMessage, H256, U256,
 };
 use num_traits::cast::FromPrimitive;
 
 use crate::interfaces::i_aggregation_ism::IAggregationIsm;
-use crate::interfaces::i_interchain_security_module::{
-    IInterchainSecurityModule as EthereumInterchainSecurityModuleInternal,
-    IINTERCHAINSECURITYMODULE_ABI,
-};
+use crate::interfaces::i_interchain_security_module::IInterchainSecurityModule as EthereumInterchainSecurityModuleInternal;
 use crate::interfaces::i_rate_limited_ism::IRateLimitedIsm;
 use crate::interfaces::i_routing_ism::IRoutingIsm;
 use crate::interfaces::i_trusted_relayer_ism::ITrustedRelayerIsm;
@@ -357,16 +353,6 @@ where
             &AtomicUsize::new(MAX_ISM_NODES),
         )
         .await
-    }
-}
-
-pub struct EthereumInterchainSecurityModuleAbi;
-
-impl HyperlaneAbi for EthereumInterchainSecurityModuleAbi {
-    const SELECTOR_SIZE_BYTES: usize = 4;
-
-    fn fn_map() -> HashMap<Vec<u8>, &'static str> {
-        crate::extract_fn_map(&IINTERCHAINSECURITYMODULE_ABI)
     }
 }
 

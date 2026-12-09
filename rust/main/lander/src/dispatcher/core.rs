@@ -10,7 +10,7 @@ use tokio::{sync::Mutex, task::JoinHandle};
 
 use hyperlane_base::{
     db::{HyperlaneRocksDB, DB},
-    settings::{ChainConf, RawChainConf},
+    settings::ChainConf,
     CoreMetrics,
 };
 use hyperlane_core::HyperlaneDomain;
@@ -34,8 +34,6 @@ const SUBMITTER_CHANNEL_SIZE: usize = 1_000;
 pub struct DispatcherSettings {
     // settings needed for the protocol-specific adapter
     pub chain_conf: ChainConf,
-    /// settings needed for chain-specific adapter
-    pub raw_chain_conf: RawChainConf,
     pub domain: HyperlaneDomain,
     pub db: DatabaseOrPath,
     pub metrics: Arc<CoreMetrics>,

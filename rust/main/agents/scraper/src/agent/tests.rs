@@ -66,7 +66,6 @@ fn generate_test_scraper_settings() -> ScraperSettings {
                 mev_submission: None,
             }),
             metrics_conf: PrometheusMiddlewareConf {
-                contracts: HashMap::new(),
                 chain: None,
                 rpc_role: Default::default(),
             },

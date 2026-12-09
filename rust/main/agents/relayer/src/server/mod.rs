@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::env;
 use std::sync::Arc;
 
 use axum::Router;
@@ -17,11 +16,8 @@ use crate::msg::op_queue::OpQueue;
 use crate::msg::pending_message::MessageContext;
 use crate::msg::runtime_denylist::RuntimeDenylist;
 
-use crate::server::environment_variable::EnvironmentVariableApi;
-
 pub const ENDPOINT_MESSAGES_QUEUE_SIZE: usize = 100;
 
-pub mod environment_variable;
 pub mod evm;
 pub mod igp;
 pub mod merkle_tree_insertions;
@@ -159,13 +155,6 @@ impl Server {
         }
         if let Some(chains) = self.dispatcher_command_entrypoints {
             router = router.merge(evm::nonce::ServerState::new(chains).router());
-        }
-
-        let expose_environment_variable_endpoint =
-            env::var("HYPERLANE_RELAYER_ENVIRONMENT_VARIABLE_ENDPOINT_ENABLED")
-                .is_ok_and(|v| v == "true");
-        if expose_environment_variable_endpoint {
-            router = router.merge(EnvironmentVariableApi::new().router());
         }
 
         router

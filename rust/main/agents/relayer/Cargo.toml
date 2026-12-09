@@ -87,13 +87,12 @@ tracing-subscriber.workspace = true
 hyperlane-test = { path = "../../hyperlane-test" }
 hyperlane-base = { path = "../../hyperlane-base", features = ["test-utils"] }
 hyperlane-core = { path = "../../hyperlane-core", features = ["agent", "async", "matching-list", "test-utils"] }
-ethers-prometheus = { path = "../../ethers-prometheus", features = ["serde"] }
+ethers-prometheus = { path = "../../ethers-prometheus" }
 tempfile.workspace = true
 
 [features]
-default = ["color-eyre", "oneline-errors"]
+default = ["oneline-errors"]
 oneline-errors = ["hyperlane-base/oneline-errors"]
-color-eyre = ["hyperlane-base/color-eyre"]
 test-utils = ["hyperlane-base/test-utils"]
 memory-profiling = ["dep:ctrlc", "dep:dhat"]
 aleo = ["dep:hyperlane-aleo", "hyperlane-base/aleo", "lander/aleo"]

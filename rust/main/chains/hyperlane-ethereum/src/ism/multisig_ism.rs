@@ -1,7 +1,6 @@
 #![allow(clippy::enum_variant_names)]
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,13 +8,11 @@ use ethers::providers::Middleware;
 use tracing::instrument;
 
 use hyperlane_core::{
-    ChainResult, ContractLocator, HyperlaneAbi, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
+    ChainResult, ContractLocator, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
     HyperlaneMessage, HyperlaneProvider, MultisigIsm, RawHyperlaneMessage, H256,
 };
 
-use crate::interfaces::i_multisig_ism::{
-    IMultisigIsm as EthereumMultisigIsmInternal, IMULTISIGISM_ABI,
-};
+use crate::interfaces::i_multisig_ism::IMultisigIsm as EthereumMultisigIsmInternal;
 use crate::{BuildableWithProvider, ConnectionConf, EthereumProvider};
 
 impl<M> std::fmt::Display for EthereumMultisigIsmInternal<M>
@@ -111,15 +108,5 @@ where
             .await?;
         let validators: Vec<H256> = validator_addresses.iter().map(|&x| H256::from(x)).collect();
         Ok((validators, threshold))
-    }
-}
-
-pub struct EthereumMultisigIsmAbi;
-
-impl HyperlaneAbi for EthereumMultisigIsmAbi {
-    const SELECTOR_SIZE_BYTES: usize = 4;
-
-    fn fn_map() -> HashMap<Vec<u8>, &'static str> {
-        crate::extract_fn_map(&IMULTISIGISM_ABI)
     }
 }

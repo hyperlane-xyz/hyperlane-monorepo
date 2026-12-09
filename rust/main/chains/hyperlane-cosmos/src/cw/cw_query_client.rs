@@ -245,7 +245,6 @@ impl CwQueryClient {
 mod test {
     use std::str::FromStr;
 
-    use cometbft_rpc::client::CompatMode;
     use hyperlane_metric::prometheus_metric::PrometheusClientMetrics;
     use url::Url;
 
