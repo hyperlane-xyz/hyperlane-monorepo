@@ -38,17 +38,27 @@ const METHODS_TO_NOT_RETRY_ON_UNDERPRICED: &[&str] =
 const METHODS_TO_NOT_RETRY_ON_INSUFFICIENT_FUNDS: &[&str] =
     &["eth_sendRawTransaction", "eth_sendTransaction"];
 
+const ESTIMATE_EXECUTION_ERRORS: &[&str] = &[
+    "out of gas",
+    "gas required exceeds",
+    "intrinsic gas too low",
+    "insufficient funds",
+];
+
 /// Whether an error should count toward demoting the provider. A contract revert or
-/// a failed gas estimate (revert, out of gas) means the provider answered, so it says
-/// nothing about the provider's health. Transport, timeout, rate-limit and other
-/// JSON-RPC errors, such as an unsupported method, still count.
+/// a gas estimate that fails in execution (out of gas) means the provider answered,
+/// so it says nothing about the provider's health. Transport, timeout, rate-limit and
+/// other JSON-RPC errors, such as an unsupported method, still count.
 fn is_provider_failure(method: &str, error: &HttpClientError) -> bool {
     let HttpClientError::JsonRpcError(e) = error else {
         return true;
     };
-    !(method == "eth_estimateGas"
-        || e.code == 3
-        || e.message.to_ascii_lowercase().contains("revert"))
+    let msg = e.message.to_ascii_lowercase();
+    let execution_failure = e.code == 3
+        || msg.contains("revert")
+        || (method == "eth_estimateGas"
+            && ESTIMATE_EXECUTION_ERRORS.iter().any(|m| msg.contains(m)));
+    !execution_failure
 }
 
 /// Figure out how best to handle a response from an HTTP client.
@@ -144,6 +154,13 @@ mod tests {
 
     #[test]
     fn provider_errors_are_failures() {
+        assert!(is_provider_failure(
+            "eth_estimateGas",
+            &rpc_error(
+                -32601,
+                "the method eth_estimateGas does not exist/is not available"
+            )
+        ));
         assert!(is_provider_failure(
             "eth_call",
             &rpc_error(-32601, "method not found")
