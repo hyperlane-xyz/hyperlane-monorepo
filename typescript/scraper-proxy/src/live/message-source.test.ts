@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { once, EventEmitter } from 'node:events';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { sharedEncoder } from './broadcast-queue.js';
 import { MessageSource } from './message-source.js';
 import { collectMessageFacts, projectMessage } from './message-facts.js';
 
@@ -1035,4 +1038,74 @@ void it('reuses cached facts when a deeper subscriber expands history', async ()
   for (let i = 0; i < 10; i++) await nextTurn();
   // The backward fill re-reads h13-h15 changes but keeps their cached facts.
   assert.deepEqual(reads, ['h11', 'h12', 'h13', 'h14', 'h15', 'h16']);
+});
+
+function exposeGc() {
+  setFlagsFromString('--expose-gc');
+  const gc: unknown = runInNewContext('gc');
+  assert(typeof gc === 'function');
+  // A WeakRef target created or dereferenced in a job survives that job, so
+  // every gc runs a turn after the last check.
+  return async (done: () => boolean = () => false) => {
+    for (let i = 0; i < 10; i++) {
+      await nextTurn();
+      gc();
+      await nextTurn();
+      if (done()) return;
+    }
+  };
+}
+
+function cachedSource() {
+  return new MessageSource({
+    messageHeads: initialHeads,
+    async *messageChanges() {
+      yield [];
+    },
+    messageFacts: async (ids) => collectMessageFacts(ids.map((id) => fact(id))),
+  });
+}
+
+void it('reuses an encoding while something still holds it', async () => {
+  const collect = exposeGc();
+  const source = cachedSource();
+  await source.currentHeads();
+  const encode = sharedEncoder();
+  // Holds only the encoded Buffer, as a queue or an in-flight send does.
+  const held: Buffer[] = [];
+  source.subscribe(
+    policy(),
+    undefined,
+    (frame) => held.push(encode(frame)),
+    assert.fail,
+  );
+  await source.refresh(['a']);
+  await collect();
+  await source.refresh(['a']);
+  assert.equal(held.length, 2);
+  assert.equal(held[0], held[1]);
+});
+
+void it('keeps no rows or frames for cached facts once nothing holds them', async () => {
+  const collect = exposeGc();
+  const source = cachedSource();
+  await source.currentHeads();
+  const refs: WeakRef<object>[] = [];
+  for (const confirmations of [0, 1])
+    source.subscribe(
+      policy(confirmations),
+      undefined,
+      (frame) => {
+        refs.push(new WeakRef(frame));
+        if (typeof frame.data === 'object' && frame.data)
+          refs.push(new WeakRef(frame.data));
+      },
+      assert.fail,
+    );
+  await source.refresh(['a', 'b']);
+  assert.equal(refs.length, 8);
+  const live = () => refs.filter((ref) => ref.deref()).length;
+  await collect(() => live() === 0);
+  assert(source.metrics().factBytes > 0, 'facts are still cached');
+  assert.equal(live(), 0);
 });

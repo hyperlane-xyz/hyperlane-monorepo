@@ -152,3 +152,27 @@ export class BroadcastQueue {
     }
   }
 }
+
+export function serialize(message: Record<string, unknown>): Buffer {
+  // Explorer broadcasts share this payload; encode UTF-8 once for every recipient.
+  return Buffer.from(JSON.stringify(message));
+}
+
+/**
+ * Encodes each frame once. A queued or in-flight encoding keeps its frame, and
+ * so the cached row the frame was built from, reachable for the next
+ * publication to share.
+ */
+export function sharedEncoder() {
+  const encoded = new WeakMap<object, Buffer>();
+  const frames = new WeakMap<Buffer, object>();
+  return (frame: Record<string, unknown>) => {
+    let message = encoded.get(frame);
+    if (!message) {
+      message = serialize(frame);
+      encoded.set(frame, message);
+      frames.set(message, frame);
+    }
+    return message;
+  };
+}
