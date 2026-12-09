@@ -57,36 +57,17 @@ void describe('scraper database SQL', () => {
     assert.deepEqual(select.values, [10, 500]);
 
     const count = buildCount('message_view', {
-      distinct_on: ['origin_domain'],
       limit: 2,
-      offset: 1,
+      order_by: { nonce: 'desc' },
     });
     assert.equal(
       count.sql,
-      'SELECT COUNT(*)::int AS count FROM (SELECT DISTINCT ON ("origin_domain") 1 FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" LIMIT $1 OFFSET $2) AS rows',
+      'SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" ORDER BY "nonce" DESC LIMIT $1) AS rows',
     );
-    assert.deepEqual(count.values, [2, 1]);
-  });
-
-  void it('builds column and distinct aggregate counts', () => {
+    assert.deepEqual(count.values, [2]);
     assert.equal(
-      buildCount(
-        'message_view',
-        {},
-        {
-          columns: ['origin_domain'],
-          distinct: true,
-        },
-      ).sql,
-      'SELECT COUNT(DISTINCT "origin_domain")::int AS count FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view"',
-    );
-    assert.equal(
-      buildCount(
-        'message_view',
-        { limit: 10, order_by: { nonce: 'desc' } },
-        { columns: ['origin_domain', 'destination_domain'], distinct: true },
-      ).sql,
-      'SELECT COUNT(DISTINCT ("origin_domain", "destination_domain"))::int AS count FROM (SELECT "origin_domain", "destination_domain" FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" ORDER BY "nonce" DESC LIMIT $1) AS rows',
+      buildCount('message_view').sql,
+      'SELECT COUNT(*)::int AS count FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view"',
     );
   });
 

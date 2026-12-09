@@ -6,13 +6,7 @@ import {
   PROJECTED_MESSAGE_QUERY,
   PROVISIONAL_MESSAGE_QUERY,
 } from '../live/provisional-message.js';
-import {
-  buildByPk,
-  buildCount,
-  buildSelect,
-  type CountArgs,
-  type SelectArgs,
-} from './sql.js';
+import { buildByPk, buildCount, buildSelect, type SelectArgs } from './sql.js';
 import type { TableName } from './tables.js';
 import type { ScraperDbDatabase, ScraperDbRow } from './database.js';
 
@@ -21,7 +15,7 @@ type AggregateResult = {
   nodes: ScraperDbRow[];
 };
 
-export interface MessageSelectArgs extends SelectArgs {
+export interface MessageSelectArgs extends Omit<SelectArgs, 'offset'> {
   confirmations?: number | null;
 }
 
@@ -160,7 +154,6 @@ export class ScraperDbService {
       confirmations <= MAX_CONFIRMATIONS,
       `confirmations exceeds maximum of ${MAX_CONFIRMATIONS}`,
     );
-    assert(!selectArgs.offset, 'offset is unsupported with confirmations');
     assert(
       !selectArgs.cursor?.length,
       'cursor is unsupported with confirmations; paginate canonical history separately',
@@ -191,7 +184,7 @@ export class ScraperDbService {
       'Invalid confirmation snapshot',
     );
     // Branches retain every column used by outer filters, ordering, or DISTINCT.
-    const branchArgs = { ...selectArgs, columns: undefined, offset: undefined };
+    const branchArgs = { ...selectArgs, columns: undefined };
     const canonicalQuery = buildSelect('message_view', branchArgs, {
       relation: 'canonical_message_view',
       values: [snapshot.message_ids, snapshot.domains, snapshot.heights],
@@ -252,12 +245,8 @@ export class ScraperDbService {
     };
   }
 
-  async count(
-    table: TableName,
-    selectArgs: SelectArgs,
-    countArgs: CountArgs,
-  ): Promise<number> {
-    const query = buildCount(table, selectArgs, countArgs);
+  async count(table: TableName, selectArgs: SelectArgs): Promise<number> {
+    const query = buildCount(table, selectArgs);
     const [row] = await this.historyQuery(query.sql, query.values);
     assert(typeof row?.count === 'number', 'Invalid database count result');
     return row.count;

@@ -23,11 +23,6 @@ type BoolExp = Record<string, unknown>;
 type Sql = { sql: string; values: unknown[] };
 type SelectSource = { relation: string; values: unknown[] };
 
-export interface CountArgs {
-  columns?: string[] | null;
-  distinct?: boolean | null;
-}
-
 export interface SelectArgs {
   columns?: string[];
   cursor?: Cursor[];
@@ -67,37 +62,19 @@ export function buildSelect(
 
 export function buildCount(
   table: TableName,
-  args: SelectArgs = {},
-  count: CountArgs = {},
+  args: Pick<SelectArgs, 'limit' | 'order_by' | 'where'> = {},
 ): Sql {
-  const { cursor, orders } = validate(table, args);
-  const countColumns = [...new Set(count.columns ?? [])];
-  countColumns.forEach((column) => assertColumn(table, column));
+  const { orders } = validate(table, args);
   const values: unknown[] = [];
-  const distinctClause = distinct(table, args.distinct_on);
-  const filters = [
-    where(table, args.where, values),
-    cursorWhere(cursor, values),
-  ].filter(Boolean);
-  const whereClause = filters.length ? ` WHERE ${filters.join(' AND ')}` : '';
+  const filter = where(table, args.where, values);
+  const source = `${relation(table)}${filter ? ` WHERE ${filter}` : ''}`;
   const limitClause = limit(args.limit, values);
-  const offsetClause = offset(args.offset, values);
-  const source = `${relation(table)}${whereClause}`;
-  const expression = countExpression(countColumns, count.distinct ?? false);
   return {
-    sql:
-      distinctClause || limitClause || offsetClause
-        ? `SELECT ${expression}::int AS count FROM (SELECT ${distinctClause}${countColumns.length ? countColumns.map(q).join(', ') : '1'} FROM ${source}${orderBy(table, orders)}${limitClause}${offsetClause}) AS rows`
-        : `SELECT ${expression}::int AS count FROM ${source}`,
+    sql: limitClause
+      ? `SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM ${source}${orderBy(table, orders)}${limitClause}) AS rows`
+      : `SELECT COUNT(*)::int AS count FROM ${source}`,
     values,
   };
-}
-
-function countExpression(columns: string[], distinct = false): string {
-  if (!columns.length) return 'COUNT(*)';
-  const value =
-    columns.length === 1 ? q(columns[0]) : `(${columns.map(q).join(', ')})`;
-  return `COUNT(${distinct ? 'DISTINCT ' : ''}${value})`;
 }
 
 export function buildByPk(
