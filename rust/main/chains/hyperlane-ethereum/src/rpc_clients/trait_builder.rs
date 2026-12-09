@@ -125,6 +125,8 @@ pub trait BuildableWithProvider {
 
     /// Reuse the `HttpFallback` client stored on the connection config, so short-lived
     /// handles share provider priorities instead of each starting from the configured order.
+    /// The first opted-in builder's metrics and `uses_dynamic_block_cache` set up the client,
+    /// so every builder that opts in must agree on them.
     fn shares_fallback_client(&self) -> bool {
         false
     }
@@ -960,9 +962,18 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
+    enum MockRpc {
+        /// `module_type` (eth_call) returns 5 (message ID multisig).
+        Healthy,
+        /// Every request gets HTTP 503.
+        Unavailable,
+        /// Every request reverts, like `getOffchainVerifyInfo` does by design.
+        Reverts,
+    }
+
     /// Serves JSON-RPC over HTTP, one request per connection, and counts requests.
-    /// `module_type` (eth_call) returns 5 (message ID multisig) unless `healthy` is false.
-    async fn spawn_rpc(healthy: bool) -> (Url, Arc<AtomicUsize>) {
+    async fn spawn_rpc(mode: MockRpc) -> (Url, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test server");
@@ -997,23 +1008,33 @@ mod tests {
                     continue;
                 }
                 counter.fetch_add(1, Ordering::SeqCst);
-                let response = if healthy {
-                    let request: serde_json::Value =
-                        serde_json::from_slice(&body).expect("decode RPC request");
-                    let body = serde_json::json!({
+                let request: serde_json::Value =
+                    serde_json::from_slice(&body).expect("decode RPC request");
+                let body = match mode {
+                    MockRpc::Healthy => serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": request["id"],
                         "result": format!("0x{:064x}", 5),
-                    })
-                    .to_string();
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else {
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_owned()
-                };
+                    }),
+                    MockRpc::Reverts => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": 3, "message": "execution reverted", "data": "0x" },
+                    }),
+                    MockRpc::Unavailable => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        continue;
+                    }
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 let _ = stream.write_all(response.as_bytes()).await;
             }
         });
@@ -1024,8 +1045,8 @@ mod tests {
     /// for the destination, not retried first by every new handle.
     #[tokio::test]
     async fn ism_handles_share_fallback_priorities() {
-        let (primary, primary_hits) = spawn_rpc(false).await;
-        let (secondary, secondary_hits) = spawn_rpc(true).await;
+        let (primary, primary_hits) = spawn_rpc(MockRpc::Unavailable).await;
+        let (secondary, secondary_hits) = spawn_rpc(MockRpc::Healthy).await;
         let conn = ConnectionConf {
             rpc_connection: RpcConnectionConf::HttpFallback {
                 urls: redact::Secret::new(vec![primary, secondary]),
@@ -1051,5 +1072,33 @@ mod tests {
         // Demoted once, after `FallbackProvider`'s 10-failure threshold. Each handle
         // built its own client before, so every one of them hit the primary first.
         assert_eq!(primary_hits.load(Ordering::SeqCst), 10);
+    }
+
+    /// Reverts mean the provider answered. A destination-wide client must not
+    /// demote a healthy primary because CCIP-read ISMs revert by design.
+    #[tokio::test]
+    async fn reverts_do_not_demote_shared_primary() {
+        let (primary, primary_hits) = spawn_rpc(MockRpc::Reverts).await;
+        let (secondary, secondary_hits) = spawn_rpc(MockRpc::Healthy).await;
+        let conn = ConnectionConf {
+            rpc_connection: RpcConnectionConf::HttpFallback {
+                urls: redact::Secret::new(vec![primary, secondary]),
+            },
+            ..Default::default()
+        };
+        let (domain, address) = test_locator();
+        let locator = ContractLocator::new(&domain, address);
+
+        const HANDLES: usize = 30;
+        for _ in 0..HANDLES {
+            let ism = crate::InterchainSecurityModuleBuilder {}
+                .build_with_connection_conf(&conn, &locator, None, None, None)
+                .await
+                .expect("build ISM");
+            assert!(ism.module_type().await.is_err());
+        }
+
+        assert_eq!(primary_hits.load(Ordering::SeqCst), HANDLES);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
     }
 }

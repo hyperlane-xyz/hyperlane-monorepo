@@ -38,6 +38,13 @@ const METHODS_TO_NOT_RETRY_ON_UNDERPRICED: &[&str] =
 const METHODS_TO_NOT_RETRY_ON_INSUFFICIENT_FUNDS: &[&str] =
     &["eth_sendRawTransaction", "eth_sendTransaction"];
 
+/// Whether an error should count toward demoting the provider. A contract revert
+/// means the provider answered, so it says nothing about the provider's health.
+fn is_provider_failure(error: &HttpClientError) -> bool {
+    !matches!(error, HttpClientError::JsonRpcError(e)
+        if e.code == 3 || e.message.to_ascii_lowercase().contains("revert"))
+}
+
 /// Figure out how best to handle a response from an HTTP client.
 ///
 /// Caller is responsible for adding a log span with additional context.
