@@ -190,7 +190,20 @@ void it('bounds the validator pool and times out queued acquisition independentl
     await value(databaseGauges.poolConnectionLimit, { pool: 'validator' }),
     5,
   );
-  assert.equal(await total('validator'), 5);
+  assert.equal(
+    await value(databaseGauges.poolConnections, {
+      pool: 'validator',
+      state: 'active',
+    }),
+    5,
+  );
+  assert.equal(
+    await value(databaseGauges.poolConnections, {
+      pool: 'validator',
+      state: 'idle',
+    }),
+    0,
+  );
   assert.equal(
     await value(databaseGauges.poolWaitingRequests, { pool: 'validator' }),
     1,
