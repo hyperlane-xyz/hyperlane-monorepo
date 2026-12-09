@@ -328,8 +328,10 @@ function getMinUsdCost(local: ChainName, remote: ChainName): number {
     // ≈ 9-12 TRX ≈ $2.60-$3.50. Standard EVM gas math underestimates Tron costs.
     tron: 4.0,
 
-    // skunkchain special
-    solanamainnet: 0.35,
+    // Solana receipt rent (939,800 lamports), fees and RPC allocation.
+    // ATA creation is funded separately by the route ATA payer. At 900k CU,
+    // the 1.15 lamport/CU snapshot plus 50% margin is below this floor.
+    solanamainnet: 0.25,
     // Ethereum floor ($0.12 -> $0.20). *->ethereum quotes are pinned to this floor; L1 gas rose to ~0.3 gwei (Sep 2026) and $0.12 ran 11 EVM lanes ~30% below break-even.
     ethereum: 0.2,
     arbitrum: 0.09,
@@ -347,9 +349,9 @@ function getMinUsdCost(local: ChainName, remote: ChainName): number {
     eclipsemainnet: 0.22,
   };
 
-  // Skip per-remote overrides on katana routes so the reduced floor isn't
-  // clobbered when sending from katana to a chain with a higher override.
-  if (katanaRoute) {
+  // Retain the Katana exception for other destinations. Solana has an explicit
+  // receipt-rent allowance shared by every origin, including MoonPay's Katana leg.
+  if (katanaRoute && remote !== 'solanamainnet') {
     return minUsdCost;
   }
 
@@ -389,16 +391,28 @@ function getUsdQuote(
 
 // cosmwasm warp route somewhat arbitrarily chosen
 const FOREIGN_DEFAULT_OVERHEAD = 600_000;
+// Tempo adds transaction and new-storage charges. Base->Tempo measured 614,493
+// overhead gas versus the standard 166,887; allow 500k extra with margin.
+const TEMPO_ADDITIONAL_GAS_OVERHEAD = 500_000;
+// Glamsterdam charges ~97,920 more gas per new storage slot. Every delivery
+// creates a Mailbox record, and a transfer to a zero balance creates at least
+// one more.
+const GLAMSTERDAM_ADDITIONAL_GAS_OVERHEAD = 200_000;
+// Chains running Glamsterdam. Add ethereum once mainnet activates it.
+const GLAMSTERDAM_CHAINS: ReadonlySet<ChainName> = new Set(['sepolia']);
 
 // Overhead for interchain messaging
 export function getOverhead(local: ChainName, remote: ChainName): number {
   const remoteProtocol = getChain(remote).protocol;
 
   if (isEVMLike(remoteProtocol)) {
-    return multisigIsmVerificationCost(
+    const overhead = multisigIsmVerificationCost(
       defaultMultisigConfigs[local].threshold,
       defaultMultisigConfigs[local].validators.length,
     );
+    return GLAMSTERDAM_CHAINS.has(remote)
+      ? overhead + GLAMSTERDAM_ADDITIONAL_GAS_OVERHEAD
+      : overhead;
   }
 
   if (remoteProtocol === ProtocolType.Starknet) {
@@ -420,10 +434,8 @@ export function getOverheadWithOverrides(
 ): number {
   let overhead = getOverhead(local, remote);
 
-  // Somnia gas usage is higher than the EVM and tends to give high
-  // estimates. We double the overhead to help account for this.
-  if (remote === 'somnia') {
-    overhead *= 2;
+  if (remote === 'tempo') {
+    overhead += TEMPO_ADDITIONAL_GAS_OVERHEAD;
   }
 
   // ZkSync gas usage is different from the EVM and tends to give high

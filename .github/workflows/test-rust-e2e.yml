@@ -242,6 +242,15 @@ jobs:
           E2E_CI_MODE: 'true'
           E2E_CI_TIMEOUT_SEC: '600'
 
+      # Ignored by default: they need anvil and the built monorepo, which this job
+      # provides. Runs before the EVM e2e, as both use anvil on port 8545.
+      - name: lander integration tests (EVM)
+        if: ${{ matrix.e2e-type == 'evm' && steps.check-conditions.outputs.skip-e2e != 'true' }}
+        run: cargo test --locked -p lander --features integration_test --test integration_ethereum_reverting_recipients -- --ignored
+        working-directory: ./rust/main
+        env:
+          RUST_BACKTRACE: 'full'
+
       - name: agent tests (EVM)
         if: ${{ matrix.e2e-type == 'evm' && steps.check-conditions.outputs.skip-e2e != 'true' }}
         run: cargo run --locked --timings --bin run-locally --features 'test-utils memory-profiling'

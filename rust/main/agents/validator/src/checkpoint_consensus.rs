@@ -4,8 +4,10 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::{stream::BoxStream, StreamExt};
 use hyperlane_core::{
-    ChainCommunicationError, ChainResult, CheckpointAtBlock, MerkleTreeHook, ReorgPeriod,
+    ChainCommunicationError, ChainResult, Checkpoint, CheckpointAtBlock, IncrementalMerkleAtBlock,
+    MerkleTreeHook, ReorgPeriod,
 };
+use prometheus::IntCounter;
 use tokio::time::timeout;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -42,6 +44,13 @@ pub(crate) struct CheckpointReader {
 }
 
 impl CheckpointReader {
+    pub(crate) fn single(hook: Arc<dyn MerkleTreeHook>) -> Self {
+        Self {
+            hooks: vec![hook],
+            consensus: CheckpointConsensus::Quorum,
+        }
+    }
+
     pub(crate) fn new(
         consensus: CheckpointConsensus,
         hooks: Vec<Arc<dyn MerkleTreeHook>>,
@@ -63,7 +72,9 @@ impl CheckpointReader {
         period: &ReorgPeriod,
     ) -> ChainResult<Vec<Option<CheckpointAtBlock>>> {
         let mut checkpoints = vec![None; self.hooks.len()];
-        let mut stream = self.checkpoint_stream(period);
+        let reads = IntCounter::new("test_checkpoint_reads", "Test checkpoint read attempts")
+            .expect("test counter");
+        let mut stream = self.checkpoint_stream(period, &reads);
         while let Some((slot, checkpoint)) = stream.next().await {
             checkpoints[slot] = checkpoint;
         }
@@ -78,12 +89,101 @@ impl CheckpointReader {
         self.hooks.len()
     }
 
+    /// Startup progress hint only; checkpoint roots are still authenticated separately.
+    /// Empty hooks must be detected with count() because latestCheckpoint() underflows.
+    pub(crate) async fn has_messages(&self, period: &ReorgPeriod) -> ChainResult<bool> {
+        let required = self.consensus.required(self.hooks.len());
+        let mut empty = 0usize;
+        let mut nonempty = 0usize;
+        let mut remaining = self.hooks.len();
+        let mut counts = futures_util::stream::iter(
+            self.hooks
+                .iter()
+                .map(|hook| async move { timeout(RPC_TIMEOUT, hook.count(period)).await }),
+        )
+        .buffer_unordered(self.hooks.len())
+        .boxed();
+        while let Some(result) = counts.next().await {
+            remaining = remaining.saturating_sub(1);
+            match result {
+                Ok(Ok(0)) => empty = empty.saturating_add(1),
+                Ok(Ok(_)) => nonempty = nonempty.saturating_add(1),
+                Ok(Err(_)) | Err(_) => {}
+            }
+            if nonempty >= required {
+                return Ok(true);
+            }
+            // Quorum can accept half of an even pool. Slower nonempty votes
+            // must get their bounded chance before fast stale zeros can win.
+            if empty >= required && nonempty.saturating_add(remaining) < required {
+                return Ok(false);
+            }
+        }
+        if empty >= required {
+            return Ok(false);
+        }
+        Err(ChainCommunicationError::from_other_str(
+            "Insufficient count responses for configured startup agreement",
+        ))
+    }
+
+    /// Read one candidate frontier. Independent checkpoint votes authenticate it.
+    pub(crate) async fn frontier(
+        &self,
+        slot: usize,
+        period: &ReorgPeriod,
+    ) -> eyre::Result<IncrementalMerkleAtBlock> {
+        let tree = timeout(RPC_TIMEOUT, self.hooks[slot].tree(period)).await??;
+        u32::try_from(tree.count())?;
+        Ok(tree)
+    }
+
+    /// Try a historical read only when that endpoint places the requested
+    /// height inside its own finalized prefix. Some VMs always return the tip.
+    pub(crate) fn frontier_checkpoint_stream<'a>(
+        &'a self,
+        period: &'a ReorgPeriod,
+        height: Option<u64>,
+        expected: Checkpoint,
+        reads: &'a IntCounter,
+    ) -> BoxStream<'a, CheckpointAtBlock> {
+        let index = expected.index;
+        self.checkpoint_stream(period, reads)
+            .map(move |(slot, latest)| async move {
+                let latest = latest?;
+                if let Some(height) = height.filter(|h| {
+                    latest.index > index && latest.block_height.is_some_and(|tip| *h <= tip)
+                }) {
+                    reads.inc();
+                    if let Ok(Ok(at_height)) = timeout(
+                        RPC_TIMEOUT,
+                        self.hooks[slot].latest_checkpoint_at_block(height),
+                    )
+                    .await
+                    {
+                        if at_height.checkpoint == expected
+                            && at_height.block_height == Some(height)
+                        {
+                            return Some(at_height);
+                        }
+                    }
+                }
+                Some(latest)
+            })
+            .buffer_unordered(self.endpoint_count())
+            .filter_map(|vote| async move { vote })
+            .boxed()
+    }
+
+    /// Count each endpoint attempt before awaiting it, including failures and cancellations.
     pub(crate) fn checkpoint_stream<'a>(
         &'a self,
         period: &'a ReorgPeriod,
+        reads: &'a IntCounter,
     ) -> BoxStream<'a, (usize, Option<CheckpointAtBlock>)> {
         futures_util::stream::iter(self.hooks.iter().enumerate().map(
             move |(endpoint_index, hook)| async move {
+                reads.inc();
                 let checkpoint = match timeout(RPC_TIMEOUT, hook.latest_checkpoint(period)).await {
                     Ok(Ok(checkpoint)) => {
                         tracing::debug!(
@@ -127,6 +227,35 @@ mod tests {
             },
             block_height: None,
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_vote_uses_finalized_tip_when_historical_root_disagrees() {
+        let expected = checkpoint(1).checkpoint;
+        let mut hook = MockMerkleTreeHook::new();
+        hook.expect_latest_checkpoint().once().returning(|_| {
+            Ok(CheckpointAtBlock {
+                block_height: Some(20),
+                ..checkpoint(2)
+            })
+        });
+        hook.expect_latest_checkpoint_at_block()
+            .with(eq(10))
+            .once()
+            .returning(|height| {
+                let mut historical = checkpoint(1);
+                historical.checkpoint.root = H256::zero();
+                historical.block_height = Some(height);
+                Ok(historical)
+            });
+        let reader = CheckpointReader::single(Arc::new(hook));
+        let calls = IntCounter::new("reads", "test reads").expect("counter");
+        let votes: Vec<_> = reader
+            .frontier_checkpoint_stream(&ReorgPeriod::None, Some(10), expected, &calls)
+            .collect()
+            .await;
+        assert_eq!(votes.len(), 1);
+        assert_eq!(votes[0].checkpoint, checkpoint(2).checkpoint);
     }
 
     #[test]
@@ -268,9 +397,174 @@ mod tests {
         let reader =
             CheckpointReader::new(CheckpointConsensus::Majority, vec![Arc::new(StalledHook)])
                 .expect("endpoint");
+        let reads =
+            IntCounter::new("test_checkpoint_reads", "Test read attempts").expect("test counter");
+        let period = ReorgPeriod::None;
+        let mut stream = reader.checkpoint_stream(&period, &reads);
         let started = tokio::time::Instant::now();
-        assert!(reader.checkpoints(&ReorgPeriod::None).await.is_err());
+        assert!(matches!(stream.next().await, Some((0, None))));
+        assert_eq!(reads.get(), 1, "timed-out reads must still be counted");
         assert_eq!(started.elapsed(), RPC_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_progress_uses_healthy_majority_without_waiting_for_first_endpoint() {
+        let period = ReorgPeriod::from_blocks(5);
+        let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![Arc::new(StalledHook)];
+        for count in [1, 2] {
+            let mut hook = MockMerkleTreeHook::new();
+            hook.expect_count()
+                .with(eq(period.clone()))
+                .once()
+                .return_once(move |_| Ok(count));
+            hooks.push(Arc::new(hook));
+        }
+        let reader =
+            CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("endpoints");
+        let started = tokio::time::Instant::now();
+        assert!(reader
+            .has_messages(&period)
+            .await
+            .expect("healthy majority"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn empty_startup_does_not_read_latest_checkpoint() {
+        let hooks = (0..2)
+            .map(|_| {
+                let mut hook = MockMerkleTreeHook::new();
+                hook.expect_count().once().return_once(|_| Ok(0));
+                Arc::new(hook) as Arc<dyn MerkleTreeHook>
+            })
+            .collect();
+        let reader =
+            CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("endpoints");
+        assert!(!reader
+            .has_messages(&ReorgPeriod::None)
+            .await
+            .expect("empty"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_timeout_does_not_shrink_endpoint_threshold() {
+        for healthy in [1, 2] {
+            let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![Arc::new(StalledHook)];
+            for index in 0..2 {
+                let mut hook = MockMerkleTreeHook::new();
+                hook.expect_count().once().return_once(move |_| {
+                    if index < healthy {
+                        Ok(1)
+                    } else {
+                        Err(ChainCommunicationError::from_other_str("unavailable"))
+                    }
+                });
+                hooks.push(Arc::new(hook));
+            }
+            let reader =
+                CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("endpoints");
+            let started = tokio::time::Instant::now();
+            let result = reader.has_messages(&ReorgPeriod::None).await;
+            if healthy == 1 {
+                assert!(result.is_err(), "one response must not become one of one");
+                assert_eq!(started.elapsed(), RPC_TIMEOUT);
+            } else {
+                assert!(result.expect("healthy majority"));
+                assert_eq!(started.elapsed(), Duration::ZERO);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_quorum_does_not_let_fast_empty_votes_hide_nonempty_votes() {
+        for half in [1, 2] {
+            let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = (0..half)
+                .map(|_| {
+                    let mut hook = MockMerkleTreeHook::new();
+                    hook.expect_count().once().return_once(|_| Ok(0));
+                    Arc::new(hook) as Arc<dyn MerkleTreeHook>
+                })
+                .collect();
+            hooks.extend((0..half).map(|_| Arc::new(DelayedCountHook) as Arc<dyn MerkleTreeHook>));
+            let reader =
+                CheckpointReader::new(CheckpointConsensus::Quorum, hooks).expect("endpoints");
+            let started = tokio::time::Instant::now();
+            assert!(reader
+                .has_messages(&ReorgPeriod::None)
+                .await
+                .expect("nonempty quorum"));
+            assert_eq!(started.elapsed(), Duration::from_secs(1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_empty_quorum_waits_for_the_other_endpoint_timeout() {
+        let mut empty = MockMerkleTreeHook::new();
+        empty.expect_count().once().return_once(|_| Ok(0));
+        let reader = CheckpointReader::new(
+            CheckpointConsensus::Quorum,
+            vec![Arc::new(empty), Arc::new(StalledHook)],
+        )
+        .expect("endpoints");
+        let started = tokio::time::Instant::now();
+        assert!(!reader
+            .has_messages(&ReorgPeriod::None)
+            .await
+            .expect("empty quorum"));
+        assert_eq!(started.elapsed(), RPC_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_empty_majority_does_not_wait_for_stalled_minority() {
+        let mut hooks: Vec<Arc<dyn MerkleTreeHook>> = vec![Arc::new(StalledHook)];
+        for _ in 0..2 {
+            let mut hook = MockMerkleTreeHook::new();
+            hook.expect_count().once().return_once(|_| Ok(0));
+            hooks.push(Arc::new(hook));
+        }
+        let reader =
+            CheckpointReader::new(CheckpointConsensus::Majority, hooks).expect("endpoints");
+        let started = tokio::time::Instant::now();
+        assert!(!reader
+            .has_messages(&ReorgPeriod::None)
+            .await
+            .expect("empty majority"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[derive(Debug)]
+    struct DelayedCountHook;
+    impl hyperlane_core::HyperlaneChain for DelayedCountHook {
+        fn domain(&self) -> &hyperlane_core::HyperlaneDomain {
+            unreachable!()
+        }
+        fn provider(&self) -> Box<dyn hyperlane_core::HyperlaneProvider> {
+            unreachable!()
+        }
+    }
+    impl hyperlane_core::HyperlaneContract for DelayedCountHook {
+        fn address(&self) -> H256 {
+            unreachable!()
+        }
+    }
+    #[async_trait::async_trait]
+    impl MerkleTreeHook for DelayedCountHook {
+        async fn tree(
+            &self,
+            _: &ReorgPeriod,
+        ) -> ChainResult<hyperlane_core::IncrementalMerkleAtBlock> {
+            unreachable!()
+        }
+        async fn count(&self, _: &ReorgPeriod) -> ChainResult<u32> {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(1)
+        }
+        async fn latest_checkpoint(&self, _: &ReorgPeriod) -> ChainResult<CheckpointAtBlock> {
+            unreachable!()
+        }
+        async fn latest_checkpoint_at_block(&self, _: u64) -> ChainResult<CheckpointAtBlock> {
+            unreachable!()
+        }
     }
 
     #[derive(Debug)]
@@ -297,7 +591,7 @@ mod tests {
             unreachable!()
         }
         async fn count(&self, _: &ReorgPeriod) -> ChainResult<u32> {
-            unreachable!()
+            std::future::pending().await
         }
         async fn latest_checkpoint(&self, _: &ReorgPeriod) -> ChainResult<CheckpointAtBlock> {
             std::future::pending().await

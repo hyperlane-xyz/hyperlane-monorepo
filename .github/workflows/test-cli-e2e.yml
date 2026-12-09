@@ -53,6 +53,7 @@ jobs:
           - warp-apply-delayed-flow-1
           - warp-apply-delayed-flow-2
           - warp-apply-delayed-flow-3
+          - warp-apply-fee-removal
           - warp-check-1
           - warp-send
           - warp-fork
@@ -105,6 +106,7 @@ jobs:
           - warp-apply-delayed-flow-1
           - warp-apply-delayed-flow-2
           - warp-apply-delayed-flow-3
+          - warp-apply-fee-removal
           - warp-apply-hook-updates
           - warp-apply-ism-updates
           - warp-apply-ownership-updates
@@ -125,6 +127,12 @@ jobs:
           - warp-deploy-2
           - warp-deploy-predicate
           - warp-deploy-remote-routers
+          # wormhole
+          - wormhole-hook-ism
+          - wormhole-warp
+          # layerzero
+          - layerzero-hook-ism
+          - layerzero-warp
           # check
           - warp-check-1
           - warp-check-2
@@ -143,7 +151,6 @@ jobs:
           - warp-send-predicate
           # xerc20
           - xerc20
-          - warp-xerc20-fee
     steps:
       - uses: actions/checkout@v7
         with:

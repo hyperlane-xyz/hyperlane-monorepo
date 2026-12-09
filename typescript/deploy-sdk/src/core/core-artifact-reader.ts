@@ -1,4 +1,5 @@
 import {
+  ArtifactManagerReadContext,
   ChainMetadataForAltVM,
   getProtocolProvider,
 } from '@hyperlane-xyz/provider-sdk';
@@ -16,7 +17,12 @@ import {
   MailboxOnChain,
   mailboxArtifactToDerivedCoreConfig,
 } from '@hyperlane-xyz/provider-sdk/mailbox';
-import { Logger, isEmptyAddress, rootLogger } from '@hyperlane-xyz/utils';
+import {
+  Logger,
+  isEmptyAddress,
+  isNullish,
+  rootLogger,
+} from '@hyperlane-xyz/utils';
 
 import { HookReader, createHookReader } from '../hook/hook-reader.js';
 import { IsmReader, createIsmReader } from '../ism/generic-ism.js';
@@ -64,6 +70,7 @@ export function createCoreReader(
  *
  * The raw mailbox reader returns UNDERIVED ISM/hook references (just addresses).
  * This composite reader expands them into full DEPLOYED artifacts with complete configs.
+ * `context` is passed to the nested ISM and hook readers. See `ArtifactManagerReadContext` (provider-sdk) for `readProvider`.
  */
 export class CoreArtifactReader implements ArtifactReader<
   MailboxOnChain,
@@ -79,10 +86,20 @@ export class CoreArtifactReader implements ArtifactReader<
     protected readonly mailboxArtifactManager: IRawMailboxArtifactManager,
     protected readonly chainMetadata: ChainMetadataForAltVM,
     protected readonly chainLookup: ChainLookup,
+    context?: ArtifactManagerReadContext,
   ) {
-    this.ismReader = createIsmReader(this.chainMetadata, this.chainLookup);
+    const readProvider = context?.readProvider;
+    this.ismReader = createIsmReader(
+      this.chainMetadata,
+      this.chainLookup,
+      context,
+    );
     this.hookReaderFactory = (mailbox) =>
-      createHookReader(this.chainMetadata, this.chainLookup, { mailbox });
+      createHookReader(
+        this.chainMetadata,
+        this.chainLookup,
+        isNullish(readProvider) ? { mailbox } : { mailbox, readProvider },
+      );
   }
 
   /**

@@ -29,6 +29,8 @@ type Auth = Authenticator<HttpsConnector<HttpConnector>>;
 pub(super) struct StorageClient {
     http: HttpClient,
     auth: Option<Auth>,
+    #[cfg(test)]
+    download_endpoint: Option<String>,
 }
 
 impl StorageClient {
@@ -43,7 +45,12 @@ impl StorageClient {
         let auth = tokio::time::timeout(REQUEST_TIMEOUT, authentication(flow, http.clone()))
             .await
             .wrap_err("Timed out initializing GCS authentication")??;
-        Ok(Self { http, auth })
+        Ok(Self {
+            http,
+            auth,
+            #[cfg(test)]
+            download_endpoint: None,
+        })
     }
 
     async fn send(&self, request: Request<Body>) -> Result<Response<Bytes>> {
@@ -91,6 +98,39 @@ impl StorageClient {
             .await
     }
 
+    pub(super) async fn has_checkpoint_objects(&self, bucket: &str, prefix: &str) -> Result<bool> {
+        let bucket = BucketName::non_validated(bucket);
+        let mut page_token = None;
+        loop {
+            let options = objects::ListOptional {
+                prefix: Some(prefix),
+                page_token: page_token.as_deref(),
+                max_results: Some(100),
+                ..Default::default()
+            };
+            let request = objects::Object::list(&bucket, Some(options))?;
+            let response = self
+                .send_with_limits(request.map(|_| Body::empty()), REQUEST_TIMEOUT, 64 * 1024)
+                .await?;
+            ensure!(response.status().is_success(), "Checkpoint listing failed");
+            let page = objects::ListResponse::try_from(response)?;
+            if page.objects.iter().any(|object| {
+                object
+                    .name
+                    .as_deref()
+                    .and_then(|name| name.strip_prefix(prefix))
+                    .and_then(|name| name.strip_suffix("_with_id.json"))
+                    .is_some_and(|index| index.parse::<u32>().is_ok())
+            }) {
+                return Ok(true);
+            }
+            match page.page_token {
+                Some(next) => page_token = Some(next),
+                None => return Ok(false),
+            }
+        }
+    }
+
     pub(super) async fn get_object_with_limit(
         &self,
         bucket: &str,
@@ -100,8 +140,17 @@ impl StorageClient {
         let oid = object_id(bucket, key)?;
         let request = objects::Object::download(&oid, None)?;
         let (parts, _) = request.into_parts();
-        self.download(Request::from_parts(parts, Body::empty()), max_bytes)
-            .await
+        let request = Request::from_parts(parts, Body::empty());
+        #[cfg(test)]
+        let request = if let Some(endpoint) = &self.download_endpoint {
+            let mut request = request;
+            let path = request.uri().path_and_query().expect("GCS download path");
+            *request.uri_mut() = format!("{endpoint}{path}").parse()?;
+            request
+        } else {
+            request
+        };
+        self.download(request, max_bytes).await
     }
 
     async fn download(&self, request: Request<Body>, max_bytes: usize) -> Result<Option<Bytes>> {

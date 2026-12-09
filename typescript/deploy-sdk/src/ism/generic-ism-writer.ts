@@ -16,9 +16,9 @@ import {
   IsmArtifactConfig,
 } from '@hyperlane-xyz/provider-sdk/ism';
 import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
-import { assert, isNonEmptyArray } from '@hyperlane-xyz/utils';
+import { assert } from '@hyperlane-xyz/utils';
 
-import { IsmReader } from './generic-ism.js';
+import { IsmReader, createIsmArtifactManagerContext } from './generic-ism.js';
 import { RoutingIsmWriter } from './routing-ism.js';
 
 /**
@@ -43,11 +43,12 @@ export function createIsmWriter(
   signer: ISigner<AnnotatedTx, TxReceipt>,
 ): IsmWriter {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
-  const knownDomainIds = [...chainLookup.getKnownDomainIds()];
   const artifactManager: IRawIsmArtifactManager =
     protocolProvider.createIsmArtifactManager(
       chainMetadata,
-      isNonEmptyArray(knownDomainIds) ? { knownDomainIds } : undefined,
+      createIsmArtifactManagerContext(chainLookup, {
+        readProvider: signer.getProvider(),
+      }),
     );
 
   return new IsmWriter(artifactManager, chainLookup, signer);

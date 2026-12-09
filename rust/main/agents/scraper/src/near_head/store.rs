@@ -5,10 +5,14 @@ use std::{
 
 use ethers::types::H256;
 use eyre::{ensure, Result};
-use hyperlane_core::{address_to_bytes, h512_to_bytes, LogMeta, H512};
+use hyperlane_core::address_to_bytes;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
 
-use super::source::{Contracts, Event, EventData, Header};
+use super::source::{Contracts, Event, Header};
+
+mod batch;
+mod snapshot;
+use batch::{event_row, header_row, insert_batch, Table};
 
 #[derive(Debug, Clone)]
 pub(super) struct State {
@@ -36,6 +40,12 @@ fn bytes(hash: H256) -> Value {
 fn signed(value: u32) -> i32 {
     i32::from_ne_bytes(value.to_ne_bytes())
 }
+
+// Match the 1,000-confirmation budget in scraper-proxy's
+// src/scraperdb/scraperdb.service.ts (MAX_CONFIRMATIONS); review both when raising it.
+// Websocket requests are uncapped and may lack a live-start checkpoint beyond
+// this window. Keep its preceding checkpoint for sparse native heights too.
+pub(super) const CHECKPOINT_HISTORY_BLOCKS: u64 = 1_000;
 
 const EVENTS: [(&str, &str, &str); 4] = [
     (
@@ -74,6 +84,35 @@ impl Store {
             confirmed: u64::try_from(row.try_get::<i64>("", "confirmed_height")?)?,
             head: u64::try_from(row.try_get::<i64>("", "head_height")?)?,
             halted: row.try_get("", "halted")?,
+        })).transpose()
+    }
+
+    /// A linked WebSocket header changes eligibility, never indexed history.
+    pub async fn advance_head(&self, expected: &State, height: u64, lease: Duration) -> Result<()> {
+        let result = self.db.execute(sql(
+            "UPDATE scraper_head SET head_height=greatest(head_height,$2),updated_at=clock_timestamp(),writer_lease_until=CASE WHEN writer_lease_until>clock_timestamp()+make_interval(secs=>$6/2) THEN writer_lease_until ELSE clock_timestamp()+make_interval(secs=>$6) END WHERE domain=$1 AND indexed_height=$3 AND indexed_hash=$4 AND writer_id=$5 AND healthy AND NOT halted",
+            vec![self.domain(), number(height)?, number(expected.indexed)?, bytes(expected.hash), writer_id().into(), lease.as_secs_f64().into()],
+        )).await?;
+        ensure!(
+            result.rows_affected() == 1,
+            "Header observation changed or is unhealthy"
+        );
+        Ok(())
+    }
+
+    pub async fn confirmation_checkpoint(
+        &self,
+        after: u64,
+        through: u64,
+    ) -> Result<Option<Header>> {
+        self.db.query_one(sql(
+            "SELECT height,hash,extract(epoch FROM timestamp)::bigint AS timestamp FROM scraper_checkpoint WHERE domain=$1 AND height>$2 AND height<=$3 ORDER BY height DESC LIMIT 1",
+            vec![self.domain(), number(after)?, number(through)?],
+        )).await?.map(|row| Ok(Header {
+            height: u64::try_from(row.try_get::<i64>("", "height")?)?,
+            timestamp: u64::try_from(row.try_get::<i64>("", "timestamp")?)?,
+            hash: H256::from_slice(&row.try_get::<Vec<u8>>("", "hash")?),
+            parent: H256::zero(), // Not persisted or used by confirmation.
         })).transpose()
     }
 
@@ -139,7 +178,7 @@ impl Store {
             )).await?;
         }
         tx.commit().await?;
-        Ok(())
+        self.prepare_snapshot().await
     }
 
     pub async fn validate_contracts(&self, contracts: &Contracts) -> Result<()> {
@@ -189,9 +228,23 @@ impl Store {
 
     /// Next expected sequences for all four streams in durable history.
     pub async fn sequence_counts(&self) -> Result<[u32; 4]> {
+        self.sequence_counts_through(None).await
+    }
+
+    /// Limit to published rows when replaying a potentially orphaned provisional suffix.
+    pub(super) async fn sequence_counts_through(&self, through: Option<u64>) -> Result<[u32; 4]> {
         let row = self.db.query_one(sql(
-            "SELECT coalesce((SELECT max(nonce::bigint & 4294967295)+1 FROM raw_message_dispatch WHERE origin_domain=$1 AND origin_mailbox=(SELECT mailbox FROM scraper_head WHERE domain=$1)),0) AS dispatches, coalesce((SELECT max(sequence)+1 FROM delivered_message WHERE domain=$1 AND destination_mailbox=(SELECT mailbox FROM scraper_head WHERE domain=$1)),0) AS deliveries, coalesce((SELECT max(sequence)+1 FROM gas_payment WHERE domain=$1 AND interchain_gas_paymaster=(SELECT interchain_gas_paymaster FROM scraper_head WHERE domain=$1)),0) AS payments, coalesce((SELECT max(leaf_index::bigint & 4294967295)+1 FROM merkle_tree_insertion WHERE domain=$1 AND merkle_tree_hook=(SELECT merkle_tree_hook FROM scraper_head WHERE domain=$1)),0) AS insertions",
-            vec![self.domain()],
+            "SELECT
+             coalesce((SELECT max(nonce::bigint & 4294967295)+1 FROM raw_message_dispatch
+               WHERE origin_domain=h.domain AND origin_mailbox=h.mailbox AND ($2::bigint IS NULL OR origin_block_height IS NULL OR origin_block_height<=$2)),0) AS dispatches,
+             coalesce((SELECT max(sequence)+1 FROM delivered_message
+               WHERE domain=h.domain AND destination_mailbox=h.mailbox AND ($2 IS NULL OR block_number IS NULL OR block_number<=$2)),0) AS deliveries,
+             coalesce((SELECT max(sequence)+1 FROM gas_payment
+               WHERE domain=h.domain AND interchain_gas_paymaster=h.interchain_gas_paymaster AND ($2 IS NULL OR block_number IS NULL OR block_number<=$2)),0) AS payments,
+             coalesce((SELECT max(leaf_index::bigint & 4294967295)+1 FROM merkle_tree_insertion
+               WHERE domain=h.domain AND merkle_tree_hook=h.merkle_tree_hook AND ($2 IS NULL OR block_number IS NULL OR block_number<=$2)),0) AS insertions
+             FROM scraper_head h WHERE h.domain=$1",
+            vec![self.domain(), through.map(i64::try_from).transpose()?.into()],
         )).await?.ok_or_else(|| eyre::eyre!("Missing sequence counts"))?;
         Ok([
             u32::try_from(row.try_get::<i64>("", "dispatches")?)?,
@@ -223,9 +276,8 @@ impl Store {
     }
 
     pub async fn pause(&self, halt: bool) -> Result<()> {
-        let result = self
-            .db
-            .execute(sql(
+        let tx = self.db.begin().await?;
+        let result = tx.execute(sql(
                 "UPDATE scraper_head SET healthy=false,halted=halted OR $2 WHERE domain=$1 AND (writer_id IS NULL OR writer_id=$3)",
                 vec![self.domain(), halt.into(), writer_id().into()],
             ))
@@ -234,10 +286,20 @@ impl Store {
             result.rows_affected() == 1,
             "Another near-head writer owns this domain"
         );
+        if halt {
+            self.discard_snapshot(&tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
     async fn delete_suffix<C: ConnectionTrait>(&self, db: &C, after: u64) -> Result<()> {
+        // Serialize against receipt inserts' FK locks before deleting transactions.
+        db.query_all(sql(
+            "SELECT 1 FROM block WHERE domain=$1 AND height>$2 FOR UPDATE",
+            vec![self.domain(), number(after)?],
+        ))
+        .await?;
         for (table, domain, height) in EVENTS {
             db.execute(sql(
                 format!("DELETE FROM {table} WHERE {domain}=$1 AND {height}>$2"),
@@ -245,8 +307,14 @@ impl Store {
             ))
             .await?;
         }
-        // Provisional blocks have no enriched transactions. FK failures stop
-        // rollback rather than deleting data owned by another writer.
+        // Early transaction enrichment belongs to the same provisional fork.
+        // References from canonical rows still stop rollback through FK checks.
+        db.execute(sql(
+            r#"DELETE FROM "transaction" t USING block b
+               WHERE t.block_id=b.id AND b.domain=$1 AND b.height>$2"#,
+            vec![self.domain(), number(after)?],
+        ))
+        .await?;
         db.execute(sql(
             "DELETE FROM block WHERE domain=$1 AND height>$2",
             vec![self.domain(), number(after)?],
@@ -261,6 +329,27 @@ impl Store {
     }
 
     pub async fn rewind_to_confirmed(&self, expected: &State) -> Result<()> {
+        self.rewind(expected, None).await
+    }
+
+    /// Oldest retained checkpoint after the last stored event block. Ingestion
+    /// records a block for every event. Never replay across the initial cutover.
+    pub async fn empty_suffix_anchor(&self, through: u64) -> Result<Option<u64>> {
+        let row = self.db.query_one(sql(
+            "SELECT min(c.height) AS height FROM scraper_checkpoint c JOIN scraper_head h USING(domain)
+             WHERE c.domain=$1 AND c.height<$2 AND c.height>=h.start_height AND c.height>=COALESCE(
+               (SELECT max(height) FROM block WHERE domain=$1 AND height<=$2),h.start_height)",
+            vec![self.domain(), number(through)?],
+        )).await?.ok_or_else(|| eyre::eyre!("Missing checkpoint lookup"))?;
+        row.try_get::<Option<i64>>("", "height")?
+            .map(u64::try_from)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// A confirmed rewind is permitted only across an empty suffix, after the
+    /// caller has located a missing sequence there on the canonical chain.
+    pub async fn rewind(&self, expected: &State, empty_suffix: Option<&Header>) -> Result<()> {
         let tx = self.db.begin().await?;
         let row = tx.query_one(sql("SELECT indexed_hash,confirmed_height,halted,writer_id FROM scraper_head WHERE domain=$1 FOR UPDATE", vec![self.domain()])).await?.ok_or_else(|| eyre::eyre!("Missing head state"))?;
         ensure!(
@@ -274,10 +363,44 @@ impl Store {
                     == i64::try_from(expected.confirmed)?,
             "Head state changed"
         );
-        self.delete_suffix(&tx, expected.confirmed).await?;
+        let through = if let Some(anchor) = empty_suffix {
+            ensure!(
+                expected.indexed == expected.confirmed && anchor.height < expected.confirmed,
+                "Confirmed replay requires an empty suffix at the indexed tip"
+            );
+            let occupied = EVENTS
+                .map(|(table, domain, height)| {
+                    format!("EXISTS(SELECT 1 FROM {table} WHERE {domain}=$1 AND {height}>$2)")
+                })
+                .join(" OR ");
+            let row = tx.query_one(sql(format!(
+                "SELECT {occupied} AS occupied, EXISTS(SELECT 1 FROM scraper_checkpoint c JOIN scraper_head h USING(domain)
+                 WHERE c.domain=$1 AND c.height=$2 AND c.hash=$3 AND c.height>=h.start_height) AS anchored,
+                 EXISTS(SELECT 1 FROM merkle_tree_snapshot WHERE domain=$1) AS snapshot"
+            ), vec![self.domain(), number(anchor.height)?, bytes(anchor.hash)])).await?
+                .ok_or_else(|| eyre::eyre!("Missing replay boundary"))?;
+            ensure!(
+                row.try_get::<bool>("", "anchored")? && !row.try_get::<bool>("", "occupied")?,
+                "Replay would cross published events or an unknown checkpoint"
+            );
+            if row.try_get::<bool>("", "snapshot")? {
+                self.advance_snapshot(&tx, i64::try_from(expected.confirmed)?, anchor, false, true)
+                    .await?;
+            }
+            // Only checkpoints move. Existing events, receipts and their cursors stay intact.
+            tx.execute(sql(
+                "DELETE FROM scraper_checkpoint WHERE domain=$1 AND height>$2",
+                vec![self.domain(), number(anchor.height)?],
+            ))
+            .await?;
+            anchor.height
+        } else {
+            self.delete_suffix(&tx, expected.confirmed).await?;
+            expected.confirmed
+        };
         let result = tx.execute(sql(
-            "UPDATE scraper_head h SET indexed_height=confirmed_height,indexed_hash=c.hash,healthy=false,updated_at=clock_timestamp() FROM scraper_checkpoint c WHERE h.domain=$1 AND c.domain=h.domain AND c.height=h.confirmed_height",
-            vec![self.domain()],
+            "UPDATE scraper_head h SET confirmed_height=$2,indexed_height=$2,indexed_hash=c.hash,healthy=false,updated_at=clock_timestamp() FROM scraper_checkpoint c WHERE h.domain=$1 AND c.domain=h.domain AND c.height=$2",
+            vec![self.domain(), number(through)?],
         )).await?;
         ensure!(result.rows_affected() == 1, "Missing confirmed checkpoint");
         tx.commit().await?;
@@ -309,9 +432,25 @@ impl Store {
     }
 
     pub async fn append(&self, expected: &State, blocks: &[(Header, Vec<Event>)]) -> Result<()> {
-        let mut previous = expected.hash;
-        let mut height = expected.indexed;
-        let mut batches = std::collections::BTreeMap::<&str, Vec<Vec<Value>>>::new();
+        self.append_checked(expected, blocks, None).await
+    }
+
+    /// A recovery replaces only provisional data. Normal confirmation publishes the
+    /// verified replacement using the configured depth, cursor and snapshot machinery.
+    pub(super) async fn append_checked(
+        &self,
+        expected: &State,
+        blocks: &[(Header, Vec<Event>)],
+        recovery_from: Option<H256>,
+    ) -> Result<()> {
+        let mut previous = recovery_from.unwrap_or(expected.hash);
+        let mut height = if recovery_from.is_some() {
+            expected.confirmed
+        } else {
+            expected.indexed
+        };
+        let mut batches =
+            std::collections::BTreeMap::<Table, Vec<Vec<sea_orm::sea_query::SimpleExpr>>>::new();
         for (header, events) in blocks {
             ensure!(
                 header.height > height
@@ -321,15 +460,13 @@ impl Store {
                         || header.parent == previous),
                 "Invalid range checkpoint order"
             );
-            let header_row = vec![
-                self.domain(),
-                bytes(header.hash),
-                number(header.height)?,
-                number(header.timestamp)?,
-            ];
-            batches.entry("INSERT INTO scraper_checkpoint(domain,hash,height,timestamp) VALUES($1,$2,$3,to_timestamp($4::bigint) AT TIME ZONE 'UTC')").or_default().push(header_row.clone());
+            let header_row = header_row(signed(self.domain), header)?;
+            batches
+                .entry(Table::Checkpoint)
+                .or_default()
+                .push(header_row.clone());
             if !events.is_empty() {
-                batches.entry("INSERT INTO block(domain,hash,height,timestamp) VALUES($1,$2,$3,to_timestamp($4::bigint) AT TIME ZONE 'UTC')").or_default().push(header_row);
+                batches.entry(Table::Block).or_default().push(header_row);
             }
             for event in events {
                 ensure!(
@@ -345,13 +482,13 @@ impl Store {
         let tx = self.db.begin().await?;
         let row = tx
             .query_one(sql(
-                "SELECT indexed_hash,healthy,halted,writer_id FROM scraper_head WHERE domain=$1 FOR UPDATE",
+                "SELECT indexed_height,indexed_hash,confirmed_height,healthy,halted,writer_id,writer_lease_until>clock_timestamp() AS leased FROM scraper_head WHERE domain=$1 FOR UPDATE",
                 vec![self.domain()],
             ))
             .await?
             .ok_or_else(|| eyre::eyre!("Missing head state"))?;
         ensure!(
-            row.try_get::<bool>("", "healthy")?
+            (recovery_from.is_some() || row.try_get::<bool>("", "healthy")?)
                 && !row.try_get::<bool>("", "halted")?
                 && row
                     .try_get::<Option<String>>("", "writer_id")?
@@ -360,6 +497,34 @@ impl Store {
                 && row.try_get::<Vec<u8>>("", "indexed_hash")? == expected.hash.as_bytes(),
             "Head changed during log fetch"
         );
+        if let Some(anchor) = recovery_from {
+            let anchored = tx
+                .query_one(sql(
+                    "SELECT 1 FROM scraper_checkpoint WHERE domain=$1 AND height=$2 AND hash=$3",
+                    vec![self.domain(), number(expected.confirmed)?, bytes(anchor)],
+                ))
+                .await?
+                .is_some();
+            ensure!(
+                anchored
+                    && row.try_get::<Option<String>>("", "writer_id")?.as_deref()
+                        == Some(writer_id())
+                    && row.try_get::<bool>("", "leased")?
+                    && row.try_get::<i64>("", "indexed_height")?
+                        == i64::try_from(expected.indexed)?
+                    && row.try_get::<i64>("", "confirmed_height")?
+                        == i64::try_from(expected.confirmed)?,
+                "Recovery checkpoint or writer changed during verification"
+            );
+            if expected.indexed > expected.confirmed {
+                self.delete_suffix(&tx, expected.confirmed).await?;
+            }
+            tx.execute(sql(
+                "UPDATE scraper_head SET healthy=true,head_height=$2 WHERE domain=$1",
+                vec![self.domain(), number(expected.head)?],
+            ))
+            .await?;
+        }
         for (query, rows) in batches {
             insert_batch(&tx, query, &rows).await?;
         }
@@ -425,36 +590,12 @@ impl Store {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let count_row = self
-            .db
-            .query_one(sql(
-                format!("SELECT {count_projection}"),
-                vec![self.domain(), after.into(), number(through)?],
-            ))
-            .await?
-            .ok_or_else(|| eyre::eyre!("Missing confirmation counts"))?;
-        let mut counts = [0; 4];
-        for (index, (table, _, _)) in EVENTS.iter().enumerate() {
-            counts[index] = u64::try_from(count_row.try_get::<i64>("", table)?)?;
-        }
-
         let tx = self.db.begin().await?;
-        // Prepare bounded publication work before taking the chain's progress
-        // lock. Any stale observation rolls the whole transaction back.
-        insert_checkpoint(&tx, signed(self.domain), boundary).await?;
-        tx.execute(sql(
-            "SELECT assign_confirmed_gas_payment_cursors($1,$2,$3)",
-            vec![self.domain(), after.into(), number(through)?],
-        ))
-        .await?;
-        tx.execute(sql(
-            "DELETE FROM scraper_checkpoint WHERE domain=$1 AND height<$2",
-            vec![self.domain(), number(through)?],
-        ))
-        .await?;
+        // Match append and rollback lock order: authorize the writer before
+        // touching checkpoints, event cursors or the published snapshot.
         let row = tx.query_one(sql(
-            "SELECT indexed_hash,head_height,confirmed_height,writer_id,healthy AND NOT halted AND updated_at>clock_timestamp()-make_interval(secs=>$2) AS ready FROM scraper_head WHERE domain=$1 FOR UPDATE",
-            vec![self.domain(), lease.as_secs_f64().into()],
+            "SELECT indexed_hash,head_height,confirmed_height,writer_id,healthy AND NOT halted AS ready FROM scraper_head WHERE domain=$1 FOR UPDATE",
+            vec![self.domain()],
         )).await?.ok_or_else(|| eyre::eyre!("Missing head state"))?;
         ensure!(
             row.try_get::<bool>("", "ready")?
@@ -465,45 +606,61 @@ impl Store {
                 && row.try_get::<i64>("", "head_height")? >= i64::try_from(expected.head)?
                 && row.try_get::<i64>("", "confirmed_height")? == after
                 && row.try_get::<Vec<u8>>("", "indexed_hash")? == expected.hash.as_bytes(),
-            "Confirmation observation changed or expired"
+            "Confirmation observation changed"
         );
+        insert_checkpoint(&tx, signed(self.domain), boundary).await?;
         tx.execute(sql(
-            "UPDATE scraper_head SET confirmed_height=$2 WHERE domain=$1",
-            vec![self.domain(), number(through)?],
+            "SELECT assign_confirmed_gas_payment_cursors($1,$2,$3)",
+            vec![self.domain(), after.into(), number(through)?],
         ))
         .await?;
+        let count_row = tx
+            .query_one(sql(
+                format!("SELECT {count_projection}, EXISTS(SELECT 1 FROM merkle_tree_snapshot WHERE domain=$1) AS has_snapshot"),
+                vec![self.domain(), after.into(), number(through)?],
+            ))
+            .await?
+            .ok_or_else(|| eyre::eyre!("Missing confirmation counts"))?;
+        let mut counts = [0; 4];
+        for (index, (table, _, _)) in EVENTS.iter().enumerate() {
+            counts[index] = u64::try_from(count_row.try_get::<i64>("", table)?)?;
+        }
+
+        let has_snapshot = count_row.try_get::<bool>("", "has_snapshot")?;
+        let has_insertions = counts[3] > 0;
+        if has_snapshot || has_insertions {
+            self.advance_snapshot(&tx, after, boundary, has_insertions, has_snapshot)
+                .await?;
+        }
+        tx.execute(sql(
+            "DELETE FROM scraper_checkpoint WHERE domain=$1 AND height<(
+                SELECT max(height) FROM scraper_checkpoint WHERE domain=$1 AND height<=$2
+            )",
+            vec![
+                self.domain(),
+                number(through.saturating_sub(CHECKPOINT_HISTORY_BLOCKS))?,
+            ],
+        ))
+        .await?;
+        let result = tx
+            .execute(sql(
+                "UPDATE scraper_head h SET confirmed_height=$2 FROM scraper_checkpoint c
+             WHERE h.domain=$1 AND (c.domain,c.height,c.hash)=(h.domain,$2,$3)
+               AND h.updated_at>clock_timestamp()-make_interval(secs=>$4)",
+                vec![
+                    self.domain(),
+                    number(through)?,
+                    bytes(boundary.hash),
+                    lease.as_secs_f64().into(),
+                ],
+            ))
+            .await?;
+        ensure!(
+            result.rows_affected() == 1,
+            "Confirmation observation expired or checkpoint hash changed"
+        );
         tx.commit().await?;
         Ok(counts)
-    }
-
-    /// Keyset batches avoid one permanently unavailable receipt starving later rows.
-    pub async fn unenriched(&self, table: &str, after: i64) -> Result<Vec<(i64, LogMeta)>> {
-        let column = transaction_column(table)?;
-        let rows = self.db.query_all(sql(format!("SELECT id,block_number,block_hash,transaction_hash FROM confirmed_{table} WHERE domain=$1 AND {column} IS NULL AND block_hash IS NOT NULL AND transaction_hash IS NOT NULL AND id>$2 ORDER BY id LIMIT 100"), vec![self.domain(), after.into()])).await?;
-        rows.into_iter()
-            .map(|r| {
-                Ok((
-                    r.try_get("", "id")?,
-                    LogMeta {
-                        block_number: u64::try_from(r.try_get::<i64>("", "block_number")?)?,
-                        block_hash: hyperlane_core::H256::from_slice(
-                            &r.try_get::<Vec<u8>>("", "block_hash")?,
-                        ),
-                        transaction_id: hyperlane_core::bytes_to_h512(
-                            &r.try_get::<Vec<u8>>("", "transaction_hash")?,
-                        ),
-                        // Receipt fetching only needs the transaction and block identity.
-                        ..LogMeta::default()
-                    },
-                ))
-            })
-            .collect()
-    }
-
-    pub async fn enrich(&self, table: &str, after: i64, through: i64) -> Result<()> {
-        let column = transaction_column(table)?;
-        self.db.execute(sql(format!("UPDATE {table} e SET {column}=t.id FROM \"transaction\" t JOIN block b ON b.id=t.block_id WHERE e.domain=$1 AND e.id>$2 AND e.id<=$3 AND (e.block_number IS NULL OR e.block_number<=COALESCE((SELECT h.confirmed_height FROM scraper_head h WHERE h.domain=e.domain),9223372036854775807)) AND e.{column} IS NULL AND t.hash=e.transaction_hash AND b.domain=e.domain AND b.hash=e.block_hash"), vec![self.domain(), after.into(), through.into()])).await?;
-        Ok(())
     }
 }
 
@@ -518,95 +675,8 @@ fn writer_id() -> &'static str {
     })
 }
 
-fn transaction_column(table: &str) -> Result<&'static str> {
-    match table {
-        "gas_payment" => Ok("tx_id"),
-        "delivered_message" => Ok("destination_tx_id"),
-        _ => eyre::bail!("Unsupported enrichment table"),
-    }
-}
-
 async fn insert_checkpoint<C: ConnectionTrait>(db: &C, domain: i32, h: &Header) -> Result<()> {
     db.execute(sql("INSERT INTO scraper_checkpoint(domain,hash,height,timestamp) VALUES($1,$2,$3,to_timestamp($4::bigint) AT TIME ZONE 'UTC') ON CONFLICT(domain,height) DO NOTHING", vec![domain.into(), bytes(h.hash), number(h.height)?, number(h.timestamp)?])).await?;
-    Ok(())
-}
-
-fn event_row(domain: i32, h: &Header, e: &Event) -> Result<(&'static str, Vec<Value>)> {
-    let address = address_to_bytes(&e.address);
-    // Legacy dispatch schema requires a transaction hash. Other near-head event
-    // tables allow NULL so an unavailable receipt identity creates no backlog.
-    let transaction_hash = match (&e.data, &e.tx_hash) {
-        (_, Some(hash)) => Some(h512_to_bytes(hash)),
-        (EventData::Dispatch(_), None) => Some(h512_to_bytes(&H512::zero())),
-        _ => None,
-    };
-    let meta = vec![
-        domain.into(),
-        bytes(h.hash),
-        number(h.height)?,
-        transaction_hash.into(),
-        number(e.tx_index)?,
-        number(e.log_index)?,
-        address.into(),
-    ];
-    let (query, extra) = match &e.data {
-        EventData::Dispatch(m) => (
-            "INSERT INTO raw_message_dispatch(origin_domain,origin_block_hash,origin_block_height,origin_tx_hash,transaction_index,log_index,origin_mailbox,msg_id,destination_domain,nonce,sender,recipient,msg_body,message_version,time_updated) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now())",
-            vec![m.id().as_bytes().to_vec().into(), signed(m.destination).into(), signed(m.nonce).into(), address_to_bytes(&m.sender).into(), address_to_bytes(&m.recipient).into(), m.body.clone().into(), i16::from(m.version).into()],
-        ),
-        EventData::Delivery(id) => (
-            "INSERT INTO delivered_message(domain,block_hash,block_number,transaction_hash,transaction_index,log_index,destination_mailbox,msg_id,sequence,time_created) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now())",
-            vec![id.as_bytes().to_vec().into(), e.sequence.map(i64::from).into()],
-        ),
-        EventData::Insertion { message_id, index } => (
-            "INSERT INTO merkle_tree_insertion(domain,block_hash,block_number,transaction_hash,transaction_index,log_index,merkle_tree_hook,message_id,leaf_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-            vec![message_id.as_bytes().to_vec().into(), signed(*index).into()],
-        ),
-        EventData::Gas { message_id, destination, gas, payment } => (
-            "INSERT INTO gas_payment(domain,block_hash,block_number,transaction_hash,transaction_index,log_index,interchain_gas_paymaster,msg_id,destination,gas_amount,payment,origin,sequence,time_created) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text::numeric,$11::text::numeric,$1,$12,now())",
-            vec![message_id.as_bytes().to_vec().into(), signed(*destination).into(), gas.clone().into(), payment.clone().into(), e.sequence.map(i64::from).into()],
-        ),
-    };
-    Ok((query, meta.into_iter().chain(extra).collect()))
-}
-
-// At most 14,000 parameters per statement, below PostgreSQL's 65,535 limit.
-async fn insert_batch<C: ConnectionTrait>(
-    db: &C,
-    template: &str,
-    rows: &[Vec<Value>],
-) -> Result<()> {
-    let (prefix, tuple) = template
-        .split_once(" VALUES")
-        .ok_or_else(|| eyre::eyre!("Invalid insert template"))?;
-    for chunk in rows.chunks(1000) {
-        let mut values = Vec::new();
-        let mut tuples = Vec::new();
-        for row in chunk {
-            let mut parts = tuple.split('$');
-            let mut shifted = parts.next().unwrap_or_default().to_owned();
-            for part in parts {
-                let digits = part.bytes().take_while(u8::is_ascii_digit).count();
-                let index = part[..digits]
-                    .parse::<usize>()?
-                    .checked_add(values.len())
-                    .ok_or_else(|| eyre::eyre!("Parameter index overflow"))?;
-                shifted.push_str(&format!("${index}{}", &part[digits..]));
-            }
-            tuples.push(shifted);
-            values.extend(row.iter().cloned());
-        }
-        let conflict = if prefix.starts_with("INSERT INTO block(") {
-            " ON CONFLICT(hash) DO NOTHING"
-        } else {
-            ""
-        };
-        db.execute(sql(
-            format!("{prefix} VALUES{}{conflict}", tuples.join(",")),
-            values,
-        ))
-        .await?;
-    }
     Ok(())
 }
 

@@ -15,6 +15,10 @@ export class MockSigner
     return new MockSigner();
   }
 
+  getProvider(): AltVM.IProvider<MockTransaction> {
+    return this;
+  }
+
   getSignerAddress(): string {
     throw new Error(`not implemented`);
   }

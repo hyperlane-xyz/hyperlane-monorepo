@@ -3,6 +3,7 @@ use std::sync::Arc;
 use hyperlane_core::{
     config::OpSubmissionConfig, matching_list::MatchingList, ChainCommunicationError, NativeToken,
 };
+use redact::Secret;
 use serde::Serialize;
 use url::Url;
 
@@ -27,8 +28,8 @@ pub struct ProcessAltOverride {
 #[derive(Debug, Clone)]
 pub struct ConnectionConf {
     /// A list of urls to connect to
-    pub urls: Vec<Url>,
-    /// Highest transaction version accepted by JSON RPC reads (0 by default).
+    pub urls: Secret<Vec<Url>>,
+    /// Highest supported transaction version for RPC reads and relayer submission (0 by default).
     pub max_supported_transaction_version: u8,
     /// Operation batching configuration
     pub op_submission_config: OpSubmissionConfig,
@@ -39,8 +40,7 @@ pub struct ConnectionConf {
     /// Transaction submitter configuration
     pub transaction_submitter: TransactionSubmitterConfig,
     /// Address Lookup Tables (ALTs) for mailbox process transactions.
-    /// When configured, versioned transactions using these ALTs are built for
-    /// reduced tx size. Otherwise legacy transactions are used.
+    /// Used on legacy/v0 SVM chains. Solana v1 always uses inline addresses.
     pub mailbox_process_alts: SealevelTransactionFormat,
     /// Per-message ALT overrides. First matching entry wins.
     /// Falls back to `mailbox_process_alts` if no match.
@@ -57,8 +57,8 @@ pub enum ConnectionConfError {
     #[error("Missing `url` for connection configuration")]
     MissingConnectionUrl,
     /// Invalid `url` for connection configuration
-    #[error("Invalid `url` for connection configuration: `{0}` ({1})")]
-    InvalidConnectionUrl(String, url::ParseError),
+    #[error("Invalid `url` for connection configuration ({1})")]
+    InvalidConnectionUrl(Secret<String>, url::ParseError),
 }
 
 /// Configuration to of how the priority fee should be determined
@@ -94,7 +94,7 @@ impl PriorityFeeOracleConfig {
 #[derive(Debug, Clone)]
 pub struct HeliusPriorityFeeOracleConfig {
     /// The Helius URL to use
-    pub url: Url,
+    pub url: Secret<Url>,
     /// The fee level to use
     pub fee_level: HeliusPriorityFeeLevel,
 }

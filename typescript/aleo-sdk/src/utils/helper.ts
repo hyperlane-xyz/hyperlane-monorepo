@@ -14,6 +14,9 @@ import { ALEO_PROGRAMS, type AleoProgram } from '../programs.js';
 import { AleoNetworkId, AleoTokenType } from './types.js';
 import type { AleoSdk } from './provable.js';
 
+const U128_SUFFIX_REGEX = /u128$/;
+const FEE_ENABLED_PROGRAM_REGEX = /_v[23]\.aleo$/;
+
 const skipSuffixes = JSON.parse(process.env['ALEO_SKIP_SUFFIXES'] || 'false');
 
 export const MAINNET_PREFIX = 'hyp';
@@ -200,7 +203,9 @@ export function u128PairToBytes32(u128PairStr: string): string {
     `u128PairToBytes32: expected "[low,high]" format, got: ${u128PairStr}`,
   );
   const inner = u128PairStr.slice(1, -1);
-  const parts = inner.split(',').map((s) => s.trim().replace(/u128$/, ''));
+  const parts = inner
+    .split(',')
+    .map((s) => s.trim().replace(U128_SUFFIX_REGEX, ''));
   assert(
     parts.length === 2,
     `u128PairToBytes32: expected exactly 2 comma-separated parts, got ${parts.length}: ${inner}`,
@@ -353,6 +358,8 @@ export async function getUnusedSuffix(
   length: number,
   maxAttempts = 20,
 ): Promise<string> {
+  if (skipSuffixes) return '';
+
   for (let i = 0; i < maxAttempts; i++) {
     const suffix = generateSuffix(length);
     const programId = getProgramIdFromSuffix(prefix, programName, suffix);
@@ -407,10 +414,11 @@ export function formatHookAddress(
   return `${hookManagerProgramId}/${hookAddress}`;
 }
 
-export function isV2WarpToken(programId: string): boolean {
-  return programId.endsWith('_v2.aleo');
+/** V2 and v3 warp routes use standalone ARC-20 or ARC-22 token programs. */
+export function isArcWarpToken(programId: string): boolean {
+  return FEE_ENABLED_PROGRAM_REGEX.test(programId);
 }
 
-export function isArc20ProgramId(denom: string): boolean {
+export function isArcTokenProgramId(denom: string): boolean {
   return denom.endsWith('.aleo');
 }

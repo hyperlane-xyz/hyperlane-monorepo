@@ -80,11 +80,17 @@ pub(crate) struct ForwardBackwardSequenceAwareSyncCursor<T> {
     backward: BackwardSequenceAwareSyncCursor<T>,
     last_direction: SyncDirection,
     idle_sleep_duration: Duration,
+    caught_up: bool,
 }
 
 impl<T: Debug + Indexable + Clone + Sync + Send + 'static>
     ForwardBackwardSequenceAwareSyncCursor<T>
 {
+    pub(crate) fn with_sequence_floor(mut self, first: u32) -> Self {
+        self.backward.sequence_floor = first;
+        self
+    }
+
     /// Construct a new contract sync helper.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -122,6 +128,7 @@ impl<T: Debug + Indexable + Clone + Sync + Send + 'static>
         } else {
             Vec::new()
         };
+        let coverage = store.retrieve_sequence_coverage().await?;
         let params = BackwardSequenceAwareSyncCursorParams {
             chunk_size,
             latest_sequence_querier: latest_sequence_querier.clone(),
@@ -133,12 +140,14 @@ impl<T: Debug + Indexable + Clone + Sync + Send + 'static>
             index_mode: mode,
             metrics_data,
         };
-        let backward_cursor = BackwardSequenceAwareSyncCursor::new(params);
+        let mut backward_cursor = BackwardSequenceAwareSyncCursor::new(params);
+        backward_cursor.coverage = coverage;
         Ok(Self {
             forward: forward_cursor,
             backward: backward_cursor,
             last_direction: SyncDirection::Forward,
             idle_sleep_duration,
+            caught_up: false,
         })
     }
 }
@@ -148,6 +157,7 @@ impl<T: Send + Sync + Clone + Debug + 'static + Indexable> ContractSyncCursor<T>
     for ForwardBackwardSequenceAwareSyncCursor<T>
 {
     async fn next_action(&mut self) -> Result<(CursorAction, Duration)> {
+        self.caught_up = false;
         // TODO: Proper ETA for backwards sync
         let eta = Duration::from_secs(0);
         // Prioritize forward syncing over backward syncing.
@@ -160,11 +170,20 @@ impl<T: Send + Sync + Clone + Debug + 'static + Indexable> ContractSyncCursor<T>
             self.last_direction = SyncDirection::Backward;
             return Ok((CursorAction::Query(backward_range), eta));
         }
+        self.caught_up = self.forward.caught_up && self.backward.is_caught_up();
         return Ok((CursorAction::Sleep(self.idle_sleep_duration), eta));
     }
 
     fn latest_queried_block(&self) -> u32 {
         self.forward.latest_queried_block()
+    }
+
+    fn next_sequence(&self) -> Option<u32> {
+        Some(self.forward.next_sequence())
+    }
+
+    fn is_caught_up(&self) -> bool {
+        self.caught_up
     }
 
     async fn update(
@@ -218,6 +237,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl<T: Indexable + Send + Sync> HyperlaneBackwardCursorStore<T> for Db<T> {
+            async fn retrieve_sequence_coverage(&self) -> eyre::Result<Option<hyperlane_core::SequenceCoverage>>;
+            async fn store_sequence_coverage(&self, coverage: hyperlane_core::SequenceCoverage) -> eyre::Result<()>;
             async fn retrieve_backward_cursors(&self) -> eyre::Result<Vec<BackwardCursorProgress>>;
             async fn store_backward_cursor(&self, progress: BackwardCursorProgress) -> eyre::Result<()>;
             async fn reset_backward_cursor(&self, progress: BackwardCursorProgress) -> eyre::Result<()>;
@@ -308,6 +329,10 @@ mod tests {
 
         let latest_sequence_querier = Arc::new(sequencer);
         let mut store = MockDb::new();
+        store
+            .expect_retrieve_sequence_coverage()
+            .once()
+            .returning(|| Ok(None));
 
         store.expect_retrieve_by_sequence().returning(|_| Ok(None));
         store
@@ -340,6 +365,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coverage_skips_only_verified_history() {
+        use hyperlane_core::SequenceCoverage;
+        for (mode, first, count, floor, missing, reads, expected) in [
+            (IndexMode::Block, 0, 100, 0, None, vec![99, 0], None),
+            (IndexMode::Sequence, 0, 100, 0, None, vec![99, 0], None),
+            (
+                IndexMode::Block,
+                20,
+                100,
+                110,
+                Some(19),
+                vec![99, 20, 19],
+                Some(110..=120),
+            ),
+            (
+                IndexMode::Block,
+                0,
+                101,
+                0,
+                Some(100),
+                vec![100],
+                Some(980..=1000),
+            ),
+        ] {
+            let domain = HyperlaneDomain::new_test_domain("coverage");
+            let mut indexer = MockSequenceAwareIndexerMock::<H256>::new();
+            indexer
+                .expect_latest_sequence_count_and_tip()
+                .returning(move || Ok((Some(count), 1000)));
+            let mut store = MockDb::<H256>::new();
+            store
+                .expect_retrieve_sequence_coverage()
+                .once()
+                .return_once(move || Ok(Some(SequenceCoverage { first, last: 98 })));
+            store
+                .expect_store_sequence_coverage()
+                .times(usize::from(missing != Some(100)))
+                .returning(move |coverage| {
+                    assert_eq!(coverage, SequenceCoverage { first, last: 99 });
+                    Ok(())
+                });
+            store
+                .expect_retrieve_backward_cursors()
+                .returning(|| Ok(vec![]));
+            store
+                .expect_retrieve_by_sequence()
+                .times(reads.len())
+                .returning(move |sequence| {
+                    assert!(
+                        reads.contains(&sequence),
+                        "covered history must not be walked"
+                    );
+                    Ok((missing != Some(sequence)).then_some(H256::zero()))
+                });
+            store
+                .expect_retrieve_log_block_number_by_sequence()
+                .returning(|sequence| Ok(Some(100 + u64::from(sequence))));
+            let mut cursor = ForwardBackwardSequenceAwareSyncCursor::new(
+                &domain,
+                Arc::new(mock_cursor_metrics()),
+                Arc::new(indexer),
+                Arc::new(store),
+                20,
+                floor,
+                mode,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(cursor.backward.get_next_range().await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn block_cursor_stops_before_unpublished_snapshot_history() {
+        let mut indexer = MockSequenceAwareIndexerMock::<H256>::new();
+        indexer
+            .expect_latest_sequence_count_and_tip()
+            .returning(|| Ok((Some(101), 300)));
+        let mut store = MockDb::new();
+        store
+            .expect_retrieve_sequence_coverage()
+            .return_once(|| Ok(None));
+        store
+            .expect_retrieve_backward_cursors()
+            .return_once(|| Ok(vec![]));
+        store
+            .expect_retrieve_by_sequence()
+            .with(mockall::predicate::eq(100))
+            .once()
+            .returning(|_| Ok(Some(H256::zero())));
+        store
+            .expect_retrieve_log_block_number_by_sequence()
+            .with(mockall::predicate::eq(100))
+            .returning(|_| Ok(Some(250)));
+        store
+            .expect_store_sequence_coverage()
+            .withf(|range| range.first == 100 && range.last == 100)
+            .once()
+            .returning(|_| Ok(()));
+        let mut cursor = ForwardBackwardSequenceAwareSyncCursor::new(
+            &HyperlaneDomain::new_test_domain("snapshot"),
+            Arc::new(mock_cursor_metrics()),
+            Arc::new(indexer),
+            Arc::new(store),
+            20,
+            0,
+            IndexMode::Block,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("block cursor")
+        .with_sequence_floor(100);
+        assert_eq!(
+            cursor
+                .backward
+                .get_next_range()
+                .await
+                .expect("completed floor"),
+            None
+        );
+        assert!(cursor.backward.is_caught_up());
+    }
+
+    #[tokio::test]
     async fn restores_backward_block_progress() {
         let domain = HyperlaneDomain::Known(KnownHyperlaneDomain::Arbitrum);
         let mut sequencer = MockSequenceAwareIndexerMock::<H256>::new();
@@ -352,6 +502,10 @@ mod tests {
             block: 500,
         };
         let mut store = MockDb::new();
+        store
+            .expect_retrieve_sequence_coverage()
+            .once()
+            .returning(|| Ok(None));
         store.expect_retrieve_by_sequence().returning(|_| Ok(None));
         store
             .expect_retrieve_backward_cursors()

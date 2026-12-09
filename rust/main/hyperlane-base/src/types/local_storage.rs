@@ -65,12 +65,7 @@ impl LocalStorage {
 #[async_trait]
 impl CheckpointSyncer for LocalStorage {
     async fn latest_index(&self) -> Result<Option<u32>> {
-        match tokio::fs::read(self.latest_index_file_path())
-            .await
-            .and_then(|data| {
-                String::from_utf8(data)
-                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
-            }) {
+        match tokio::fs::read_to_string(self.latest_index_file_path()).await {
             Ok(data) => {
                 let index = data.parse()?;
                 if let Some(gauge) = &self.latest_index {
@@ -78,8 +73,24 @@ impl CheckpointSyncer for LocalStorage {
                 }
                 Ok(Some(index))
             }
-            _ => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).context("Reading latest checkpoint index"),
         }
+    }
+
+    async fn has_checkpoint_objects(&self) -> Result<bool> {
+        let mut entries = tokio::fs::read_dir(&self.path).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|name| name.strip_suffix("_with_id.json"))
+                .is_some_and(|index| index.parse::<u32>().is_ok())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn write_latest_index(&self, index: u32) -> Result<()> {
@@ -87,6 +98,30 @@ impl CheckpointSyncer for LocalStorage {
         tokio::fs::write(&path, index.to_string())
             .await
             .with_context(|| format!("Writing index to {path:?}"))?;
+        Ok(())
+    }
+
+    async fn update_latest_index(&self, index: u32) -> Result<()> {
+        match tokio::fs::read_to_string(self.latest_index_file_path()).await {
+            Ok(data) => {
+                let current = data.parse::<u32>()?;
+                if let Some(gauge) = &self.latest_index {
+                    gauge.set(current as i64);
+                }
+                if index > current {
+                    self.write_latest_index(index).await?;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                self.write_latest_index(index).await?;
+            }
+            Err(err) => return Err(err).context("Reading latest checkpoint index"),
+        }
         Ok(())
     }
 
@@ -160,6 +195,10 @@ impl CheckpointSyncer for LocalStorage {
         format!("file://{}", self.path.as_os_str().to_string_lossy())
     }
 
+    fn checkpoint_location(&self, _index: u32) -> Option<String> {
+        Some("local".to_owned())
+    }
+
     async fn write_reorg_status(&self, reorged_event: &ReorgEvent) -> Result<()> {
         let serialized_reorg = serde_json::to_string_pretty(reorged_event)?;
         let path = self.reorg_flag_path();
@@ -218,6 +257,11 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary checkpoint directory");
         let storage =
             LocalStorage::new(directory.path().to_owned(), None).expect("local checkpoint storage");
+        assert_eq!(storage.latest_index().await.expect("missing index"), None);
+        tokio::fs::create_dir(storage.latest_index_file_path())
+            .await
+            .unwrap();
+        assert!(storage.latest_index().await.is_err());
         assert_eq!(
             storage
                 .fetch_checkpoint(7)
@@ -239,6 +283,52 @@ mod tests {
             .await
             .unwrap();
         assert!(storage.fetch_checkpoint(7).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_inventory_finds_an_object_before_the_index_pointer() {
+        let directory = tempfile::tempdir().expect("temporary checkpoint directory");
+        let storage =
+            LocalStorage::new(directory.path().to_owned(), None).expect("local checkpoint storage");
+        assert!(!storage
+            .has_checkpoint_objects()
+            .await
+            .expect("empty storage"));
+        tokio::fs::write(directory.path().join("index.json"), b"7")
+            .await
+            .expect("write index");
+        assert!(!storage.has_checkpoint_objects().await.expect("index alone"));
+        tokio::fs::write(directory.path().join("9_with_id.json"), b"checkpoint")
+            .await
+            .expect("write checkpoint");
+        assert!(storage
+            .has_checkpoint_objects()
+            .await
+            .expect("checkpoint object"));
+    }
+
+    #[tokio::test]
+    async fn publisher_replaces_invalid_utf8_index() {
+        let directory = tempfile::tempdir().expect("temporary checkpoint directory");
+        let storage =
+            LocalStorage::new(directory.path().to_owned(), None).expect("local checkpoint storage");
+        tokio::fs::write(storage.latest_index_file_path(), [0xff])
+            .await
+            .expect("corrupt index");
+        assert!(storage.latest_index().await.is_err());
+        storage.update_latest_index(7).await.expect("repair index");
+        assert_eq!(
+            storage.latest_index().await.expect("repaired index"),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn checkpoint_location_is_local() {
+        let directory = tempfile::tempdir().expect("temporary checkpoint directory");
+        let storage =
+            LocalStorage::new(directory.path().to_owned(), None).expect("local checkpoint storage");
+        assert_eq!(storage.checkpoint_location(7).as_deref(), Some("local"));
     }
 
     #[tokio::test]

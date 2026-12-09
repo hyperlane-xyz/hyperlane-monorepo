@@ -17,6 +17,11 @@ export const ethereumChainNames = supportedChainNames.filter(
 export const agentSpecificChainMetadataOverrides: ChainMap<
   Partial<ChainMetadata>
 > = {
+  coti: {
+    transactionOverrides: {
+      priorityFeeCap: 50 * 10 ** 9, // 50 gwei
+    },
+  },
   ink: {
     transactionOverrides: {
       minGasPrice: 1, // 1 wei
@@ -39,6 +44,21 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
       maxPriorityFeePerGas: 15 * 10 ** 9, // 15 gwei tip
     },
   },
+  ethereum: {
+    transactionOverrides: {
+      // The default estimator takes the median of the last 10 blocks' p5 tips,
+      // which is ~0 on ethereum and floors at 100000 wei (0.0001 gwei). Track the
+      // p50 tip instead, floored for windows where fee history returns all-zero
+      // rewards. A static 1 gwei floor made tips ~84% of ethereum delivery spend.
+      // The 12-05 nonce stall was an insufficient-funds escalation, not the tip.
+      priorityFeePercentile: 50,
+      minPriorityFeePerGas: 5 * 10 ** 7, // 0.05 gwei tip floor
+      // Replacement tip and max fee are capped at 3x the fresh estimate. Compute
+      // both caps from at least 1 gwei, so a pending tip sent under the old 1 gwei
+      // floor (or any tip below 2.7 gwei) can still take the 10% replacement bump.
+      priorityFeeEscalationFloor: 1 * 10 ** 9,
+    },
+  },
   fluent: {
     transactionOverrides: {
       minGasPrice: 1 * 10 ** 6, // 0.001 gwei
@@ -46,13 +66,25 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
       minPriorityFeePerGas: 1 * 10 ** 6, // 0.001 gwei
     },
   },
+  polygon: {
+    transactionOverrides: {
+      minPriorityFeePerGas: 25 * 10 ** 9, // 25 gwei
+      priorityFeeCap: 250 * 10 ** 9, // 250 gwei
+    },
+  },
+  zerogravity: {
+    transactionOverrides: {
+      minFeePerGas: 2 * 10 ** 9, // Preserve the existing agent minimum.
+      minPriorityFeePerGas: 2 * 10 ** 9, // 2 gwei
+      priorityFeeCap: 30 * 10 ** 9, // 30 gwei
+    },
+  },
 };
 
 // Chains without CoinGecko listings - these won't be overwritten by print-token-prices.ts
 export const tokenPriceOverrides: ChainMap<string> = {
+  tempo: '1', // pathUSD peg
   krown: '0.0015',
-  tea: '10',
-  nexus: '10',
 };
 
 export const chainMetadataOverrides: ChainMap<Partial<ChainMetadata>> = {
@@ -75,11 +107,6 @@ export const chainMetadataOverrides: ChainMap<Partial<ChainMetadata>> = {
       gasPrice: 101 * 10 ** 9, // 101 gwei
     },
   },
-  // nexus: {
-  //   transactionOverrides: {
-  //     gasPrice: 2 * 10 ** 9, // 2 gwei
-  //   },
-  // },
   // Deploy-only overrides, set when deploying contracts
   // xlayer: {
   //   blocks: {

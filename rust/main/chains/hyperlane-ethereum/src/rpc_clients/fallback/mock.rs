@@ -27,6 +27,8 @@ pub struct EthereumProviderMockResponses {
     pub get_tx_receipt: ResponseList<Option<TransactionReceipt>>,
     pub send_raw_transaction: ResponseList<Option<u64>>,
     pub immutable_read: ResponseList<MockReadResponse>,
+    /// JSON-RPC error objects returned by `eth_estimateGas`.
+    pub estimate_gas_error: ResponseList<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +137,20 @@ impl JsonRpcClient for EthereumProviderMock {
                     text: "".to_owned(),
                 }
             });
+        }
+        if method == "eth_estimateGas" {
+            return match self
+                .responses
+                .estimate_gas_error
+                .lock()
+                .unwrap()
+                .pop_front()
+            {
+                Some(error) => Err(HttpClientError::JsonRpcError(
+                    serde_json::from_value(error).unwrap(),
+                )),
+                None => dummy_error_return_value(),
+            };
         }
         if matches!(
             method,

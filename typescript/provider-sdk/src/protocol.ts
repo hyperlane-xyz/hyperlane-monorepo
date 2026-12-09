@@ -23,6 +23,24 @@ export type SignerConfig = Pick<
 >;
 
 /**
+ * Optional read connection shared by every artifact manager factory.
+ * A protocol may use `readProvider` to make the manager's readers read
+ * through the caller's connection instead of one built from the chain
+ * metadata.
+ */
+export interface ArtifactManagerReadContext {
+  readProvider?: IProvider;
+}
+
+/**
+ * Context of {@link ProtocolProvider.createFeeArtifactManager}: the fee read
+ * context plus the optional read provider. Only the {@link FeeReadContext}
+ * part is the fee readers' read context.
+ */
+export type FeeArtifactManagerContext = FeeReadContext &
+  ArtifactManagerReadContext;
+
+/**
  * Interface describing the artifacts that should be implemented in a specific protocol
  * implementation
  */
@@ -46,12 +64,15 @@ export interface ProtocolProvider {
    * @param chainMetadata Chain metadata for the target chain
    * @param context Optional context. `knownDomainIds` lists the origin domains a
    * reader should probe for ISMs that hold per-domain state which cannot be
-   * enumerated from chain (e.g. routingMessageIdMultisigIsm)
+   * enumerated from chain (e.g. routingMessageIdMultisigIsm).
+   * See {@link ArtifactManagerReadContext} for `readProvider`
    * @returns A protocol-specific ISM artifact manager
    */
   createIsmArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    context?: { knownDomainIds?: NonEmptyArray<number> },
+    context?: {
+      knownDomainIds?: NonEmptyArray<number>;
+    } & ArtifactManagerReadContext,
   ): IRawIsmArtifactManager;
 
   /**
@@ -60,12 +81,13 @@ export interface ProtocolProvider {
    * that handle Hook operations using the Artifact API pattern.
    *
    * @param chainMetadata Chain metadata for the target chain
-   * @param context Optional deployment context (mailbox address, etc.) needed by some hook types
+   * @param context Optional deployment context (mailbox address, etc.) needed by some hook types.
+   * See {@link ArtifactManagerReadContext} for `readProvider`
    * @returns A protocol-specific Hook artifact manager
    */
   createHookArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    context?: { mailbox?: string },
+    context?: { mailbox?: string } & ArtifactManagerReadContext,
   ): IRawHookArtifactManager;
 
   /**
@@ -74,12 +96,13 @@ export interface ProtocolProvider {
    * that handle warp token operations using the Artifact API pattern.
    *
    * @param chainMetadata Chain metadata for the target chain
-   * @param context Optional deployment context (mailbox address, etc.)
+   * @param context Optional deployment context (mailbox address, etc.).
+   * See {@link ArtifactManagerReadContext} for `readProvider`
    * @returns A protocol-specific Warp artifact manager
    */
   createWarpArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    context?: { mailbox?: string },
+    context?: { mailbox?: string } & ArtifactManagerReadContext,
   ): IRawWarpArtifactManager;
 
   /**
@@ -88,10 +111,13 @@ export interface ProtocolProvider {
    * that handle Mailbox operations using the Artifact API pattern.
    *
    * @param chainMetadata Chain metadata for the target chain
+   * @param context Optional context.
+   * See {@link ArtifactManagerReadContext} for `readProvider`
    * @returns A protocol-specific Mailbox artifact manager
    */
   createMailboxArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
+    context?: ArtifactManagerReadContext,
   ): IRawMailboxArtifactManager;
 
   /**
@@ -102,10 +128,13 @@ export interface ProtocolProvider {
    * Not all protocols support validator announce (e.g., Cosmos does not).
    *
    * @param chainMetadata Chain metadata for the target chain
+   * @param context Optional context.
+   * See {@link ArtifactManagerReadContext} for `readProvider`
    * @returns A protocol-specific Validator Announce artifact manager, or null if not supported
    */
   createValidatorAnnounceArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
+    context?: ArtifactManagerReadContext,
   ): IRawValidatorAnnounceArtifactManager | null;
 
   /**
@@ -116,12 +145,13 @@ export interface ProtocolProvider {
    * Not all protocols support fee programs.
    *
    * @param chainMetadata Chain metadata for the target chain
-   * @param context Fee read context with known routers per domain
+   * @param context Fee read context with known routers per domain.
+   * See {@link ArtifactManagerReadContext} for `readProvider`
    * @returns A protocol-specific Fee artifact manager, or null if not supported
    */
   createFeeArtifactManager(
     chainMetadata: ChainMetadataForAltVM,
-    context: FeeReadContext,
+    context: FeeArtifactManagerContext,
   ): IRawFeeArtifactManager | null;
 
   getMinGas(): MinimumRequiredGasByAction;

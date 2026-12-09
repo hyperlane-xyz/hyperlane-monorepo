@@ -26,7 +26,11 @@ import {
   getNestedJsonRpcError,
   isCallExceptionWithTransientRpcError,
 } from './jsonRpcError.js';
-import { IProviderMethods, ProviderMethod } from './ProviderMethods.js';
+import {
+  IProviderMethods,
+  ProviderMethod,
+  ReadRpcMethods,
+} from './ProviderMethods.js';
 import { getMultiAddressLogs, isMultiAddressFilter } from './logFilters.js';
 import {
   ChainMetadataWithRpcConnectionInfo,
@@ -82,7 +86,7 @@ function buildRpcConnections(
 }
 
 export function getSmartProviderErrorMessage(errorMsg: string): string {
-  return `${errorMsg}: RPC request failed. Check RPC validity. To override RPC URLs, see: https://docs.hyperlane.xyz/docs/deploy-hyperlane-troubleshooting#override-rpc-urls`;
+  return `${errorMsg}: RPC request failed. Check RPC validity. To override RPC URLs, see: https://docs.hyperlane.xyz/docs/guides/deploy-hyperlane-troubleshooting#override-rpc-urls`;
 }
 
 // This is a partial list. If needed, check the full list for more: https://docs.ethers.org/v5/api/utils/logger/#errors
@@ -298,6 +302,14 @@ export class HyperlaneSmartProvider
     // the provided RPC urls are correct and returns static data here instead of
     // querying each sub-provider for network info
     return this.network;
+  }
+
+  /** Sends raw read requests, retaining RPC fallback and custom connections. */
+  async sendReadRpc(method: string, params: unknown[]): Promise<unknown> {
+    if (!ReadRpcMethods.has(method)) {
+      throw new Error(`Unsupported read RPC method: ${method}`);
+    }
+    return this.perform(ProviderMethod.ReadRpc, { method, params });
   }
 
   async perform(method: string, params: { [name: string]: any }): Promise<any> {
