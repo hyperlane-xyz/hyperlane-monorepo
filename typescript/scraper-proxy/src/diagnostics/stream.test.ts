@@ -69,7 +69,7 @@ void it('coalesces notifications and reads only affected watched messages', asyn
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0);
+  const stream = new DiagnosticsStream(service);
   t.after(() => stream.stop());
   stream.start();
   await setImmediate();
@@ -114,7 +114,7 @@ void it('rotates changing snapshots fairly and shares encoded frame inputs', asy
       }));
     },
   });
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   const received = Array.from({ length: 3 }, () => new Set<string>());
   const firstFrames: DiagnosticsFrame[] = [];
@@ -169,7 +169,7 @@ void it('marks disconnects unavailable, reconnects, and repairs missed wakeups',
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   const frames: DiagnosticsFrame[] = [];
   stream.subscribe('127.0.0.1', [messageId(1)], (frame, complete) => {
@@ -206,7 +206,7 @@ void it('reconnects when a listener disconnects before setup settles', async (t)
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   stream.start();
   await setImmediate();
@@ -225,7 +225,7 @@ void it('lets healthy recovery supersede a delayed unavailable frame', async (t)
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   const frames: DiagnosticsFrame[] = [];
   let completeUnavailable = (_sent: boolean) => {};
@@ -291,7 +291,6 @@ void it('retries affected snapshots and outages until their writes succeed', asy
         return async () => undefined;
       },
     ),
-    0,
     1,
   );
   t.after(() => stream.stop());

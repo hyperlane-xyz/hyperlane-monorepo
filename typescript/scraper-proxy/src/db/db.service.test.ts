@@ -62,7 +62,9 @@ void it('keeps replica health from gating primary live queries', async (context)
     },
   );
   const { DbService } = await import('./db.service.js');
-  const db = new DbService(logger);
+  const child = context.mock.method(rootLogger, 'child', () => logger);
+  const db = new DbService();
+  child.mock.restore();
   context.after(() => db.close());
 
   await db.start();
