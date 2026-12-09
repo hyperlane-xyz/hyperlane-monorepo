@@ -43,9 +43,9 @@ interface MainnetDockerTags extends BaseDockerTags {
 
 export const mainnetDockerTags: MainnetDockerTags = {
   // rust agents
-  relayer: '39a6127-20261208-103342',
+  relayer: '422951c-20261209-170133',
   relayerRC: '39a6127-20261208-103342',
-  relayerFastPath: '39a6127-20261208-103342',
+  relayerFastPath: '422951c-20261209-170133',
   validator: 'e3a8e29-20261207-111422',
   validatorRC: 'e3a8e29-20261207-111422',
   validatorFastPath: 'e3a8e29-20261207-111422',
