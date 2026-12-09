@@ -159,11 +159,12 @@ export function serialize(message: Record<string, unknown>): Buffer {
 }
 
 /**
- * Encodes each frame once. A queued or in-flight encoding keeps its frame, and
- * so the cached row the frame was built from, reachable for the next
- * publication to share.
+ * Encodes each frame once. With `keepFrames`, a queued or in-flight encoding
+ * also keeps its frame, and so the cached row the frame was built from,
+ * reachable for the next publication to share. Only message upserts are
+ * reused across publications; other frames are rebuilt every time.
  */
-export function sharedEncoder() {
+export function sharedEncoder(keepFrames = false) {
   const encoded = new WeakMap<object, Buffer>();
   const frames = new WeakMap<Buffer, object>();
   return (frame: Record<string, unknown>) => {
@@ -171,7 +172,7 @@ export function sharedEncoder() {
     if (!message) {
       message = serialize(frame);
       encoded.set(frame, message);
-      frames.set(message, frame);
+      if (keepFrames) frames.set(message, frame);
     }
     return message;
   };

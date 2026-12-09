@@ -1070,7 +1070,7 @@ void it('reuses an encoding while something still holds it', async () => {
   const collect = exposeGc();
   const source = cachedSource();
   await source.currentHeads();
-  const encode = sharedEncoder();
+  const encode = sharedEncoder(true);
   // Holds only the encoded Buffer, as a queue or an in-flight send does.
   const held: Buffer[] = [];
   source.subscribe(
@@ -1086,12 +1086,27 @@ void it('reuses an encoding while something still holds it', async () => {
   assert.equal(held[0], held[1]);
 });
 
+void it('lets other frames go while their encodings are queued', async () => {
+  const collect = exposeGc();
+  const encode = sharedEncoder();
+  const queued: Buffer[] = [];
+  const refs = [0, 1, 2].map((height) => {
+    const frame = { type: 'event', data: { height } };
+    queued.push(encode(frame));
+    return new WeakRef(frame);
+  });
+  const live = () => refs.filter((ref) => ref.deref()).length;
+  await collect(() => live() === 0);
+  assert.equal(live(), 0);
+  assert.equal(queued.length, 3);
+});
+
 void it('keeps no rows, frames or encodings for cached facts once nothing holds them', async () => {
   const collect = exposeGc();
   const source = cachedSource();
   await source.currentHeads();
   // The encoder outlives the sends, as the server's does.
-  const encode = sharedEncoder();
+  const encode = sharedEncoder(true);
   const refs: WeakRef<object>[] = [];
   for (const confirmations of [0, 1])
     source.subscribe(

@@ -264,6 +264,7 @@ export class EventWebSocketServer {
   // Frames shared by many sockets (message upserts, blocks, diagnostics) are
   // encoded once.
   private readonly serializeShared = sharedEncoder();
+  private readonly serializeMessage = sharedEncoder(true);
 
   constructor(
     private readonly db: EventDatabase,
@@ -777,7 +778,7 @@ export class EventWebSocketServer {
         custom,
         messageIds,
         (frame) =>
-          this.explorerQueue.enqueue(socket, [this.serializeShared(frame)]),
+          this.explorerQueue.enqueue(socket, [this.serializeMessage(frame)]),
         (error) => this.failSocket(socket, formatError(error)),
       );
     client.unsubscribe = subscription?.unsubscribe;
