@@ -4099,20 +4099,17 @@ version = "4.0.0"
 dependencies = [
  "async-trait",
  "derive-new",
- "derive_builder",
  "ethers",
  "ethers-core",
  "futures",
  "hyperlane-core",
  "hyperlane-metric",
  "log",
- "maplit",
  "parking_lot 0.12.3",
  "primitive-types",
  "prometheus",
  "serde",
  "serde_json",
- "static_assertions",
  "tokio",
 ]
 
