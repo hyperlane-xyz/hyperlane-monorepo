@@ -66,6 +66,16 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
       minPriorityFeePerGas: 1 * 10 ** 6, // 0.001 gwei
     },
   },
+  linea: {
+    transactionOverrides: {
+      // Linea's base fee is fixed at 7 wei, so the tip is the price. The default p5
+      // estimator follows single blocks whose p5 tip is 1 gwei, so relayer tips swung
+      // 0.07-1 gwei while the sequencer floor for a process tx was ~0.04 gwei. The
+      // floor tracks L1 data cost: ~0.19 gwei at the 2026-12-05 L1 spike, the peak
+      // since January. The cap keeps ~2.7x headroom over that.
+      priorityFeeCap: 5 * 10 ** 8, // 0.5 gwei
+    },
+  },
   polygon: {
     transactionOverrides: {
       minPriorityFeePerGas: 25 * 10 ** 9, // 25 gwei

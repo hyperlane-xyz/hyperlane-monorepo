@@ -796,7 +796,10 @@
       "technicalStack": "other",
       "quotedCalls": "0x9a5eEF9010ea9C3418dc01B1b92da3cA3D5ca03C",
       "interchainAccountRouterV3": "0x4974e1e9576BC4381d3368A0eB6Ef82E24c8b495",
-      "quotedCallsV3": "0xdf78607Cc222Ef72D803000bD7c05A80f22B2f9b"
+      "quotedCallsV3": "0xdf78607Cc222Ef72D803000bD7c05A80f22B2f9b",
+      "transactionOverrides": {
+        "priorityFeeCap": 500000000
+      }
     },
     "lukso": {
       "aggregationHook": "0xCdc658e149534058B2d7798807571205cA6763f9",
