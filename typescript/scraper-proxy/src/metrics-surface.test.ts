@@ -3,10 +3,10 @@ import { it } from 'node:test';
 
 // Port 1 refuses connections, so one GraphQL request records failed query
 // samples without a database.
-// Always a refused port, even if the shell exports real database URLs, so the
-// failing GraphQL request never opens a connection.
+// Both URLs point at the refused port whatever the shell or a .env sets
+// (dotenv-flow only fills unset vars), so no request reaches a real database.
 process.env.DATABASE_URL = 'postgresql://postgres@127.0.0.1:1/unused';
-delete process.env.DATABASE_READ_REPLICA_URL;
+process.env.DATABASE_READ_REPLICA_URL = process.env.DATABASE_URL;
 
 // Default process_*/nodejs_* metrics vary by platform and are not ours.
 const EXPECTED_SURFACE = [
