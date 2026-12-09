@@ -38,11 +38,17 @@ const METHODS_TO_NOT_RETRY_ON_UNDERPRICED: &[&str] =
 const METHODS_TO_NOT_RETRY_ON_INSUFFICIENT_FUNDS: &[&str] =
     &["eth_sendRawTransaction", "eth_sendTransaction"];
 
-/// Whether an error should count toward demoting the provider. A contract revert
-/// means the provider answered, so it says nothing about the provider's health.
-fn is_provider_failure(error: &HttpClientError) -> bool {
-    !matches!(error, HttpClientError::JsonRpcError(e)
-        if e.code == 3 || e.message.to_ascii_lowercase().contains("revert"))
+/// Whether an error should count toward demoting the provider. A contract revert or
+/// a failed gas estimate (revert, out of gas) means the provider answered, so it says
+/// nothing about the provider's health. Transport, timeout, rate-limit and other
+/// JSON-RPC errors, such as an unsupported method, still count.
+fn is_provider_failure(method: &str, error: &HttpClientError) -> bool {
+    let HttpClientError::JsonRpcError(e) = error else {
+        return true;
+    };
+    !(method == "eth_estimateGas"
+        || e.code == 3
+        || e.message.to_ascii_lowercase().contains("revert"))
 }
 
 /// Figure out how best to handle a response from an HTTP client.
@@ -102,5 +108,60 @@ fn categorize_client_response<R>(
                 RetryableErr(JsonRpcError(e))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc_error(code: i64, message: &str) -> HttpClientError {
+        HttpClientError::JsonRpcError(
+            serde_json::from_value(serde_json::json!({ "code": code, "message": message }))
+                .expect("valid JSON-RPC error"),
+        )
+    }
+
+    #[test]
+    fn simulation_errors_are_not_provider_failures() {
+        assert!(!is_provider_failure(
+            "eth_call",
+            &rpc_error(3, "execution reverted")
+        ));
+        assert!(!is_provider_failure(
+            "eth_call",
+            &rpc_error(-32000, "execution reverted: x")
+        ));
+        assert!(!is_provider_failure(
+            "eth_estimateGas",
+            &rpc_error(-32000, "out of gas")
+        ));
+        assert!(!is_provider_failure(
+            "eth_estimateGas",
+            &rpc_error(-32000, "gas required exceeds allowance (30000000)")
+        ));
+    }
+
+    #[test]
+    fn provider_errors_are_failures() {
+        assert!(is_provider_failure(
+            "eth_call",
+            &rpc_error(-32601, "method not found")
+        ));
+        assert!(is_provider_failure(
+            "eth_call",
+            &rpc_error(-32000, "header not found")
+        ));
+        assert!(is_provider_failure(
+            "eth_feeHistory",
+            &rpc_error(-32601, "not supported")
+        ));
+        assert!(is_provider_failure(
+            "eth_call",
+            &HttpClientError::SerdeJson {
+                err: serde_json::from_str::<u8>("x").unwrap_err(),
+                text: "<html>".to_owned(),
+            }
+        ));
     }
 }

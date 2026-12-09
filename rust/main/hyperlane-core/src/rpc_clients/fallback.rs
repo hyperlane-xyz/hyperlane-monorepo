@@ -323,31 +323,33 @@ where
         Ok(())
     }
 
-    /// De-prioritize a provider that has returned a bad response
+    /// De-prioritize a provider that has returned a bad response.
+    /// Counts against the live priorities, so concurrent failures that started
+    /// from the same snapshot still add up to a demotion.
     pub async fn handle_failed_provider(&self, priority: &PrioritizedProviderInner) {
-        self.increment_failed_count(priority.index).await;
-
-        if priority.last_failed_count.saturating_add(1) >= FAILED_REQUEST_THRESHOLD {
-            let new_priority = priority.reset_failed_count();
-            self.deprioritize_provider(new_priority).await;
-            let rpc_span = self.rpc_span(priority.index);
-            let _rpc = rpc_span.enter();
-            info!(
-                provider_index=%new_priority.index,
-                failed_request_count=priority.last_failed_count.saturating_add(1),
-                failure_threshold=FAILED_REQUEST_THRESHOLD,
-                reason="Too many errors",
-                "Deprioritizing an inner provider in FallbackProvider",
-            );
-        }
-    }
-
-    async fn increment_failed_count(&self, index: usize) {
-        let mut priorities = self.inner.priorities.write().await;
-
-        if let Some(priority) = priorities.iter_mut().find(|p| p.index == index) {
-            priority.last_failed_count = priority.last_failed_count.saturating_add(1);
-        }
+        let failed_request_count = {
+            let mut priorities = self.inner.priorities.write().await;
+            let Some(position) = priorities.iter().position(|p| p.index == priority.index) else {
+                return;
+            };
+            let failed_request_count = priorities[position].last_failed_count.saturating_add(1);
+            if failed_request_count < FAILED_REQUEST_THRESHOLD {
+                priorities[position].last_failed_count = failed_request_count;
+                return;
+            }
+            let demoted = priorities.remove(position).reset_failed_count();
+            priorities.push(demoted);
+            failed_request_count
+        };
+        let rpc_span = self.rpc_span(priority.index);
+        let _rpc = rpc_span.enter();
+        info!(
+            provider_index=%priority.index,
+            failed_request_count,
+            failure_threshold=FAILED_REQUEST_THRESHOLD,
+            reason="Too many errors",
+            "Deprioritizing an inner provider in FallbackProvider",
+        );
     }
 
     /// Call the first provider, then the second, and so on (in order of priority) until a response is received.
@@ -632,9 +634,10 @@ pub mod test {
             .await;
         assert!(result.is_err());
 
-        let mut priority = provider.take_priorities_snapshot().await[0];
-        priority.last_failed_count = FAILED_REQUEST_THRESHOLD;
-        provider.handle_failed_provider(&priority).await;
+        let priority = provider.take_priorities_snapshot().await[0];
+        for _ in 0..FAILED_REQUEST_THRESHOLD {
+            provider.handle_failed_provider(&priority).await;
+        }
         provider
             .handle_stalled_provider(&priority, &provider.inner.providers[priority.index])
             .await
@@ -754,6 +757,29 @@ pub mod test {
             }
             Ok(100)
         }
+    }
+
+    /// Concurrent requests snapshot priorities before any of them fails. Every
+    /// failure must still count, even when it carries a stale failure count.
+    #[tokio::test]
+    async fn failures_from_stale_snapshots_still_demote() {
+        let fallback_provider: FallbackProvider<ProviderMock, ProviderMock> =
+            FallbackProvider::new(vec![ProviderMock::new(None), ProviderMock::new(None)]);
+        let stale = fallback_provider.take_priorities_snapshot().await[0];
+
+        for _ in 0..FAILED_REQUEST_THRESHOLD {
+            fallback_provider.handle_failed_provider(&stale).await;
+        }
+
+        let order: Vec<_> = fallback_provider
+            .inner
+            .priorities
+            .read()
+            .await
+            .iter()
+            .map(|p| p.index)
+            .collect();
+        assert_eq!(order, vec![1, 0]);
     }
 
     #[tokio::test]
