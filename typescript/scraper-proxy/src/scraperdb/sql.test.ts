@@ -62,7 +62,7 @@ void describe('scraper database SQL', () => {
     });
     assert.equal(
       count.sql,
-      'SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" ORDER BY "nonce" DESC LIMIT $1) AS rows',
+      'SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" LIMIT $1) AS rows',
     );
     assert.deepEqual(count.values, [2]);
     assert.equal(

@@ -65,14 +65,16 @@ export function buildCount(
   table: TableName,
   args: Pick<SelectArgs, 'limit' | 'order_by' | 'where'> = {},
 ): Sql {
-  const { orders } = validate(table, args);
+  // Ordering is validated but not applied: a limited count is min(rows, limit)
+  // in any order.
+  validate(table, args);
   const values: unknown[] = [];
   const filter = where(table, args.where, values);
   const source = `${relation(table)}${filter ? ` WHERE ${filter}` : ''}`;
   const limitClause = limit(args.limit, values);
   return {
     sql: limitClause
-      ? `SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM ${source}${orderBy(table, orders)}${limitClause}) AS rows`
+      ? `SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM ${source}${limitClause}) AS rows`
       : `SELECT COUNT(*)::int AS count FROM ${source}`,
     values,
   };
