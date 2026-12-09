@@ -47,7 +47,7 @@ pub struct Server {
     #[new(default)]
     runtime_denylist: Option<Arc<RuntimeDenylist>>,
     #[new(default)]
-    message_filters: operations::reprocess_message::MessageFilters,
+    message_filters: crate::msg::message_filters::MessageFilters,
 }
 
 impl Server {
@@ -100,7 +100,7 @@ impl Server {
 
     pub fn with_message_filters(
         mut self,
-        filters: operations::reprocess_message::MessageFilters,
+        filters: crate::msg::message_filters::MessageFilters,
     ) -> Self {
         self.message_filters = filters;
         self

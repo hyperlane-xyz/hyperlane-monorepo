@@ -6,60 +6,14 @@ use hyperlane_base::{
     db::{HyperlaneDb, HyperlaneRocksDB},
     server::utils::{ServerErrorBody, ServerErrorResponse, ServerResult, ServerSuccessResponse},
 };
-use hyperlane_core::{HyperlaneMessage, PendingOperationStatus, ReprepareReason, H256};
+use hyperlane_core::{PendingOperationStatus, ReprepareReason, H256};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    msg::{
-        blacklist::AddressBlacklist,
-        op_queue::OpQueue,
-        pending_message::{MessageContext, PendingMessage, DEFAULT_MAX_MESSAGE_RETRIES},
-        runtime_denylist::RuntimeDenylist,
-    },
-    settings::matching_list::MatchingList,
+use crate::msg::{
+    message_filters::{MessageFilters, Rejection},
+    op_queue::OpQueue,
+    pending_message::{MessageContext, PendingMessage, DEFAULT_MAX_MESSAGE_RETRIES},
 };
-
-/// The relayer's whitelist and blacklists, static and runtime.
-#[derive(Clone, Debug, Default)]
-pub struct MessageFilters {
-    pub whitelist: Arc<MatchingList>,
-    pub blacklist: Arc<MatchingList>,
-    pub address_blacklist: Arc<AddressBlacklist>,
-    pub runtime_denylist: Arc<RuntimeDenylist>,
-}
-
-impl MessageFilters {
-    /// Returns why the message must not be relayed, if it must not.
-    async fn rejection(&self, message: &HyperlaneMessage) -> Option<&'static str> {
-        if !self.whitelist.msg_matches(message, true) {
-            Some("Message not whitelisted")
-        } else if self.blacklist.msg_matches(message, false) {
-            Some("Message blacklisted")
-        } else if self
-            .address_blacklist
-            .find_blacklisted_address(message)
-            .is_some()
-        {
-            Some("Message involves a blacklisted address")
-        } else if self
-            .runtime_denylist
-            .deny_reason_for_message(message)
-            .is_some()
-        {
-            Some("Message matches the runtime denylist")
-        } else if self
-            .runtime_denylist
-            .deny_reason_for_cached_signers(&message.id())
-            .await
-            .is_some()
-        {
-            // Matches the queues, which drop it on pop for the same reason.
-            Some("Message's origin transaction signer matches the runtime denylist")
-        } else {
-            None
-        }
-    }
-}
 
 #[derive(Clone, new)]
 pub struct ServerState {
@@ -171,7 +125,13 @@ async fn handler(
         })?;
 
     // Reprocessing is for reorg recovery, not a way around the blacklists.
-    if let Some(error_msg) = state.filters.rejection(&message).await {
+    if let Some(rejection) = state.filters.rejection(&message).await {
+        let error_msg = match rejection {
+            Rejection::NotWhitelisted => "Message not whitelisted",
+            Rejection::Blacklisted => "Message blacklisted",
+            Rejection::AddressBlacklisted(_) => "Message involves a blacklisted address",
+            Rejection::RuntimeDenylisted(_) => "Message matches the runtime denylist",
+        };
         tracing::warn!(domain_id, ?message_id, "{error_msg}; refusing to reprocess");
         return Err(ServerErrorResponse::new(
             StatusCode::FORBIDDEN,
@@ -251,6 +211,8 @@ mod tests {
     use crate::{
         msg::db_loader::tests::dummy_cache_metrics,
         msg::op_queue::tests::dummy_metrics_and_label,
+        msg::{blacklist::AddressBlacklist, runtime_denylist::RuntimeDenylist},
+        settings::matching_list::MatchingList,
         test_utils::dummy_data::{dummy_message_context, dummy_metadata_builder},
     };
 
