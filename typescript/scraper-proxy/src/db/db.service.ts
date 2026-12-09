@@ -161,11 +161,9 @@ export class DbService implements ScraperDbDatabase {
     client.on('end', disconnect);
     try {
       await client.connect();
-      await Promise.all(
-        channels.map((channel) =>
-          client.query(`LISTEN ${quoteIdentifier(channel)}`),
-        ),
-      );
+      // One query at a time: pg deprecates queueing on a busy client.
+      for (const channel of channels)
+        await client.query(`LISTEN ${quoteIdentifier(channel)}`);
     } catch (error) {
       stopped = true;
       await client.end().catch(() => undefined);
