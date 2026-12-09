@@ -131,6 +131,9 @@ async fn handler(
             Rejection::Blacklisted => "Message blacklisted",
             Rejection::AddressBlacklisted(_) => "Message involves a blacklisted address",
             Rejection::RuntimeDenylisted(_) => "Message matches the runtime denylist",
+            Rejection::OriginSignerDenylisted(_) => {
+                "Message's origin transaction signer matches the runtime denylist"
+            }
         };
         tracing::warn!(domain_id, ?message_id, "{error_msg}; refusing to reprocess");
         return Err(ServerErrorResponse::new(
@@ -469,48 +472,63 @@ mod tests {
             ..Default::default()
         };
         let cases = [
-            MessageFilters {
-                blacklist: Arc::new(MatchingList::with_message_id(message.id())),
-                ..Default::default()
-            },
-            MessageFilters {
-                whitelist: Arc::new(MatchingList::with_destination_domain(999_999)),
-                ..Default::default()
-            },
-            MessageFilters {
-                address_blacklist: Arc::new(AddressBlacklist::new(vec![message
-                    .recipient
-                    .as_bytes()[24..]
-                    .to_vec()])),
-                ..Default::default()
-            },
-            MessageFilters {
-                runtime_denylist: Arc::new(RuntimeDenylist::from_rules_for_test(
-                    serde_json::json!([{
-                        "reason": "test",
-                        "addedBy": "test",
-                        "match": { "messageId": format!("{:?}", message.id()) },
-                    }]),
-                )),
-                ..Default::default()
-            },
-            MessageFilters {
-                runtime_denylist: {
-                    let signer = H256::random();
-                    let denylist = RuntimeDenylist::from_rules_for_test(serde_json::json!([{
-                        "reason": "test",
-                        "addedBy": "test",
-                        "address": format!("{signer:?}"),
-                    }]));
-                    denylist
-                        .cache_origin_signers_for_test(message.id(), vec![signer])
-                        .await;
-                    Arc::new(denylist)
+            (
+                MessageFilters {
+                    blacklist: Arc::new(MatchingList::with_message_id(message.id())),
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
+                "Message blacklisted",
+            ),
+            (
+                MessageFilters {
+                    whitelist: Arc::new(MatchingList::with_destination_domain(999_999)),
+                    ..Default::default()
+                },
+                "Message not whitelisted",
+            ),
+            (
+                MessageFilters {
+                    address_blacklist: Arc::new(AddressBlacklist::new(vec![message
+                        .recipient
+                        .as_bytes()[24..]
+                        .to_vec()])),
+                    ..Default::default()
+                },
+                "Message involves a blacklisted address",
+            ),
+            (
+                MessageFilters {
+                    runtime_denylist: Arc::new(RuntimeDenylist::from_rules_for_test(
+                        serde_json::json!([{
+                            "reason": "test",
+                            "addedBy": "test",
+                            "match": { "messageId": format!("{:?}", message.id()) },
+                        }]),
+                    )),
+                    ..Default::default()
+                },
+                "Message matches the runtime denylist",
+            ),
+            (
+                MessageFilters {
+                    runtime_denylist: {
+                        let signer = H256::random();
+                        let denylist = RuntimeDenylist::from_rules_for_test(serde_json::json!([{
+                            "reason": "test",
+                            "addedBy": "test",
+                            "address": format!("{signer:?}"),
+                        }]));
+                        denylist
+                            .cache_origin_signers_for_test(message.id(), vec![signer])
+                            .await;
+                        Arc::new(denylist)
+                    },
+                    ..Default::default()
+                },
+                "Message's origin transaction signer matches the runtime denylist",
+            ),
         ];
-        for filters in cases {
+        for (filters, expected_body) in cases {
             let TestServerSetup {
                 app,
                 dbs,
@@ -527,6 +545,11 @@ mod tests {
             .await;
 
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("read response body");
+            let body: ServerErrorBody = serde_json::from_slice(&body).expect("decode error body");
+            assert_eq!(body.message, expected_body);
             let queue = op_queues
                 .get(&(KnownHyperlaneDomain::Ethereum as u32))
                 .expect("Queue not found");

@@ -977,7 +977,8 @@ impl MessageDbLoader {
                     )
                     .await;
                 }
-                Rejection::RuntimeDenylisted(reason) => {
+                Rejection::RuntimeDenylisted(reason)
+                | Rejection::OriginSignerDenylisted(reason) => {
                     self.metrics
                         .record_destination_outcome(DESTINATION_OUTCOME_RUNTIME_DENYLISTED);
                     self.log_denial_once(&message, FilterReason::RuntimeDenylisted, Some(&reason))

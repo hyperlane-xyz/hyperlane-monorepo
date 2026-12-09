@@ -24,8 +24,10 @@ pub enum Rejection {
     Blacklisted,
     /// Hex-encoded blacklisted address the message involves.
     AddressBlacklisted(String),
-    /// Matching runtime denylist rule, on the message or its origin transaction signer.
+    /// Matching runtime denylist rule on the message.
     RuntimeDenylisted(String),
+    /// Matching runtime denylist rule on a cached origin transaction signer.
+    OriginSignerDenylisted(String),
 }
 
 impl MessageFilters {
@@ -47,6 +49,6 @@ impl MessageFilters {
         self.runtime_denylist
             .deny_reason_for_cached_signers(&message.id())
             .await
-            .map(Rejection::RuntimeDenylisted)
+            .map(Rejection::OriginSignerDenylisted)
     }
 }

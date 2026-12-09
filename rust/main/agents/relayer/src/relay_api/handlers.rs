@@ -659,7 +659,7 @@ async fn relay_work(
                 Rejection::AddressBlacklisted(_) => {
                     ("message_blacklisted_address", "Message rejected")
                 }
-                Rejection::RuntimeDenylisted(_) => {
+                Rejection::RuntimeDenylisted(_) | Rejection::OriginSignerDenylisted(_) => {
                     ("message_runtime_denylisted", "Message rejected")
                 }
             };
