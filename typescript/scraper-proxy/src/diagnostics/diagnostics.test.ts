@@ -35,12 +35,14 @@ function row(
   };
 }
 void it('reduces only snapshot rows and leaves legacy per-event rows in history', () => {
+  const later = '2026-11-06 00:00:00+00';
   const [legacy] = reduceStatus([
     row({ type: 'validator_set', ism, validators: ['a'], threshold: 1 }),
-    row({ type: 'delivered' }, 2),
+    { ...row({ type: 'delivered' }, 2), observed_at: later },
   ]);
   assert.equal(legacy?.phase, Phase.Unknown);
   assert.deepEqual(legacy?.modules, []);
+  assert.equal(legacy?.observed_at, later);
   const module = { node_id: 'root', ism, children: [] };
   const anchor = row({
     type: 'snapshot',
@@ -50,8 +52,12 @@ void it('reduces only snapshot rows and leaves legacy per-event rows in history'
       modules: [module],
     },
   });
-  const [mixed] = reduceStatus([anchor, row({ type: 'delivered' }, 2)]);
+  const [mixed] = reduceStatus([
+    anchor,
+    { ...row({ type: 'delivered' }, 2), observed_at: later },
+  ]);
   assert.equal(mixed?.phase, Phase.AwaitingSignatures);
+  assert.equal(mixed?.observed_at, anchor.observed_at);
   assert.equal(mixed?.modules[0]?.node_id, 'root');
   assert.equal(
     reduceStatus([row({ type: 'future_event' })])[0]?.phase,

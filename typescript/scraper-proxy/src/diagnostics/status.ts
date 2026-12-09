@@ -112,12 +112,16 @@ export function reduceStatus(rows: ActivityRow[]): RelayerProgress[] {
       observed_at: row.observed_at,
       modules: [],
     };
-    state.observed_at = row.observed_at;
     relayers.set(row.relayer, state);
-    // Legacy per-event rows (#9969) and unknown versions are not reduced.
-    if (row.version !== 1) continue;
-    const parsed = event.safeParse(row.activity);
-    if (!parsed.success) continue;
+    const parsed =
+      row.version === 1 ? event.safeParse(row.activity) : undefined;
+    // Legacy per-event rows (#9969) and unknown versions are not reduced, and
+    // don't move the observation time of snapshot-derived progress.
+    if (!parsed?.success) {
+      if (!anchors.has(row.relayer)) state.observed_at = row.observed_at;
+      continue;
+    }
+    state.observed_at = row.observed_at;
     const value = parsed.data;
     if (value.type === 'snapshot') anchors.set(row.relayer, value.state);
     const anchor = anchors.get(row.relayer);
