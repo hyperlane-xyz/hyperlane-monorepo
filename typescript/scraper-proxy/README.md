@@ -238,7 +238,6 @@ query MessageDiagnostics {
         verification
         verified
         threshold
-        routed_module
         modules
         signatures {
           collected
@@ -266,9 +265,9 @@ is indefinite.
 
 `message_diagnostics` returns the latest full snapshot and newest cumulative
 update per relayer in `activities`. Apply those activities to render the current
-ISM tree and lifecycle. The `relayers` field remains a compatibility reduction
-for older diagnostic event rows. Raw paginated history remains available when a
-consumer needs the exact timeline.
+ISM tree and lifecycle. `relayers` is the reduction of those snapshots; a
+relayer with only legacy per-event rows reports phase `unknown` and no modules.
+Raw paginated history remains available when a consumer needs the exact timeline.
 
 In raw history, prepare start appears as `activity.state.checks.prepare = "started"`.
 A successful gas preflight sets `activity.state.checks.gas_preflight = "succeeded"`.

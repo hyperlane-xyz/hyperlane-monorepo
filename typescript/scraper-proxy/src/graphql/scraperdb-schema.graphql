@@ -364,6 +364,7 @@ type IsmProgress {
   threshold: Int
   modules: [String!]
   routed_module: String
+    @deprecated(reason: "Always null; only legacy per-event diagnostics set it.")
   verified: Int
   verification: VerificationOutcome
   metadata_error: String

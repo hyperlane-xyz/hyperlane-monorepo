@@ -73,7 +73,7 @@ void it(
         snapshot.activities.map((activity) => activity.id),
         expected.slice(0, 100).reverse(),
       );
-      assert.equal(snapshot.relayers[0]?.phase, Phase.Delivered);
+      assert.equal(snapshot.relayers[0]?.phase, Phase.Unknown);
     } finally {
       await client.end();
     }
@@ -137,7 +137,7 @@ void it(
         ['8', '10', '11'],
       );
       assert.equal(initial?.relayers[0]?.phase, Phase.Delivered);
-      assert.equal(initial?.relayers[1]?.phase, Phase.Delivered);
+      assert.equal(initial?.relayers[1]?.phase, Phase.Unknown);
       await insert(12, '02', { type: 'snapshot', state: state('retrying') });
       await insert(13, '02', {
         type: 'snapshot_update',
@@ -289,59 +289,6 @@ void it(
       assert.equal(anchored?.phase, Phase.ReadyToSubmit);
       assert.equal(anchored?.modules[0]?.node_id, 'root');
       assert.equal(anchored?.modules[0]?.verified, 1);
-    });
-  },
-);
-
-void it(
-  'projects newer legacy events after the latest snapshot state on writer rollback',
-  { skip: !process.env.DIAGNOSTICS_TEST_DATABASE_URL },
-  async () => {
-    await withDiagnosticTable(async (client, service, messageId) => {
-      const state = (phase: string) => ({
-        phase,
-        tree_root: null,
-        modules: [],
-      });
-      async function insert(id: number, activity: Record<string, unknown>) {
-        await client.query(
-          `INSERT INTO message_activity VALUES
-          ($1,decode($2,'hex'),decode('02','hex'),1,2,now(),now(),1,$3)`,
-          [id, messageId.slice(2), activity],
-        );
-      }
-      await insert(7, { type: 'delivered' }); // Superseded by the full anchor.
-      await insert(8, { type: 'snapshot', state: state('preparing') });
-      await insert(9, {
-        type: 'snapshot_update',
-        state: { ...state('awaiting_signatures'), removed_modules: [] },
-      });
-      await insert(10, { type: 'delivered' }); // A legacy writer resumes this reporter.
-      const [delivered] = await service.snapshots([messageId]);
-      assert.deepEqual(
-        delivered?.activities.map((row) => row.id),
-        ['8', '9', '10'],
-      );
-      assert.equal(delivered?.relayers[0]?.phase, Phase.Delivered);
-      await insert(11, { type: 'snapshot', state: state('preparing') });
-      await insert(12, { type: 'status', status: 'ReadyToSubmit' });
-      const [ready] = await service.snapshots([messageId]);
-      assert.deepEqual(
-        ready?.activities.map((row) => row.id),
-        ['11', '12'],
-      );
-      assert.equal(ready?.relayers[0]?.phase, Phase.ReadyToSubmit);
-      await insert(13, {
-        type: 'snapshot_update',
-        state: { ...state('confirming'), removed_modules: [] },
-      });
-      await insert(14, { type: 'dropped' });
-      const [dropped] = await service.snapshots([messageId]);
-      assert.deepEqual(
-        dropped?.activities.map((row) => row.id),
-        ['11', '13', '14'],
-      );
-      assert.equal(dropped?.relayers[0]?.phase, Phase.Dropped);
     });
   },
 );
