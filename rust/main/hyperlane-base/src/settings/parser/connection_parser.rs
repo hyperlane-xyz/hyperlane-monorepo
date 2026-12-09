@@ -212,6 +212,7 @@ pub fn build_ethereum_connection_conf(
         consider_null_transaction_receipt,
         fallback_hedge,
         mev_submission: parse_mev_submission_config(chain, err),
+        shared_fallback_client: Default::default(),
     }))
 }
 

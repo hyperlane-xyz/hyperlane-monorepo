@@ -38,6 +38,10 @@ impl BuildableWithProvider for InterchainSecurityModuleBuilder {
         false
     }
 
+    fn shares_fallback_client(&self) -> bool {
+        true
+    }
+
     async fn build_with_provider<M: Middleware + 'static>(
         &self,
         provider: M,

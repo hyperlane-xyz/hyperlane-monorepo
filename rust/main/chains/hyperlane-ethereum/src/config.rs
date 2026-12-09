@@ -9,6 +9,8 @@ use hyperlane_core::{
 };
 use redact::Secret;
 
+use crate::SharedFallbackClient;
+
 /// Protected RPCs for matching delivery preflights and EVM Lander submission.
 #[derive(Clone)]
 pub struct MevSubmissionConfig {
@@ -104,6 +106,8 @@ pub struct ConnectionConf {
     pub fallback_hedge: Option<FallbackHedgeConfig>,
     /// Optional protected RPC policy for delivery estimates and EVM Lander submission.
     pub mev_submission: Option<MevSubmissionConfig>,
+    /// `HttpFallback` client shared by clones of this config, for builders that opt in.
+    pub shared_fallback_client: SharedFallbackClient,
 }
 
 impl ConnectionConf {

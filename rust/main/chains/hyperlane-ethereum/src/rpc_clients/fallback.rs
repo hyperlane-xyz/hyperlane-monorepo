@@ -152,6 +152,19 @@ enum HedgedRoundResult {
     Retryable(Vec<ProviderError>),
 }
 
+/// Clones share priorities, cooldowns and probe state with the original.
+impl<C, B> Clone for EthereumFallbackProvider<C, B> {
+    fn clone(&self) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            consider_null_transaction_receipt: self.consider_null_transaction_receipt,
+            cooldowns: self.cooldowns.clone(),
+            hedge_config: self.hedge_config,
+            hedge_metrics: self.hedge_metrics.clone(),
+        }
+    }
+}
+
 impl<C, B> Deref for EthereumFallbackProvider<C, B> {
     type Target = FallbackProvider<C, B>;
 

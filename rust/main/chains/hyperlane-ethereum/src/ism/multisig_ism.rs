@@ -31,6 +31,10 @@ impl BuildableWithProvider for MultisigIsmBuilder {
     type Output = Box<dyn MultisigIsm>;
     const NEEDS_SIGNER: bool = false;
 
+    fn shares_fallback_client(&self) -> bool {
+        true
+    }
+
     async fn build_with_provider<M: Middleware + 'static>(
         &self,
         provider: M,
