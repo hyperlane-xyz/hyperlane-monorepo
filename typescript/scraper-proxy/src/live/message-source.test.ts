@@ -1086,26 +1086,29 @@ void it('reuses an encoding while something still holds it', async () => {
   assert.equal(held[0], held[1]);
 });
 
-void it('keeps no rows or frames for cached facts once nothing holds them', async () => {
+void it('keeps no rows, frames or encodings for cached facts once nothing holds them', async () => {
   const collect = exposeGc();
   const source = cachedSource();
   await source.currentHeads();
+  // The encoder outlives the sends, as the server's does.
+  const encode = sharedEncoder();
   const refs: WeakRef<object>[] = [];
   for (const confirmations of [0, 1])
     source.subscribe(
       policy(confirmations),
       undefined,
       (frame) => {
-        refs.push(new WeakRef(frame));
+        refs.push(new WeakRef(frame), new WeakRef(encode(frame)));
         if (typeof frame.data === 'object' && frame.data)
           refs.push(new WeakRef(frame.data));
       },
       assert.fail,
     );
   await source.refresh(['a', 'b']);
-  assert.equal(refs.length, 8);
+  assert.equal(refs.length, 12);
   const live = () => refs.filter((ref) => ref.deref()).length;
   await collect(() => live() === 0);
   assert(source.metrics().factBytes > 0, 'facts are still cached');
   assert.equal(live(), 0);
+  assert.equal(typeof encode, 'function');
 });
