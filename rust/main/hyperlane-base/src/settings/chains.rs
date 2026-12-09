@@ -1,35 +1,27 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ethers::prelude::Selector;
-use ethers_prometheus::middleware::{ContractInfo, PrometheusMiddlewareConf};
+use ethers_prometheus::middleware::PrometheusMiddlewareConf;
 use eyre::{eyre, Context, Report, Result};
-use serde_json::Value;
 use tracing::{instrument, warn};
 
 use hyperlane_core::{
     config::OpSubmissionConfig, AggregationIsm, CcipReadIsm, ChainResult, ContractLocator,
-    HyperlaneAbi, HyperlaneDomain, HyperlaneDomainProtocol, HyperlaneMessage, HyperlaneProvider,
-    IndexMode, Indexer, InterchainGasPaymaster, InterchainGasPayment, InterchainSecurityModule,
-    Mailbox, MerkleTreeHook, MerkleTreeInsertion, MultisigIsm, NativeToken, ReorgPeriod,
-    RoutingIsm, SameChainCcrSwap, SequenceAwareIndexer, SubmitterType, ValidatorAnnounce, H160,
-    H256,
+    HyperlaneDomain, HyperlaneDomainProtocol, HyperlaneMessage, HyperlaneProvider, IndexMode,
+    Indexer, InterchainGasPaymaster, InterchainGasPayment, InterchainSecurityModule, Mailbox,
+    MerkleTreeHook, MerkleTreeInsertion, MultisigIsm, NativeToken, ReorgPeriod, RoutingIsm,
+    SameChainCcrSwap, SequenceAwareIndexer, SubmitterType, ValidatorAnnounce, H160, H256,
 };
 use hyperlane_metric::prometheus_metric::ChainInfo;
 use hyperlane_operation_verifier::ApplicationOperationVerifier;
-use redact::Secret;
 
 #[cfg(feature = "aleo")]
 use hyperlane_aleo::{self as h_aleo, AleoProvider};
 use hyperlane_cosmos::{
     self as h_cosmos, cw::CwQueryClient, native::ModuleQueryClient, CosmosProvider,
 };
-use hyperlane_ethereum::{
-    self as h_eth, BuildableWithProvider, EthereumInterchainGasPaymasterAbi, EthereumMailboxAbi,
-    EthereumReorgPeriod, EthereumValidatorAnnounceAbi,
-};
+use hyperlane_ethereum::{self as h_eth, BuildableWithProvider, EthereumReorgPeriod};
 use hyperlane_radix::{self as h_radix, RadixProvider};
 use hyperlane_sealevel::{
     self as h_sealevel, fallback::SealevelFallbackRpcClient, SealevelProvider, TransactionSubmitter,
@@ -54,18 +46,6 @@ pub trait TryFromWithMetrics<T>: Sized {
         metrics: &CoreMetrics,
         advanced_log_meta: bool,
     ) -> Result<Self>;
-}
-
-/// Contains JSON value which can contain chain-specific configuration which is parsed by
-/// AdaptsChain trait implementation.
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
-pub struct RawChainConf(Secret<Value>);
-
-impl From<Value> for RawChainConf {
-    fn from(value: Value) -> Self {
-        Self(value.into())
-    }
 }
 
 /// A chain setup is a domain ID, an address on that chain (where the mailbox is
@@ -1572,8 +1552,7 @@ impl ChainConf {
         })
     }
 
-    /// Get a clone of the ethereum metrics conf with correctly configured
-    /// contract information.
+    /// Get a clone of the metrics conf with the chain name filled in.
     pub fn metrics_conf(&self) -> PrometheusMiddlewareConf {
         let mut cfg = self.metrics_conf.clone();
 
@@ -1582,39 +1561,6 @@ impl ChainConf {
                 name: Some(self.domain.name().into()),
             });
         }
-
-        let mut register_contract = |name: &str, address: H256, fns: HashMap<Vec<u8>, String>| {
-            cfg.contracts
-                .entry(address.into())
-                .or_insert_with(|| ContractInfo {
-                    name: Some(name.into()),
-                    functions: fns
-                        .into_iter()
-                        .map(|s| (Selector::try_from(s.0).expect("Failed to parse bytes"), s.1))
-                        .collect(),
-                });
-        };
-
-        register_contract(
-            "mailbox",
-            self.addresses.mailbox,
-            EthereumMailboxAbi::fn_map_owned(),
-        );
-        register_contract(
-            "validator_announce",
-            self.addresses.validator_announce,
-            EthereumValidatorAnnounceAbi::fn_map_owned(),
-        );
-        register_contract(
-            "igp",
-            self.addresses.interchain_gas_paymaster,
-            EthereumInterchainGasPaymasterAbi::fn_map_owned(),
-        );
-        register_contract(
-            "merkle_tree_hook",
-            self.addresses.merkle_tree_hook,
-            EthereumInterchainGasPaymasterAbi::fn_map_owned(),
-        );
 
         cfg
     }
@@ -1645,10 +1591,9 @@ impl ChainConf {
         let client_metrics = metrics.client_metrics();
 
         let client_metrics = Some(client_metrics);
-        let middleware_metrics = Some((metrics.provider_metrics(), metrics_conf));
 
         let res = builder
-            .build_with_connection_conf(conf, locator, signer, client_metrics, middleware_metrics)
+            .build_with_connection_conf(conf, locator, signer, client_metrics, Some(metrics_conf))
             .await;
         Ok(res?)
     }

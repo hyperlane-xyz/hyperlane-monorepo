@@ -994,7 +994,7 @@ async fn destination_outcomes_attribute_loader_decisions_once() {
         nonce += 1;
         let not_whitelisted = dummy_hyperlane_message(&destination, nonce);
         add_db_entry(&db, &not_whitelisted, 0);
-        loader.message_whitelist = Arc::new(MatchingList::with_destination_domain(
+        loader.filters.whitelist = Arc::new(MatchingList::with_destination_domain(
             destination.id().saturating_add(1),
         ));
         point_destination_scan_at(&mut loader, nonce);
@@ -1003,17 +1003,17 @@ async fn destination_outcomes_attribute_loader_decisions_once() {
             loader.logged_denials.is_none(),
             "whitelist exclusions must not allocate the denial cache"
         );
-        loader.message_whitelist = Arc::new(MatchingList::default());
+        loader.filters.whitelist = Arc::new(MatchingList::default());
         db.delete_pending_message_index(&not_whitelisted).unwrap();
 
         nonce += 1;
         let message_blacklisted = dummy_hyperlane_message(&destination, nonce);
         add_db_entry(&db, &message_blacklisted, 0);
-        loader.message_blacklist =
+        loader.filters.blacklist =
             Arc::new(MatchingList::with_destination_domain(destination.id()));
         point_destination_scan_at(&mut loader, nonce);
         assert!(loader.try_load_destination(0).await.unwrap());
-        loader.message_blacklist = Arc::new(MatchingList::default());
+        loader.filters.blacklist = Arc::new(MatchingList::default());
         db.delete_pending_message_index(&message_blacklisted)
             .unwrap();
 
@@ -1021,10 +1021,11 @@ async fn destination_outcomes_attribute_loader_decisions_once() {
         let mut address_blacklisted = dummy_hyperlane_message(&destination, nonce);
         address_blacklisted.body = b"blocked".to_vec();
         add_db_entry(&db, &address_blacklisted, 0);
-        loader.address_blacklist = Arc::new(AddressBlacklist::new(vec![b"blocked".to_vec()]));
+        loader.filters.address_blacklist =
+            Arc::new(AddressBlacklist::new(vec![b"blocked".to_vec()]));
         point_destination_scan_at(&mut loader, nonce);
         assert!(loader.try_load_destination(0).await.unwrap());
-        loader.address_blacklist = Arc::new(AddressBlacklist::default());
+        loader.filters.address_blacklist = Arc::new(AddressBlacklist::default());
         db.delete_pending_message_index(&address_blacklisted)
             .unwrap();
 
@@ -2296,7 +2297,7 @@ async fn denied_message_is_logged_once_across_rescans() {
 
         let message = dummy_hyperlane_message(&destination, 0);
         add_db_entry(&db, &message, 0);
-        loader.message_blacklist = Arc::new(MatchingList::with_message_id(message.id()));
+        loader.filters.blacklist = Arc::new(MatchingList::with_message_id(message.id()));
 
         for _ in 0..2 {
             point_destination_scan_at(&mut loader, 0);
@@ -2334,7 +2335,7 @@ async fn denied_message_is_logged_once_across_rescans() {
         loader.set_runtime_denylist(Arc::default());
 
         // Once it passes the lists it's forgotten, so a later denial logs again.
-        loader.message_blacklist = Arc::new(MatchingList::default());
+        loader.filters.blacklist = Arc::new(MatchingList::default());
         point_destination_scan_at(&mut loader, 0);
         assert!(loader.try_load_destination(0).await.unwrap());
         assert_eq!(
@@ -2368,7 +2369,7 @@ async fn denied_message_logs_again_after_the_ttl() {
 
         let message = dummy_hyperlane_message(&destination, 0);
         add_db_entry(&db, &message, 0);
-        loader.message_blacklist = Arc::new(MatchingList::with_message_id(message.id()));
+        loader.filters.blacklist = Arc::new(MatchingList::with_message_id(message.id()));
         for _ in 0..2 {
             point_destination_scan_at(&mut loader, 0);
             assert!(loader.try_load_destination(0).await.unwrap());

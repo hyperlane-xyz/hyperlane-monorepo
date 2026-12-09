@@ -19,7 +19,7 @@ use hyperlane_base::{
     db::HyperlaneRocksDB,
     settings::{
         parser::h_eth::{BuildableWithProvider, ConnectionConf},
-        ChainConf, RawChainConf,
+        ChainConf,
     },
     CoreMetrics,
 };
@@ -37,7 +37,7 @@ use crate::adapter::chains::ethereum::metrics::{
 };
 use crate::AdaptsChainAction;
 use crate::{
-    adapter::{core::TxBuildingResult, AdaptsChain, GasLimit},
+    adapter::{core::TxBuildingResult, AdaptsChain},
     dispatcher::{PayloadDb, PostInclusionMetricsSource, TransactionDb},
     payload::{FullPayload, PayloadDetails},
     transaction::{Transaction, TransactionStatus, TransactionUuid, VmSpecificTxData},
@@ -92,7 +92,6 @@ impl EthereumAdapter {
     pub async fn new(
         conf: ChainConf,
         connection_conf: ConnectionConf,
-        _raw_conf: RawChainConf,
         db: Arc<HyperlaneRocksDB>,
         metrics: &CoreMetrics,
         dispatcher_metrics: DispatcherMetrics,
@@ -561,13 +560,6 @@ fn reverted_estimate_error(reason: &str) -> LanderError {
 
 #[async_trait]
 impl AdaptsChain for EthereumAdapter {
-    async fn estimate_gas_limit(
-        &self,
-        _payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError> {
-        todo!()
-    }
-
     async fn tx_ready_for_resubmission(&self, tx: &Transaction) -> bool {
         let estimated_block_time = self.estimated_block_time();
         let ready_time = estimated_block_time.max(&self.minimum_time_between_resubmissions);

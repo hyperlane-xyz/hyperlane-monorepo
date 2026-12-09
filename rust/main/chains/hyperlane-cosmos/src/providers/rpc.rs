@@ -297,21 +297,6 @@ impl RpcProvider {
             .await
     }
 
-    /// Get the block results by height
-    pub async fn get_block_results(&self, height: u32) -> ChainResult<BlockResultsResponse> {
-        self.provider
-            .call(|client| {
-                let future = async move {
-                    Self::track_metric_call(&client, "block_results", || {
-                        client.client.block_results(height)
-                    })
-                    .await
-                };
-                Box::pin(future)
-            })
-            .await
-    }
-
     /// Fetch block data once when multiple event indexers scan the same height.
     pub(crate) async fn get_block_data(&self, height: u32) -> ChainResult<Arc<BlockData>> {
         let entry = {

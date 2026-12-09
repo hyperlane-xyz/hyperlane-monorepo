@@ -1,5 +1,3 @@
-use cometbft::abci::v0_34;
-use cometbft::abci::v0_37;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

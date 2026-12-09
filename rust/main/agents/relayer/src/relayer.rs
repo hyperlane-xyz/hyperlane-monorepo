@@ -57,6 +57,7 @@ use crate::{
     msg::{
         blacklist::AddressBlacklist,
         db_loader::{MessageDbLoader, MessageDbLoaderMetricsShared},
+        message_filters::MessageFilters,
         message_processor::{
             MessageProcessor, MessageProcessorMetrics, MESSAGE_PROCESSOR_INGRESS_CAPACITY,
         },
@@ -241,10 +242,7 @@ pub struct Relayer {
     msg_ctxs: HashMap<ContextKey, Arc<MessageContext>>,
     /// The original reference to the relayer cache
     _cache: OptionalCache<MeteredCache<LocalCache>>,
-    message_whitelist: Arc<MatchingList>,
-    message_blacklist: Arc<MatchingList>,
-    address_blacklist: Arc<AddressBlacklist>,
-    runtime_denylist: Arc<RuntimeDenylist>,
+    message_filters: MessageFilters,
     transaction_gas_limit: Option<U256>,
     skip_transaction_gas_limit_for: HashSet<u32>,
     allow_local_checkpoint_syncers: bool,
@@ -280,9 +278,9 @@ impl Debug for Relayer {
             "Relayer {{ origin_chains: {:?}, destination_chains: {:?}, message_whitelist: {:?}, message_blacklist: {:?}, address_blacklist: {:?}, transaction_gas_limit: {:?}, skip_transaction_gas_limit_for: {:?}, allow_local_checkpoint_syncers: {:?} }}",
             self.origin_chains,
             self.destinations.values(),
-            self.message_whitelist,
-            self.message_blacklist,
-            self.address_blacklist,
+            self.message_filters.whitelist,
+            self.message_filters.blacklist,
+            self.message_filters.address_blacklist,
             self.transaction_gas_limit,
             self.skip_transaction_gas_limit_for,
             self.allow_local_checkpoint_syncers
@@ -543,10 +541,12 @@ impl BaseAgent for Relayer {
             origin_chains: settings.origin_chains,
             msg_ctxs,
             core,
-            message_whitelist,
-            message_blacklist,
-            address_blacklist,
-            runtime_denylist,
+            message_filters: MessageFilters {
+                whitelist: message_whitelist,
+                blacklist: message_blacklist,
+                address_blacklist,
+                runtime_denylist,
+            },
             transaction_gas_limit,
             skip_transaction_gas_limit_for,
             allow_local_checkpoint_syncers: settings.allow_local_checkpoint_syncers,
@@ -608,12 +608,13 @@ impl BaseAgent for Relayer {
         }
         debug!(elapsed = ?start_entity_init.elapsed(), event = "started tokio console server", "Relayer startup duration measurement");
 
-        if self.runtime_denylist.is_enabled() {
+        if self.message_filters.runtime_denylist.is_enabled() {
             let runtime_denylist = tokio::task::Builder::new()
                 .name("runtime_denylist")
                 .spawn(TaskMonitor::instrument(
                     &task_monitor,
-                    self.runtime_denylist
+                    self.message_filters
+                        .runtime_denylist
                         .clone()
                         .poll()
                         .instrument(info_span!("RuntimeDenylist")),
@@ -682,7 +683,7 @@ impl BaseAgent for Relayer {
                 dispatcher_entrypoint,
                 db,
             )
-            .with_runtime_denylist(self.runtime_denylist.clone());
+            .with_runtime_denylist(self.message_filters.runtime_denylist.clone());
             prep_queues.insert(dest_domain.id(), message_processor.prepare_queue().await);
 
             tasks.push(self.run_destination_processor(
@@ -974,10 +975,7 @@ impl Relayer {
                 .with_tx_hash_cache(tx_hash_cache)
                 .with_rate_limiter(rate_limiter)
                 .with_cors_origins(self.relay_api_cors_origins.clone())
-                .with_message_whitelist(self.message_whitelist.clone())
-                .with_message_blacklist(self.message_blacklist.clone())
-                .with_address_blacklist(self.address_blacklist.clone())
-                .with_runtime_denylist(self.runtime_denylist.clone()),
+                .with_message_filters(self.message_filters.clone()),
             )
         } else {
             None
@@ -991,15 +989,8 @@ impl Relayer {
             .with_msg_ctxs(msg_ctxs)
             .with_prover_sync(prover_syncs)
             .with_dispatcher_command_entrypoints(dispatcher_entrypoints)
-            .with_runtime_denylist(self.runtime_denylist.clone())
-            .with_message_filters(
-                relayer_server::operations::reprocess_message::MessageFilters {
-                    whitelist: self.message_whitelist.clone(),
-                    blacklist: self.message_blacklist.clone(),
-                    address_blacklist: self.address_blacklist.clone(),
-                    runtime_denylist: self.runtime_denylist.clone(),
-                },
-            )
+            .with_runtime_denylist(self.message_filters.runtime_denylist.clone())
+            .with_message_filters(self.message_filters.clone())
             .router();
 
         (router, maybe_relay_api_state)
@@ -1423,10 +1414,10 @@ impl Relayer {
             })
             .collect();
         let database = origin.database.clone();
-        let message_whitelist = self.message_whitelist.clone();
-        let message_blacklist = self.message_blacklist.clone();
-        let address_blacklist = self.address_blacklist.clone();
-        let runtime_denylist = self.runtime_denylist.clone();
+        let message_whitelist = self.message_filters.whitelist.clone();
+        let message_blacklist = self.message_filters.blacklist.clone();
+        let address_blacklist = self.message_filters.address_blacklist.clone();
+        let runtime_denylist = self.message_filters.runtime_denylist.clone();
         let metric_app_contexts = self.metric_app_contexts.clone();
         let max_retries = self.max_retries;
         let origin_domain = origin.domain.clone();

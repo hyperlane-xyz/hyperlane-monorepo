@@ -2212,33 +2212,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "color-eyre"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55146f5e46f237f7423d74111267d4597b59b0dad0ffaf7303bce9945d843ad5"
-dependencies = [
- "backtrace",
- "color-spantrace",
- "eyre",
- "indenter",
- "once_cell",
- "owo-colors",
- "tracing-error",
-]
-
-[[package]]
-name = "color-spantrace"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd6be1b2a7e382e2b98b43b2adcca6bb0e465af0bdd38123873ae61eb17a72c2"
-dependencies = [
- "once_cell",
- "owo-colors",
- "tracing-core",
- "tracing-error",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4124,23 +4097,19 @@ dependencies = [
 name = "ethers-prometheus"
 version = "4.0.0"
 dependencies = [
- "abigen",
  "async-trait",
  "derive-new",
- "derive_builder",
  "ethers",
  "ethers-core",
  "futures",
  "hyperlane-core",
  "hyperlane-metric",
  "log",
- "maplit",
  "parking_lot 0.12.3",
  "primitive-types",
  "prometheus",
  "serde",
  "serde_json",
- "static_assertions",
  "tokio",
 ]
 
@@ -5581,7 +5550,6 @@ dependencies = [
  "bs58 0.5.1",
  "bytes",
  "chrono",
- "color-eyre",
  "config",
  "console-subscriber",
  "convert_case 0.6.0",
@@ -7780,12 +7748,6 @@ name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
-
-[[package]]
-name = "owo-colors"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1b04fb49957986fdce4d6ee7a65027d55d4b6d2265e5848bbb507b58ccfdb6f"
 
 [[package]]
 name = "p256"

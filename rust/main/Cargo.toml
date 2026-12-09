@@ -62,7 +62,6 @@ byteorder = "1.5.0"
 cainome = { version = "0.10.1", features = ["abigen-rs"] }
 clap = "4"
 chrono = "*"
-color-eyre = "0.6"
 config = "0.13.3"
 console-subscriber = "0.2.0"
 convert_case = "0.6"

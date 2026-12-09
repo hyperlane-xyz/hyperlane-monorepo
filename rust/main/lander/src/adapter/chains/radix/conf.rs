@@ -50,7 +50,6 @@ mod tests {
             addresses: CoreContractAddresses::default(),
             connection,
             metrics_conf: PrometheusMiddlewareConf {
-                contracts: HashMap::new(),
                 chain: None,
                 rpc_role: Default::default(),
             },

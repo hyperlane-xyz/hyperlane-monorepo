@@ -24,7 +24,7 @@ use reqwest_utils::parse_custom_rpc_headers;
 use thiserror::Error;
 
 use ethers_prometheus::json_rpc_client::{JsonRpcBlockGetter, PrometheusJsonRpcClient};
-use ethers_prometheus::middleware::{MiddlewareMetrics, PrometheusMiddlewareConf};
+use ethers_prometheus::middleware::PrometheusMiddlewareConf;
 use hyperlane_core::{
     ChainCommunicationError, ChainResult, ContractLocator, HyperlaneDomain, KnownHyperlaneDomain,
 };
@@ -126,7 +126,7 @@ pub trait BuildableWithProvider {
         locator: &ContractLocator,
         signer: Option<Signers>,
         client_metrics: Option<PrometheusClientMetrics>,
-        middleware_metrics: Option<(MiddlewareMetrics, PrometheusMiddlewareConf)>,
+        metrics_conf: Option<PrometheusMiddlewareConf>,
     ) -> ChainResult<Self::Output> {
         Ok(match &conn.rpc_connection {
             RpcConnectionConf::HttpQuorum { urls } => {
@@ -147,7 +147,7 @@ pub trait BuildableWithProvider {
                         http_provider,
                         url.clone(),
                         &client_metrics,
-                        &middleware_metrics,
+                        &metrics_conf,
                     );
                     let retrying_provider =
                         RetryingProvider::new(metrics_provider, Some(5), Some(1000));
@@ -165,7 +165,7 @@ pub trait BuildableWithProvider {
                         http_provider,
                         url.clone(),
                         &client_metrics,
-                        &middleware_metrics,
+                        &metrics_conf,
                     );
                     builder = builder.add_provider(metrics_provider);
                 }
@@ -192,7 +192,7 @@ pub trait BuildableWithProvider {
                     http_provider,
                     url.clone(),
                     &client_metrics,
-                    &middleware_metrics,
+                    &metrics_conf,
                 );
                 let retrying_http_provider = RetryingProvider::new(metrics_provider, None, None);
                 self.build(retrying_http_provider, conn, locator, signer)
@@ -213,7 +213,7 @@ pub trait BuildableWithProvider {
         client: C,
         url: Url,
         client_metrics: &Option<PrometheusClientMetrics>,
-        middleware_metrics: &Option<(MiddlewareMetrics, PrometheusMiddlewareConf)>,
+        metrics_conf: &Option<PrometheusMiddlewareConf>,
     ) -> PrometheusJsonRpcClient<C> {
         let client = PrometheusJsonRpcClient::new(
             client,
@@ -227,13 +227,10 @@ pub trait BuildableWithProvider {
                 node: Some(NodeInfo {
                     host: url_to_host_info(&url),
                 }),
-                // steal the chain info and rpc role from the middleware conf
-                chain: middleware_metrics
+                chain: metrics_conf.as_ref().and_then(|v| v.chain.clone()),
+                rpc_role: metrics_conf
                     .as_ref()
-                    .and_then(|(_, v)| v.chain.clone()),
-                rpc_role: middleware_metrics
-                    .as_ref()
-                    .map(|(_, v)| v.rpc_role)
+                    .map(|v| v.rpc_role)
                     .unwrap_or_default(),
             },
         );
