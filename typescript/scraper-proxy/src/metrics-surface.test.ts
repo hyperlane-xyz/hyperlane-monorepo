@@ -3,7 +3,10 @@ import { it } from 'node:test';
 
 // Port 1 refuses connections, so one GraphQL request records failed query
 // samples without a database.
-process.env.DATABASE_URL ??= 'postgresql://postgres@127.0.0.1:1/unused';
+// Always a refused port, even if the shell exports real database URLs, so the
+// failing GraphQL request never opens a connection.
+process.env.DATABASE_URL = 'postgresql://postgres@127.0.0.1:1/unused';
+delete process.env.DATABASE_READ_REPLICA_URL;
 
 // Default process_*/nodejs_* metrics vary by platform and are not ours.
 const EXPECTED_SURFACE = [

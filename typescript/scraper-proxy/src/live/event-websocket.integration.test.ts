@@ -678,7 +678,24 @@ void it('uses the validator pool for both canonical publication paths', async (c
     await waitFor(messages, 'ready');
     await waitFor(messages, 'live_start');
     notify('scraper_event', notification('1'));
+    // The batch timer can't fire before these reads: both settle in microtasks.
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'validators' }),
+      1,
+    );
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'agent' }),
+      0,
+    );
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'messages' }),
+      0,
+    );
     await waitFor(messages, 'event');
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'validators' }),
+      0,
+    );
     messages.length = 0;
     rows.set('987001', { ...row(hookA), block_number: '101' });
     notify(
