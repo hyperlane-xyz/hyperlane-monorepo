@@ -2,7 +2,8 @@
   "extends": ["//"],
   "tasks": {
     "test:ci": {
-      "env": ["SCRAPER_TEST_DATABASE_URL", "DIAGNOSTICS_TEST_DATABASE_URL"]
+      "env": ["SCRAPER_TEST_DATABASE_URL", "DIAGNOSTICS_TEST_DATABASE_URL"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.github/workflows/test.yml"]
     }
   }
 }

@@ -342,10 +342,10 @@ jobs:
     permissions:
       contents: read
     # scraper-proxy runs its SQL against a real database; without it those
-    # tests skip.
+    # tests skip. Match the scraper DB's major version (Cloud SQL PG 14).
     services:
       postgres:
-        image: postgres:17
+        image: postgres:14
         env:
           POSTGRES_PASSWORD: postgres
         ports:
