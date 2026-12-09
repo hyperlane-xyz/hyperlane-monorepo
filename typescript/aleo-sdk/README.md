@@ -75,6 +75,8 @@ synthetic deploy config supplies `name`, `symbol`, `decimals`, and optional `sca
 The override is deployed verbatim: program IDs, imports, and the constructor are
 preserved. `ALEO_WARP_SUFFIX` and `ALEO_UPGRADE_AUTHORITY` do not rewrite an override.
 Setting a v3 suffix without an override still deploys the bundled template.
+If the selected program is already deployed and awaiting initialization, rerun
+`hyperlane warp deploy` with the same override or suffix to continue at `init`.
 
 All imported programs must already be deployed on the selected network, including
 the ARC-22 token, freeze list, Hyperlane core, and any imported previous route.
