@@ -939,6 +939,7 @@ mod test {
             consider_null_transaction_receipt: false,
             fallback_hedge: None,
             mev_submission: None,
+            shared_fallback_client: Default::default(),
         };
 
         let mailbox = EthereumMailbox::new(

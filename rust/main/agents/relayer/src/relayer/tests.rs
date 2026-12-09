@@ -179,6 +179,7 @@ fn generate_test_chain_conf(
             consider_null_transaction_receipt: false,
             fallback_hedge: None,
             mev_submission: None,
+            shared_fallback_client: Default::default(),
         }),
         metrics_conf: PrometheusMiddlewareConf {
             chain: None,

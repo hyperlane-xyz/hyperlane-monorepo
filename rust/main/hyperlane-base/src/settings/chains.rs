@@ -397,6 +397,8 @@ impl ChainConf {
                         urls: config.rpc_urls.clone(),
                     };
                     protected_conf.mev_submission = None;
+                    // Different URLs: never reuse the shared client built for the ordinary RPCs.
+                    protected_conf.shared_fallback_client = Default::default();
                     Some(
                         self.build_ethereum(
                             &protected_conf,

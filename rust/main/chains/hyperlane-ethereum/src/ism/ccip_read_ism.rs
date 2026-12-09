@@ -24,6 +24,10 @@ impl BuildableWithProvider for CcipReadIsmBuilder {
     type Output = Box<dyn CcipReadIsm>;
     const NEEDS_SIGNER: bool = false;
 
+    fn shares_fallback_client(&self) -> bool {
+        true
+    }
+
     async fn build_with_provider<M: Middleware + 'static>(
         &self,
         provider: M,

@@ -24,7 +24,7 @@ use hyperlane_metric::prometheus_metric::{PrometheusClientMetrics, PrometheusCon
 
 use super::rate_limit::{is_rate_limited, RateLimitCooldown};
 use crate::config::FallbackHedgeConfig;
-use crate::rpc_clients::{categorize_client_response, CategorizedResponse};
+use crate::rpc_clients::{categorize_client_response, is_provider_failure, CategorizedResponse};
 
 const METHOD_SEND_RAW_TRANSACTION: &str = "eth_sendRawTransaction";
 const METHOD_GET_TRANSACTION_RECEIPT: &str = "eth_getTransactionReceipt";
@@ -150,6 +150,19 @@ enum HedgedRoundResult {
     Success(Value, bool),
     NonRetryable(ProviderError),
     Retryable(Vec<ProviderError>),
+}
+
+/// Clones share priorities, cooldowns and probe state with the original.
+impl<C, B> Clone for EthereumFallbackProvider<C, B> {
+    fn clone(&self) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            consider_null_transaction_receipt: self.consider_null_transaction_receipt,
+            cooldowns: self.cooldowns.clone(),
+            hedge_config: self.hedge_config,
+            hedge_metrics: self.hedge_metrics.clone(),
+        }
+    }
 }
 
 impl<C, B> Deref for EthereumFallbackProvider<C, B> {
@@ -353,7 +366,9 @@ where
             };
             let response = match attempt.response {
                 AttemptResponse::Rpc(response) => {
-                    if response.is_err() && !self.cooldowns[attempt.priority.index].active() {
+                    if response.as_ref().is_err_and(is_provider_failure)
+                        && !self.cooldowns[attempt.priority.index].active()
+                    {
                         self.handle_failed_provider(&attempt.priority).await;
                     }
                     self.rpc_span(attempt.priority.index).in_scope(|| {
@@ -613,7 +628,9 @@ where
                 if !self.cooldowns[priority.index].active() {
                     let _ = self.handle_stalled_provider(priority, provider).await;
                 }
-                if resp.is_err() && !self.cooldowns[priority.index].active() {
+                if resp.as_ref().is_err_and(is_provider_failure)
+                    && !self.cooldowns[priority.index].active()
+                {
                     self.handle_failed_provider(priority).await;
                 }
                 let rpc_span = self.rpc_span(priority.index);
@@ -679,7 +696,9 @@ where
                 if !self.cooldowns[priority.index].active() {
                     let _ = self.handle_stalled_provider(&priority, provider).await;
                 }
-                if resp.is_err() && !self.cooldowns[priority.index].active() {
+                if resp.as_ref().is_err_and(is_provider_failure)
+                    && !self.cooldowns[priority.index].active()
+                {
                     self.handle_failed_provider(&priority).await;
                 }
                 let rpc_span = self.rpc_span(priority.index);
