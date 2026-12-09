@@ -104,6 +104,8 @@ const MAX_EXPLORER_PENDING_MESSAGES = 2_000;
 // backlog well inside the shared read queue.
 const MAX_EXPLORER_REFRESHES = 4;
 const MAX_CLIENT_MESSAGES = 30;
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+const MAX_TOTAL_BUFFERED_BYTES = 32 * 1024 * 1024;
 const MAX_PENDING_NOTIFICATIONS = 10_000;
 const MAX_HEAD_PUBLICATION_FAILURES = 3;
 const VALIDATOR_SOURCE_LIMITS = {
@@ -282,12 +284,12 @@ export class EventWebSocketServer {
     this.limits = {
       heartbeatMs: HEARTBEAT_MS,
       maxAgentClients: config.EVENT_STREAM_MAX_AGENT_CLIENTS,
-      maxBufferedBytes: config.EVENT_STREAM_MAX_BUFFERED_BYTES,
+      maxBufferedBytes: MAX_BUFFERED_BYTES,
       maxExplorerClients: MAX_EXPLORER_CLIENTS,
       maxExplorerTotalPendingBytes: MAX_EXPLORER_TOTAL_PENDING_BYTES,
       maxValidatorClients: MAX_VALIDATOR_CLIENTS,
       maxValidatorClientsPerIp: MAX_VALIDATOR_CLIENTS_PER_IP,
-      maxTotalBufferedBytes: config.EVENT_STREAM_MAX_TOTAL_BUFFERED_BYTES,
+      maxTotalBufferedBytes: MAX_TOTAL_BUFFERED_BYTES,
       ...limits,
     };
     this.explorerQueue = this.createBroadcastQueue(
