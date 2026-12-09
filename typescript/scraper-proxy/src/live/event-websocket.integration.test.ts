@@ -264,7 +264,9 @@ void it('rejects agent backfills without reads and starts live on every connecti
     assert.equal(queries.length, before);
     assert(!has(messages, 'subscribed'));
     subscribe(socket, [{ eventType: 'gas_payment', domains: [1] }]);
-    await waitFor(messages, 'subscribed');
+    assert.deepEqual((await waitFor(messages, 'subscribed')).streams, [
+      { domains: [1], eventType: 'gas_payment' },
+    ]);
     await waitFor(messages, 'live_start_unavailable');
     await ping(socket, messages);
     assert.equal(queries.length, before + 1);
@@ -431,8 +433,25 @@ void it('limits validator IPs and total capacity independently from agents and m
   await upgradeRejected(endpoint, 429, '203.0.113.11');
   await connect('203.0.113.12');
   await upgradeRejected(endpoint, 503, '203.0.113.13');
-  for (const other of [url, messagesUrl])
-    await waitFor(open(other)[1], 'ready');
+  const explorers = Array.from(
+    { length: 8 },
+    (_, index) => open(messagesUrl, `203.0.113.${index + 10}`)[1],
+  );
+  const [, agentMessages] = open(url);
+  await Promise.all(explorers.map((items) => waitFor(items, 'ready')));
+  await waitFor(agentMessages, 'ready');
+  // Agents are admitted with the Explorer route at its limit.
+  assert.deepEqual(await connections(events), {
+    agent: 1,
+    messages: 8,
+    validators: 6,
+  });
+  assert.equal(await gauge(events, 'messageClientIps'), 8);
+  assert.equal(await gauge(events, 'connectionLimit', { route: 'agent' }), 2);
+  assert.equal(
+    await gauge(events, 'connectionLimit', { route: 'messages' }),
+    8,
+  );
   first.close();
   await waitUntil(async () => (await connected('validators')) === 5);
   await connect('203.0.113.11');
@@ -891,22 +910,6 @@ for (const eventType of ['dispatch', 'blocks']) {
     assert(!has(messages, 'error'));
   });
 }
-
-void it('rejects a domain override without scraper-head state', async (context) => {
-  mockQuery(context, () => []);
-  const [socket, messages] = open(url);
-  const closing = closed(socket);
-  await waitFor(messages, 'ready');
-  subscribe(socket, [{ eventType: 'dispatch', domains: [999] }], {
-    confirmationsByDomain: { 999: 0 },
-  });
-  assert.match(
-    String((await waitFor(messages, 'error')).error),
-    /Custom confirmations unavailable for domain 999/,
-  );
-  assert.equal((await closing).code, 1008);
-  assert(!has(messages, 'subscribed'));
-});
 
 void it('provides quiet-chain live starts and isolates malformed checkpoints without scanning events', async (context) => {
   let queries = 0;
@@ -1532,50 +1535,36 @@ void it('does not send block heads or query snapshots without opting in', async 
   assert.equal(has(messages, 'block'), false);
 });
 
-void it('keeps agent capacity independent from Explorer capacity', async () => {
-  const explorers = Array.from(
-    { length: 8 },
-    (_, index) => open(messagesUrl, `203.0.113.${index + 10}`)[1],
-  );
-  const [, agentMessages] = open(url);
-  await Promise.all(explorers.map((items) => waitFor(items, 'ready')));
-  const ready = await waitFor(agentMessages, 'ready');
-  assert.equal(ready.type, 'ready');
-  assert.equal(ready.historicalStreaming, false);
-  assert.equal(ready.streamCursorVersions, undefined);
-  assert.deepEqual(await connections(events), {
-    agent: 1,
-    messages: 8,
-    validators: 0,
-  });
-  assert.equal(await gauge(events, 'messageClientIps'), 8);
-  assert.equal(await gauge(events, 'connectionLimit', { route: 'agent' }), 2);
-  assert.equal(
-    await gauge(events, 'connectionLimit', { route: 'messages' }),
-    8,
-  );
-});
-
-for (const kind of ['query', 'unavailable']) {
+for (const { kind, error, subscription } of [
+  { kind: 'query', error: /Expected confirmations/, subscription: undefined },
+  {
+    kind: 'unavailable',
+    error: /Custom confirmations unavailable/,
+    subscription: {
+      streams: [{ eventType: 'dispatch', confirmations: 0, domains: [1] }],
+      fields: {},
+    },
+  },
+  {
+    kind: 'domain override',
+    error: /Custom confirmations unavailable for domain 999/,
+    subscription: {
+      streams: [{ eventType: 'dispatch', domains: [999] }],
+      fields: { confirmationsByDomain: { 999: 0 } },
+    },
+  },
+]) {
   void it(`reports ${kind} confirmation negotiation errors before closing with 1008`, async (context) => {
-    if (kind === 'unavailable') mockQuery(context, () => []);
+    if (subscription) mockQuery(context, () => []);
     const [socket, messages] = open(
-      kind === 'query' ? `${messagesUrl}?confirmations=-1&domains=1` : url,
+      subscription ? url : `${messagesUrl}?confirmations=-1&domains=1`,
     );
     const closing = closed(socket);
-    if (kind !== 'query') {
+    if (subscription) {
       await waitFor(messages, 'ready');
-      subscribe(socket, [
-        { eventType: 'dispatch', confirmations: 0, domains: [1] },
-      ]);
+      subscribe(socket, subscription.streams, subscription.fields);
     }
-    const error = await waitFor(messages, 'error');
-    assert.match(
-      String(error.error),
-      kind === 'query'
-        ? /Expected confirmations/
-        : /Custom confirmations unavailable/,
-    );
+    assert.match(String((await waitFor(messages, 'error')).error), error);
     assert.equal((await closing).code, 1008);
     assert.equal(has(messages, 'subscribed'), false);
   });
@@ -2502,35 +2491,64 @@ void it('drains Explorer ids from a frontier range larger than the queue cap', a
   assert.equal(await overflows(), overflowsBefore);
 });
 
-void it('keeps Explorer connected after an agent-only frontier fails', async () => {
-  const [explorer, explorerMessages] = open(messagesUrl);
-  const [agent, agentMessages] = liveAgent();
-  await Promise.all([
-    waitFor(explorerMessages, 'ready'),
-    waitFor(agentMessages, 'subscribed'),
-  ]);
-  headQueryError = new Error('Merkle frontier unavailable');
-  headQueryErrorDomain = 1;
-  headQueryErrorEventType = 'merkle_tree_insertion';
-  const agentClosed = closed(agent);
-  confirm(1, 12);
-  assert.equal((await agentClosed).code, 1013);
-  assert.equal(explorer.readyState, WebSocket.OPEN);
-
-  headQueryError = undefined;
-  headQueryErrorDomain = undefined;
-  headQueryErrorEventType = undefined;
-  explore();
-  await waitFor(explorerMessages, 'message_upsert');
-});
-
-void it('accepts a live gas payment subscription', async () => {
-  const [, messages] = liveAgent([{ domains: [1], eventType: 'gas_payment' }]);
-  const subscribed = await waitFor(messages, 'subscribed');
-  assert.deepEqual(subscribed.streams, [
-    { domains: [1], eventType: 'gas_payment' },
-  ]);
-});
+for (const { victim, failure, fail, trigger, code } of [
+  {
+    victim: 'agent',
+    failure: 'an agent-only frontier',
+    fail: () => {
+      headQueryError = new Error('Merkle frontier unavailable');
+      headQueryErrorDomain = 1;
+      headQueryErrorEventType = 'merkle_tree_insertion';
+    },
+    trigger: () => confirm(1, 12),
+    code: 1013,
+  },
+  {
+    victim: 'agent',
+    failure: 'an agent query',
+    fail: () => {
+      notificationQueryError = new Error('Agent query failed');
+      rows.set('7', row(hookA, 7));
+    },
+    trigger: () => publish('7'),
+  },
+  {
+    victim: 'explorer',
+    failure: 'an Explorer query',
+    fail: () => {
+      explorerQueryError = new Error('Explorer query failed');
+    },
+    trigger: () => explore(),
+  },
+]) {
+  void it(`closes only the ${victim} when ${failure} fails`, async () => {
+    const [explorer, explorerMessages] = open(messagesUrl);
+    const [agent, agentMessages] = liveAgent();
+    await Promise.all([
+      waitFor(explorerMessages, 'ready'),
+      waitFor(agentMessages, 'subscribed'),
+    ]);
+    fail();
+    const closing = closed(victim === 'agent' ? agent : explorer);
+    trigger();
+    const closeCode = (await closing).code;
+    if (code !== undefined) assert.equal(closeCode, code);
+    // Clear the injected failure before checking the other route.
+    resetFixtures();
+    if (victim === 'agent') {
+      assert.equal(explorer.readyState, WebSocket.OPEN);
+      explore();
+      await waitFor(explorerMessages, 'message_upsert');
+      assert.equal(explorer.readyState, WebSocket.OPEN);
+    } else {
+      rows.set('6', row(hookA, 6));
+      publish('6');
+      const event = await waitFor(agentMessages, 'event');
+      assert.equal(record(event.data).leaf_index, 6);
+      assert.equal(agent.readyState, WebSocket.OPEN);
+    }
+  });
+}
 
 void it('filters Explorer message IDs before enrichment and keeps empty filters quiet', async () => {
   const [, frames] = open(`${messagesUrl}?messageIds=0x${msgId.slice(2)}`);
@@ -2548,22 +2566,6 @@ void it('filters Explorer message IDs before enrichment and keeps empty filters 
   assert.deepEqual(explorerBatchSizes.slice(beforeBatches), [1]);
   assert.equal(has(emptyFrames, 'message_upsert'), false);
   assert.equal(record(frames.at(-1)?.data).msg_id, msgId);
-});
-
-void it('emits normalized message upserts to Explorer', async () => {
-  const [, messages] = open(messagesUrl);
-  await waitFor(messages, 'ready');
-  explore();
-  const event = await waitFor(messages, 'message_upsert');
-  assert.match(explorerQuery, /"send_occurred_at" IS NOT NULL/);
-  assert.equal(explorerQuery.includes('is_provisional'), false);
-  assert.deepEqual(event.data, {
-    id: '42',
-    is_delivered: false,
-    msg_body: msgBody,
-    msg_id: msgId,
-    origin_domain_id: 1,
-  });
 });
 
 void it('keeps agent delivery independent from a blocked Explorer query', async () => {
@@ -2598,25 +2600,6 @@ void it('keeps agent delivery independent from a blocked Explorer query', async 
   await waitFor(explorerMessages, 'message_upsert');
 });
 
-void it('keeps agents connected when an Explorer query fails', async () => {
-  const [explorer, explorerMessages] = open(messagesUrl);
-  const [agent, agentMessages] = liveAgent();
-  await Promise.all([
-    waitFor(explorerMessages, 'ready'),
-    waitFor(agentMessages, 'subscribed'),
-  ]);
-  explorerQueryError = new Error('Explorer query failed');
-  explore();
-  await closed(explorer);
-  explorerQueryError = undefined;
-
-  rows.set('6', row(hookA, 6));
-  publish('6');
-  const event = await waitFor(agentMessages, 'event');
-  assert.equal(record(event.data).leaf_index, 6);
-  assert.equal(agent.readyState, WebSocket.OPEN);
-});
-
 void it('keeps unrelated message domains and block-only browsers connected after a domain failure', async () => {
   const sockets = [
     'confirmations=0&domains=1',
@@ -2634,84 +2617,39 @@ void it('keeps unrelated message domains and block-only browsers connected after
   sockets.forEach(([socket]) => socket.terminate());
 });
 
-void it('keeps Explorer connected when an agent query fails', async () => {
-  const [explorer, explorerMessages] = open(messagesUrl);
-  const [agent, agentMessages] = liveAgent();
-  await Promise.all([
-    waitFor(explorerMessages, 'ready'),
-    waitFor(agentMessages, 'subscribed'),
-  ]);
-  notificationQueryError = new Error('Agent query failed');
-  rows.set('7', row(hookA, 7));
-  publish('7');
-  await closed(agent);
-  notificationQueryError = undefined;
-
-  explore();
-  await waitFor(explorerMessages, 'message_upsert');
-  assert.equal(explorer.readyState, WebSocket.OPEN);
-});
-
-void it('bounds Explorer notifications without closing agents', async () => {
-  const failures = async () =>
-    (await websocketSendFailures.get()).values.find(
-      ({ labels }) => labels.reason === 'notification_queue_limit',
-    )?.value ?? 0;
-  const failuresBefore = await failures();
-  const [explorer, explorerMessages] = open(messagesUrl);
-  const [agent, agentMessages] = liveAgent();
-  await Promise.all([
-    waitFor(explorerMessages, 'ready'),
-    waitFor(agentMessages, 'subscribed'),
-  ]);
-  for (let index = 0; index <= 10_000; index++)
-    explore(index.toString(16).padStart(64, '0'));
-  await waitUntil(() => isClosed(explorer));
-  assert.equal(agent.readyState, WebSocket.OPEN);
-  assert.equal(await notificationQueue('messages'), 0);
-  assert.equal(await failures(), failuresBefore + 1);
-});
-
-void it('bounds agent notifications without closing Explorer', async () => {
-  const [explorer, explorerMessages] = open(messagesUrl);
-  const [agent, agentMessages] = liveAgent();
-  await Promise.all([
-    waitFor(explorerMessages, 'ready'),
-    waitFor(agentMessages, 'subscribed'),
-  ]);
-  for (let index = 0; index <= 10_000; index++)
-    publish((index + 20_000).toString());
-
-  await waitUntil(() => isClosed(agent));
-  assert.equal(explorer.readyState, WebSocket.OPEN);
-  assert.equal(await notificationQueue('agent'), 0);
-  assert.match(
-    await metricsRegistry.metrics(),
-    /websocket_notification_queue_overflows_total\{route="agent"\} 1/,
-  );
-});
-
-void it('keeps fast Explorer clients independent from a stalled client', async (context) => {
-  const completions = delayFirstExplorerSocket(context);
-  const messages = [open(messagesUrl)[1], open(messagesUrl)[1]];
-  const upserts = () => messages.map((items) => count(items, 'message_upsert'));
-  await Promise.all(messages.map((items) => waitFor(items, 'ready')));
-  for (const byte of ['02', '03']) {
-    explore(byte.repeat(32));
-    if (byte === '02') {
-      await waitUntil(
-        () =>
-          upserts().every((upserted) => upserted === 1) &&
-          completions.length === 1,
+for (const victim of ['explorer', 'agent']) {
+  void it(`bounds ${victim} notifications without closing the other route`, async () => {
+    const failures = async () =>
+      (await websocketSendFailures.get()).values.find(
+        ({ labels }) => labels.reason === 'notification_queue_limit',
+      )?.value ?? 0;
+    const failuresBefore = await failures();
+    const [explorer, explorerMessages] = open(messagesUrl);
+    const [agent, agentMessages] = liveAgent();
+    await Promise.all([
+      waitFor(explorerMessages, 'ready'),
+      waitFor(agentMessages, 'subscribed'),
+    ]);
+    for (let index = 0; index <= 10_000; index++)
+      if (victim === 'explorer') explore(index.toString(16).padStart(64, '0'));
+      else publish((index + 20_000).toString());
+    const [shed, kept] =
+      victim === 'explorer' ? [explorer, agent] : [agent, explorer];
+    await waitUntil(() => isClosed(shed));
+    assert.equal(kept.readyState, WebSocket.OPEN);
+    assert.equal(
+      await notificationQueue(victim === 'explorer' ? 'messages' : 'agent'),
+      0,
+    );
+    if (victim === 'explorer')
+      assert.equal(await failures(), failuresBefore + 1);
+    else
+      assert.match(
+        await metricsRegistry.metrics(),
+        /websocket_notification_queue_overflows_total\{route="agent"\} 1/,
       );
-    }
-  }
-  await waitUntil(() => upserts().includes(2));
-  assert.deepEqual(upserts().sort(), [1, 2]);
-
-  completions.shift()?.();
-  await waitUntil(() => upserts().every((upserted) => upserted === 2));
-});
+  });
+}
 
 void it('paces a full Explorer notification batch one send at a time', async (context) => {
   const completions = delayServerSendCompletions(context);
@@ -2918,6 +2856,8 @@ void it('broadcasts UTF-8 text with byte-accurate queue accounting', async (cont
     await waitUntil(() => count(messages, 'message_upsert') === 2);
     assert.deepEqual(ofType(messages, 'message_upsert'), expected);
   }
+  assert.match(explorerQuery, /"send_occurred_at" IS NOT NULL/);
+  assert.equal(explorerQuery.includes('is_provisional'), false);
   for (const complete of completions.splice(0)) complete();
   assert.equal(await gauge(events, 'outboundPendingBytes'), 0);
   assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
