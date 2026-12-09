@@ -75,8 +75,18 @@ void it('includes block identity only in the provisional Merkle projection', asy
   )) {
     assert.fail(`Unexpected row: ${JSON.stringify(row)}`);
   }
-  assert.equal(queries.length, 1);
+  for await (const rows of store.headEvents(
+    'merkle_tree_insertion',
+    1,
+    0n,
+    100n,
+  ))
+    assert.fail(`Unexpected rows: ${JSON.stringify(rows)}`);
+  assert.equal(queries.length, 2);
   assert.match(queries[0], /SELECT .*event_row\.block_hash, event_row\.id/);
+  assert.match(queries[0], /FROM "merkle_tree_insertion"/);
+  assert.doesNotMatch(queries[1], /block_hash/);
+  assert.match(queries[1], /FROM "confirmed_merkle_tree_insertion"/);
   assert.ok(!STREAMS.merkle_tree_insertion.columns.includes('block_hash'));
 });
 

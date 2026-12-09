@@ -71,11 +71,7 @@ const db: EventDatabase = {
         })),
       );
     }
-    if (
-      !sql.includes('notification_id') &&
-      (sql.includes('"frontier_row"."block_number">') ||
-        sql.includes('"frontier_row"."origin_block_height">'))
-    ) {
+    if (sql.includes('/* head_events */')) {
       const eventType: EventType = sql.includes(
         '"confirmed_merkle_tree_insertion"',
       )
@@ -101,10 +97,9 @@ const db: EventDatabase = {
             : eventType === 'gas_payment'
               ? gasPaymentRows
               : dispatchRows;
-      const after = BigInt(String(values[1]));
-      const through = BigInt(String(values[2]));
-      const cursorHeight = BigInt(String(values[3]));
-      const cursorId = BigInt(String(values[4]));
+      const cursorHeight = BigInt(String(values[1]));
+      const cursorId = BigInt(String(values[2]));
+      const through = BigInt(String(values[3]));
       return queryRows<T>(
         [...source.entries()]
           .filter(([id, event]) => {
@@ -118,7 +113,6 @@ const db: EventDatabase = {
             const parsedHeight = BigInt(height);
             return (
               (event.domain ?? event.origin_domain) === values[0] &&
-              parsedHeight > after &&
               parsedHeight <= through &&
               (parsedHeight > cursorHeight ||
                 (parsedHeight === cursorHeight && BigInt(id) > cursorId))
@@ -135,7 +129,7 @@ const db: EventDatabase = {
               return leftHeight < rightHeight ? -1 : 1;
             return BigInt(leftId) < BigInt(rightId) ? -1 : 1;
           })
-          .slice(0, Number(values[5]))
+          .slice(0, Number(values[4]))
           .map(([id, event]) => {
             const projected = {
               ...event,
@@ -708,7 +702,7 @@ void it('uses the validator pool for both canonical publication paths', async (c
     );
     await waitFor(messages, 'event');
     assert(queries.some((sql) => sql.includes('notification_id')));
-    assert(queries.some((sql) => sql.includes('"frontier_row"')));
+    assert(queries.some((sql) => sql.includes('head_events')));
   } finally {
     rows.delete('987001');
     socket.close();
@@ -732,7 +726,7 @@ for (const channel of ['scraper_event', 'scraper_head']) {
         sql: string,
         values: unknown[] = [],
       ): Promise<T[]> => {
-        if (sql.includes('notification_id') || sql.includes('"frontier_row"')) {
+        if (sql.includes('notification_id') || sql.includes('head_events')) {
           blocked = true;
           await gate;
           try {
@@ -825,7 +819,7 @@ for (const failure of ['head', 'queue']) {
           customReads++;
           return [];
         }
-        if (sql.includes('notification_id') || sql.includes('"frontier_row"')) {
+        if (sql.includes('notification_id') || sql.includes('head_events')) {
           blocked = true;
           if (failure === 'queue') await gate;
           throw new Error('canonical read failed');
