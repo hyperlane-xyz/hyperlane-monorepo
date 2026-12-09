@@ -123,6 +123,8 @@ impl EthereumAdapter {
                         urls: config.rpc_urls.clone(),
                     };
                 protected_conf.mev_submission = None;
+                // Different URLs: never reuse the shared client built for the ordinary RPCs.
+                protected_conf.shared_fallback_client = Default::default();
                 let protected_provider = conf
                     .build_ethereum(
                         &protected_conf,

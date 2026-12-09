@@ -38,27 +38,14 @@ const METHODS_TO_NOT_RETRY_ON_UNDERPRICED: &[&str] =
 const METHODS_TO_NOT_RETRY_ON_INSUFFICIENT_FUNDS: &[&str] =
     &["eth_sendRawTransaction", "eth_sendTransaction"];
 
-const ESTIMATE_EXECUTION_ERRORS: &[&str] = &[
-    "out of gas",
-    "gas required exceeds",
-    "intrinsic gas too low",
-    "insufficient funds",
-];
-
-/// Whether an error should count toward demoting the provider. A contract revert or
-/// a gas estimate that fails in execution (out of gas) means the provider answered,
-/// so it says nothing about the provider's health. Transport, timeout, rate-limit and
-/// other JSON-RPC errors, such as an unsupported method, still count.
-fn is_provider_failure(method: &str, error: &HttpClientError) -> bool {
-    let HttpClientError::JsonRpcError(e) = error else {
-        return true;
-    };
-    let msg = e.message.to_ascii_lowercase();
-    let execution_failure = e.code == 3
-        || msg.contains("revert")
-        || (method == "eth_estimateGas"
-            && ESTIMATE_EXECUTION_ERRORS.iter().any(|m| msg.contains(m)));
-    !execution_failure
+/// Whether an error should count toward demoting the provider. A contract revert means
+/// the provider answered, so it says nothing about the provider's health. Everything else
+/// still counts, including failed gas estimates: an out-of-gas or insufficient-funds
+/// estimate can come from one endpoint's gas cap or stale state, and estimates are never
+/// retried on the next provider, so demotion is the only way off such an endpoint.
+fn is_provider_failure(error: &HttpClientError) -> bool {
+    !matches!(error, HttpClientError::JsonRpcError(e)
+        if e.code == 3 || e.message.to_ascii_lowercase().contains("revert"))
 }
 
 /// Figure out how best to handle a response from an HTTP client.
@@ -133,52 +120,32 @@ mod tests {
     }
 
     #[test]
-    fn simulation_errors_are_not_provider_failures() {
-        assert!(!is_provider_failure(
-            "eth_call",
-            &rpc_error(3, "execution reverted")
-        ));
-        assert!(!is_provider_failure(
-            "eth_call",
-            &rpc_error(-32000, "execution reverted: x")
-        ));
-        assert!(!is_provider_failure(
-            "eth_estimateGas",
-            &rpc_error(-32000, "out of gas")
-        ));
-        assert!(!is_provider_failure(
-            "eth_estimateGas",
-            &rpc_error(-32000, "gas required exceeds allowance (30000000)")
-        ));
+    fn reverts_are_not_provider_failures() {
+        assert!(!is_provider_failure(&rpc_error(3, "execution reverted")));
+        assert!(!is_provider_failure(&rpc_error(3, "execution error")));
+        assert!(!is_provider_failure(&rpc_error(
+            -32000,
+            "execution reverted: x"
+        )));
     }
 
     #[test]
-    fn provider_errors_are_failures() {
-        assert!(is_provider_failure(
-            "eth_estimateGas",
-            &rpc_error(
-                -32601,
-                "the method eth_estimateGas does not exist/is not available"
-            )
-        ));
-        assert!(is_provider_failure(
-            "eth_call",
-            &rpc_error(-32601, "method not found")
-        ));
-        assert!(is_provider_failure(
-            "eth_call",
-            &rpc_error(-32000, "header not found")
-        ));
-        assert!(is_provider_failure(
-            "eth_feeHistory",
-            &rpc_error(-32601, "not supported")
-        ));
-        assert!(is_provider_failure(
-            "eth_call",
-            &HttpClientError::SerdeJson {
-                err: serde_json::from_str::<u8>("x").unwrap_err(),
-                text: "<html>".to_owned(),
-            }
-        ));
+    fn other_errors_are_provider_failures() {
+        for message in [
+            "the method eth_estimateGas does not exist/is not available",
+            "header not found",
+            "out of gas",
+            "gas required exceeds allowance (30000000)",
+            "insufficient funds for gas * price + value",
+        ] {
+            assert!(
+                is_provider_failure(&rpc_error(-32000, message)),
+                "{message}"
+            );
+        }
+        assert!(is_provider_failure(&HttpClientError::SerdeJson {
+            err: serde_json::from_str::<u8>("x").unwrap_err(),
+            text: "<html>".to_owned(),
+        }));
     }
 }

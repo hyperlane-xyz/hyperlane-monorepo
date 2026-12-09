@@ -366,9 +366,7 @@ where
             };
             let response = match attempt.response {
                 AttemptResponse::Rpc(response) => {
-                    if response
-                        .as_ref()
-                        .is_err_and(|e| is_provider_failure(method, e))
+                    if response.as_ref().is_err_and(is_provider_failure)
                         && !self.cooldowns[attempt.priority.index].active()
                     {
                         self.handle_failed_provider(&attempt.priority).await;
@@ -630,7 +628,7 @@ where
                 if !self.cooldowns[priority.index].active() {
                     let _ = self.handle_stalled_provider(priority, provider).await;
                 }
-                if resp.as_ref().is_err_and(|e| is_provider_failure(method, e))
+                if resp.as_ref().is_err_and(is_provider_failure)
                     && !self.cooldowns[priority.index].active()
                 {
                     self.handle_failed_provider(priority).await;
@@ -698,7 +696,7 @@ where
                 if !self.cooldowns[priority.index].active() {
                     let _ = self.handle_stalled_provider(&priority, provider).await;
                 }
-                if resp.as_ref().is_err_and(|e| is_provider_failure(method, e))
+                if resp.as_ref().is_err_and(is_provider_failure)
                     && !self.cooldowns[priority.index].active()
                 {
                     self.handle_failed_provider(&priority).await;
