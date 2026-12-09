@@ -44,20 +44,7 @@ export async function registerGraphqlRoute(
   db: ScraperDbDatabase,
   options: ScraperProxyAppOptions = {},
 ): Promise<void> {
-  let stats = newStats();
   graphqlActiveRequestLimit.set(config.GRAPHQL_MAX_ACTIVE_REQUESTS);
-  const statsTimer = setInterval(() => {
-    const current = stats;
-    stats = newStats();
-    logger.info(
-      `graphql stats requests=${current.requests} rejected=${current.rejected} errors=${current.errors} status4xx=${current.status4xx} status5xx=${current.status5xx} avgMs=${current.requests ? Math.round(current.totalMs / current.requests) : 0} maxMs=${current.maxMs}`,
-    );
-  }, 60_000).unref();
-
-  app.addHook('onClose', async () => {
-    clearInterval(statsTimer);
-  });
-
   let activeRequests = 0;
   let activeUploads = 0;
   const uploadReleases = new WeakMap<FastifyRequest, () => void>();
@@ -182,7 +169,6 @@ export async function registerGraphqlRoute(
       const errors = formatted.response.errors;
       if (state && errors?.length) {
         state.failed = true;
-        stats.errors += errors.length;
         graphqlErrors.inc(errors.length);
         for (const error of errors) {
           logger.warn(
@@ -236,12 +222,6 @@ export async function registerGraphqlRoute(
       outcome: rejected ? 'capacity_rejected' : requestOutcome(status),
     });
     graphqlRequestDuration.observe(duration / 1_000);
-    stats.requests++;
-    stats.totalMs += duration;
-    stats.maxMs = Math.max(stats.maxMs, duration);
-    if (rejected) stats.rejected++;
-    if (status >= 400 && status < 500) stats.status4xx++;
-    if (status >= 500) stats.status5xx++;
     logger.debug(`${request} ${status} ${duration}ms`);
   }
 }
@@ -255,16 +235,4 @@ function requestOutcome(status: number): string {
   if (status >= 500) return 'server_error';
   if (status >= 400) return 'client_error';
   return 'success';
-}
-
-function newStats() {
-  return {
-    errors: 0,
-    maxMs: 0,
-    rejected: 0,
-    requests: 0,
-    status4xx: 0,
-    status5xx: 0,
-    totalMs: 0,
-  };
 }
