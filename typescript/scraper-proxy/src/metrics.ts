@@ -6,71 +6,7 @@ import {
   Registry,
 } from 'prom-client';
 
-import type { EventType } from './live/protocol.js';
-
 const PREFIX = 'hyperlane_scraper_proxy_';
-
-export type WebSocketMetricsSnapshot = {
-  connections: Record<'agent' | 'messages' | 'validators', number>;
-  explorerPendingSetups: number;
-  messageSource: { ranges: number; changes: number; factBytes: number };
-  eventSource: { ranges: number; rows: number; bytes: number };
-  validatorSource: { ranges: number; rows: number; bytes: number };
-  queues: Record<
-    'agent' | 'validators' | 'messages',
-    { bytes: number; messages: number }
-  >;
-  validatorPendingSetups: number;
-  validatorReservedConnections: number;
-  validatorSharedReaders: number;
-  validatorSubscriptions: {
-    domain: number;
-    canonical: number;
-    custom: number;
-  }[];
-  validatorClientIps: number;
-  validatorMaxConnectionsPerIp: number;
-  explorerPendingBytes: number;
-  explorerPendingMessages: number;
-  maxExplorerPendingBytes: number;
-  maxExplorerPendingMessages: number;
-  messageClientIps: number;
-  messageMaxConnectionsPerIp: number;
-  limits: {
-    agentConnections: number;
-    clientMessagesPerMinute: number;
-    explorerPendingBytes: number;
-    explorerPendingMessages: number;
-    messageConnections: number;
-    messageConnectionsPerIp: number;
-    messageSetups: number;
-    messageSetupsPerIp: number;
-    validatorConnections: number;
-    validatorSetups: number;
-    validatorConnectionsPerIp: number;
-    validatorMessageBytes: number;
-    notificationEvents: number;
-    socketBufferedBytes: number;
-    totalPendingBytes: number;
-  };
-  listenerReady: boolean;
-  maxClientBufferedBytes: number;
-  notificationQueue: Record<'agent' | 'messages' | 'validators', number>;
-  outboundPendingBytes: number;
-  subscriptions: Record<EventType, number>;
-};
-
-type DatabasePoolMetrics = {
-  idle: number;
-  limit: number;
-  total: number;
-  waiting: number;
-};
-
-export type DatabaseMetricsSnapshot = {
-  listeners: number;
-  pools: Record<'live' | 'main' | 'validator', DatabasePoolMetrics>;
-};
 
 export const DatabaseQueryRole = {
   GraphqlPrimary: 'graphql_primary',
@@ -204,321 +140,232 @@ websocketConnectionRejections.inc(
 for (const route of ['agent', 'messages', 'validators'])
   websocketNotificationQueueOverflows.inc({ route }, 0);
 
-let websocketMetricsProvider: (() => WebSocketMetricsSnapshot) | undefined;
-let databaseMetricsProvider: (() => DatabaseMetricsSnapshot) | undefined;
+let collectGauges: (() => void) | undefined;
 
-export function setDatabaseMetricsProvider(
-  provider: () => DatabaseMetricsSnapshot,
-): void {
-  databaseMetricsProvider = provider;
+// Owners set their gauges in one synchronous pass per scrape.
+export function setGaugeCollector(collect: () => void): void {
+  collectGauges = collect;
 }
 
-export function setWebSocketMetricsProvider(
-  provider: () => WebSocketMetricsSnapshot,
-): void {
-  websocketMetricsProvider = provider;
+export function renderMetrics(): Promise<string> {
+  collectGauges?.();
+  return metricsRegistry.metrics();
 }
 
-function snapshotGauges<T>(provider: () => T | undefined) {
-  return (
-    name: string,
-    help: string,
-    collect: (gauge: Gauge, snapshot: T) => void,
-    labelNames: string[] = [],
-  ) => {
-    new Gauge({
-      collect() {
-        this.reset();
-        const snapshot = provider();
-        if (snapshot) collect(this, snapshot);
-      },
-      help,
-      labelNames,
-      name: `${PREFIX}${name}`,
-      registers: [metricsRegistry],
-    });
-  };
+function gauge<T extends string = never>(
+  name: string,
+  help: string,
+  labelNames: readonly T[] = [],
+): Gauge<T> {
+  return new Gauge({
+    help,
+    labelNames,
+    name: `${PREFIX}${name}`,
+    registers: [metricsRegistry],
+  });
 }
 
-const databaseSnapshotGauge = snapshotGauges(() => databaseMetricsProvider?.());
-const snapshotGauge = snapshotGauges(() => websocketMetricsProvider?.());
+export const databaseGauges = {
+  poolConnections: gauge(
+    'database_pool_connections',
+    'Current database pool connections by pool and state.',
+    ['pool', 'state'],
+  ),
+  poolConnectionLimit: gauge(
+    'database_pool_connection_limit',
+    'Maximum database connections by pool.',
+    ['pool'],
+  ),
+  poolWaitingRequests: gauge(
+    'database_pool_waiting_requests',
+    'Current requests waiting for a database connection by pool.',
+    ['pool'],
+  ),
+  listenerConnections: gauge(
+    'database_listener_connections',
+    'Current dedicated PostgreSQL listener connections.',
+  ),
+};
 
-databaseSnapshotGauge(
-  'database_pool_connections',
-  'Current database pool connections by pool and state.',
-  (gauge, snapshot) => {
-    for (const [pool, values] of Object.entries(snapshot.pools)) {
-      gauge.set({ pool, state: 'active' }, values.total - values.idle);
-      gauge.set({ pool, state: 'idle' }, values.idle);
-    }
-  },
-  ['pool', 'state'],
-);
-databaseSnapshotGauge(
-  'database_pool_connection_limit',
-  'Maximum database connections by pool.',
-  (gauge, snapshot) => {
-    for (const [pool, values] of Object.entries(snapshot.pools))
-      gauge.set({ pool }, values.limit);
-  },
-  ['pool'],
-);
-databaseSnapshotGauge(
-  'database_pool_waiting_requests',
-  'Current requests waiting for a database connection by pool.',
-  (gauge, snapshot) => {
-    for (const [pool, values] of Object.entries(snapshot.pools))
-      gauge.set({ pool }, values.waiting);
-  },
-  ['pool'],
-);
-databaseSnapshotGauge(
-  'database_listener_connections',
-  'Current dedicated PostgreSQL listener connections.',
-  (gauge, snapshot) => gauge.set(snapshot.listeners),
-);
-
-snapshotGauge(
-  'websocket_connections',
-  'Current WebSocket connections by route.',
-  (gauge, snapshot) => {
-    gauge.set({ route: 'agent' }, snapshot.connections.agent);
-    gauge.set({ route: 'messages' }, snapshot.connections.messages);
-    gauge.set({ route: 'validators' }, snapshot.connections.validators);
-  },
-  ['route'],
-);
-snapshotGauge(
-  'websocket_connection_limit',
-  'Maximum WebSocket connections by route.',
-  (gauge, snapshot) => {
-    gauge.set({ route: 'agent' }, snapshot.limits.agentConnections);
-    gauge.set({ route: 'messages' }, snapshot.limits.messageConnections);
-    gauge.set({ route: 'validators' }, snapshot.limits.validatorConnections);
-  },
-  ['route'],
-);
-snapshotGauge(
-  'websocket_validator_pending_setups',
-  'Validator negotiations awaiting database reads, including disconnected clients.',
-  (gauge, snapshot) => gauge.set(snapshot.validatorPendingSetups),
-);
-snapshotGauge(
-  'websocket_validator_connection_limit_per_ip',
-  'Maximum /validators WebSocket connections per client IP.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.validatorConnectionsPerIp),
-);
-snapshotGauge(
-  'websocket_validator_subscriptions',
-  'Active validator subscriptions by domain and canonical/custom policy.',
-  (gauge, snapshot) => {
-    gauge.reset();
-    for (const {
-      domain,
-      canonical,
-      custom,
-    } of snapshot.validatorSubscriptions) {
-      gauge.set({ domain: String(domain), policy: 'canonical' }, canonical);
-      gauge.set({ domain: String(domain), policy: 'custom' }, custom);
-    }
-  },
-  ['domain', 'policy'],
-);
-snapshotGauge(
-  'websocket_validator_setup_limit',
-  'Maximum unfinished validator setups.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.validatorSetups),
-);
-snapshotGauge(
-  'websocket_validator_reserved_connections',
-  'Validator connection reservations, including closing sockets and unfinished setups.',
-  (gauge, snapshot) => gauge.set(snapshot.validatorReservedConnections),
-);
-snapshotGauge(
-  'websocket_validator_shared_readers',
-  'Active public validator custom Merkle ranges, one per domain.',
-  (gauge, snapshot) => gauge.set(snapshot.validatorSharedReaders),
-);
-snapshotGauge(
-  'websocket_validator_client_ips',
-  'Current number of distinct validator client IPs.',
-  (gauge, snapshot) => gauge.set(snapshot.validatorClientIps),
-);
-snapshotGauge(
-  'websocket_validator_max_connections_per_ip',
-  'Largest current validator connection count for one client IP.',
-  (gauge, snapshot) => gauge.set(snapshot.validatorMaxConnectionsPerIp),
-);
-snapshotGauge(
-  'websocket_validator_client_message_limit_bytes',
-  'Maximum inbound validator WebSocket message size.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.validatorMessageBytes),
-);
-snapshotGauge(
-  'websocket_message_source_ranges',
-  'Retained custom message source ranges, one per domain.',
-  (g, s) => g.set(s.messageSource.ranges),
-);
-snapshotGauge(
-  'websocket_event_source_ranges',
-  'Shared custom event ranges, one per domain and event type.',
-  (gauge, snapshot) => gauge.set(snapshot.eventSource.ranges),
-);
-snapshotGauge(
-  'websocket_event_source_rows',
-  'Custom event rows retained or being loaded by the shared source.',
-  (gauge, snapshot) => gauge.set(snapshot.eventSource.rows),
-);
-snapshotGauge(
-  'websocket_event_source_bytes',
-  'Serialized custom event bytes retained or being loaded by the shared source.',
-  (gauge, snapshot) => gauge.set(snapshot.eventSource.bytes),
-);
-for (const metric of ['ranges', 'rows', 'bytes'] as const) {
-  snapshotGauge(
-    `websocket_validator_source_${metric}`,
-    `Public validator source ${metric}, isolated from agent retention.`,
-    (gauge, snapshot) => gauge.set(snapshot.validatorSource[metric]),
-  );
-}
-for (const metric of ['bytes', 'messages'] as const) {
-  snapshotGauge(
-    `websocket_queued_${metric}`,
-    `Queued outbound ${metric} by WebSocket route.`,
-    (gauge, snapshot) => {
-      for (const route of ['agent', 'validators', 'messages'] as const)
-        gauge.set({ route }, snapshot.queues[route][metric]);
-    },
+export const websocketGauges = {
+  connections: gauge(
+    'websocket_connections',
+    'Current WebSocket connections by route.',
     ['route'],
-  );
-}
-snapshotGauge(
-  'websocket_message_source_changes',
-  'Retained dispatch, delivery and payment positions.',
-  (g, s) => g.set(s.messageSource.changes),
-);
-snapshotGauge(
-  'websocket_message_source_fact_bytes',
-  'Serialized size of retained message projection inputs.',
-  (g, s) => g.set(s.messageSource.factBytes),
-);
-snapshotGauge(
-  'websocket_message_pending_setups',
-  'Message negotiations awaiting database reads, including disconnected clients.',
-  (gauge, snapshot) => gauge.set(snapshot.explorerPendingSetups),
-);
-snapshotGauge(
-  'websocket_message_setup_limit',
-  'Maximum unfinished /messages setups.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.messageSetups),
-);
-snapshotGauge(
-  'websocket_message_setup_limit_per_ip',
-  'Maximum unfinished /messages setups per client IP.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.messageSetupsPerIp),
-);
-snapshotGauge(
-  'websocket_message_client_ips',
-  'Current number of distinct /messages client IPs.',
-  (gauge, snapshot) => gauge.set(snapshot.messageClientIps),
-);
-snapshotGauge(
-  'websocket_message_connection_limit_per_ip',
-  'Maximum /messages WebSocket connections per client IP.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.messageConnectionsPerIp),
-);
-snapshotGauge(
-  'websocket_message_max_connections_per_ip',
-  'Largest current /messages connection count for one client IP.',
-  (gauge, snapshot) => gauge.set(snapshot.messageMaxConnectionsPerIp),
-);
-snapshotGauge(
-  'websocket_listener_ready',
-  'Whether the database event listener is ready.',
-  (gauge, snapshot) => gauge.set(snapshot.listenerReady ? 1 : 0),
-);
-snapshotGauge(
-  'websocket_client_message_limit_per_minute',
-  'Maximum agent messages accepted per client per minute.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.clientMessagesPerMinute),
-);
-snapshotGauge(
-  'websocket_subscriptions',
-  'Current live agent subscriptions by event type.',
-  (gauge, snapshot) => {
-    for (const [eventType, count] of Object.entries(snapshot.subscriptions)) {
-      gauge.set({ event_type: eventType }, count);
-    }
-  },
-  ['event_type'],
-);
-snapshotGauge(
-  'websocket_notification_queue',
-  'Current queued database notifications by route.',
-  (gauge, snapshot) => {
-    gauge.set({ route: 'agent' }, snapshot.notificationQueue.agent);
-    gauge.set({ route: 'messages' }, snapshot.notificationQueue.messages);
-    gauge.set({ route: 'validators' }, snapshot.notificationQueue.validators);
-  },
-  ['route'],
-);
-snapshotGauge(
-  'websocket_notification_queue_limit',
-  'Maximum queued PostgreSQL notifications before route clients are closed.',
-  (gauge, snapshot) => {
-    gauge.set({ route: 'agent' }, snapshot.limits.notificationEvents);
-    gauge.set({ route: 'messages' }, snapshot.limits.notificationEvents);
-    gauge.set({ route: 'validators' }, snapshot.limits.notificationEvents);
-  },
-  ['route'],
-);
-snapshotGauge(
-  'websocket_explorer_pending_bytes',
-  'Current serialized Explorer bytes queued behind send callbacks.',
-  (gauge, snapshot) => gauge.set(snapshot.explorerPendingBytes),
-);
-snapshotGauge(
-  'websocket_explorer_max_pending_bytes',
-  'Largest current serialized Explorer byte queue for one client.',
-  (gauge, snapshot) => gauge.set(snapshot.maxExplorerPendingBytes),
-);
-snapshotGauge(
-  'websocket_explorer_pending_byte_limit',
-  'Maximum serialized Explorer bytes queued behind one client callback.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.explorerPendingBytes),
-);
-snapshotGauge(
-  'websocket_explorer_pending_messages',
-  'Current Explorer messages queued behind per-client send callbacks.',
-  (gauge, snapshot) => gauge.set(snapshot.explorerPendingMessages),
-);
-snapshotGauge(
-  'websocket_explorer_max_pending_messages',
-  'Largest current per-client Explorer message queue.',
-  (gauge, snapshot) => gauge.set(snapshot.maxExplorerPendingMessages),
-);
-snapshotGauge(
-  'websocket_explorer_pending_message_limit',
-  'Maximum Explorer messages queued behind one client send callback.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.explorerPendingMessages),
-);
-snapshotGauge(
-  'websocket_outbound_pending_bytes',
-  'Current bytes awaiting WebSocket send callbacks.',
-  (gauge, snapshot) => gauge.set(snapshot.outboundPendingBytes),
-);
-snapshotGauge(
-  'websocket_outbound_pending_byte_limit',
-  'Maximum total bytes awaiting WebSocket send callbacks.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.totalPendingBytes),
-);
-snapshotGauge(
-  'websocket_max_client_buffered_bytes',
-  'Largest current ws bufferedAmount among connected clients.',
-  (gauge, snapshot) => gauge.set(snapshot.maxClientBufferedBytes),
-);
-snapshotGauge(
-  'websocket_client_buffered_byte_limit',
-  'Maximum ws bufferedAmount allowed for one client.',
-  (gauge, snapshot) => gauge.set(snapshot.limits.socketBufferedBytes),
-);
+  ),
+  connectionLimit: gauge(
+    'websocket_connection_limit',
+    'Maximum WebSocket connections by route.',
+    ['route'],
+  ),
+  validatorPendingSetups: gauge(
+    'websocket_validator_pending_setups',
+    'Validator negotiations awaiting database reads, including disconnected clients.',
+  ),
+  validatorConnectionLimitPerIp: gauge(
+    'websocket_validator_connection_limit_per_ip',
+    'Maximum /validators WebSocket connections per client IP.',
+  ),
+  validatorSubscriptions: gauge(
+    'websocket_validator_subscriptions',
+    'Active validator subscriptions by domain and canonical/custom policy.',
+    ['domain', 'policy'],
+  ),
+  validatorSetupLimit: gauge(
+    'websocket_validator_setup_limit',
+    'Maximum unfinished validator setups.',
+  ),
+  validatorReservedConnections: gauge(
+    'websocket_validator_reserved_connections',
+    'Validator connection reservations, including closing sockets and unfinished setups.',
+  ),
+  validatorSharedReaders: gauge(
+    'websocket_validator_shared_readers',
+    'Active public validator custom Merkle ranges, one per domain.',
+  ),
+  validatorClientIps: gauge(
+    'websocket_validator_client_ips',
+    'Current number of distinct validator client IPs.',
+  ),
+  validatorMaxConnectionsPerIp: gauge(
+    'websocket_validator_max_connections_per_ip',
+    'Largest current validator connection count for one client IP.',
+  ),
+  validatorClientMessageLimitBytes: gauge(
+    'websocket_validator_client_message_limit_bytes',
+    'Maximum inbound validator WebSocket message size.',
+  ),
+  messageSourceRanges: gauge(
+    'websocket_message_source_ranges',
+    'Retained custom message source ranges, one per domain.',
+  ),
+  eventSourceRanges: gauge(
+    'websocket_event_source_ranges',
+    'Shared custom event ranges, one per domain and event type.',
+  ),
+  eventSourceRows: gauge(
+    'websocket_event_source_rows',
+    'Custom event rows retained or being loaded by the shared source.',
+  ),
+  eventSourceBytes: gauge(
+    'websocket_event_source_bytes',
+    'Serialized custom event bytes retained or being loaded by the shared source.',
+  ),
+  validatorSourceRanges: gauge(
+    'websocket_validator_source_ranges',
+    'Public validator source ranges, isolated from agent retention.',
+  ),
+  validatorSourceRows: gauge(
+    'websocket_validator_source_rows',
+    'Public validator source rows, isolated from agent retention.',
+  ),
+  validatorSourceBytes: gauge(
+    'websocket_validator_source_bytes',
+    'Public validator source bytes, isolated from agent retention.',
+  ),
+  queuedBytes: gauge(
+    'websocket_queued_bytes',
+    'Queued outbound bytes by WebSocket route.',
+    ['route'],
+  ),
+  queuedMessages: gauge(
+    'websocket_queued_messages',
+    'Queued outbound messages by WebSocket route.',
+    ['route'],
+  ),
+  messageSourceChanges: gauge(
+    'websocket_message_source_changes',
+    'Retained dispatch, delivery and payment positions.',
+  ),
+  messageSourceFactBytes: gauge(
+    'websocket_message_source_fact_bytes',
+    'Serialized size of retained message projection inputs.',
+  ),
+  messagePendingSetups: gauge(
+    'websocket_message_pending_setups',
+    'Message negotiations awaiting database reads, including disconnected clients.',
+  ),
+  messageSetupLimit: gauge(
+    'websocket_message_setup_limit',
+    'Maximum unfinished /messages setups.',
+  ),
+  messageSetupLimitPerIp: gauge(
+    'websocket_message_setup_limit_per_ip',
+    'Maximum unfinished /messages setups per client IP.',
+  ),
+  messageClientIps: gauge(
+    'websocket_message_client_ips',
+    'Current number of distinct /messages client IPs.',
+  ),
+  messageConnectionLimitPerIp: gauge(
+    'websocket_message_connection_limit_per_ip',
+    'Maximum /messages WebSocket connections per client IP.',
+  ),
+  messageMaxConnectionsPerIp: gauge(
+    'websocket_message_max_connections_per_ip',
+    'Largest current /messages connection count for one client IP.',
+  ),
+  listenerReady: gauge(
+    'websocket_listener_ready',
+    'Whether the database event listener is ready.',
+  ),
+  clientMessageLimitPerMinute: gauge(
+    'websocket_client_message_limit_per_minute',
+    'Maximum agent messages accepted per client per minute.',
+  ),
+  subscriptions: gauge(
+    'websocket_subscriptions',
+    'Current live agent subscriptions by event type.',
+    ['event_type'],
+  ),
+  notificationQueue: gauge(
+    'websocket_notification_queue',
+    'Current queued database notifications by route.',
+    ['route'],
+  ),
+  notificationQueueLimit: gauge(
+    'websocket_notification_queue_limit',
+    'Maximum queued PostgreSQL notifications before route clients are closed.',
+    ['route'],
+  ),
+  explorerPendingBytes: gauge(
+    'websocket_explorer_pending_bytes',
+    'Current serialized Explorer bytes queued behind send callbacks.',
+  ),
+  explorerMaxPendingBytes: gauge(
+    'websocket_explorer_max_pending_bytes',
+    'Largest current serialized Explorer byte queue for one client.',
+  ),
+  explorerPendingByteLimit: gauge(
+    'websocket_explorer_pending_byte_limit',
+    'Maximum serialized Explorer bytes queued behind one client callback.',
+  ),
+  explorerPendingMessages: gauge(
+    'websocket_explorer_pending_messages',
+    'Current Explorer messages queued behind per-client send callbacks.',
+  ),
+  explorerMaxPendingMessages: gauge(
+    'websocket_explorer_max_pending_messages',
+    'Largest current per-client Explorer message queue.',
+  ),
+  explorerPendingMessageLimit: gauge(
+    'websocket_explorer_pending_message_limit',
+    'Maximum Explorer messages queued behind one client send callback.',
+  ),
+  outboundPendingBytes: gauge(
+    'websocket_outbound_pending_bytes',
+    'Current bytes awaiting WebSocket send callbacks.',
+  ),
+  outboundPendingByteLimit: gauge(
+    'websocket_outbound_pending_byte_limit',
+    'Maximum total bytes awaiting WebSocket send callbacks.',
+  ),
+  maxClientBufferedBytes: gauge(
+    'websocket_max_client_buffered_bytes',
+    'Largest current ws bufferedAmount among connected clients.',
+  ),
+  clientBufferedByteLimit: gauge(
+    'websocket_client_buffered_byte_limit',
+    'Maximum ws bufferedAmount allowed for one client.',
+  ),
+};

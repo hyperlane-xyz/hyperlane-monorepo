@@ -18,6 +18,7 @@ void it(
     process.env.DATABASE_URL ??= 'postgresql://unused@localhost/unused';
     const { EventWebSocketServer } = await import('./event-websocket.js');
     await import('../db/db.service.js'); // Use the production bytea/timestamp parsers.
+    const { websocketGauges } = await import('../metrics.js');
     const db = new pg.Client({ connectionString });
     await db.connect();
     const http = createServer();
@@ -152,8 +153,12 @@ void it(
     const eventFrames = (client: (typeof clients)[number]) =>
       client.frames.filter((frame) => frame.type === 'event');
     assert.equal(reads.length, 0);
-    assert.equal(events.metricsSnapshot().eventSource.ranges, 1);
-    assert.equal(events.metricsSnapshot().validatorSource.ranges, 1);
+    events.collectMetrics();
+    for (const gauge of [
+      websocketGauges.eventSourceRanges,
+      websocketGauges.validatorSourceRanges,
+    ])
+      assert.deepEqual((await gauge.get()).values, [{ labels: {}, value: 1 }]);
     await db.query(
       "INSERT INTO merkle_tree_insertion VALUES (101,1,decode(repeat('22',20),'hex'),101,decode(repeat('aa',32),'hex'),101,decode(repeat('ab',32),'hex'))",
     );

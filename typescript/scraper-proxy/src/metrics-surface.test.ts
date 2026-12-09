@@ -74,13 +74,14 @@ const EXPECTED_SURFACE = [
 void it('pins metric names, types and label keys served on /metrics', async () => {
   const { DbService } = await import('./db/db.service.js');
   const { EventWebSocketServer } = await import('./live/event-websocket.js');
-  const { setDatabaseMetricsProvider, setWebSocketMetricsProvider } =
-    await import('./metrics.js');
+  const { setGaugeCollector } = await import('./metrics.js');
   const { createScraperProxyApp } = await import('./module.js');
   const db = new DbService();
   const events = new EventWebSocketServer(db);
-  setDatabaseMetricsProvider(() => db.metricsSnapshot());
-  setWebSocketMetricsProvider(() => events.metricsSnapshot());
+  setGaugeCollector(() => {
+    db.collectMetrics();
+    events.collectMetrics();
+  });
   const app = await createScraperProxyApp(db);
   try {
     await app.inject({

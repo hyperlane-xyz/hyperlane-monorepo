@@ -9,8 +9,8 @@ import {
   databaseQueries,
   DatabaseQueryRole,
   databaseQueryDuration,
+  databaseGauges,
   databaseRows,
-  type DatabaseMetricsSnapshot,
 } from '../metrics.js';
 import { quoteIdentifier } from '../scraperdb/tables.js';
 
@@ -95,15 +95,27 @@ export class DbService implements ScraperDbDatabase {
     if (failures.length) throw failures[0];
   }
 
-  metricsSnapshot(): DatabaseMetricsSnapshot {
-    return {
-      listeners: this.listeners.size,
-      pools: {
-        live: poolMetrics(this.livePool),
-        main: poolMetrics(this.mainPool),
-        validator: poolMetrics(this.validatorPool, MAX_VALIDATOR_POOL_CLIENTS),
+  collectMetrics(): void {
+    const pools = {
+      live: { client: this.livePool, limit: MAX_POOL_CLIENTS },
+      main: { client: this.mainPool, limit: MAX_POOL_CLIENTS },
+      validator: {
+        client: this.validatorPool,
+        limit: MAX_VALIDATOR_POOL_CLIENTS,
       },
     };
+    const gauges = databaseGauges;
+    for (const [pool, { client, limit }] of Object.entries(pools)) {
+      const idle = client?.idleCount ?? 0;
+      gauges.poolConnections.set(
+        { pool, state: 'active' },
+        (client?.totalCount ?? 0) - idle,
+      );
+      gauges.poolConnections.set({ pool, state: 'idle' }, idle);
+      gauges.poolConnectionLimit.set({ pool }, limit);
+      gauges.poolWaitingRequests.set({ pool }, client?.waitingCount ?? 0);
+    }
+    gauges.listenerConnections.set(this.listeners.size);
   }
 
   async query<T extends pg.QueryResultRow>(
@@ -299,18 +311,6 @@ export class DbService implements ScraperDbDatabase {
       `db stats queries=${queries} errors=${errors} rows=${rows} avgMs=${queries ? Math.round(totalMs / queries) : 0} maxMs=${maxMs} poolTotal=${this.mainPool?.totalCount ?? 0} poolIdle=${this.mainPool?.idleCount ?? 0} poolWaiting=${this.mainPool?.waitingCount ?? 0}`,
     );
   }
-}
-
-function poolMetrics(
-  pool?: pg.Pool,
-  limit = MAX_POOL_CLIENTS,
-): DatabaseMetricsSnapshot['pools']['main'] {
-  return {
-    idle: pool?.idleCount ?? 0,
-    limit,
-    total: pool?.totalCount ?? 0,
-    waiting: pool?.waitingCount ?? 0,
-  };
 }
 
 function databaseOptions(connectionString: string): pg.ClientConfig {

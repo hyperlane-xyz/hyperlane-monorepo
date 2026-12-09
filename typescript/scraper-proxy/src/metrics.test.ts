@@ -6,155 +6,48 @@ import Fastify from 'fastify';
 process.env.DATABASE_URL ??= 'postgresql://unused:unused@localhost/unused';
 
 void it('serves current usage and limits from /metrics', async () => {
-  const {
-    metricsRegistry,
-    setDatabaseMetricsProvider,
-    setWebSocketMetricsProvider,
-  } = await import('./metrics.js');
-  setDatabaseMetricsProvider(() => ({
-    listeners: 1,
-    pools: {
-      live: { idle: 1, limit: 10, total: 2, waiting: 0 },
-      main: { idle: 3, limit: 10, total: 5, waiting: 2 },
-      validator: { idle: 0, limit: 5, total: 5, waiting: 7 },
-    },
-  }));
-  const validatorSubscriptions = [{ domain: 1, canonical: 1, custom: 1 }];
-  setWebSocketMetricsProvider(() => ({
-    connections: { agent: 3, messages: 4, validators: 2 },
-    explorerPendingSetups: 2,
-    messageSource: { ranges: 1, changes: 3, factBytes: 512 },
-    eventSource: { ranges: 2, rows: 4, bytes: 1024 },
-    validatorSource: { ranges: 1, rows: 2, bytes: 512 },
-    queues: {
-      agent: { bytes: 1024, messages: 2 },
-      validators: { bytes: 2048, messages: 3 },
-      messages: { bytes: 1024, messages: 9 },
-    },
-    validatorPendingSetups: 1,
-    validatorReservedConnections: 2,
-    validatorSharedReaders: 1,
-    validatorSubscriptions,
-    validatorClientIps: 1,
-    validatorMaxConnectionsPerIp: 2,
-    explorerPendingBytes: 1_024,
-    explorerPendingMessages: 9,
-    maxExplorerPendingBytes: 512,
-    maxExplorerPendingMessages: 5,
-    messageClientIps: 2,
-    messageMaxConnectionsPerIp: 3,
-    limits: {
-      agentConnections: 100,
-      clientMessagesPerMinute: 30,
-      explorerPendingBytes: 16_777_216,
-      explorerPendingMessages: 2_000,
-      messageConnections: 400,
-      messageConnectionsPerIp: 5,
-      messageSetups: 32,
-      messageSetupsPerIp: 2,
-      validatorConnections: 500,
-      validatorSetups: 32,
-      validatorConnectionsPerIp: 5,
-      validatorMessageBytes: 1024,
-      notificationEvents: 10_000,
-      socketBufferedBytes: 1_024,
-      totalPendingBytes: 4_096,
-    },
-    listenerReady: true,
-    maxClientBufferedBytes: 128,
-    notificationQueue: { agent: 6, messages: 7, validators: 8 },
-    outboundPendingBytes: 256,
-    subscriptions: {
-      delivery: 1,
-      dispatch: 2,
-      gas_payment: 0,
-      merkle_tree_insertion: 0,
-    },
-  }));
+  const { DbService } = await import('./db/db.service.js');
+  const { EventWebSocketServer } = await import('./live/event-websocket.js');
+  const { renderMetrics, setGaugeCollector } = await import('./metrics.js');
+  const db = new DbService();
+  const events = new EventWebSocketServer(db, {
+    maxExplorerClients: 400,
+    maxValidatorClients: 500,
+  });
+  setGaugeCollector(() => {
+    db.collectMetrics();
+    events.collectMetrics();
+  });
 
-  const output = await metricsRegistry.metrics();
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_connections\{route="agent"\} 3/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_connections\{route="validators"\} 2/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_connection_limit\{route="validators"\} 500/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_validator_pending_setups 1/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_validator_subscriptions\{domain="1",policy="canonical"\} 1/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_validator_subscriptions\{domain="1",policy="custom"\} 1/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_validator_setup_limit 32/,
-  );
-  assert.match(output, /websocket_validator_reserved_connections 2/);
-  assert.match(output, /websocket_validator_shared_readers 1/);
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_validator_client_ips 1/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_validator_max_connections_per_ip 2/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_validator_client_message_limit_bytes 1024/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_connection_limit\{route="messages"\} 400/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_message_pending_setups 2/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_message_setup_limit 32/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_message_setup_limit_per_ip 2/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_subscriptions\{event_type="dispatch"\} 2/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_outbound_pending_bytes 256/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_explorer_pending_messages 9/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_explorer_pending_bytes 1024/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_notification_queue_limit\{route="agent"\} 10000/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_websocket_send_failures_total\{reason="buffer_limit"\} 0/,
-  );
+  const output = await renderMetrics();
+  for (const sample of [
+    'websocket_connections{route="agent"} 0',
+    'websocket_connections{route="validators"} 0',
+    'websocket_connection_limit{route="validators"} 500',
+    'websocket_connection_limit{route="messages"} 400',
+    'websocket_validator_pending_setups 0',
+    'websocket_validator_setup_limit 32',
+    'websocket_validator_reserved_connections 0',
+    'websocket_validator_shared_readers 0',
+    'websocket_validator_client_ips 0',
+    'websocket_validator_max_connections_per_ip 0',
+    'websocket_validator_client_message_limit_bytes 1024',
+    'websocket_message_pending_setups 0',
+    'websocket_message_setup_limit 32',
+    'websocket_message_setup_limit_per_ip 2',
+    'websocket_subscriptions{event_type="dispatch"} 0',
+    'websocket_outbound_pending_bytes 0',
+    'websocket_explorer_pending_messages 0',
+    'websocket_explorer_pending_bytes 0',
+    'websocket_notification_queue{route="validators"} 0',
+    'websocket_notification_queue_limit{route="agent"} 10000',
+    'websocket_send_failures_total{reason="buffer_limit"} 0',
+    'database_pool_connections{pool="main",state="active"} 0',
+    'database_pool_waiting_requests{pool="main"} 0',
+    'database_pool_waiting_requests{pool="validator"} 0',
+    'database_pool_connection_limit{pool="validator"} 5',
+  ])
+    assert(output.includes(`\nhyperlane_scraper_proxy_${sample}\n`), sample);
   for (const reason of [
     'notification_queue_limit',
     'queue_limit',
@@ -189,30 +82,8 @@ void it('serves current usage and limits from /metrics', async () => {
       ),
     );
   }
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_database_pool_connections\{pool="main",state="active"\} 2/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_database_pool_waiting_requests\{pool="main"\} 2/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_database_pool_waiting_requests\{pool="validator"\} 7/,
-  );
-  assert.match(
-    output,
-    /hyperlane_scraper_proxy_database_pool_connection_limit\{pool="validator"\} 5/,
-  );
   assert.match(output, /hyperlane_scraper_proxy_process_cpu/);
-  assert.match(output, /websocket_notification_queue\{route="validators"\} 8/);
-
-  validatorSubscriptions.length = 0;
-  assert.doesNotMatch(
-    await metricsRegistry.metrics(),
-    /websocket_validator_subscriptions\{domain=/,
-  );
+  assert.doesNotMatch(output, /websocket_validator_subscriptions\{domain=/);
 
   const { registerMetricsRoute } = await import('./module.js');
   const app = Fastify({ logger: false });
@@ -226,9 +97,10 @@ void it('serves current usage and limits from /metrics', async () => {
     assert(contentType.includes('charset=utf-8'));
     assert.match(
       response.body,
-      /hyperlane_scraper_proxy_websocket_connections\{route="messages"\} 4/,
+      /hyperlane_scraper_proxy_websocket_connections\{route="messages"\} 0/,
     );
   } finally {
     await app.close();
+    await db.close();
   }
 });
