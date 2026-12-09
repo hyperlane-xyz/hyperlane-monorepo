@@ -437,8 +437,8 @@ void it('limits validator IPs and total capacity independently from agents and m
     { length: 8 },
     (_, index) => open(messagesUrl, `203.0.113.${index + 10}`)[1],
   );
-  const [, agentMessages] = open(url);
   await Promise.all(explorers.map((items) => waitFor(items, 'ready')));
+  const [, agentMessages] = open(url);
   await waitFor(agentMessages, 'ready');
   // Agents are admitted with the Explorer route at its limit.
   assert.deepEqual(await connections(events), {
@@ -2651,6 +2651,32 @@ for (const victim of ['explorer', 'agent']) {
   });
 }
 
+void it('keeps fast Explorer clients independent from a stalled client', async (context) => {
+  const completions = delayFirstExplorerSocket(context);
+  const messages = [open(messagesUrl)[1], open(messagesUrl)[1]];
+  const upserts = () => messages.map((items) => count(items, 'message_upsert'));
+  await Promise.all(messages.map((items) => waitFor(items, 'ready')));
+  for (const byte of ['02', '03']) {
+    explore(byte.repeat(32));
+    if (byte === '02') {
+      await waitUntil(
+        () =>
+          upserts().every((upserted) => upserted === 1) &&
+          completions.length === 1,
+      );
+    }
+  }
+  await waitUntil(() => upserts().includes(2));
+  assert.deepEqual(upserts().sort(), [1, 2]);
+
+  completions.shift()?.();
+  await waitUntil(() => upserts().every((upserted) => upserted === 2));
+  const [first, second] = messages.map((items) =>
+    ofType(items, 'message_upsert').map(({ data }) => record(data).msg_id),
+  );
+  assert.deepEqual(first, second);
+});
+
 void it('paces a full Explorer notification batch one send at a time', async (context) => {
   const completions = delayServerSendCompletions(context);
   const [socket, messages] = open(messagesUrl);
@@ -3509,12 +3535,16 @@ function closed(socket: WebSocket): Promise<{ code: number; reason: string }> {
 }
 
 function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
   return Promise.race([
     promise,
-    new Promise<never>((_resolve, reject) =>
-      setTimeout(() => reject(new Error('Timed out waiting for close')), ms),
-    ),
-  ]);
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('Timed out waiting for close')),
+        ms,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 function subscribe(
