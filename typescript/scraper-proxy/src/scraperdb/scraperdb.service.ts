@@ -1,6 +1,11 @@
 import { assert } from '@hyperlane-xyz/utils';
 
-import { normalizeAddress, parseId } from '../live/protocol.js';
+import {
+  MAX_CONFIRMATIONS,
+  normalizeAddress,
+  parseId,
+  signedUint32,
+} from '../live/protocol.js';
 import {
   buildProvisionalMessageAffectedQuery,
   PROJECTED_MESSAGE_QUERY,
@@ -40,7 +45,6 @@ const BRANCH_COLUMNS = Array.from({ length: 32 }, (_, i) => `branch_${i}`).join(
 );
 
 // Bound unauthenticated custom-frontier scans; larger history uses canonical queries.
-const MAX_CONFIRMATIONS = 1_000;
 const MAX_AFFECTED_EVENTS = 10_000;
 
 const MAX_STATEMENT_PLAN_COST = 100_000;
@@ -260,10 +264,6 @@ function uint32(value: unknown): number {
     'value must fit in an unsigned 32-bit integer',
   );
   return Number(parsed);
-}
-
-function signedUint32(value: number): number {
-  return value > MAX_INT32 ? value - (MAX_UINT32 + 1) : value;
 }
 
 function merkleTreeScope(args: MerkleTreeArgs): [number, string] {

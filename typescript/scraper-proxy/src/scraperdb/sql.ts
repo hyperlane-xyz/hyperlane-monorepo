@@ -1,5 +1,6 @@
 import { assert } from '@hyperlane-xyz/utils/validation';
 
+import { isRecord } from '../live/protocol.js';
 import {
   assertColumn,
   quoteIdentifier as q,
@@ -217,10 +218,6 @@ const OPERATORS: Record<string, string> = {
 
 function boolExpression(value: unknown): BoolExp | undefined {
   return isRecord(value) ? value : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function cursorWhere(cursor: Cursor | undefined, values: unknown[]): string {

@@ -11,6 +11,7 @@ import {
   parseOptionalBlockHash,
   parseDatabaseDomain,
   parseId,
+  signedUint32,
 } from './protocol.js';
 import { LIVE_MESSAGE_FACTS_QUERY } from './provisional-message.js';
 import { collectMessageFacts, type FactRow } from './message-facts.js';
@@ -91,7 +92,7 @@ export class EventStore {
   async domainExists(domain: number): Promise<boolean> {
     const rows = await this.db.queryLive<{ id: number }>(
       'SELECT id FROM domain WHERE id=$1',
-      [storedDomain(domain)],
+      [signedUint32(domain)],
     );
     return rows.length > 0;
   }
@@ -106,7 +107,7 @@ export class EventStore {
          ON c.domain=h.domain AND c.height=h.confirmed_height
        WHERE h.healthy AND NOT h.halted
          ${domains ? 'AND h.domain=ANY($1::integer[])' : ''}`,
-      domains ? [[...domains].map(storedDomain)] : [],
+      domains ? [[...domains].map(signedUint32)] : [],
     );
     const boundaries = new Map<number, LiveStartBoundary>();
     for (const row of rows) {
@@ -152,7 +153,7 @@ export class EventStore {
       const rows = await this.db.queryLive<Row>(
         `SELECT ${projection}, "event_row"."id" AS ${q(FRONTIER_ID)}, "event_row".${q(height)} AS ${q(FRONTIER_HEIGHT)} FROM (SELECT * FROM ${q(stream.table)} AS "frontier_row" WHERE "frontier_row".${q(stream.domain)}=$1 AND "frontier_row".${q(height)}>$2::bigint AND "frontier_row".${q(height)}<=$3::bigint AND ("frontier_row".${q(height)}>$4::bigint OR ("frontier_row".${q(height)}=$4::bigint AND "frontier_row"."id">$5::bigint)) ORDER BY "frontier_row".${q(height)}, "frontier_row"."id" LIMIT $6) AS "event_row"${joins} ORDER BY "event_row".${q(height)}, "event_row"."id"`,
         [
-          storedDomain(domain),
+          signedUint32(domain),
           after.toString(),
           through.toString(),
           cursorHeight.toString(),
@@ -178,7 +179,7 @@ export class EventStore {
   async messageHeads(domains?: Set<number>) {
     const rows = await this.db.queryLive<Row>(
       `SELECT domain, head_height, indexed_height, confirmed_height, encode(indexed_hash, 'hex') AS hash FROM scraper_head${domains ? ' WHERE domain=ANY($1::integer[])' : ''}`,
-      domains ? [[...domains].map(storedDomain)] : [],
+      domains ? [[...domains].map(signedUint32)] : [],
     );
     return new Map(
       rows.map((row) => [
@@ -198,7 +199,7 @@ export class EventStore {
     for (const [policy, requestedDomains] of policies) {
       snapshots.set(policy, new Map());
       for (const domain of requestedDomains) {
-        domains.push(storedDomain(domain));
+        domains.push(signedUint32(domain));
         confirmations.push(policy);
       }
     }
@@ -253,7 +254,7 @@ export class EventStore {
            ORDER BY ${q(height)}, id LIMIT $5) event_row${joins}
          ORDER BY event_row.${q(height)}, event_row.id`,
         [
-          storedDomain(domain),
+          signedUint32(domain),
           position[0].toString(),
           position[2].toString(),
           through.toString(),
@@ -305,7 +306,7 @@ export class EventStore {
             ORDER BY block_number, id LIMIT $6)
         ) changes ORDER BY height, source, id LIMIT $6`,
         [
-          storedDomain(domain),
+          signedUint32(domain),
           position[0].toString(),
           position[1],
           position[2].toString(),
@@ -362,10 +363,6 @@ function eventData(eventType: EventType, row: Row): Row {
     if (data[column] !== domain) data = { ...data, [column]: domain };
   }
   return data;
-}
-
-function storedDomain(domain: number): number {
-  return domain > 0x7fff_ffff ? domain - 0x1_0000_0000 : domain;
 }
 
 function rowSequence(eventType: EventType, row: Row): bigint | undefined {

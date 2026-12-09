@@ -47,7 +47,11 @@ import {
   type ClientMessage,
   ConfirmationUnavailableError,
 } from './protocol.js';
-import { EventSource } from './event-source.js';
+import {
+  EventSource,
+  FANOUT_BYTES_PER_TURN,
+  FANOUT_MESSAGES_PER_TURN,
+} from './event-source.js';
 import {
   type Row,
   STREAMS,
@@ -102,8 +106,6 @@ const MAX_EXPLORER_REFRESHES = 4;
 const MAX_CLIENT_MESSAGES = 30;
 const MAX_PENDING_NOTIFICATIONS = 10_000;
 const MAX_HEAD_PUBLICATION_FAILURES = 3;
-const FANOUT_BYTES_PER_TURN = 256 * 1024;
-const FANOUT_MESSAGES_PER_TURN = 64;
 const VALIDATOR_SOURCE_LIMITS = {
   rows: 10_000,
   bytes: 8 * 1024 * 1024,
@@ -1182,17 +1184,12 @@ export class EventWebSocketServer {
           head.confirmedHeight <= head.previousConfirmedHeight
         )
           return;
-        const current = this.headRanges.get(head.domain);
-        this.headRanges.set(head.domain, {
-          after:
-            current && current.after < head.previousConfirmedHeight
-              ? current.after
-              : head.previousConfirmedHeight,
-          through:
-            current && current.through > head.confirmedHeight
-              ? current.through
-              : head.confirmedHeight,
-        });
+        extendHeadRange(
+          this.headRanges,
+          head.domain,
+          head.previousConfirmedHeight,
+          head.confirmedHeight,
+        );
         this.headUpdates.schedule();
       } else if (channel === EXPLORER_CHANNEL) {
         const messageId = parseExplorerNotification(payload).messageId;
@@ -1409,12 +1406,7 @@ export class EventWebSocketServer {
         !explorerInterested &&
         !this.hasSubscriber({ domain, eventType }, true)
       ) {
-        const current = this.validatorHeadRanges.get(domain);
-        this.validatorHeadRanges.set(domain, {
-          after: current && current.after < after ? current.after : after,
-          through:
-            current && current.through > through ? current.through : through,
-        });
+        extendHeadRange(this.validatorHeadRanges, domain, after, through);
         this.validatorUpdates.schedule(0);
         continue;
       }
@@ -2056,6 +2048,20 @@ export class EventWebSocketServer {
   private sendError(socket: WebSocket, error: string): void {
     this.send(socket, { error, type: 'error' });
   }
+}
+
+/** Widen a domain's pending head range to cover (after, through]. */
+function extendHeadRange(
+  ranges: Map<number, HeadRange>,
+  domain: number,
+  after: bigint,
+  through: bigint,
+): void {
+  const current = ranges.get(domain);
+  ranges.set(domain, {
+    after: current && current.after < after ? current.after : after,
+    through: current && current.through > through ? current.through : through,
+  });
 }
 
 function serialize(message: Record<string, unknown>): SerializedMessage {
