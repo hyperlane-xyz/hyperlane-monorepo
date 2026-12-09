@@ -38,10 +38,11 @@ relayers write to their databases; downstream services read through the proxy.
                        ┌──────────────────────────┐
                        │ scraper-proxy :8383      │
                        │                          │
-                       │ /graphql   historical    │
-                       │ /agents    protocol WS   │
-                       │ /messages  message WS    │
-                       │ /metrics   Prometheus    │
+                       │ /graphql    historical   │
+                       │ /agents     protocol WS  │
+                       │ /messages   message WS   │
+                       │ /validators Merkle WS    │
+                       │ /metrics    Prometheus   │
                        └──────┬───────────┬───────┘
                               │           │
                 ┌─────────────▼──┐   ┌────▼──────────────┐
@@ -328,13 +329,13 @@ refresh the shared message data. Relayer diagnostics use their own database.
 The range stores heights and IDs. Full rows are read only for IDs that at least
 one browser needs, in batches of 64 with at most two fact queries in flight.
 Block-only subscriptions skip message reads. Explorer outbound queues share
-a 32 MiB limit across sockets.
-When this budget fills, the largest queued subscriber is disconnected first.
+a 32 MiB limit across sockets. When this budget fills, the subscriber holding
+the most queued bytes not shared with other sockets is disconnected first.
 Queued scans recheck subscriber interest before issuing database work.
 
 Range reads run on at most four domains concurrently. The source retains at
-most 50,000 changes and 64 MiB of serialized message facts, with at most 256
-delivery candidates per message. Gas payments keep the 8 oldest and 8 newest
+most 50,000 changes and 64 MiB of serialized message facts. Each message has at
+most one delivery. Gas payments keep the 8 oldest and 8 newest
 block heights per paying domain exact and fold the rest into one bucket at its
 newest height, which a subscriber sees once that height is within its
 frontier. During a payment flood, a subscriber with 8 or more confirmations can
@@ -488,9 +489,9 @@ bounded FIFOs. The final subscriber disconnecting releases its range.
 Heartbeat limits also apply.
 
 The agent source admits at most 2,048 ranges and four concurrent scans. The
-validator source admits at most 512 ranges and two concurrent scans. Their
-combined retained and loading data are bounded to 50,000
-rows and 64 MiB of serialized event data. A single range load accepts at most
+validator source admits at most 512 ranges and two concurrent scans. Retained
+and loading data are bounded to 10,000 rows and 32 MiB of serialized event data
+for agents, and 10,000 rows and 8 MiB for validators. A single range load accepts at most
 5,000 rows / 4 MiB. Oversized joining ranges fail only the deeper subscribers;
 cache pressure sheds retaining policies within the affected route. Failed policies have a 30-second
 retry cooldown. Clients retain their existing RPC recovery on disconnect.
@@ -539,13 +540,11 @@ private. Cloudflared must connect to a loopback origin.
 Rate-limit upgrades/reconnects and handle subnet-level abuse at Cloudflare;
 the proxy does not group IPv6 subnets. Distributed clients and distinct
 confirmation policies can still occupy public capacity and consume shared DB
-resources. The remotely managed tunnel must allow the exact `/validators` path;
-adding the endpoint does not modify the deployed tunnel configuration.
+resources. The remotely managed tunnel must allow the exact `/validators` path.
 
 Mainnet/testnet validator contexts use `wss://explorer-api.hyperlane.xyz/validators`,
 on the same public host as `/messages` and `/graphql`. The Rust binary accepts only
 a query-free `ws://` or `wss://` URL ending in `/validators`.
-No new cluster or database migration is required.
 
 ## Agent WebSocket: `/agents`
 
@@ -606,8 +605,8 @@ Send one subscription containing each desired event type at most once. Omit
 Every event subscription starts live, including after reconnect. Replay options
 such as `cursors`, `streamCursorVersion`, `afterSequence`, `afterStreamCursor`,
 `afterId`, and `allowReplay` are rejected, even when empty. No historical database
-scan or `caught_up` message is issued. Gas payment events retain their row ID and
-log metadata, without replay cursors or legacy cursor boundaries.
+scan or `caught_up` message is issued. Gas payment events carry their row ID and
+log metadata.
 
 ### Live-start boundary
 
@@ -846,8 +845,8 @@ Required and optional database settings:
 | `DIAGNOSTICS_DATABASE_URL`  | Optional SELECT-only relayer diagnostics database   |
 
 Startup validates the `scraper_head` table and its read privileges before
-accepting traffic. Gas replay cursor tables and triggers are no longer required. The
-diagnostics pool opens lazily; diagnostics downtime does not block startup.
+accepting traffic. The diagnostics pool opens lazily; diagnostics downtime does
+not block startup.
 
 See [config.ts](src/config.ts) for connection, request, buffering, and
 rate limits.
@@ -914,5 +913,5 @@ Implementation entry points:
 | GraphQL schema and SQL projection   | [scraperdb-schema.graphql](src/graphql/scraperdb-schema.graphql), [scraperdb.service.ts](src/scraperdb/scraperdb.service.ts) |
 | WebSocket server                    | [event-websocket.ts](src/live/event-websocket.ts)                                                                            |
 | Wire validation                     | [protocol.ts](src/live/protocol.ts)                                                                                          |
-| Custom confirmations and rollbacks  | [confirmation-stream.ts](src/live/confirmation-stream.ts)                                                                    |
+| Custom confirmations and rollbacks  | [event-source.ts](src/live/event-source.ts), [message-source.ts](src/live/message-source.ts)                                 |
 | Diagnostics reduction and streaming | [diagnostics](src/diagnostics)                                                                                               |
