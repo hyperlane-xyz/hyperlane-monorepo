@@ -61,9 +61,11 @@ void it('keeps gas payments without receipts and prefers recorded log metadata',
 
 void it('includes block identity only in the provisional Merkle projection', async () => {
   const queries: string[] = [];
+  const values: unknown[][] = [];
   const store = new EventStore({
-    async queryLive(query) {
+    async queryLive(query, params = []) {
       queries.push(query);
+      values.push(params);
       return [];
     },
   });
@@ -78,15 +80,19 @@ void it('includes block identity only in the provisional Merkle projection', asy
   for await (const rows of store.headEvents(
     'merkle_tree_insertion',
     1,
-    0n,
+    7n,
     100n,
   ))
     assert.fail(`Unexpected rows: ${JSON.stringify(rows)}`);
   assert.equal(queries.length, 2);
   assert.match(queries[0], /SELECT .*event_row\.block_hash, event_row\.id/);
   assert.match(queries[0], /FROM "merkle_tree_insertion"/);
+  assert.doesNotMatch(queries[0], /\$6/);
   assert.doesNotMatch(queries[1], /block_hash/);
   assert.match(queries[1], /FROM "confirmed_merkle_tree_insertion"/);
+  // The height index has no id key: an exclusive floor skips rows at `after`.
+  assert.match(queries[1], /AND "block_number">\$6::bigint/);
+  assert.equal(values[1][5], '7');
   assert.ok(!STREAMS.merkle_tree_insertion.columns.includes('block_hash'));
 });
 

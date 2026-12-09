@@ -258,9 +258,12 @@ export class EventStore {
       !confirmed && eventType === 'merkle_tree_insertion'
         ? ', event_row.block_hash'
         : '';
+    // Head reads start at endOfHeight(after). Without an id in the height
+    // index, the row comparison alone also scans every row at `after`.
+    const floor = confirmed ? ` AND ${q(height)}>$6::bigint` : '';
     const sql = `/* ${confirmed ? 'head_events' : 'confirmation_events'} */ SELECT ${projection}${blockHash}, event_row.id AS frontier_id, event_row.${q(height)} AS frontier_height
          FROM (SELECT * FROM ${q(table)} WHERE ${q(stream.domain)}=$1
-           AND (${q(height)}, id)>($2::bigint,$3::bigint) AND ${q(height)}<=$4::bigint
+           AND (${q(height)}, id)>($2::bigint,$3::bigint)${floor} AND ${q(height)}<=$4::bigint
            ORDER BY ${q(height)}, id LIMIT $5) event_row${joins}
          ORDER BY event_row.${q(height)}, event_row.id`;
     let [cursorHeight, , cursorId] = after;
@@ -271,6 +274,7 @@ export class EventStore {
         cursorId.toString(),
         through.toString(),
         config.EVENT_STREAM_BATCH_SIZE,
+        ...(confirmed ? [after[0].toString()] : []),
       ]);
       const last = rows.at(-1);
       if (!last) return;
