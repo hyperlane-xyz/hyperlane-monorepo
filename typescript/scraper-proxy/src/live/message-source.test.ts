@@ -1101,6 +1101,35 @@ void it('lets other frames go while their encodings are queued', async () => {
   assert.equal(queued.length, 3);
 });
 
+void it('frees sibling rows of invalidated facts while one encoding is queued', async () => {
+  const collect = exposeGc();
+  const source = cachedSource();
+  await source.currentHeads();
+  const encode = sharedEncoder(true);
+  const queued: Buffer[] = [];
+  const siblings: WeakRef<object>[] = [];
+  for (const confirmations of [0, 1])
+    source.subscribe(
+      policy(confirmations),
+      undefined,
+      (frame) => {
+        const message = encode(frame);
+        // One stalled socket keeps its encoding; the other drained.
+        if (confirmations === 0) queued.push(message);
+        else siblings.push(new WeakRef(frame), new WeakRef(message));
+      },
+      assert.fail,
+    );
+  await source.refresh(['a']);
+  assert.equal(queued.length, 1);
+  assert.equal(siblings.length, 2);
+  source.invalidateIds(['a']);
+  const live = () => siblings.filter((ref) => ref.deref()).length;
+  await collect(() => live() === 0);
+  assert.equal(live(), 0);
+  assert.equal(queued.length, 1);
+});
+
 void it('keeps no rows, frames or encodings for cached facts once nothing holds them', async () => {
   const collect = exposeGc();
   const source = cachedSource();

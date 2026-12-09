@@ -220,6 +220,9 @@ export class MessageSource {
   }
 
   private invalidate(entry: Entry) {
+    // A queued encoding keeps its row's whole rows map reachable; empty it so
+    // only that row outlives the facts.
+    if (entry.facts) this.projections.get(entry.facts)?.deref()?.clear();
     this.bytes -= entry.bytes;
     entry.bytes = 0;
     entry.value = undefined;
