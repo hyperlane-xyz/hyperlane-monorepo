@@ -139,6 +139,7 @@ type Limits = {
   maxAgentClients: number;
   maxBufferedBytes: number;
   maxExplorerClients: number;
+  maxExplorerTotalPendingBytes: number;
   maxValidatorClients: number;
   maxValidatorClientsPerIp: number;
   maxTotalBufferedBytes: number;
@@ -230,7 +231,7 @@ export class EventWebSocketServer {
     },
   );
   private pendingBytes = 0;
-  private readonly explorerQueue = this.createBroadcastQueue();
+  private readonly explorerQueue: BroadcastQueue;
   private readonly eventQueue = this.createBroadcastQueue(16 * 1024 * 1024);
   private readonly validatorQueue = this.createBroadcastQueue(8 * 1024 * 1024);
   private readonly routes = new WeakMap<WebSocket, Route>();
@@ -283,11 +284,15 @@ export class EventWebSocketServer {
       maxAgentClients: config.EVENT_STREAM_MAX_AGENT_CLIENTS,
       maxBufferedBytes: config.EVENT_STREAM_MAX_BUFFERED_BYTES,
       maxExplorerClients: MAX_EXPLORER_CLIENTS,
+      maxExplorerTotalPendingBytes: MAX_EXPLORER_TOTAL_PENDING_BYTES,
       maxValidatorClients: MAX_VALIDATOR_CLIENTS,
       maxValidatorClientsPerIp: MAX_VALIDATOR_CLIENTS_PER_IP,
       maxTotalBufferedBytes: config.EVENT_STREAM_MAX_TOTAL_BUFFERED_BYTES,
       ...limits,
     };
+    this.explorerQueue = this.createBroadcastQueue(
+      this.limits.maxExplorerTotalPendingBytes,
+    );
   }
 
   async start(server: Server): Promise<void> {
@@ -1612,9 +1617,7 @@ export class EventWebSocketServer {
     }
   }
 
-  private createBroadcastQueue(
-    totalBytes = MAX_EXPLORER_TOTAL_PENDING_BYTES,
-  ): BroadcastQueue {
+  private createBroadcastQueue(totalBytes: number): BroadcastQueue {
     return new BroadcastQueue(
       {
         send: (socket, message) => this.sendSerializedAndWait(socket, message),
