@@ -100,6 +100,9 @@ const db: EventDatabase = {
       const cursorHeight = BigInt(String(values[1]));
       const cursorId = BigInt(String(values[2]));
       const through = BigInt(String(values[3]));
+      // Confirmed head pages bind the range floor as $6.
+      const floor =
+        values[5] === undefined ? undefined : BigInt(String(values[5]));
       return queryRows<T>(
         [...source.entries()]
           .filter(([id, event]) => {
@@ -114,6 +117,7 @@ const db: EventDatabase = {
             return (
               (event.domain ?? event.origin_domain) === values[0] &&
               parsedHeight <= through &&
+              (floor === undefined || parsedHeight > floor) &&
               (parsedHeight > cursorHeight ||
                 (parsedHeight === cursorHeight && BigInt(id) > cursorId))
             );
