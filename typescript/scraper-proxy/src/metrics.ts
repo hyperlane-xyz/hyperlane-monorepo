@@ -219,10 +219,6 @@ export const websocketGauges = {
     'websocket_validator_reserved_connections',
     'Validator connection reservations, including closing sockets and unfinished setups.',
   ),
-  validatorSharedReaders: gauge(
-    'websocket_validator_shared_readers',
-    'Active public validator custom Merkle ranges, one per domain.',
-  ),
   validatorClientIps: gauge(
     'websocket_validator_client_ips',
     'Current number of distinct validator client IPs.',
@@ -328,10 +324,6 @@ export const websocketGauges = {
     'Maximum queued PostgreSQL notifications before route clients are closed.',
     ['route'],
   ),
-  explorerPendingBytes: gauge(
-    'websocket_explorer_pending_bytes',
-    'Current serialized Explorer bytes queued behind send callbacks.',
-  ),
   explorerMaxPendingBytes: gauge(
     'websocket_explorer_max_pending_bytes',
     'Largest current serialized Explorer byte queue for one client.',
@@ -339,10 +331,6 @@ export const websocketGauges = {
   explorerPendingByteLimit: gauge(
     'websocket_explorer_pending_byte_limit',
     'Maximum serialized Explorer bytes queued behind one client callback.',
-  ),
-  explorerPendingMessages: gauge(
-    'websocket_explorer_pending_messages',
-    'Current Explorer messages queued behind per-client send callbacks.',
   ),
   explorerMaxPendingMessages: gauge(
     'websocket_explorer_max_pending_messages',

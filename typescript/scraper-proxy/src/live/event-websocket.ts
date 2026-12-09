@@ -430,7 +430,6 @@ export class EventWebSocketServer {
     gauges.validatorSetupLimit.set(MAX_VALIDATOR_PENDING_SETUPS);
     gauges.validatorReservedConnections.set(this.validatorClients.size);
     const validatorSource = this.validatorSource.metrics();
-    gauges.validatorSharedReaders.set(validatorSource.ranges);
     gauges.validatorClientIps.set(validatorIps.size);
     gauges.validatorMaxConnectionsPerIp.set(
       Math.max(0, ...validatorIps.values()),
@@ -479,10 +478,8 @@ export class EventWebSocketServer {
     );
     for (const route of ['agent', 'messages', 'validators'])
       gauges.notificationQueueLimit.set({ route }, MAX_PENDING_NOTIFICATIONS);
-    gauges.explorerPendingBytes.set(explorerQueue.bytes);
     gauges.explorerMaxPendingBytes.set(explorerQueue.maxBytes);
     gauges.explorerPendingByteLimit.set(MAX_EXPLORER_PENDING_BYTES);
-    gauges.explorerPendingMessages.set(explorerQueue.messages);
     gauges.explorerMaxPendingMessages.set(explorerQueue.maxMessages);
     gauges.explorerPendingMessageLimit.set(MAX_EXPLORER_PENDING_MESSAGES);
     gauges.outboundPendingBytes.set(this.pendingBytes);
