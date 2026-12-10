@@ -45,11 +45,10 @@ export class DiagnosticsStream {
 
   constructor(
     private readonly service: DiagnosticsService,
-    batchMs = NOTIFICATION_BATCH_MS,
     private readonly retryMs = RETRY_MS,
   ) {
     this.updates = new NotificationWorker(
-      batchMs,
+      NOTIFICATION_BATCH_MS,
       () => this.trackDrain(),
       () => this.scheduleRetry(),
     );

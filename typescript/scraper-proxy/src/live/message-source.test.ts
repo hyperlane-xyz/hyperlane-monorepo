@@ -122,7 +122,6 @@ void it('backs off a failed domain read without failing subscribers while anothe
   advance(source, 2, 11n);
   await next;
   assert.deepEqual(queries, [1, 2]);
-  assert.equal(source.metrics().backoffDomains, 1);
 });
 
 void it(

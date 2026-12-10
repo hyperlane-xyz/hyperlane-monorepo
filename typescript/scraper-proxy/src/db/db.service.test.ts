@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Socket } from 'node:net';
 import { it } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import pg from 'pg';
 import { rootLogger } from '@hyperlane-xyz/utils';
@@ -62,7 +63,9 @@ void it('keeps replica health from gating primary live queries', async (context)
     },
   );
   const { DbService } = await import('./db.service.js');
-  const db = new DbService(logger);
+  const child = context.mock.method(rootLogger, 'child', () => logger);
+  const db = new DbService();
+  child.mock.restore();
   context.after(() => db.close());
 
   await db.start();
@@ -225,4 +228,25 @@ void it('closes both pools even when listener shutdown throws', async (context) 
     process.env.DATABASE_URL,
     process.env.DATABASE_READ_REPLICA_URL,
   ]);
+});
+
+void it('issues LISTEN statements one at a time on the listener client', async (context) => {
+  const queries: string[] = [];
+  let active = 0;
+  let maxActive = 0;
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(pg.Client.prototype, 'query', async (sql: string) => {
+    queries.push(sql);
+    maxActive = Math.max(maxActive, ++active);
+    await setImmediate();
+    active--;
+    return { rows: [] };
+  });
+  context.mock.method(pg.Client.prototype, 'end', async () => {});
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const stop = await db.listen(['a', 'b', 'c'], () => {}, assert.fail);
+  assert.deepEqual(queries, ['LISTEN "a"', 'LISTEN "b"', 'LISTEN "c"']);
+  assert.equal(maxActive, 1);
+  await stop();
 });

@@ -17,7 +17,7 @@ import type {
   MessageSelectArgs,
   ScraperDbService,
 } from './scraperdb.service.js';
-import type { CountArgs, SelectArgs } from './sql.js';
+import type { SelectArgs } from './sql.js';
 import type { TableName } from './tables.js';
 
 declare module 'mercurius' {
@@ -67,9 +67,9 @@ export function buildResolvers(diagnostics?: DiagnosticsService) {
     message_view_aggregate_fields: {
       count: (
         { args, table }: { args: SelectArgs; table: TableName },
-        count: CountArgs,
+        _args: unknown,
         { scraperDb: db }: MercuriusContext,
-      ) => db.count(table, args, count),
+      ) => db.count(table, args),
     },
     query_root: {
       merkle_tree_insertions: (

@@ -4297,7 +4297,11 @@ void it('releases a peer-closed Explorer queue immediately', async (context) => 
 void it('sheds a large stalled queue before a healthy browser at the global byte limit', async (context) => {
   const { EventWebSocketServer } = await import('./event-websocket.js');
   const localHttp = createServer();
-  const localEvents = new EventWebSocketServer(db);
+  // A small global budget reaches the shedding path with a dozen frames.
+  const totalPendingBytes = 1.5 * 1024 * 1024;
+  const localEvents = new EventWebSocketServer(db, {
+    maxExplorerTotalPendingBytes: totalPendingBytes,
+  });
   await new Promise<void>((resolve) =>
     localHttp.listen(0, '127.0.0.1', resolve),
   );
@@ -4372,7 +4376,9 @@ void it('sheds a large stalled queue before a healthy browser at the global byte
   try {
     notify('scraper_explorer_event', JSON.stringify({ messageId: probe }));
     await waitUntil(() => upserts() === 1);
-    for (let count = 0; count < 120; count++) {
+    // Each stalled browser keeps its first frame in flight and queues the
+    // rest; nine queued 300 KB frames exceed the 1.5 MiB budget.
+    for (let count = 0; count < 12; count++) {
       notify(
         'scraper_explorer_event',
         JSON.stringify({ messageId: ids[count % 3] }),
@@ -4384,7 +4390,7 @@ void it('sheds a large stalled queue before a healthy browser at the global byte
       sockets.slice(0, 3).some((s) => s.readyState === WebSocket.CLOSED),
     );
     assert(
-      localEvents.metricsSnapshot().explorerPendingBytes <= 32 * 1024 * 1024,
+      localEvents.metricsSnapshot().explorerPendingBytes <= totalPendingBytes,
     );
   } finally {
     completions.splice(0).forEach((complete) => complete());
@@ -4397,7 +4403,9 @@ void it('sheds a large stalled queue before a healthy browser at the global byte
 void it('evicts the browser holding the most unshared bytes at the global byte limit', async (context) => {
   const { EventWebSocketServer } = await import('./event-websocket.js');
   const localHttp = createServer();
-  const localEvents = new EventWebSocketServer(db);
+  const localEvents = new EventWebSocketServer(db, {
+    maxExplorerTotalPendingBytes: 3.5 * 1024 * 1024,
+  });
   await new Promise<void>((resolve) =>
     localHttp.listen(0, '127.0.0.1', resolve),
   );
@@ -4474,9 +4482,10 @@ void it('evicts the browser holding the most unshared bytes at the global byte l
   try {
     notify('scraper_explorer_event', JSON.stringify({ messageId: probe }));
     await waitUntil(() => upserts() === 1);
-    // Just under each browser's 16 MiB queue: about 16.75 MB shared by the
-    // pair and 16.75 MB held by the third, below the 32 MiB global budget.
-    for (let count = 0; count < 102; count++) {
+    // Each stalled browser keeps its first frame in flight. Five queued
+    // 335 KB frames shared by the pair and five held by the third total about
+    // 3.36 MB, just under the 3.5 MiB (3.67 MB) global budget.
+    for (let count = 0; count < 12; count++) {
       notify(
         'scraper_explorer_event',
         JSON.stringify({ messageId: count % 2 ? own : shared }),
@@ -4486,7 +4495,7 @@ void it('evicts the browser holding the most unshared bytes at the global byte l
     assert(sockets.every((s) => s.readyState === WebSocket.OPEN));
     notify('scraper_explorer_event', JSON.stringify({ messageId: extra }));
     // One more frame for the healthy browser crosses the global budget.
-    await waitUntil(() => upserts() === 104);
+    await waitUntil(() => upserts() === 14);
     await waitUntil(() => sockets[2].readyState === WebSocket.CLOSED);
     assert.equal(sockets[0].readyState, WebSocket.OPEN);
     assert.equal(sockets[1].readyState, WebSocket.OPEN);
@@ -4741,36 +4750,6 @@ void it('bounds failed validator negotiations even when the error frame exceeds 
     await localEvents.stop();
     await new Promise<void>((resolve, reject) =>
       localHttp.close((error) => (error ? reject(error) : resolve())),
-    );
-  }
-});
-
-void it('rejects out-of-range heartbeat intervals without starting timers', async () => {
-  const { EventWebSocketServer } = await import('./event-websocket.js');
-  for (const heartbeatMs of [
-    0,
-    -1,
-    1.5,
-    Number.NaN,
-    Number.POSITIVE_INFINITY,
-    2_147_483_648,
-  ]) {
-    const invalidDb: EventDatabase = {
-      listen: async () => async () => undefined,
-      queryLive: db.queryLive,
-      queryValidator: db.queryValidator,
-    };
-    const invalidHttp = createServer();
-    await new Promise<void>((resolve) =>
-      invalidHttp.listen(0, '127.0.0.1', resolve),
-    );
-    const invalidEvents = new EventWebSocketServer(invalidDb, {
-      heartbeatMs,
-    });
-    await assert.rejects(invalidEvents.start(invalidHttp), /heartbeatMs/);
-    await invalidEvents.stop();
-    await new Promise<void>((resolve, reject) =>
-      invalidHttp.close((error) => (error ? reject(error) : resolve())),
     );
   }
 });

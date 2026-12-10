@@ -131,13 +131,10 @@ export class MessageSource {
   ) {}
 
   metrics() {
-    const now = Date.now();
     return {
       ranges: this.windows.size,
       changes: this.changes,
       factBytes: this.bytes,
-      backoffDomains: [...this.retryAfter.values()].filter((at) => at > now)
-        .length,
     };
   }
 

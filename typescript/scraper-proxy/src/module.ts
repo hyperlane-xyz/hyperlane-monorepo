@@ -9,8 +9,6 @@ import {
   type ScraperProxyAppOptions,
 } from './scraperdb/graphql.js';
 
-export type { ScraperProxyAppOptions } from './scraperdb/graphql.js';
-
 export async function createScraperProxyApp(
   db: ScraperDbDatabase,
   options: ScraperProxyAppOptions = {},

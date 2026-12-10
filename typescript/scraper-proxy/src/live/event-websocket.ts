@@ -47,7 +47,11 @@ import {
   type ClientMessage,
   ConfirmationUnavailableError,
 } from './protocol.js';
-import { EventSource } from './event-source.js';
+import {
+  EventSource,
+  FANOUT_BYTES_PER_TURN,
+  FANOUT_MESSAGES_PER_TURN,
+} from './event-source.js';
 import {
   type Row,
   STREAMS,
@@ -84,10 +88,6 @@ const EVENT_CHANNEL = 'scraper_event';
 const EXPLORER_CHANNEL = 'scraper_explorer_event';
 const HEAD_CHANNEL = 'scraper_head';
 const HEARTBEAT_MS = 30_000;
-// Node's setInterval() warns and clamps to 1 for non-positive values and
-// overflows above a signed 32-bit integer, so heartbeat overrides must stay
-// in this range.
-const MAX_INTERVAL_MS = 2_147_483_647;
 const LISTENER_RETRY_MS = 1_000;
 const NOTIFICATION_BATCH_MS = 100;
 const NOTIFICATION_BATCH_SIZE = 1_000;
@@ -106,8 +106,6 @@ const MAX_EXPLORER_REFRESHES = 4;
 const MAX_CLIENT_MESSAGES = 30;
 const MAX_PENDING_NOTIFICATIONS = 10_000;
 const MAX_HEAD_PUBLICATION_FAILURES = 3;
-const FANOUT_BYTES_PER_TURN = 256 * 1024;
-const FANOUT_MESSAGES_PER_TURN = 64;
 const VALIDATOR_SOURCE_LIMITS = {
   rows: 10_000,
   bytes: 8 * 1024 * 1024,
@@ -141,6 +139,7 @@ type Limits = {
   maxAgentClients: number;
   maxBufferedBytes: number;
   maxExplorerClients: number;
+  maxExplorerTotalPendingBytes: number;
   maxValidatorClients: number;
   maxValidatorClientsPerIp: number;
   maxTotalBufferedBytes: number;
@@ -232,7 +231,7 @@ export class EventWebSocketServer {
     },
   );
   private pendingBytes = 0;
-  private readonly explorerQueue = this.createBroadcastQueue();
+  private readonly explorerQueue: BroadcastQueue;
   private readonly eventQueue = this.createBroadcastQueue(16 * 1024 * 1024);
   private readonly validatorQueue = this.createBroadcastQueue(8 * 1024 * 1024);
   private readonly routes = new WeakMap<WebSocket, Route>();
@@ -285,25 +284,18 @@ export class EventWebSocketServer {
       maxAgentClients: config.EVENT_STREAM_MAX_AGENT_CLIENTS,
       maxBufferedBytes: config.EVENT_STREAM_MAX_BUFFERED_BYTES,
       maxExplorerClients: MAX_EXPLORER_CLIENTS,
+      maxExplorerTotalPendingBytes: MAX_EXPLORER_TOTAL_PENDING_BYTES,
       maxValidatorClients: MAX_VALIDATOR_CLIENTS,
       maxValidatorClientsPerIp: MAX_VALIDATOR_CLIENTS_PER_IP,
       maxTotalBufferedBytes: config.EVENT_STREAM_MAX_TOTAL_BUFFERED_BYTES,
       ...limits,
     };
+    this.explorerQueue = this.createBroadcastQueue(
+      this.limits.maxExplorerTotalPendingBytes,
+    );
   }
 
   async start(server: Server): Promise<void> {
-    const { heartbeatMs } = this.limits;
-    if (
-      typeof heartbeatMs !== 'number' ||
-      !Number.isInteger(heartbeatMs) ||
-      heartbeatMs < 1 ||
-      heartbeatMs > MAX_INTERVAL_MS
-    ) {
-      throw new Error(
-        `Invalid heartbeatMs ${String(heartbeatMs)}: must be an integer between 1 and ${MAX_INTERVAL_MS}`,
-      );
-    }
     await this.connectListener();
     this.diagnostics?.start();
     this.agentServer = new WebSocketServer({
@@ -329,7 +321,10 @@ export class EventWebSocketServer {
           this.failSocket(socket, formatError(error)),
         ),
     );
-    this.heartbeatTimer = setInterval(() => this.heartbeat(), heartbeatMs);
+    this.heartbeatTimer = setInterval(
+      () => this.heartbeat(),
+      this.limits.heartbeatMs,
+    );
     this.logger.info(
       `event websockets listening on ${AGENT_PATH}, ${MESSAGE_PATH}, ${VALIDATOR_PATH} batchSize=${config.EVENT_STREAM_BATCH_SIZE} maxAgentClients=${this.limits.maxAgentClients} maxValidatorClients=${this.limits.maxValidatorClients} maxBufferedBytes=${this.limits.maxBufferedBytes} maxTotalBufferedBytes=${this.limits.maxTotalBufferedBytes}`,
     );
@@ -1194,17 +1189,12 @@ export class EventWebSocketServer {
           head.confirmedHeight <= head.previousConfirmedHeight
         )
           return;
-        const current = this.headRanges.get(head.domain);
-        this.headRanges.set(head.domain, {
-          after:
-            current && current.after < head.previousConfirmedHeight
-              ? current.after
-              : head.previousConfirmedHeight,
-          through:
-            current && current.through > head.confirmedHeight
-              ? current.through
-              : head.confirmedHeight,
-        });
+        extendHeadRange(
+          this.headRanges,
+          head.domain,
+          head.previousConfirmedHeight,
+          head.confirmedHeight,
+        );
         this.headUpdates.schedule();
       } else if (channel === EXPLORER_CHANNEL) {
         const messageId = parseExplorerNotification(payload).messageId;
@@ -1421,12 +1411,7 @@ export class EventWebSocketServer {
         !explorerInterested &&
         !this.hasSubscriber({ domain, eventType }, true)
       ) {
-        const current = this.validatorHeadRanges.get(domain);
-        this.validatorHeadRanges.set(domain, {
-          after: current && current.after < after ? current.after : after,
-          through:
-            current && current.through > through ? current.through : through,
-        });
+        extendHeadRange(this.validatorHeadRanges, domain, after, through);
         this.validatorUpdates.schedule(0);
         continue;
       }
@@ -1632,9 +1617,7 @@ export class EventWebSocketServer {
     }
   }
 
-  private createBroadcastQueue(
-    totalBytes = MAX_EXPLORER_TOTAL_PENDING_BYTES,
-  ): BroadcastQueue {
+  private createBroadcastQueue(totalBytes: number): BroadcastQueue {
     return new BroadcastQueue(
       {
         send: (socket, message) => this.sendSerializedAndWait(socket, message),
@@ -2068,6 +2051,20 @@ export class EventWebSocketServer {
   private sendError(socket: WebSocket, error: string): void {
     this.send(socket, { error, type: 'error' });
   }
+}
+
+/** Widen a domain's pending head range to cover (after, through]. */
+function extendHeadRange(
+  ranges: Map<number, HeadRange>,
+  domain: number,
+  after: bigint,
+  through: bigint,
+): void {
+  const current = ranges.get(domain);
+  ranges.set(domain, {
+    after: current && current.after < after ? current.after : after,
+    through: current && current.through > through ? current.through : through,
+  });
 }
 
 function serialize(message: Record<string, unknown>): SerializedMessage {

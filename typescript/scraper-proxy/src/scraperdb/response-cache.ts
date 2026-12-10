@@ -14,6 +14,7 @@ import {
   type OperationDefinitionNode,
 } from 'graphql';
 
+import { isRecord } from '../live/protocol.js';
 import { cacheDirective } from './cache-config.js';
 import { stripUnusedVariables } from './request-compatibility.js';
 import {
@@ -41,7 +42,7 @@ export type PreparedCacheRequest = {
   ttl: number;
 };
 
-export type CachedGraphqlResponse = {
+type CachedGraphqlResponse = {
   body: string;
   ttl: number;
 };
@@ -216,8 +217,4 @@ function sortObjectKeys(value: unknown): unknown {
       .sort()
       .map((key) => [key, sortObjectKeys(value[key])]),
   );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

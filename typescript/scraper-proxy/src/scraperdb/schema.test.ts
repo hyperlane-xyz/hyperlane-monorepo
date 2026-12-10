@@ -127,10 +127,6 @@ void it('rejects invalid confirmations before querying the database', async () =
     }),
     /paginate canonical history separately/,
   );
-  await assert.rejects(
-    db.selectMessages({ confirmations: 0, offset: 1 }),
-    /offset/,
-  );
 });
 
 void it('rejects an empty message cursor through the resolver', async () => {

@@ -1,4 +1,4 @@
-import { rootLogger, type Logger } from '@hyperlane-xyz/utils';
+import { rootLogger } from '@hyperlane-xyz/utils';
 import { formatError } from '@hyperlane-xyz/utils/errors';
 import { assert } from '@hyperlane-xyz/utils/validation';
 import pg from 'pg';
@@ -55,12 +55,7 @@ export class DbService implements ScraperDbDatabase {
   private validatorPool?: pg.Pool;
   private stats = newStats();
   private statsTimer?: NodeJS.Timeout;
-
-  constructor(
-    private readonly logger: Logger = rootLogger.child({
-      module: DbService.name,
-    }),
-  ) {}
+  private readonly logger = rootLogger.child({ module: DbService.name });
 
   async start(): Promise<void> {
     await this.validateEventStreamSchema();
@@ -166,11 +161,9 @@ export class DbService implements ScraperDbDatabase {
     client.on('end', disconnect);
     try {
       await client.connect();
-      await Promise.all(
-        channels.map((channel) =>
-          client.query(`LISTEN ${quoteIdentifier(channel)}`),
-        ),
-      );
+      // One query at a time: pg deprecates queueing on a busy client.
+      for (const channel of channels)
+        await client.query(`LISTEN ${quoteIdentifier(channel)}`);
     } catch (error) {
       stopped = true;
       await client.end().catch(() => undefined);

@@ -1,10 +1,7 @@
 import { assert } from '@hyperlane-xyz/utils/validation';
 
+import { isRecord } from '../live/protocol.js';
 import type { MessageSelectArgs } from './scraperdb.service.js';
-
-function record(value: unknown): value is Record<string, unknown> {
-  return value != null && typeof value === 'object' && !Array.isArray(value);
-}
 
 // Only unconditional conjuncts establish a bound. An OR branch cannot widen it.
 export function validateHistoryRequest(
@@ -17,7 +14,7 @@ export function validateHistoryRequest(
   let predicates = 0;
 
   function visit(where: unknown, required: boolean, depth: number): void {
-    if (!record(where)) return;
+    if (!isRecord(where)) return;
     assert(depth <= 8, 'History filter is nested too deeply');
     for (const [key, value] of Object.entries(where)) {
       assert(++predicates <= 100, 'Too many history predicates');
@@ -29,7 +26,7 @@ export function validateHistoryRequest(
         }
         continue;
       }
-      if (!record(value)) continue;
+      if (!isRecord(value)) continue;
       if (
         required &&
         ['id', 'msg_id', 'origin_tx_hash', 'destination_tx_hash'].includes(key)

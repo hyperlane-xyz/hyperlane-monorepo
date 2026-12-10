@@ -4,11 +4,11 @@ import {
   valueFromASTUntyped,
 } from 'graphql';
 
-export const DEFAULT_CACHE_TTL_SECONDS = 60;
-export const MAX_CACHE_TTL_SECONDS = 300;
-export type CacheDirective = { refresh: boolean; ttl: number };
+const DEFAULT_CACHE_TTL_SECONDS = 60;
+const MAX_CACHE_TTL_SECONDS = 300;
+type CacheDirective = { refresh: boolean; ttl: number };
 
-export function clampCacheTtl(ttlSeconds: number): number {
+function clampCacheTtl(ttlSeconds: number): number {
   return Math.min(Math.max(ttlSeconds, 0), MAX_CACHE_TTL_SECONDS);
 }
 
