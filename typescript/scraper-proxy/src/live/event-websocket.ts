@@ -64,7 +64,7 @@ import { MessageSource } from './message-source.js';
 import { rawData } from './websocket-data.js';
 import { NotificationWorker } from './notification-worker.js';
 import { validatorClientIp } from './validator-client.js';
-import { BroadcastQueue } from './broadcast-queue.js';
+import { BroadcastQueue, serialize, sharedEncoder } from './broadcast-queue.js';
 
 // Explorer types first: a failure in an agent-only type must not close Explorer
 // clients that already received this range. No cross-type order is promised.
@@ -263,7 +263,8 @@ export class EventWebSocketServer {
   private readonly diagnostics?: DiagnosticsStream;
   // Frames shared by many sockets (message upserts, blocks, diagnostics) are
   // encoded once.
-  private readonly serializedFrames = new WeakMap<object, SerializedMessage>();
+  private readonly serializeShared = sharedEncoder();
+  private readonly serializeMessage = sharedEncoder(true);
 
   constructor(
     private readonly db: EventDatabase,
@@ -777,7 +778,7 @@ export class EventWebSocketServer {
         custom,
         messageIds,
         (frame) =>
-          this.explorerQueue.enqueue(socket, [this.serializeShared(frame)]),
+          this.explorerQueue.enqueue(socket, [this.serializeMessage(frame)]),
         (error) => this.failSocket(socket, formatError(error)),
       );
     client.unsubscribe = subscription?.unsubscribe;
@@ -1833,15 +1834,6 @@ export class EventWebSocketServer {
     }
   }
 
-  private serializeShared(frame: Record<string, unknown>): SerializedMessage {
-    let message = this.serializedFrames.get(frame);
-    if (!message) {
-      message = serialize(frame);
-      this.serializedFrames.set(frame, message);
-    }
-    return message;
-  }
-
   private send(socket: WebSocket, message: Record<string, unknown>): boolean {
     return this.sendSerialized(socket, serialize(message));
   }
@@ -2096,11 +2088,6 @@ function extendHeadRange(
     after: current && current.after < after ? current.after : after,
     through: current && current.through > through ? current.through : through,
   });
-}
-
-function serialize(message: Record<string, unknown>): SerializedMessage {
-  // Explorer broadcasts share this payload; encode UTF-8 once for every recipient.
-  return Buffer.from(JSON.stringify(message));
 }
 
 function matchesDomain(request: StreamRequest, domain: number): boolean {

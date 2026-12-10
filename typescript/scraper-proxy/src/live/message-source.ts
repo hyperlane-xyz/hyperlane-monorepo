@@ -84,6 +84,7 @@ function limitReads(limit: number) {
   };
 }
 
+type Rows = Map<string, ReturnType<typeof projectMessage>>;
 type Policy = { confirmations: number; domains: Set<number> };
 type Subscriber = Policy & {
   ids?: Set<string>;
@@ -104,11 +105,10 @@ export class MessageSource {
   private readonly windows = new Map<number, Window>();
   private readonly entries = new Map<string, Entry>();
   // One row per distinct frontier key, so subscribers with interleaved
-  // policies still share rows and frames.
-  private readonly projections = new WeakMap<
-    MessageFacts,
-    Map<string, ReturnType<typeof projectMessage>>
-  >();
+  // policies still share rows and frames. A cached fact holds its rows only
+  // weakly; a row's data keeps them, so a queued frame does too.
+  private readonly projections = new WeakMap<MessageFacts, WeakRef<Rows>>();
+  private readonly rowsOf = new WeakMap<object, Rows>();
   // Subscribers with the same projection share one frame object, so the
   // websocket layer serializes it once.
   private readonly frames = new WeakMap<
@@ -220,6 +220,14 @@ export class MessageSource {
   }
 
   private invalidate(entry: Entry) {
+    // A queued encoding keeps its frame's row, that row's frames and its
+    // fact's rows reachable; drop both so only the queued frame outlives the
+    // facts.
+    const rows = entry.facts && this.projections.get(entry.facts)?.deref();
+    if (rows) {
+      for (const row of rows.values()) if (row) this.frames.delete(row.data);
+      rows.clear();
+    }
     this.bytes -= entry.bytes;
     entry.bytes = 0;
     entry.value = undefined;
@@ -773,15 +781,16 @@ export class MessageSource {
     const key = [...facts.dependencies]
       .map((domain) => frontier(domain)?.toString() ?? '*')
       .join(',');
-    let rows = this.projections.get(facts);
+    let rows = this.projections.get(facts)?.deref();
     if (!rows) {
       rows = new Map();
-      this.projections.set(facts, rows);
+      this.projections.set(facts, new WeakRef(rows));
     }
     if (rows.has(key)) return rows.get(key);
     if (rows.size >= MAX_PROJECTIONS_PER_FACT) rows.clear();
     const row = projectMessage(facts, frontier);
     rows.set(key, row);
+    if (row) this.rowsOf.set(row.data, rows);
     return row;
   }
 
