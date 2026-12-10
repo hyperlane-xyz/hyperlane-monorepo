@@ -60,7 +60,7 @@ void it(
         CREATE INDEX ON "transaction" (block_id);
         CREATE INDEX ON "transaction" USING hash (sender);
         CREATE INDEX ON message USING hash (msg_id);
-        CREATE INDEX ON message (origin_tx_id);
+        CREATE INDEX ON message USING hash (origin_tx_id);
         CREATE INDEX ON message USING hash (sender);
         CREATE INDEX ON message USING hash (recipient);
         CREATE INDEX ON delivered_message USING hash (msg_id);
@@ -95,6 +95,12 @@ void it(
           now(), NULL, 20000 + k, k, NULL, NULL FROM generate_series(1, 20000) k;
         INSERT INTO gas_payment SELECT k, sha256(('m' || k)::bytea), k % 20 + 1, 1, 1, k
           FROM generate_series(1, 20000) k;
+        -- A near-head payment and delivery for one message, inside both
+        -- provisional windows: the union projects a row, and the snapshot
+        -- lists the message once.
+        INSERT INTO gas_payment VALUES (20001, sha256('m777'::bytea), 18, 1, 1, 1000005);
+        INSERT INTO delivered_message VALUES (20001, sha256('m777'::bytea), 19, now(), NULL,
+          20777, 1000005, NULL, NULL);
       `);
       await db.query(
         readFileSync(
@@ -109,13 +115,16 @@ void it(
 
       const statements: { sql: string; values: unknown[] }[] = [];
       const explained: string[] = [];
-      const service = new ScraperDbService({
-        async query(sql, values = []) {
-          if (sql.startsWith('EXPLAIN')) explained.push(sql);
-          else statements.push({ sql, values });
-          return (await db.query<Record<string, unknown>>(sql, values)).rows;
-        },
-      });
+      // Each GraphQL operation gets its own service and planning budget.
+      const newService = () =>
+        new ScraperDbService({
+          async query(sql, values = []) {
+            if (sql.startsWith('EXPLAIN')) explained.push(sql);
+            else statements.push({ sql, values });
+            return (await db.query<Record<string, unknown>>(sql, values)).rows;
+          },
+        });
+      const service = newService();
       const cost = async ({
         sql,
         values,
@@ -180,23 +189,31 @@ void it(
 
       // The provisional union is charged per frontier domain; its snapshot
       // keeps the estimate.
-      for (const confirmations of [0, 5]) {
-        statements.length = 0;
-        explained.length = 0;
-        await service.selectMessages({
-          confirmations,
-          where: { msg_id: { _eq: lookups.msg_id } },
-          limit: 1,
-        });
-        assert.equal(explained.length, 1);
-        assert.match(explained[0], /array_agg\(domain\)/);
-        const union = statements[1];
-        assert.match(union.sql, /projected_message/);
-        const plan = await cost(union);
-        assert(
-          plan['Total Cost'] < LOOKUP_PLAN_COST + FRONTIER_DOMAINS,
-          `provisional: ${plan['Total Cost']}`,
-        );
+      for (const [column, value] of Object.entries(lookups)) {
+        for (const confirmations of [0, 5]) {
+          statements.length = 0;
+          explained.length = 0;
+          const rows = await newService().selectMessages({
+            confirmations,
+            where: { [column]: { _eq: value } },
+            order_by: { id: 'desc' },
+            limit: 500,
+          });
+          assert.deepEqual(
+            rows.map((row) => row.is_provisional),
+            [true],
+            column,
+          );
+          assert.equal(explained.length, 1);
+          assert.match(explained[0], /array_agg\(domain\)/);
+          const union = statements[1];
+          assert.match(union.sql, /projected_message/);
+          const plan = await cost(union);
+          assert(
+            plan['Total Cost'] < LOOKUP_PLAN_COST + FRONTIER_DOMAINS,
+            `provisional ${column}: ${plan['Total Cost']}`,
+          );
+        }
       }
     } finally {
       await db.end();

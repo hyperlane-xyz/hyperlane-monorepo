@@ -129,8 +129,10 @@ PostgreSQL estimates each history statement before execution. The maximum is
 100,000 estimated cost units per
 statement and 250,000 across the operation. Lookups that require an exact
 `id`, `msg_id`, `origin_tx_hash` or `destination_tx_hash` (`_eq`) are index
-bound: they skip the estimate and count as 1,000, plus one per indexed chain
-for a provisional lookup. The database statement timeout also applies. At most
+bound: they skip the estimate and count as 1,000. A provisional lookup still
+estimates its confirmation snapshot; its result query counts as 1,000 plus one
+per indexed chain when the snapshot holds at most one message, and is estimated
+otherwise. The database statement timeout also applies. At most
 25 GraphQL database statements may remain active or queued, including work
 whose HTTP client disconnected.
 
@@ -696,6 +698,10 @@ permission to switch to WebSocket authority.
    invalidate the affected handoff and recover through RPC before trusting a new
    boundary. This marker does not replace independent validator root, block-hash,
    or confirmation checks.
+
+Live delivery is at least once. If the scraper rewinds confirmation and then
+confirms the same blocks again, rows in that overlap can be sent again. Drop
+events whose sequence or row ID was already applied.
 
 The boundary means RPC must cover through `height`, while the registered stream
 covers subsequent events above it under that stream's confirmation policy. It is

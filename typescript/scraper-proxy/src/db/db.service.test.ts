@@ -324,7 +324,7 @@ void it('issues LISTEN statements one at a time on the listener client', async (
   await stop();
 });
 
-void it('reconnects a listener whose connection stops answering', async (context) => {
+void it('drops a listener whose connection stops answering', async (context) => {
   context.mock.timers.enable({ apis: ['setInterval'] });
   const queries: string[] = [];
   let ended = 0;
@@ -355,4 +355,69 @@ void it('reconnects a listener whose connection stops answering', async (context
   context.mock.timers.tick(60_000);
   await setImmediate();
   assert.equal(queries.length, 2);
+});
+
+void it('rejects a listener whose connection fails during setup', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const queries: string[] = [];
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(
+    pg.Client.prototype,
+    'query',
+    async function (this: pg.Client, sql: string) {
+      queries.push(sql);
+      // The error lands with the last LISTEN's response.
+      this.emit('error', new Error('terminating connection'));
+      return { rows: [] };
+    },
+  );
+  context.mock.method(pg.Client.prototype, 'end', async () => {});
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const disconnects: unknown[] = [];
+  await assert.rejects(
+    db.listen(
+      ['a'],
+      () => {},
+      (error) => disconnects.push(error),
+    ),
+    /Listener disconnected during setup/,
+  );
+  assert.equal(disconnects.length, 1);
+  context.mock.timers.tick(60_000);
+  await setImmediate();
+  assert.deepEqual(queries, ['LISTEN "a"']);
+});
+
+void it('drops a listener whose probe never returns', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const queries: string[] = [];
+  let ended = 0;
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(pg.Client.prototype, 'query', (sql: string) => {
+    queries.push(sql);
+    return sql === 'SELECT 1'
+      ? new Promise(() => {})
+      : Promise.resolve({ rows: [] });
+  });
+  context.mock.method(pg.Client.prototype, 'end', async () => {
+    ended++;
+  });
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const disconnects: unknown[] = [];
+  await db.listen(
+    ['a'],
+    () => {},
+    (error) => disconnects.push(error),
+  );
+  context.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.equal(disconnects.length, 0);
+  context.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.deepEqual(queries, ['LISTEN "a"', 'SELECT 1']);
+  assert.equal(disconnects.length, 1);
+  assert.match(String(disconnects[0]), /probe timed out/);
+  assert.equal(ended, 1);
 });

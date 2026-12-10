@@ -3039,6 +3039,52 @@ void it('abandons an in-flight head range while listener shutdown is pending', a
   }
 });
 
+void it('does not requeue a head range read across a listener reset', async () => {
+  const [read, releaseRead] = hold();
+  let heads = 0;
+  let disconnect: (error?: Error) => void = () =>
+    assert.fail('listener not connected');
+  const resettingDb: EventDatabase = {
+    async listen(_channels, handler, onDisconnect) {
+      notify = handler;
+      disconnect = onDisconnect;
+      return async () => undefined;
+    },
+    async queryLive<T extends QueryResultRow>(
+      sql: string,
+      values: unknown[] = [],
+    ): Promise<T[]> {
+      if (sql.includes('/* head_events */') && ++heads <= 2) {
+        if (heads === 1) await read;
+        throw new Error('connection terminated');
+      }
+      return fake.queryLive<T>(sql, values);
+    },
+    queryValidator: fake.queryValidator,
+  };
+  const { base } = await startServer(resettingDb);
+  const [first, firstMessages] = open(`${base}/agents`);
+  await waitFor(firstMessages, 'ready');
+  subscribe(first, [{ domains: [1], eventType: 'merkle_tree_insertion' }]);
+  await waitFor(firstMessages, 'subscribed');
+  rows.set('61', { ...row(hookA, 61), block_number: '20' });
+  confirm(1, 20);
+  await waitUntil(() => heads === 1);
+  disconnect(new Error('listener connection lost'));
+  await waitUntil(() => isClosed(first), 500);
+  // Subscribe after the listener reconnects but before the stale read fails:
+  // a requeued range would retry and publish row 61 to this subscriber.
+  await sleep(1_200);
+  const [second, secondMessages] = open(`${base}/agents`);
+  await waitFor(secondMessages, 'ready');
+  subscribe(second, [{ domains: [1], eventType: 'merkle_tree_insertion' }]);
+  await waitFor(secondMessages, 'subscribed');
+  releaseRead();
+  await sleep(2_500);
+  assert.equal(heads, 1);
+  assert.ok(!eventSequences(secondMessages).includes('61'));
+});
+
 void it('closes a listener that connects after shutdown began', async () => {
   const [listening, releaseListen] = hold();
   let disconnect: (error?: Error) => void = () =>

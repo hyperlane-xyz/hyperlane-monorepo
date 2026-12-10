@@ -197,6 +197,8 @@ export class EventWebSocketServer {
   private readonly pendingHeads = new Map<number, HeadNotification>();
   private readonly headRanges = new Map<number, HeadRange>();
   private readonly headFailures = new Map<number, number>();
+  // Bumped when agent queues reset, so a read that outlives it cannot requeue.
+  private agentEpoch = 0;
   private heartbeatTimer?: NodeJS.Timeout;
   private listenerRetryTimer?: NodeJS.Timeout;
   private readonly agentNotifications = new NotificationWorker(
@@ -1372,10 +1374,12 @@ export class EventWebSocketServer {
       for (const domain of Array.from(this.headRanges.keys())) {
         const range = takeHeadRange(this.headRanges, domain);
         if (!range) continue;
+        const epoch = this.agentEpoch;
         try {
           await this.publishHeadRange(domain, range);
           this.headFailures.delete(domain);
         } catch (error) {
+          if (epoch !== this.agentEpoch) continue;
           const failure =
             error instanceof HeadPublicationError
               ? error
@@ -1785,6 +1789,7 @@ export class EventWebSocketServer {
   }
 
   private closeAgentClients(reason: string, code = 1013): void {
+    this.agentEpoch++;
     this.notifications.clear();
     this.validatorNotifications.clear();
     this.validatorHeadRanges.clear();

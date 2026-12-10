@@ -53,7 +53,7 @@ const MAX_STATEMENT_PLAN_COST = 100_000;
 // independent of the bound values. They skip EXPLAIN (planning one costs more
 // than running it) and are charged an upper bound instead, so skipping never
 // frees budget for other statements. A provisional lookup also joins every
-// frontier domain and is charged one more unit per domain (about 10x the
+// frontier domain and is charged one more unit per domain (at least 2x the
 // planner's slope). history-lookup.postgres.test pins both bounds.
 export const LOOKUP_PLAN_COST = 1_000;
 
@@ -189,7 +189,7 @@ export class ScraperDbService {
           LIMIT ${MAX_AFFECTED_EVENTS + 1}
       ) SELECT array_agg(domain) AS domains, array_agg(height::text) AS heights,
         CASE WHEN (SELECT count(*) FROM affected)>${MAX_AFFECTED_EVENTS}
-          THEN NULL ELSE ARRAY(SELECT msg_id FROM affected) END AS message_ids
+          THEN NULL ELSE ARRAY(SELECT DISTINCT msg_id FROM affected) END AS message_ids
         FROM custom_frontier`,
       ids === undefined ? [confirmations] : [confirmations, ids],
     );

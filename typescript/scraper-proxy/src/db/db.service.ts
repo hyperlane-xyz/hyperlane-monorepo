@@ -175,19 +175,33 @@ export class DbService implements ScraperDbDatabase {
       // One query at a time: pg deprecates queueing on a busy client.
       for (const channel of channels)
         await client.query(`LISTEN ${quoteIdentifier(channel)}`);
+      // An error can end the client between the last LISTEN and this line.
+      if (stopped) throw new Error('Listener disconnected during setup');
     } catch (error) {
       stopped = true;
       await client.end().catch(() => undefined);
       throw error;
     }
     this.listeners.add(client);
+    let probing = false;
+    const fail = (error: Error): void => {
+      disconnect(error);
+      client.end().catch(() => undefined);
+    };
     health = setInterval(() => {
-      client.query('SELECT 1').catch((error: unknown) => {
-        disconnect(
-          error instanceof Error ? error : new Error('Listener probe failed'),
-        );
-        client.end().catch(() => undefined);
-      });
+      // A probe still pending a full interval later means the peer is gone,
+      // whatever DATABASE_QUERY_TIMEOUT_MS allows.
+      if (probing) return fail(new Error('Listener probe timed out'));
+      probing = true;
+      client.query('SELECT 1').then(
+        () => {
+          probing = false;
+        },
+        (error: unknown) =>
+          fail(
+            error instanceof Error ? error : new Error('Listener probe failed'),
+          ),
+      );
     }, LISTENER_HEALTH_MS).unref();
     this.logger.info(`listening on ${channels.join(', ')}`);
     return async () => {
