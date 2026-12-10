@@ -19,17 +19,17 @@ use solana_sdk::signature::Signature;
 use solana_sdk::signer::Signer;
 use solana_sdk::transaction::{Transaction, VersionedTransaction};
 use solana_transaction_status::{
-    option_serializer::OptionSerializer, EncodedTransactionWithStatusMeta, UiTransaction,
-    UiTransactionStatusMeta,
+    option_serializer::OptionSerializer, EncodedTransactionWithStatusMeta, UiConfirmedBlock,
+    UiTransaction, UiTransactionStatusMeta,
 };
 use solana_transaction_status::{TransactionStatus, UiReturnDataEncoding};
 use tokio::sync::{OnceCell, RwLock};
 use tracing::warn;
 
 use hyperlane_core::{
-    utils::to_atto, BlockInfo, ChainCommunicationError, ChainInfo, ChainResult, HyperlaneChain,
-    HyperlaneDomain, HyperlaneProvider, HyperlaneProviderError, NativeToken, TxnInfo,
-    TxnReceiptInfo, H256, H512, U256,
+    utils::to_atto, BlockInfo, ChainCommunicationError, ChainInfo, ChainResult,
+    FinalizedEventState, HyperlaneChain, HyperlaneDomain, HyperlaneProvider,
+    HyperlaneProviderError, NativeToken, TxnInfo, TxnReceiptInfo, H256, H512, U256,
 };
 use hyperlane_sealevel_interchain_security_module_interface::{
     InterchainSecurityModuleInstruction, VerifyInstruction, VERIFY_ACCOUNT_METAS_PDA_SEEDS,
@@ -44,9 +44,10 @@ use crate::provider::transaction::{parsed_message, txn};
 use crate::tx_type::SealevelTxType;
 use crate::utils::{decode_h256, decode_h512, decode_pubkey};
 use crate::{ConnectionConf, SealevelKeypair, SealevelTransactionFormat, TransactionSubmitter};
+use hyperlane_core::utils::read_concurrently;
 
 mod recipient;
-mod transaction;
+pub(crate) mod transaction;
 
 type AltAccountCell =
     Arc<OnceCell<Result<Arc<AddressLookupTableAccount>, Arc<ChainCommunicationError>>>>;
@@ -83,7 +84,7 @@ impl Default for SealevelTxCostEstimate {
 #[allow(clippy::too_many_arguments)]
 pub trait SealevelProviderForLander: Send + Sync {
     /// Creates Sealevel transaction for instruction.
-    /// Builds the transaction representation selected by `alt_addresses`.
+    /// Solana uses v1. On other SVM chains, `alt_addresses` selects legacy or v0.
     async fn create_transaction_for_instruction<'a>(
         &self,
         compute_unit_limit: u32,
@@ -128,11 +129,23 @@ pub trait SealevelProviderForLander: Send + Sync {
     async fn get_account(&self, account: Pubkey) -> ChainResult<Option<Account>>;
 }
 
+pub(crate) fn block_info(slot: u64, block: UiConfirmedBlock) -> ChainResult<BlockInfo> {
+    let timestamp = block
+        .block_time
+        .ok_or(HyperlaneProviderError::CouldNotFindBlockByHeight(slot))?;
+    Ok(BlockInfo {
+        hash: decode_h256(&block.blockhash)?,
+        timestamp: timestamp as u64,
+        number: slot,
+    })
+}
+
 /// A wrapper around a Sealevel provider to get generic blockchain information.
 #[derive(Clone)]
 pub struct SealevelProvider {
     rpc_client: SealevelFallbackRpcClient,
     domain: HyperlaneDomain,
+    pub(crate) use_v1_transactions: bool,
     native_token: NativeToken,
     recipient_provider: RecipientProvider,
     /// Lazily fetched ALT cache for transaction size reduction.
@@ -155,7 +168,7 @@ impl std::fmt::Debug for SealevelProvider {
 #[async_trait]
 impl SealevelProviderForLander for SealevelProvider {
     /// Creates a transaction for a given instruction.
-    /// Builds the transaction representation selected by `alt_addresses`.
+    /// Solana uses v1. On other SVM chains, `alt_addresses` selects legacy or v0.
     /// If `sign` is true, the transaction will be signed.
     async fn create_transaction_for_instruction<'a>(
         &self,
@@ -168,17 +181,11 @@ impl SealevelProviderForLander for SealevelProvider {
         alt_addresses: &SealevelTransactionFormat,
         additional_signers: &'a [&'a SealevelKeypair],
     ) -> ChainResult<SealevelTxType> {
-        let instructions = vec![
-            // Set the compute unit limit.
-            ComputeBudgetInstruction::set_compute_unit_limit(compute_unit_limit),
-            // Set the priority fee / tip
-            tx_submitter.get_priority_fee_instruction(
-                compute_unit_price_micro_lamports,
-                compute_unit_limit.into(),
-                &payer.pubkey(),
-            ),
-            instruction,
-        ];
+        let fee_instruction = tx_submitter.get_priority_fee_instruction(
+            compute_unit_price_micro_lamports,
+            compute_unit_limit.into(),
+            &payer.pubkey(),
+        );
 
         // Get blockhash for signed transactions
         let recent_blockhash = if sign {
@@ -192,6 +199,35 @@ impl SealevelProviderForLander for SealevelProvider {
         } else {
             Hash::default()
         };
+
+        let signers = sign.then(|| {
+            std::iter::once(payer.keypair())
+                .chain(additional_signers.iter().map(|s| s.keypair()))
+                .collect::<Vec<_>>()
+        });
+
+        if self.use_v1_transactions {
+            // RPC submitters price compute in the header. Jito tips remain transfers.
+            let (instructions, price) =
+                if fee_instruction.program_id == solana_sdk_ids::compute_budget::id() {
+                    (vec![instruction], Some(compute_unit_price_micro_lamports))
+                } else {
+                    (vec![fee_instruction, instruction], None)
+                };
+            return crate::v1::build(
+                &payer.pubkey(),
+                &instructions,
+                recent_blockhash,
+                compute_unit_limit,
+                price,
+                signers.as_deref(),
+            );
+        }
+        let instructions = vec![
+            ComputeBudgetInstruction::set_compute_unit_limit(compute_unit_limit),
+            fee_instruction,
+            instruction,
+        ];
 
         match alt_addresses {
             SealevelTransactionFormat::V0 { alt_addresses } => {
@@ -207,23 +243,16 @@ impl SealevelProviderForLander for SealevelProvider {
                 )
                 .map_err(ChainCommunicationError::from_other)?;
 
-                let versioned_tx = if sign {
-                    // Build signer list after all awaits to avoid Send issues with &dyn Signer.
-                    let all_signers: Vec<&dyn Signer> =
-                        std::iter::once(payer.keypair() as &dyn Signer)
-                            .chain(
-                                additional_signers
-                                    .iter()
-                                    .map(|k| k.keypair() as &dyn Signer),
-                            )
-                            .collect();
-                    VersionedTransaction::try_new(VersionedMessage::V0(message), &all_signers)
+                let message = VersionedMessage::V0(message);
+                let versioned_tx = if let Some(signers) = &signers {
+                    VersionedTransaction::try_new(message, signers)
                         .map_err(ChainCommunicationError::from_other)?
                 } else {
-                    let num_required_signatures = message.header.num_required_signatures as usize;
+                    let num_required_signatures =
+                        usize::from(message.header().num_required_signatures);
                     VersionedTransaction {
                         signatures: vec![Signature::default(); num_required_signatures],
-                        message: VersionedMessage::V0(message),
+                        message,
                     }
                 };
 
@@ -232,21 +261,12 @@ impl SealevelProviderForLander for SealevelProvider {
             SealevelTransactionFormat::Legacy => {
                 // No ALT - use pure legacy Transaction (NOT wrapped in VersionedTransaction)
                 let message = Message::new(&instructions, Some(&payer.pubkey()));
-                let legacy_tx = if sign {
-                    // Build signer list after all awaits to avoid Send issues with &dyn Signer.
-                    let all_signers: Vec<&dyn Signer> =
-                        std::iter::once(payer.keypair() as &dyn Signer)
-                            .chain(
-                                additional_signers
-                                    .iter()
-                                    .map(|k| k.keypair() as &dyn Signer),
-                            )
-                            .collect();
-                    Transaction::new(&all_signers, message, recent_blockhash)
-                } else {
-                    Transaction::new_unsigned(message)
-                };
-
+                let mut legacy_tx = Transaction::new_unsigned(message);
+                if let Some(signers) = &signers {
+                    legacy_tx
+                        .try_sign(signers, recent_blockhash)
+                        .map_err(ChainCommunicationError::from_other)?;
+                }
                 Ok(SealevelTxType::Legacy(legacy_tx))
             }
         }
@@ -280,19 +300,26 @@ impl SealevelProviderForLander for SealevelProvider {
             )
             .await?;
 
-        let simulation_result = self
-            .rpc_client()
-            .simulate_sealevel_tx(&simulation_tx)
-            .await?;
+        // Both reads depend only on the built transaction. Complete the oracle
+        // read even if simulation fails, keeping simulation errors first.
+        let (simulation_result, priority_fee) = tokio::join!(
+            self.rpc_client().simulate_sealevel_tx(&simulation_tx),
+            priority_fee_oracle.get_priority_fee(&simulation_tx),
+        );
+        let simulation_result = simulation_result?;
 
         // If there was an error in the simulation result, return an error.
         if simulation_result.err.is_some() {
-            // Log base58-encoded transaction for debugging/replay
-            let tx_bytes = bincode::serialize(&simulation_tx).unwrap_or_default();
-            let tx_base58 = solana_sdk::bs58::encode(&tx_bytes).into_string();
+            // Log the wire tx for replay. Base64 is linear and is the encoding
+            // simulateTransaction accepts; base58 is quadratic in tx size.
+            // A serialization error must not replace the simulation error.
+            let tx_base64 = simulation_tx
+                .wire_bytes()
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+                .unwrap_or_else(|e| format!("<wire_bytes failed: {e}>"));
             tracing::error!(
                 ?simulation_result,
-                tx_base58,
+                tx_base64,
                 "Simulation failed - transaction for replay"
             );
             return Err(ChainCommunicationError::from_other_str(
@@ -322,7 +349,7 @@ impl SealevelProviderForLander for SealevelProvider {
                 .saturating_div(COMPUTE_UNIT_MULTIPLIER_DENOMINATOR),
         );
 
-        let mut priority_fee = priority_fee_oracle.get_priority_fee(&simulation_tx).await?;
+        let mut priority_fee = priority_fee?;
 
         if let Ok(max_priority_fee) = std::env::var("SVM_MAX_PRIORITY_FEE") {
             let max_priority_fee = max_priority_fee.parse()?;
@@ -437,6 +464,7 @@ impl SealevelProvider {
             rpc_client,
             domain,
             native_token,
+            use_v1_transactions: conf.max_supported_transaction_version == 1,
             recipient_provider,
             alt_cache: Arc::new(RwLock::new(HashMap::new())),
             alt_set_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -458,11 +486,12 @@ impl SealevelProvider {
             }
         }
 
-        let mut alt_accounts = Vec::with_capacity(alt_addresses.as_slice().len());
-        for alt_address in alt_addresses.as_slice() {
-            let alt_account = self.get_or_fetch_alt(*alt_address).await?;
-            alt_accounts.push((*alt_account).clone());
-        }
+        let alt_accounts = read_concurrently(alt_addresses.as_slice(), |alt_address| async move {
+            self.get_or_fetch_alt(*alt_address)
+                .await
+                .map(|account| (*account).clone())
+        })
+        .await?;
         let alt_accounts: Arc<[AddressLookupTableAccount]> = alt_accounts.into();
 
         let mut cache = self.alt_set_cache.write().await;
@@ -586,8 +615,7 @@ impl SealevelProvider {
     }
 
     /// Builds a transaction with estimated costs for a given instruction.
-    /// Returns `SealevelTxType::Versioned` with ALTs if `alt_addresses` is non-empty,
-    /// or `SealevelTxType::Legacy` otherwise.
+    /// Solana uses v1. Other SVM chains retain their configured legacy/v0 format.
     ///
     /// `additional_signers` are extra keypairs that must co-sign the transaction (e.g. the
     /// identity keypair when a TrustedRelayer ISM is in use). Pass an empty slice when not
@@ -621,87 +649,17 @@ impl SealevelProvider {
             "Got compute units and compute unit price / priority fee for transaction"
         );
 
-        if additional_signers.is_empty() {
-            // Fast path: single signer — reuse the existing signing path.
-            let tx = self
-                .create_transaction_for_instruction(
-                    compute_units,
-                    compute_unit_price_micro_lamports,
-                    instruction,
-                    payer,
-                    tx_submitter,
-                    true,
-                    &alt_addresses,
-                    &[],
-                )
-                .await?;
-            return Ok(tx);
-        }
-
-        // Multi-signer path: build unsigned, then sign with all keypairs.
-        let unsigned_tx = self
-            .create_transaction_for_instruction(
-                compute_units,
-                compute_unit_price_micro_lamports,
-                instruction,
-                payer,
-                tx_submitter,
-                false,
-                &alt_addresses,
-                &[],
-            )
-            .await?;
-
-        let recent_blockhash = self
-            .rpc_client()
-            .get_latest_blockhash_with_commitment(CommitmentConfig::finalized())
-            .await
-            .map_err(ChainCommunicationError::from_other)?;
-
-        let all_signers: Vec<&dyn Signer> = std::iter::once(payer.keypair() as &dyn Signer)
-            .chain(
-                additional_signers
-                    .iter()
-                    .map(|k| k.keypair() as &dyn Signer),
-            )
-            .collect();
-
-        let signed_tx = match unsigned_tx {
-            SealevelTxType::Legacy(mut tx) => {
-                tx.sign(&all_signers, recent_blockhash);
-                SealevelTxType::Legacy(tx)
-            }
-            SealevelTxType::Versioned(vtx) => {
-                // Rebuild with the real blockhash then sign with all keypairs.
-                let mut message = vtx.message;
-                match &mut message {
-                    VersionedMessage::V0(msg) => msg.recent_blockhash = recent_blockhash,
-                    VersionedMessage::Legacy(msg) => msg.recent_blockhash = recent_blockhash,
-                }
-                let signed = VersionedTransaction::try_new(message, &all_signers)
-                    .map_err(ChainCommunicationError::from_other)?;
-                SealevelTxType::Versioned(signed)
-            }
-        };
-
-        Ok(signed_tx)
-    }
-
-    async fn block_info_by_height(&self, slot: u64) -> Result<BlockInfo, ChainCommunicationError> {
-        let confirmed_block = self.rpc_client.get_block_info(slot).await?;
-
-        let block_hash = decode_h256(&confirmed_block.blockhash)?;
-
-        let block_time = confirmed_block
-            .block_time
-            .ok_or(HyperlaneProviderError::CouldNotFindBlockByHeight(slot))?;
-
-        let block_info = BlockInfo {
-            hash: block_hash,
-            timestamp: block_time as u64,
-            number: slot,
-        };
-        Ok(block_info)
+        self.create_transaction_for_instruction(
+            compute_units,
+            compute_unit_price_micro_lamports,
+            instruction,
+            payer,
+            tx_submitter,
+            true,
+            &alt_addresses,
+            additional_signers,
+        )
+        .await
     }
 
     /// Simulates an Instruction that will return a list of AccountMetas.
@@ -787,8 +745,19 @@ impl SealevelProvider {
     ) -> ChainResult<Option<T>> {
         // Simulation already sets replace_recent_blockhash=true and disables
         // signature verification, so fetching a blockhash adds an unused RPC.
-        let transaction = Transaction::new_unsigned(Message::new(&[instruction], Some(pubkey)));
-        let simulation = self.rpc_client().simulate_transaction(&transaction).await?;
+        let transaction = if self.use_v1_transactions {
+            crate::v1::build(
+                pubkey,
+                &[instruction],
+                Hash::default(),
+                MAX_COMPUTE_UNITS,
+                None,
+                None,
+            )?
+        } else {
+            Transaction::new_unsigned(Message::new(&[instruction], Some(pubkey))).into()
+        };
+        let simulation = self.rpc_client().simulate_sealevel_tx(&transaction).await?;
 
         if let Some(err) = simulation.err {
             return Err(ChainCommunicationError::from_other(err));
@@ -841,8 +810,27 @@ impl HyperlaneChain for SealevelProvider {
 #[async_trait]
 impl HyperlaneProvider for SealevelProvider {
     async fn get_block_by_height(&self, slot: u64) -> ChainResult<BlockInfo> {
-        let block_info = self.block_info_by_height(slot).await?;
-        Ok(block_info)
+        block_info(slot, self.rpc_client.get_block_info(slot).await?)
+    }
+
+    async fn finalized_state_after_pruning(
+        &self,
+        checkpoint: u64,
+        mailbox: H256,
+        hook: H256,
+        paymaster: H256,
+    ) -> ChainResult<Option<FinalizedEventState>> {
+        // The Sealevel mailbox is the Merkle hook and emits one leaf per dispatch.
+        if hook != mailbox {
+            return Ok(None);
+        }
+        self.rpc_client
+            .finalized_state_after_pruning(checkpoint, self.domain.id(), mailbox, paymaster)
+            .await
+    }
+
+    fn is_block_unavailable(&self, error: &ChainCommunicationError) -> bool {
+        crate::error::is_get_block_unresolvable_after_retries(error)
     }
 
     /// TODO This method is superfluous for Solana.
@@ -875,6 +863,7 @@ impl HyperlaneProvider for SealevelProvider {
         let gas_price = fee.checked_div(gas_used);
 
         let receipt = TxnReceiptInfo {
+            block_hash: None,
             gas_used,
             cumulative_gas_used: gas_used,
             effective_gas_price: gas_price,
@@ -937,7 +926,10 @@ mod tests {
         slot: u64,
         accounts: Arc<Mutex<HashMap<Pubkey, Vec<u8>>>>,
         simulation_accounts: Vec<AccountMeta>,
+        simulation_barrier: Option<Arc<tokio::sync::Barrier>>,
+        simulation_failure: bool,
         account_gate: Option<Arc<tokio::sync::Notify>>,
+        account_waiters: Arc<std::sync::atomic::AtomicUsize>,
         fail_accounts: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -955,7 +947,12 @@ mod tests {
                 RpcRequest::GetVersion => json!({"solana-core": "3.0.0", "feature-set": 1}),
                 RpcRequest::GetAccountInfo => {
                     if let Some(gate) = &self.account_gate {
-                        gate.notified().await;
+                        let wait = gate.notified();
+                        tokio::pin!(wait);
+                        wait.as_mut().enable();
+                        self.account_waiters
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        wait.await;
                     }
                     if self.fail_accounts.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err(std::io::Error::other("ALT RPC unavailable").into());
@@ -975,6 +972,9 @@ mod tests {
                     }})
                 }
                 RpcRequest::SimulateTransaction => {
+                    if let Some(barrier) = &self.simulation_barrier {
+                        barrier.wait().await;
+                    }
                     let bytes = borsh::to_vec(&SimulationReturnData::new(
                         self.simulation_accounts
                             .iter()
@@ -984,7 +984,7 @@ mod tests {
                     ))
                     .expect("test fixture should be valid");
                     json!({"context": {"slot": self.slot}, "value": {
-                        "err": null, "logs": [], "unitsConsumed": 1,
+                        "err": if self.simulation_failure { json!("AccountNotFound") } else { Value::Null }, "logs": [], "unitsConsumed": 1,
                         "returnData": {
                             "programId": Pubkey::default().to_string(),
                             "data": [base64::engine::general_purpose::STANDARD.encode(bytes), "base64"],
@@ -1019,6 +1019,7 @@ mod tests {
         SealevelProvider {
             rpc_client: SealevelFallbackRpcClient::new(fallback_provider),
             domain: HyperlaneDomain::Known(KnownHyperlaneDomain::SolanaMainnet),
+            use_v1_transactions: true,
             native_token: NativeToken::default(),
             recipient_provider: RecipientProvider::new(&[]),
             alt_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -1033,6 +1034,153 @@ mod tests {
         }
         .serialize_for_tests()
         .expect("test fixture should be valid")
+    }
+
+    struct GatedPriorityFeeOracle {
+        barrier: Arc<tokio::sync::Barrier>,
+        gate: Arc<tokio::sync::Notify>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl PriorityFeeOracle for GatedPriorityFeeOracle {
+        async fn get_priority_fee(&self, _transaction: &SealevelTxType) -> ChainResult<u64> {
+            self.barrier.wait().await;
+            self.gate.notified().await;
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                Err(ChainCommunicationError::CustomError(
+                    "oracle unavailable".to_owned(),
+                ))
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn estimation_overlaps_simulation_and_oracle_and_drains_failures() {
+        for (simulation_failure, oracle_failure) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sender = RecordingRpcSender {
+                simulation_barrier: Some(barrier.clone()),
+                simulation_failure,
+                ..Default::default()
+            };
+            let provider = Arc::new(recording_provider(sender.clone()));
+            let oracle = Arc::new(GatedPriorityFeeOracle {
+                barrier,
+                gate: gate.clone(),
+                finished: finished.clone(),
+                fail: oracle_failure,
+            });
+            let payer = SealevelKeypair::default();
+            let read = provider.get_estimated_costs_for_instruction(
+                Instruction {
+                    program_id: Pubkey::new_unique(),
+                    accounts: vec![],
+                    data: vec![],
+                },
+                &payer,
+                Arc::new(crate::tx_submitter::RpcTransactionSubmitter::new(
+                    provider.clone(),
+                )),
+                oracle,
+                &SealevelTransactionFormat::Legacy,
+            );
+            tokio::pin!(read);
+            // The recorder yields once before simulation reaches the barrier.
+            for _ in 0..3 {
+                assert!(futures_util::poll!(read.as_mut()).is_pending());
+            }
+            assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                sender
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(request, _)| *request == RpcRequest::SimulateTransaction)
+                    .count(),
+                1
+            );
+            gate.notify_one();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+                .await
+                .expect("both independent reads must run");
+            assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+            if simulation_failure {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Error in simulation result"));
+            } else if oracle_failure {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("oracle unavailable"));
+            } else {
+                assert!(result.unwrap().compute_units > 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_alt_bundle_fetches_independent_tables_before_waiting_for_either() {
+        let keys = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let sender = RecordingRpcSender {
+            account_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        for key in keys {
+            sender
+                .accounts
+                .lock()
+                .unwrap()
+                .insert(key, alt_fixture(vec![]));
+        }
+        let provider = recording_provider(sender.clone());
+        let addresses = NonEmptyAltAddresses::try_from(keys.to_vec()).unwrap();
+        let release = async {
+            while sender
+                .account_waiters
+                .load(std::sync::atomic::Ordering::SeqCst)
+                < keys.len()
+            {
+                tokio::task::yield_now().await;
+            }
+            gate.notify_waiters();
+        };
+        let (accounts, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(provider.get_or_fetch_alts(&addresses), release)
+        })
+        .await
+        .expect("both ALT reads must start before either completes");
+        assert_eq!(
+            accounts
+                .unwrap()
+                .iter()
+                .map(|account| account.key)
+                .collect::<Vec<_>>(),
+            keys
+        );
+        assert_eq!(
+            sender
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(request, _)| *request == RpcRequest::GetAccountInfo)
+                .count(),
+            keys.len()
+        );
     }
 
     #[tokio::test]
@@ -1236,52 +1384,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vam_simulations_reuse_instruction_data_without_fetching_blockhashes() {
-        let payer = Pubkey::new_unique();
-        let ism = Pubkey::new_unique();
-        let (vam, _) = Pubkey::find_program_address(VERIFY_ACCOUNT_METAS_PDA_SEEDS, &ism);
-        // Same key, different writable flag: convergence must compare flags too.
-        let expected = vec![AccountMeta::new_readonly(vam, false)];
-        let sender = RecordingRpcSender {
-            simulation_accounts: expected.clone(),
-            ..Default::default()
+    async fn v1_skips_configured_alts_and_preserves_jito_tips() {
+        let provider = Arc::new(recording_provider(Default::default()));
+        let payer = SealevelKeypair::default();
+        let submitter = Arc::new(crate::JitoTransactionSubmitter::new(
+            provider.clone(),
+            provider.clone(),
+        ));
+        let instruction = Instruction {
+            program_id: Pubkey::new_unique(),
+            accounts: vec![],
+            data: vec![1],
         };
-        let provider = recording_provider(sender.clone());
-        let metadata = vec![1, 2, 3];
-        let message = vec![4, 5, 6];
-        let encoded = InterchainSecurityModuleInstruction::VerifyAccountMetas(VerifyInstruction {
-            metadata: metadata.clone(),
-            message: message.clone(),
-        })
-        .encode()
-        .expect("test fixture should be valid");
+        let configured_alt = SealevelTransactionFormat::V0 {
+            alt_addresses: Pubkey::new_unique().into(),
+        };
+        let transaction = provider
+            .create_transaction_for_instruction(
+                400_000,
+                10,
+                instruction,
+                &payer,
+                submitter,
+                false,
+                &configured_alt,
+                &[],
+            )
+            .await
+            .expect("v1 needs no ALT lookup");
+        let message = match &transaction {
+            SealevelTxType::V1(tx) => match &tx.message {
+                solana_message_v1::VersionedMessage::V1(message) => Some(message),
+                _ => None,
+            },
+            _ => None,
+        }
+        .expect("expected v1");
+        assert_eq!(message.config.priority_fee, None);
+        assert_eq!(message.instructions.len(), 2);
+        let tip = &message.instructions[0];
         assert_eq!(
-            provider
-                .get_ism_verify_account_metas(&payer, ism, metadata, message)
-                .await
-                .expect("test fixture should be valid"),
-            expected
+            message.account_keys[usize::from(tip.program_id_index)],
+            solana_sdk_ids::system_program::id()
         );
-        let calls = sender.calls.lock().expect("test fixture should be valid");
-        assert!(!calls
-            .iter()
-            .any(|(r, _)| *r == RpcRequest::GetLatestBlockhash));
-        let simulations = calls
-            .iter()
-            .filter(|(r, _)| *r == RpcRequest::SimulateTransaction)
-            .map(|(_, p)| p)
-            .collect::<Vec<_>>();
-        assert_eq!(simulations.len(), 2);
-        for params in simulations {
-            assert_eq!(params[1]["replaceRecentBlockhash"], true);
-            assert_eq!(params[1]["sigVerify"], false);
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(params[0].as_str().expect("test fixture should be valid"))
+        assert_eq!(
+            tip.data,
+            solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &Pubkey::new_unique(),
+                1000
+            )
+            .data
+        );
+    }
+
+    #[tokio::test]
+    async fn vam_simulations_reuse_instruction_data_without_fetching_blockhashes() {
+        // Solana uses v1; other SVM chains must keep simulating legacy views.
+        for use_v1 in [true, false] {
+            let payer = Pubkey::new_unique();
+            let ism = Pubkey::new_unique();
+            let (vam, _) = Pubkey::find_program_address(VERIFY_ACCOUNT_METAS_PDA_SEEDS, &ism);
+            // Same key, different writable flag: convergence must compare flags too.
+            let expected = vec![AccountMeta::new_readonly(vam, false)];
+            let sender = RecordingRpcSender {
+                simulation_accounts: expected.clone(),
+                ..Default::default()
+            };
+            let mut provider = recording_provider(sender.clone());
+            provider.use_v1_transactions = use_v1;
+            let metadata = vec![1, 2, 3];
+            let message = vec![4, 5, 6];
+            let encoded =
+                InterchainSecurityModuleInstruction::VerifyAccountMetas(VerifyInstruction {
+                    metadata: metadata.clone(),
+                    message: message.clone(),
+                })
+                .encode()
                 .expect("test fixture should be valid");
-            let tx: Transaction =
-                bincode::deserialize(&bytes).expect("test fixture should be valid");
-            assert_eq!(tx.message.recent_blockhash, Hash::default());
-            assert_eq!(tx.message.instructions[0].data, encoded);
+            assert_eq!(
+                provider
+                    .get_ism_verify_account_metas(&payer, ism, metadata, message)
+                    .await
+                    .expect("test fixture should be valid"),
+                expected
+            );
+            let calls = sender.calls.lock().expect("test fixture should be valid");
+            assert!(!calls
+                .iter()
+                .any(|(r, _)| *r == RpcRequest::GetLatestBlockhash));
+            let simulations = calls
+                .iter()
+                .filter(|(r, _)| *r == RpcRequest::SimulateTransaction)
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>();
+            assert_eq!(simulations.len(), 2);
+            for params in simulations {
+                assert_eq!(params[1]["replaceRecentBlockhash"], true);
+                assert_eq!(params[1]["sigVerify"], false);
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(params[0].as_str().expect("test fixture should be valid"))
+                    .expect("test fixture should be valid");
+                if use_v1 {
+                    let tx: solana_transaction_v1::versioned::VersionedTransaction =
+                        wincode::deserialize(&bytes).expect("valid v1 transaction");
+                    assert!(matches!(
+                        tx.message,
+                        solana_message_v1::VersionedMessage::V1(_)
+                    ));
+                    assert_eq!(
+                        tx.message.recent_blockhash().to_bytes(),
+                        Hash::default().to_bytes()
+                    );
+                    assert_eq!(tx.message.instructions()[0].data, encoded);
+                } else {
+                    let tx: Transaction =
+                        bincode::deserialize(&bytes).expect("valid legacy transaction");
+                    assert_eq!(tx.message.recent_blockhash, Hash::default());
+                    assert_eq!(tx.message.instructions[0].data, encoded);
+                }
+            }
         }
     }
 

@@ -18,6 +18,7 @@ import {
 import { Address, assert } from '@hyperlane-xyz/utils';
 
 import { RouterConfigWithoutOwner } from '../../../../../src/config/warp.js';
+import { getChainAddresses } from '../../../../registry.js';
 import { warpFeesIcas } from '../../governance/ica/warpFees.js';
 import { awTimelocks } from '../../governance/timelock/aw.js';
 import { WARP_FEES_TURNKEY_OWNER } from '../../governance/utils.js';
@@ -525,8 +526,12 @@ function generateoUSDTTokenConfig(
 
   const config = Object.fromEntries(
     deploymentChains.map((chain) => {
+      const mailbox =
+        routerConfig[chain]?.mailbox ?? getChainAddresses()[chain]?.mailbox;
+      assert(mailbox, `Mailbox for ${chain} not found`);
       const commonConfig = {
         ...routerConfig[chain],
+        mailbox,
         owner: ownerByChain[chain],
         contractVersion,
         // 5 bps OffchainQuotedLinearFee withdrawal fee on collateral + new legs;

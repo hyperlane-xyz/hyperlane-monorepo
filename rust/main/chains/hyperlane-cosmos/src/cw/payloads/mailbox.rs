@@ -9,11 +9,6 @@ pub struct GeneralMailboxQuery<T> {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct CountRequest {
-    pub count: EmptyStruct,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NonceRequest {
     pub nonce: EmptyStruct,
 }
@@ -55,11 +50,6 @@ pub struct ProcessMessageRequestInner {
 }
 
 // Responses
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CountResponse {
-    pub count: u32,
-}
-
 #[derive(Serialize, Deserialize, Debug)]
 pub struct NonceResponse {
     pub nonce: u32,

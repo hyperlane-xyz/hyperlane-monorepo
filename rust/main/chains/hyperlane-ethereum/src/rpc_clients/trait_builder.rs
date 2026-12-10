@@ -24,7 +24,7 @@ use reqwest_utils::parse_custom_rpc_headers;
 use thiserror::Error;
 
 use ethers_prometheus::json_rpc_client::{JsonRpcBlockGetter, PrometheusJsonRpcClient};
-use ethers_prometheus::middleware::{MiddlewareMetrics, PrometheusMiddlewareConf};
+use ethers_prometheus::middleware::PrometheusMiddlewareConf;
 use hyperlane_core::{
     ChainCommunicationError, ChainResult, ContractLocator, HyperlaneDomain, KnownHyperlaneDomain,
 };
@@ -72,6 +72,22 @@ impl From<EthereumProviderConnectionError> for ChainCommunicationError {
     }
 }
 
+/// The client built for `RpcConnectionConf::HttpFallback`.
+pub type HttpFallbackClient = EthereumFallbackProvider<
+    PrometheusJsonRpcClient<StatusAwareHttp>,
+    JsonRpcBlockGetter<PrometheusJsonRpcClient<StatusAwareHttp>>,
+>;
+
+/// Lazily built `HttpFallbackClient`, shared by every clone of a `ConnectionConf`.
+#[derive(Clone, Default)]
+pub struct SharedFallbackClient(Arc<OnceLock<HttpFallbackClient>>);
+
+impl Debug for SharedFallbackClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedFallbackClient")
+    }
+}
+
 /// A trait for dynamic trait creation with provider initialization.
 #[async_trait]
 pub trait BuildableWithProvider {
@@ -107,9 +123,22 @@ pub trait BuildableWithProvider {
         true
     }
 
+    /// Reuse the `HttpFallback` client stored on the connection config, so short-lived
+    /// handles share provider priorities instead of each starting from the configured order.
+    /// The first opted-in builder's metrics and `uses_dynamic_block_cache` set up the client,
+    /// so every builder that opts in must agree on them.
+    fn shares_fallback_client(&self) -> bool {
+        false
+    }
+
     /// Whether identical dynamic block-tip reads should be coalesced per concrete endpoint.
     fn uses_dynamic_block_cache(&self) -> bool {
         false
+    }
+
+    /// Reuse an already resolved chain ID when constructing a signing provider.
+    fn signer_chain_id(&self) -> Option<u64> {
+        None
     }
 
     /// Construct a new instance of the associated trait using a connection
@@ -121,10 +150,11 @@ pub trait BuildableWithProvider {
         locator: &ContractLocator,
         signer: Option<Signers>,
         client_metrics: Option<PrometheusClientMetrics>,
-        middleware_metrics: Option<(MiddlewareMetrics, PrometheusMiddlewareConf)>,
+        metrics_conf: Option<PrometheusMiddlewareConf>,
     ) -> ChainResult<Self::Output> {
         Ok(match &conn.rpc_connection {
             RpcConnectionConf::HttpQuorum { urls } => {
+                let urls = urls.expose_secret();
                 let mut providers = Vec::with_capacity(urls.len());
                 for url in urls {
                     let http_provider = build_http_provider(url.clone())?;
@@ -141,7 +171,7 @@ pub trait BuildableWithProvider {
                         http_provider,
                         url.clone(),
                         &client_metrics,
-                        &middleware_metrics,
+                        &metrics_conf,
                     );
                     let retrying_provider =
                         RetryingProvider::new(metrics_provider, Some(5), Some(1000));
@@ -151,43 +181,59 @@ pub trait BuildableWithProvider {
                 self.build(quorum_provider, conn, locator, signer).await?
             }
             RpcConnectionConf::HttpFallback { urls } => {
-                let mut builder = FallbackProvider::builder();
-                for url in urls {
-                    let http_provider = build_http_provider(url.clone())?;
-                    let metrics_provider = self.wrap_rpc_with_metrics(
-                        http_provider,
-                        url.clone(),
-                        &client_metrics,
-                        &middleware_metrics,
+                let build_client = || -> ChainResult<HttpFallbackClient> {
+                    let urls = urls.expose_secret();
+                    let mut builder = FallbackProvider::builder();
+                    for url in urls {
+                        let http_provider = build_http_provider(url.clone())?;
+                        let metrics_provider = self.wrap_rpc_with_metrics(
+                            http_provider,
+                            url.clone(),
+                            &client_metrics,
+                            &metrics_conf,
+                        );
+                        builder = builder.add_provider(metrics_provider);
+                    }
+                    let fallback_provider = builder.build().with_rpc_context(
+                        locator.domain.name().to_owned(),
+                        "rpcUrls",
+                        urls.iter().map(url_to_host_info).collect(),
                     );
-                    builder = builder.add_provider(metrics_provider);
-                }
-                let fallback_provider = builder.build();
-                let ethereum_fallback_provider = EthereumFallbackProvider::<
-                    _,
-                    JsonRpcBlockGetter<PrometheusJsonRpcClient<StatusAwareHttp>>,
-                >::new(
-                    fallback_provider,
-                    conn.consider_null_transaction_receipt,
-                )
-                .with_hedging(conn.fallback_hedge, client_metrics.clone());
-                self.build(ethereum_fallback_provider, conn, locator, signer)
-                    .await?
+                    Ok(EthereumFallbackProvider::new(
+                        fallback_provider,
+                        conn.consider_null_transaction_receipt,
+                    )
+                    .with_hedging(conn.fallback_hedge, client_metrics.clone()))
+                };
+                let client = if self.shares_fallback_client() {
+                    let shared = &conn.shared_fallback_client.0;
+                    match shared.get() {
+                        Some(client) => client.clone(),
+                        None => {
+                            let client = build_client()?;
+                            shared.get_or_init(|| client).clone()
+                        }
+                    }
+                } else {
+                    build_client()?
+                };
+                self.build(client, conn, locator, signer).await?
             }
             RpcConnectionConf::Http { url } => {
+                let url = url.expose_secret();
                 let http_provider = build_http_provider(url.clone())?;
                 let metrics_provider = self.wrap_rpc_with_metrics(
                     http_provider,
                     url.clone(),
                     &client_metrics,
-                    &middleware_metrics,
+                    &metrics_conf,
                 );
                 let retrying_http_provider = RetryingProvider::new(metrics_provider, None, None);
                 self.build(retrying_http_provider, conn, locator, signer)
                     .await?
             }
             RpcConnectionConf::Ws { url } => {
-                let ws = Ws::connect(url)
+                let ws = Ws::connect(url.expose_secret())
                     .await
                     .map_err(EthereumProviderConnectionError::from)?;
                 self.build(ws, conn, locator, signer).await?
@@ -201,7 +247,7 @@ pub trait BuildableWithProvider {
         client: C,
         url: Url,
         client_metrics: &Option<PrometheusClientMetrics>,
-        middleware_metrics: &Option<(MiddlewareMetrics, PrometheusMiddlewareConf)>,
+        metrics_conf: &Option<PrometheusMiddlewareConf>,
     ) -> PrometheusJsonRpcClient<C> {
         let client = PrometheusJsonRpcClient::new(
             client,
@@ -215,13 +261,10 @@ pub trait BuildableWithProvider {
                 node: Some(NodeInfo {
                     host: url_to_host_info(&url),
                 }),
-                // steal the chain info and rpc role from the middleware conf
-                chain: middleware_metrics
+                chain: metrics_conf.as_ref().and_then(|v| v.chain.clone()),
+                rpc_role: metrics_conf
                     .as_ref()
-                    .and_then(|(_, v)| v.chain.clone()),
-                rpc_role: middleware_metrics
-                    .as_ref()
-                    .map(|(_, v)| v.rpc_role)
+                    .map(|v| v.rpc_role)
                     .unwrap_or_default(),
             },
         );
@@ -277,9 +320,13 @@ pub trait BuildableWithProvider {
         let Some(signer) = signer else {
             return Ok(self.build_with_provider(provider, conn, locator).await);
         };
-        let signing_provider = wrap_with_signer(provider, signer.clone())
-            .await
-            .map_err(ChainCommunicationError::from_other)?;
+        let signing_provider = if let Some(chain_id) = self.signer_chain_id() {
+            SignerMiddleware::new(provider, signer.clone().with_chain_id(chain_id))
+        } else {
+            wrap_with_signer(provider, signer.clone())
+                .await
+                .map_err(ChainCommunicationError::from_other)?
+        };
 
         if !self.uses_ethers_submission_middleware() {
             // don't wrap the signing provider in any middlewares
@@ -400,8 +447,9 @@ where
     )
 }
 
-/// Builds a new HTTP provider with the given URL.
-fn build_http_provider(url: Url) -> ChainResult<StatusAwareHttp> {
+/// Builds an HTTP provider, extracting custom headers from the URL query.
+/// Reuses a client cached by the full URL to keep different credentials isolated.
+pub fn build_http_provider(url: Url) -> ChainResult<StatusAwareHttp> {
     // Cache by the original URL so clients with different credentials stay isolated.
     let client = get_reqwest_client(&url)?;
     let (_, url) = parse_custom_rpc_headers(&url).map_err(ChainCommunicationError::from_other)?;
@@ -912,5 +960,145 @@ mod tests {
         assert_eq!(replacement.nonce(), initial.nonce());
         assert!(replacement.gas_price() > initial.gas_price());
         Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockRpc {
+        /// `module_type` (eth_call) returns 5 (message ID multisig).
+        Healthy,
+        /// Every request gets HTTP 503.
+        Unavailable,
+        /// Every request reverts, like `getOffchainVerifyInfo` does by design.
+        Reverts,
+    }
+
+    /// Serves JSON-RPC over HTTP, one request per connection, and counts requests.
+    async fn spawn_rpc(mode: MockRpc) -> (Url, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let url = Url::parse(&format!(
+            "http://{}",
+            listener.local_addr().expect("read test server address")
+        ))
+        .expect("parse test URL");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0; content_length];
+                if stream.read_exact(&mut body).await.is_err() {
+                    continue;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let request: serde_json::Value =
+                    serde_json::from_slice(&body).expect("decode RPC request");
+                let body = match mode {
+                    MockRpc::Healthy => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": format!("0x{:064x}", 5),
+                    }),
+                    MockRpc::Reverts => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": 3, "message": "execution reverted", "data": "0x" },
+                    }),
+                    MockRpc::Unavailable => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        continue;
+                    }
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    /// ISM handles are built per message. A failing primary must be demoted once
+    /// for the destination, not retried first by every new handle.
+    #[tokio::test]
+    async fn ism_handles_share_fallback_priorities() {
+        let (primary, primary_hits) = spawn_rpc(MockRpc::Unavailable).await;
+        let (secondary, secondary_hits) = spawn_rpc(MockRpc::Healthy).await;
+        let conn = ConnectionConf {
+            rpc_connection: RpcConnectionConf::HttpFallback {
+                urls: redact::Secret::new(vec![primary, secondary]),
+            },
+            ..Default::default()
+        };
+        let (domain, address) = test_locator();
+        let locator = ContractLocator::new(&domain, address);
+
+        const HANDLES: usize = 30;
+        for _ in 0..HANDLES {
+            let ism = crate::InterchainSecurityModuleBuilder {}
+                .build_with_connection_conf(&conn, &locator, None, None, None)
+                .await
+                .expect("build ISM");
+            assert_eq!(
+                ism.module_type().await.expect("read module type"),
+                hyperlane_core::ModuleType::MessageIdMultisig
+            );
+        }
+
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), HANDLES);
+        // Demoted once, after `FallbackProvider`'s 10-failure threshold. Each handle
+        // built its own client before, so every one of them hit the primary first.
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 10);
+    }
+
+    /// Reverts mean the provider answered. A destination-wide client must not
+    /// demote a healthy primary because CCIP-read ISMs revert by design.
+    #[tokio::test]
+    async fn reverts_do_not_demote_shared_primary() {
+        let (primary, primary_hits) = spawn_rpc(MockRpc::Reverts).await;
+        let (secondary, secondary_hits) = spawn_rpc(MockRpc::Healthy).await;
+        let conn = ConnectionConf {
+            rpc_connection: RpcConnectionConf::HttpFallback {
+                urls: redact::Secret::new(vec![primary, secondary]),
+            },
+            ..Default::default()
+        };
+        let (domain, address) = test_locator();
+        let locator = ContractLocator::new(&domain, address);
+
+        const HANDLES: usize = 30;
+        for _ in 0..HANDLES {
+            let ism = crate::InterchainSecurityModuleBuilder {}
+                .build_with_connection_conf(&conn, &locator, None, None, None)
+                .await
+                .expect("build ISM");
+            assert!(ism.module_type().await.is_err());
+        }
+
+        assert_eq!(primary_hits.load(Ordering::SeqCst), HANDLES);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
     }
 }

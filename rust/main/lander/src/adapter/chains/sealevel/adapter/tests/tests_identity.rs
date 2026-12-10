@@ -46,12 +46,8 @@ fn make_adapter_with_identity(
     client
         .expect_get_transaction_with_commitment()
         .returning(move |_, _| Ok(encoded_svm_transaction()));
-    let result_clone = result.clone();
     client
-        .expect_simulate_transaction()
-        .returning(move |_| Ok(result_clone.clone()));
-    client
-        .expect_simulate_versioned_transaction()
+        .expect_simulate_sealevel_tx()
         .returning(move |_| Ok(result.clone()));
 
     let oracle = MockOracle::new();

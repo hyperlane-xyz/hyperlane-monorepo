@@ -6,7 +6,7 @@ image:
   # Modify this tag to deploy a new revision.
   # Images can be found here:
   # https://github.com/orgs/hyperlane-xyz/packages/container/package/hyperlane-node-services
-  tag: 8403f17-20260923-153627
+  tag: 9dac66d-20261210-143133
 
 # In Google Cloud Secret Manager, all secrets need to have a certain prefix in order to be accessible by
 # the Cluster Secret Store. For testnet this prefix is "hyperlane-testnet4"
@@ -19,15 +19,18 @@ ingress:
   staticIpName: offchain-lookup-server-mainnet
 
 env:
+  # Primary, RC, and fastpath EVM identities; shared by both CCS read APIs.
+  - name: CCS_AUTHORIZED_SIGNERS
+    value: '["0x74cae0ecc47b02ed9b9d32e000fd70b9417970c5", "0x09b96417602ed6ac76651f7a8c4860e60e3aa6d0", "0x1e100476e9360b11a592eafe1c90328368e547b6"]'
   - name: ENABLED_MODULES
     value: 'cctp,callCommitments'
   - name: HYPERLANE_EXPLORER_URL
-    value: 'https://api.hyperlane.xyz/v1/graphql'
+    value: 'https://explorer-api.hyperlane.xyz/graphql'
   - name: CCTP_ATTESTATION_URL
     value: 'https://iris-api.circle.com'
   - name: SERVER_PORT
     value: '3000'
   - name: REGISTRY_URI
-    value: 'https://github.com/hyperlane-xyz/hyperlane-registry/tree/cc6aa9cf28b2b4051308c4254ee3659e2051258d'
+    value: 'https://github.com/hyperlane-xyz/hyperlane-registry/tree/6ab090d13670289f5cafe12e0d995684b8726dae'
   - name: SERVER_BASE_URL
     value: 'https://offchain-lookup.services.hyperlane.xyz'

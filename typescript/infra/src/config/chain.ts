@@ -8,6 +8,7 @@ import {
   ChainStatus,
   HyperlaneSmartProvider,
   ProviderRetryOptions,
+  normalizeSafeTxServiceUrl,
   safeApiKeyRequired,
 } from '@hyperlane-xyz/sdk';
 import {
@@ -58,14 +59,12 @@ export const legacyIgpChains: ChainName[] = Array.from(
     'coti',
     'electroneum',
     'metis',
-    'taiko',
     'torus',
 
     // Keep chains with repeatedly unreliable deployment/proposal execution on
     // legacy IGP for now.
     'krown',
     'pulsechain',
-    'sei',
     'viction',
     ...getDisabledChains(),
   ]),
@@ -76,17 +75,10 @@ export const legacyIgpChains: ChainName[] = Array.from(
 // unsupported or have known issues.
 export const chainsToSkip: ChainName[] = [
   // not AW owned
-  'forma',
   'eden',
 
-  // TODO: remove once zksync PR is merged into main
-  // mainnets
-  'zksync',
+  // ZKSync stack chains
   'abstract',
-
-  // temp during downtime
-  'nesa',
-  'tac',
 
   ...getDisabledChains(),
 ];
@@ -242,7 +234,10 @@ async function fetchSecretMetadataOverrides(
     for (const chain of chains) {
       const chainMetadata = getChain(chain);
       const txServiceUrl = chainMetadata.gnosisSafeTransactionServiceUrl;
-      if (txServiceUrl && safeApiKeyRequired(txServiceUrl)) {
+      if (
+        txServiceUrl &&
+        safeApiKeyRequired(normalizeSafeTxServiceUrl(txServiceUrl))
+      ) {
         chainMetadataOverrides[chain] ??= {};
         chainMetadataOverrides[chain].gnosisSafeApiKey = safeApiKey;
       }

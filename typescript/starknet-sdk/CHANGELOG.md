@@ -1,5 +1,63 @@
 # @hyperlane-xyz/starknet-sdk
 
+## 30.0.7
+
+### Patch Changes
+
+- Updated dependencies [ce47020]
+- Updated dependencies [4ce76cb]
+- Updated dependencies [f32ac07]
+- Updated dependencies [e927ec6]
+- Updated dependencies [e927ec6]
+  - @hyperlane-xyz/utils@46.0.0
+  - @hyperlane-xyz/provider-sdk@11.0.4
+  - @hyperlane-xyz/starknet-core@46.0.0
+
+## 30.0.6
+
+### Patch Changes
+
+- c520224: Invariant regular expressions were reused across calls, redundant URL parsing was removed from RPC-header and explorer helpers, and independent token reads were overlapped with bounded concurrency and failure draining. URL normalization, validation, and dependent read ordering were preserved.
+- Updated dependencies [aa84958]
+- Updated dependencies [c520224]
+  - @hyperlane-xyz/utils@45.2.0
+  - @hyperlane-xyz/provider-sdk@11.0.3
+  - @hyperlane-xyz/starknet-core@45.2.0
+
+## 30.0.5
+
+### Patch Changes
+
+- @hyperlane-xyz/starknet-core@45.1.0
+- @hyperlane-xyz/utils@45.1.0
+- @hyperlane-xyz/provider-sdk@11.0.2
+
+## 30.0.4
+
+### Patch Changes
+
+- @hyperlane-xyz/starknet-core@45.0.1
+- @hyperlane-xyz/utils@45.0.1
+- @hyperlane-xyz/provider-sdk@11.0.1
+
+## 30.0.3
+
+### Patch Changes
+
+- 4ad4577: Fixed Starknet core reads that mislabeled unsupported ISMs as test ISMs. Added read support for aggregation trees and pausable ISMs, preserved their nested configuration and pause state, and rejected unknown modules instead of reporting them as accept-all ISMs.
+- Updated dependencies [ee50f43]
+- Updated dependencies [12678bc]
+- Updated dependencies [0aeb76a]
+- Updated dependencies [9a59116]
+- Updated dependencies [28eda66]
+- Updated dependencies [43f89c6]
+- Updated dependencies [4e2ab65]
+- Updated dependencies [4ad4577]
+- Updated dependencies [f64f992]
+  - @hyperlane-xyz/provider-sdk@11.0.0
+  - @hyperlane-xyz/starknet-core@45.0.0
+  - @hyperlane-xyz/utils@45.0.0
+
 ## 30.0.2
 
 ### Patch Changes

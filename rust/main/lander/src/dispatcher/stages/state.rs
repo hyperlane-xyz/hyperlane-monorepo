@@ -18,7 +18,7 @@ use tracing::{error, info, instrument, instrument::Instrumented, warn};
 use hyperlane_base::{
     db::{HyperlaneRocksDB, DB},
     metrics,
-    settings::{ChainConf, RawChainConf},
+    settings::ChainConf,
 };
 use hyperlane_core::HyperlaneDomain;
 
@@ -143,7 +143,6 @@ impl DispatcherState {
         let rocksdb = Arc::new(HyperlaneRocksDB::new(&settings.domain, db));
         let adapter = AdapterFactory::build(
             &settings.chain_conf,
-            &settings.raw_chain_conf,
             rocksdb.clone(),
             &settings.metrics,
             metrics.clone(),
@@ -180,7 +179,7 @@ impl DispatcherState {
         }
     }
 
-    fn update_payload_metric_if_dropped(&self, status: &PayloadStatus) {
+    pub(super) fn update_payload_metric_if_dropped(&self, status: &PayloadStatus) {
         match status {
             PayloadStatus::InTransaction(TransactionStatus::Dropped(ref reason)) => {
                 self.metrics.update_dropped_payloads_metric(

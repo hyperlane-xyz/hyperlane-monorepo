@@ -8,6 +8,8 @@ export {
   ProtocolSmallestUnit,
 } from './protocolType.js';
 export {
+  ArtifactManagerReadContext,
+  FeeArtifactManagerContext,
   SignerConfig,
   ProtocolProvider,
   registerProtocol,

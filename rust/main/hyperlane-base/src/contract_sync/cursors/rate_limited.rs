@@ -28,7 +28,6 @@ pub(crate) struct SyncState {
     start_block: u32,
     /// The next block that should be indexed.
     next_block: u32,
-    direction: SyncDirection,
 }
 
 impl SyncState {
@@ -42,39 +41,14 @@ impl SyncState {
     }
 
     fn block_range(&self, tip: u32) -> RangeInclusive<u32> {
-        let (from, to) = match self.direction {
-            SyncDirection::Forward => {
-                let from = self.next_block;
-                let mut to = from.saturating_add(self.chunk_size);
-                to = u32::min(to, tip);
-                (from, to)
-            }
-            SyncDirection::Backward => {
-                let to = self.next_block;
-                let from = to.saturating_sub(self.chunk_size);
-                (from, to)
-            }
-        };
+        let from = self.next_block;
+        let to = u32::min(from.saturating_add(self.chunk_size), tip);
         from..=to
     }
 
     fn update_range(&mut self, range: RangeInclusive<u32>) {
-        match self.direction {
-            SyncDirection::Forward => {
-                self.next_block = range.end().saturating_add(1);
-            }
-            SyncDirection::Backward => {
-                self.next_block = range.start().saturating_sub(1);
-            }
-        }
+        self.next_block = range.end().saturating_add(1);
     }
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-pub enum SyncDirection {
-    Forward,
-    Backward,
 }
 
 /// Tool for handling the logic of what the next block range that should be
@@ -85,6 +59,7 @@ pub(crate) struct RateLimitedContractSyncCursor<T> {
     store: Arc<dyn HyperlaneWatermarkedLogStore<T>>,
     tip: u32,
     last_tip_update: Instant,
+    caught_up: bool,
     eta_calculator: SyncerEtaCalculator,
     sync_state: SyncState,
     metrics: Arc<CursorMetrics>,
@@ -112,7 +87,7 @@ impl<T: Indexable + Sync + Send + Debug + 'static> RateLimitedContractSyncCursor
         // if initial_height is negative, then we want to use a relative
         // height
         let index_start_height = if initial_height < 0 {
-            (tip as i64).saturating_add(initial_height)
+            i64::from(tip).saturating_add(initial_height).max(0)
         } else {
             initial_height
         };
@@ -135,14 +110,10 @@ impl<T: Indexable + Sync + Send + Debug + 'static> RateLimitedContractSyncCursor
             store,
             tip,
             last_tip_update: Instant::now(),
+            caught_up: false,
             eta_calculator: SyncerEtaCalculator::new(index_start_height, tip, ETA_TIME_WINDOW),
-            sync_state: SyncState::new(
-                chunk_size,
-                index_start_height,
-                index_start_height,
-                // The rate limited cursor currently only syncs in the forward direction.
-                SyncDirection::Forward,
-            ),
+            // The rate limited cursor only syncs forward.
+            sync_state: SyncState::new(chunk_size, index_start_height, index_start_height),
             metrics,
             domain: domain.to_owned(),
             idle_sleep_duration,
@@ -189,9 +160,9 @@ impl<T: Indexable + Sync + Send + Debug + 'static> RateLimitedContractSyncCursor
         self.sync_state.chunk_size
     }
 
-    async fn get_next_range(&self) -> Result<Option<RangeInclusive<u32>>> {
-        let tip = self.indexer.get_finalized_block_number().await?;
-        self.sync_state.get_next_range(tip).await
+    async fn get_next_range(&mut self) -> Result<Option<RangeInclusive<u32>>> {
+        self.tip = self.indexer.get_finalized_block_number().await?;
+        self.sync_state.get_next_range(self.tip).await
     }
 
     fn sync_eta(&mut self) -> Duration {
@@ -227,6 +198,8 @@ where
     T: Indexable + Send + Sync + Debug + 'static,
 {
     async fn next_action(&mut self) -> Result<(CursorAction, Duration)> {
+        // Only a fresh tip read with no remaining range proves catch-up.
+        self.caught_up = false;
         let eta = self.sync_eta();
 
         let rate_limit = self.get_rate_limit().await?;
@@ -237,6 +210,7 @@ where
         if let Some(range) = self.get_next_range().await? {
             return Ok((CursorAction::Query(range), eta));
         } else {
+            self.caught_up = true;
             return Ok((CursorAction::Sleep(self.idle_sleep_duration), eta));
         }
     }
@@ -245,14 +219,19 @@ where
         self.sync_state.next_block.saturating_sub(1)
     }
 
+    fn is_caught_up(&self) -> bool {
+        self.caught_up
+    }
+
     async fn update(
         &mut self,
         _: Vec<(Indexed<T>, LogMeta)>,
         range: RangeInclusive<u32>,
     ) -> Result<()> {
         self.update_metrics().await;
-        // Store a relatively conservative view of the high watermark, which should allow a single watermark to be
-        // safely shared across multiple cursors, so long as they are running sufficiently in sync
+        // Keep a conservative replay range for this cursor. The durable store
+        // must scope its watermark to this event: another worker can lag by
+        // arbitrarily many ranges, so a shared maximum is not a safe checkpoint.
         self.store
             .store_high_watermark(u32::max(
                 self.sync_state.start_block,
@@ -268,6 +247,7 @@ where
                 // we retrieved a new tip value, go ahead and update.
                 self.last_tip_update = Instant::now();
                 self.tip = tip;
+                self.caught_up = self.sync_state.next_block > tip;
                 Ok(())
             }
             Err(e) => {
@@ -444,6 +424,78 @@ pub(crate) mod test {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn relative_start_before_genesis_is_clamped_without_losing_watermark() {
+        for (tip, from, watermark, expected) in [
+            (5_000, -10_000, None, 0),
+            (5_000, -5_000, None, 0),
+            (100_000, -5_000, None, 95_000),
+            (5_000, i64::MIN, None, 0),
+            (5_000, -10_000, Some(100), 100),
+        ] {
+            let mut indexer = MockIndexer::<MockIndexable>::new();
+            indexer
+                .expect_get_finalized_block_number()
+                .returning(move || Ok(tip));
+            let cursor = RateLimitedContractSyncCursor::new(
+                Arc::new(indexer),
+                Arc::new(mock_cursor_metrics()),
+                &HyperlaneDomain::new_test_domain("test"),
+                Arc::new(MockDb::new()),
+                CHUNK_SIZE,
+                from,
+                watermark,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .expect("test cursor initialization");
+            assert_eq!(cursor.sync_state.start_block, expected);
+            assert_eq!(cursor.sync_state.next_block, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn advancing_tip_requires_completed_query_and_fresh_catchup_check() {
+        let mut cursor =
+            mock_rate_limited_cursor::<MockIndexable>(Some(vec![100, 110, 110, 110])).await;
+        cursor.sync_state.next_block = 101;
+        cursor.last_tip_update = Instant::now() - Duration::from_secs(31);
+
+        let (action, _) = cursor.next_action().await.unwrap();
+        let CursorAction::Query(range) = action else {
+            panic!("Expected the newly available range");
+        };
+        assert_eq!(range, 101..=110);
+        assert!(
+            !cursor.is_caught_up(),
+            "an unfinished range cannot authorize cutover"
+        );
+        cursor.update(vec![], range).await.unwrap();
+        assert!(
+            cursor.is_caught_up(),
+            "completed range covers the fresh tip"
+        );
+
+        cursor.last_tip_update = Instant::now() - Duration::from_secs(31);
+        assert!(matches!(
+            cursor.next_action().await.unwrap().0,
+            CursorAction::Sleep(_)
+        ));
+        assert!(cursor.is_caught_up());
+        assert_eq!(cursor.latest_queried_block(), 110);
+
+        cursor.last_tip_update = Instant::now();
+        assert!(matches!(
+            cursor.next_action().await.unwrap().0,
+            CursorAction::Sleep(_)
+        ));
+        assert!(
+            !cursor.is_caught_up(),
+            "cached-tip sleeps must not renew readiness"
+        );
     }
 
     #[tokio::test]

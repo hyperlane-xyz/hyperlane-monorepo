@@ -27,6 +27,11 @@ pub trait CheckpointSyncer: Debug + Send + Sync {
     }
     /// Read the highest index of this Syncer
     async fn latest_index(&self) -> Result<Option<u32>>;
+    /// Check for checkpoint objects written before the first latest-index update.
+    /// Unimplemented stores fail closed and rebuild history on restart.
+    async fn has_checkpoint_objects(&self) -> Result<bool> {
+        Err(Report::msg("Checkpoint inventory is unavailable"))
+    }
     /// Writes the highest index of this Syncer
     async fn write_latest_index(&self, index: u32) -> Result<()>;
     /// Update the latest index of this syncer if necessary
@@ -56,6 +61,10 @@ pub trait CheckpointSyncer: Debug + Send + Sync {
     async fn write_announcement(&self, signed_announcement: &SignedAnnouncement) -> Result<()>;
     /// Return the announcement storage location for this syncer
     fn announcement_location(&self) -> String;
+    /// Return the public checkpoint location for an index, or `local` for local storage.
+    fn checkpoint_location(&self, _index: u32) -> Option<String> {
+        None
+    }
     /// If a bigger than expected reorg was detected on the validated chain, this flag can be set to inform
     /// the validator agent to stop publishing checkpoints. Once any remediation is done, this flag can be reset
     /// to resume operation.
@@ -67,4 +76,10 @@ pub trait CheckpointSyncer: Debug + Send + Sync {
     }
     /// Read the reorg status of the chain being validated
     async fn reorg_status(&self) -> Result<ReorgEventResponse>;
+
+    /// Read the reorg flag at the validator's announced storage location.
+    /// Backends with additional legacy paths may override this for relayer checks.
+    async fn reorg_status_at_announced_location(&self) -> Result<ReorgEventResponse> {
+        self.reorg_status().await
+    }
 }

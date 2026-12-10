@@ -86,7 +86,9 @@ export function createWarpTokenWriter(
 ): WarpTokenWriter {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
   const artifactManager: IRawWarpArtifactManager =
-    protocolProvider.createWarpArtifactManager(chainMetadata);
+    protocolProvider.createWarpArtifactManager(chainMetadata, {
+      readProvider: signer.getProvider(),
+    });
 
   return new WarpTokenWriter(
     artifactManager,
@@ -101,7 +103,8 @@ export function createWarpTokenWriter(
  * It delegates to protocol-specific artifact writers for individual warp token types.
  *
  * Key features:
- * - Extends WarpTokenReader to inherit read() functionality
+ * - Extends WarpTokenReader to inherit read() functionality, passing the
+ *   signer's provider as `readProvider` to the nested ISM/hook/fee readers
  * - Works with pure Artifact API (WarpArtifactConfig)
  * - Handles nested ISM deployment after warp token deployment
  * - Delegates to typed writers from artifact manager for specific warp token types
@@ -120,7 +123,9 @@ export class WarpTokenWriter
     protected override readonly chainLookup: ChainLookup,
     protected readonly signer: ISigner<AnnotatedTx, TxReceipt>,
   ) {
-    super(artifactManager, chainMetadata, chainLookup);
+    super(artifactManager, chainMetadata, chainLookup, {
+      readProvider: signer.getProvider(),
+    });
     this.ismWriter = createIsmWriter(chainMetadata, chainLookup, signer);
     this.hookWriterFactory = (mailbox) =>
       createHookWriter(chainMetadata, chainLookup, signer, { mailbox });

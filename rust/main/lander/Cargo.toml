@@ -20,6 +20,7 @@ hyperlane-tron = { path = "../chains/hyperlane-tron" }
 
 async-trait.workspace = true
 chrono.workspace = true
+dashmap.workspace = true
 derive-new.workspace = true
 ethers.workspace = true
 ethers-core.workspace = true
@@ -44,7 +45,7 @@ url = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
 
 # Radix dependencies
-ethers-prometheus = { path = "../ethers-prometheus", features = ["serde"] }
+ethers-prometheus = { path = "../ethers-prometheus" }
 core-api-client = { workspace = true }
 gateway-api-client = { workspace = true }
 radix-common = { workspace = true }

@@ -1,8 +1,10 @@
 import {
+  ArtifactManagerReadContext,
   ChainMetadataForAltVM,
   getProtocolProvider,
 } from '@hyperlane-xyz/provider-sdk';
-import { assert } from '@hyperlane-xyz/utils';
+import { IProvider } from '@hyperlane-xyz/provider-sdk/altvm';
+import { assert, isNullish } from '@hyperlane-xyz/utils';
 import {
   Artifact,
   ArtifactReader,
@@ -42,19 +44,25 @@ import { IsmReader, createIsmReader } from '../ism/generic-ism.js';
 /**
  * Generic Warp Token Reader that can read any warp token type by detecting its type
  * and expanding nested ISM artifacts if present.
+ *
+ * `context` is passed to the nested ISM, hook and fee readers.
+ * See `ArtifactManagerReadContext` (provider-sdk) for `readProvider`.
  */
 export class WarpTokenReader implements ArtifactReader<
   WarpArtifactConfig,
   DeployedWarpAddress
 > {
   protected readonly ismReader: IsmReader;
+  protected readonly readProvider: IProvider | undefined;
 
   constructor(
     protected readonly artifactManager: IRawWarpArtifactManager,
     protected readonly chainMetadata: ChainMetadataForAltVM,
     protected readonly chainLookup: ChainLookup,
+    context?: ArtifactManagerReadContext,
   ) {
-    this.ismReader = createIsmReader(chainMetadata, chainLookup);
+    this.readProvider = context?.readProvider;
+    this.ismReader = createIsmReader(chainMetadata, chainLookup, context);
   }
 
   async read(address: string): Promise<DeployedWarpArtifact> {
@@ -62,9 +70,14 @@ export class WarpTokenReader implements ArtifactReader<
     const rawArtifact = await this.artifactManager.readWarpToken(address);
 
     // Create hook reader with mailbox context from the warp config
-    const hookReader = createHookReader(this.chainMetadata, this.chainLookup, {
-      mailbox: rawArtifact.config.mailbox,
-    });
+    const { mailbox } = rawArtifact.config;
+    const hookReader = createHookReader(
+      this.chainMetadata,
+      this.chainLookup,
+      isNullish(this.readProvider)
+        ? { mailbox }
+        : { mailbox, readProvider: this.readProvider },
+    );
 
     // Expand nested ISM artifact if present
     const expandedIsmArtifact = await this.expandIsmArtifact(
@@ -169,8 +182,14 @@ export class WarpTokenReader implements ArtifactReader<
     }
 
     if (isArtifactUnderived(feeArtifact)) {
-      const context = buildFeeReadContextFromWarpArtifactConfig(warpConfig);
-      const feeReader = createFeeReader(this.chainMetadata, context);
+      const { knownRoutersPerDomain } =
+        buildFeeReadContextFromWarpArtifactConfig(warpConfig);
+      const feeReader = createFeeReader(
+        this.chainMetadata,
+        isNullish(this.readProvider)
+          ? { knownRoutersPerDomain }
+          : { knownRoutersPerDomain, readProvider: this.readProvider },
+      );
       assert(
         feeReader,
         `Fee artifact present on warp config but protocol ${this.chainMetadata.protocol} has no fee artifact manager`,

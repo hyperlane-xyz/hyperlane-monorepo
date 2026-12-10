@@ -99,18 +99,6 @@ spec:
           - name: HYP_CACHEDEFAULTEXPIRATIONSECONDS
             value: {{ . | quote }}
           {{- end }}
-          {{- with .Values.hyperlane.relayer.mixing }}
-          {{- if .enabled }}
-          - name: HYPERLANE_RELAYER_MIXING_ENABLED
-            value: "true"
-          - name: HYPERLANE_RELAYER_MIXING_SALT
-            value: {{ .salt | quote }}
-          {{- end }}
-          {{- end }}
-          {{- with .Values.hyperlane.relayer.environmentVariableEndpointEnabled }}
-          - name: HYPERLANE_RELAYER_ENVIRONMENT_VARIABLE_ENDPOINT_ENABLED
-            value: {{ . | quote }}
-          {{- end }}
           {{- with .Values.hyperlane.relayer.maxSubmitQueueLength }}
           - name: HYP_MAXSUBMITQUEUELENGTH
             value: {{ . | quote }}

@@ -3,8 +3,8 @@
     "amount": "0.04525",
     "decimals": 9
   },
-  "adichain": {
-    "amount": "1104.0",
+  "aevo": {
+    "amount": "0.00100025",
     "decimals": 9
   },
   "aleo": {
@@ -31,24 +31,8 @@
     "amount": "0.006",
     "decimals": 9
   },
-  "berachain": {
-    "amount": "1.030812584",
-    "decimals": 9
-  },
-  "blast": {
-    "amount": "0.001001723",
-    "decimals": 9
-  },
-  "bob": {
-    "amount": "0.001000252",
-    "decimals": 9
-  },
   "bsc": {
     "amount": "0.1",
-    "decimals": 9
-  },
-  "carrchain": {
-    "amount": "100000.0",
     "decimals": 9
   },
   "celestia": {
@@ -61,6 +45,10 @@
   },
   "citrea": {
     "amount": "0.0010001",
+    "decimals": 9
+  },
+  "collect": {
+    "amount": "0.001000252",
     "decimals": 9
   },
   "coti": {
@@ -79,20 +67,20 @@
     "amount": "10.000000007",
     "decimals": 9
   },
+  "elysium": {
+    "amount": "0.1",
+    "decimals": 9
+  },
   "eni": {
     "amount": "108.9",
     "decimals": 9
   },
   "ethereum": {
-    "amount": "0.04210292",
+    "amount": "0.5",
     "decimals": 9
   },
   "fluent": {
     "amount": "0.001000007",
-    "decimals": 9
-  },
-  "forma": {
-    "amount": "19.0",
     "decimals": 9
   },
   "fraxtal": {
@@ -143,10 +131,6 @@
     "amount": "0.098465617",
     "decimals": 9
   },
-  "lisk": {
-    "amount": "0.001001015",
-    "decimals": 9
-  },
   "lukso": {
     "amount": "1.0",
     "decimals": 9
@@ -157,10 +141,6 @@
   },
   "mantra": {
     "amount": "11.25",
-    "decimals": 9
-  },
-  "megaeth": {
-    "amount": "0.002",
     "decimals": 9
   },
   "metal": {
@@ -187,16 +167,8 @@
     "amount": "102.0",
     "decimals": 9
   },
-  "nesa": {
-    "amount": "1.125",
-    "decimals": 9
-  },
   "nesachain": {
     "amount": "1.125",
-    "decimals": 9
-  },
-  "nexus": {
-    "amount": "1.000000007",
     "decimals": 9
   },
   "optimism": {
@@ -227,21 +199,13 @@
     "amount": "0.1",
     "decimals": 9
   },
-  "sei": {
-    "amount": "11.0",
-    "decimals": 9
-  },
   "solanamainnet": {
-    "amount": "1.05555556",
-    "decimals": 1
+    "amount": "1.15",
+    "decimals": 0
   },
   "solaxy": {
     "amount": "0.5",
     "decimals": 1
-  },
-  "somnia": {
-    "amount": "6.0",
-    "decimals": 9
   },
   "soneium": {
     "amount": "0.001999792",
@@ -267,17 +231,9 @@
     "amount": "10.0",
     "decimals": 9
   },
-  "tac": {
-    "amount": "450.0",
-    "decimals": 9
-  },
-  "taiko": {
-    "amount": "0.125",
-    "decimals": 9
-  },
-  "tea": {
-    "amount": "0.0011",
-    "decimals": 9
+  "tempo": {
+    "amount": "0.0000000006",
+    "decimals": 6
   },
   "tron": {
     "amount": "0.0000001",
@@ -301,10 +257,6 @@
   },
   "zerogravity": {
     "amount": "19.15210198",
-    "decimals": 9
-  },
-  "zksync": {
-    "amount": "0.04525",
     "decimals": 9
   }
 }

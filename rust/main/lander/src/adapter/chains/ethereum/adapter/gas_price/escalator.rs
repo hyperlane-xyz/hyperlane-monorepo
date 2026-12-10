@@ -16,10 +16,14 @@ const GAS_PRICE_CAP_MULTIPLIER: u32 = 3;
 /// Escalates gas price using a 4-step process:
 /// 1. Escalate old price by 10% to help stuck transactions
 /// 2. Use max of escalated and newly estimated price (market responsiveness)
-/// 3. Cap at gas_price_cap_multiplier × new_estimated_price (prevent runaway costs)
+/// 3. Cap at gas_price_cap_multiplier × new_estimated_price (prevent runaway costs).
+///    For EIP-1559, `priority_fee_escalation_floor` floors the tip and max fee
+///    estimates both caps are computed from, so a low fresh tip cannot pin a
+///    replacement at its old tip. Flooring both keeps the tip at or below max fee.
 /// 4. Ensure result ≥ old price (RBF compatibility)
 ///
-/// Formula: Max(Min(Max(Escalate(oldGasPrice), newEstimatedGasPrice), cap_multiplier × newEstimatedGasPrice), oldGasPrice)
+/// Formula: Max(Min(Max(Escalate(oldGasPrice), newEstimatedGasPrice), cap_multiplier × Max(newEstimatedGasPrice, capFloor)), oldGasPrice)
+/// where capFloor is `priority_fee_escalation_floor` for both EIP-1559 legs and zero otherwise.
 pub fn escalate_gas_price_if_needed(
     old_gas_price: &GasPrice,
     estimated_gas_price: &GasPrice,
@@ -56,6 +60,7 @@ pub fn escalate_gas_price_if_needed(
             let escalated_gas_price = get_escalated_price_from_old_and_new(
                 old_gas_price,
                 estimated_gas_price,
+                None,
                 transaction_overrides,
             );
             debug!(
@@ -83,12 +88,14 @@ pub fn escalate_gas_price_if_needed(
             let escalated_max_fee_per_gas = get_escalated_price_from_old_and_new(
                 old_max_fee,
                 estimated_max_fee,
+                transaction_overrides.priority_fee_escalation_floor.as_ref(),
                 transaction_overrides,
             );
 
             let escalated_max_priority_fee_per_gas = get_escalated_price_from_old_and_new(
                 old_max_priority_fee,
                 estimated_max_priority_fee,
+                transaction_overrides.priority_fee_escalation_floor.as_ref(),
                 transaction_overrides,
             );
 
@@ -118,6 +125,7 @@ pub fn escalate_gas_price_if_needed(
 fn get_escalated_price_from_old_and_new(
     old_gas_price: &U256,
     new_gas_price: &U256,
+    cap_floor: Option<&U256>,
     transaction_overrides: &TransactionOverrides,
 ) -> U256 {
     // Step 1: Calculate escalated price (old price * 1.1)
@@ -134,7 +142,8 @@ fn get_escalated_price_from_old_and_new(
     let multiplier = transaction_overrides
         .gas_price_cap_multiplier
         .unwrap_or_else(|| U256::from(GAS_PRICE_CAP_MULTIPLIER));
-    let escalation_cap = new_gas_price.saturating_mul(multiplier);
+    let cap_base = cap_floor.map_or(*new_gas_price, |floor| (*new_gas_price).max(*floor));
+    let escalation_cap = cap_base.saturating_mul(multiplier);
     let capped_price = competitive_price.min(escalation_cap);
 
     // Step 4: Ensure price never goes backwards (RBF compatibility)
@@ -187,6 +196,92 @@ mod tests {
         };
 
         assert_eq!(res, expected);
+    }
+
+    const GWEI: u64 = 1_000_000_000;
+
+    fn eip1559(max_fee: u64, max_priority_fee: u64) -> GasPrice {
+        GasPrice::Eip1559 {
+            max_fee: U256::from(max_fee),
+            max_priority_fee: U256::from(max_priority_fee),
+        }
+    }
+
+    #[test]
+    fn test_low_fresh_tip_cannot_pin_a_replacement_at_its_old_tip() {
+        // A tip sent under the old 1 gwei floor, replaced when p50 is 0.14 gwei.
+        let pending = eip1559(40 * GWEI, GWEI);
+        let fresh = eip1559(30 * GWEI, 140_000_000);
+
+        // Without the floor the 3x cap (0.42 gwei) pins the tip at 1 gwei,
+        // which nodes reject as an underpriced replacement.
+        let unfloored =
+            escalate_gas_price_if_needed(&pending, &fresh, &default_transaction_overrides());
+        assert_eq!(unfloored, eip1559(44 * GWEI, GWEI));
+
+        let floored = escalate_gas_price_if_needed(
+            &pending,
+            &fresh,
+            &TransactionOverrides {
+                priority_fee_escalation_floor: Some(U256::from(GWEI)),
+                ..default_transaction_overrides()
+            },
+        );
+        // The tip rises by the 10% bump and stays under the floored 3 gwei cap;
+        // the max fee is unchanged by the tip floor.
+        assert_eq!(floored, eip1559(44 * GWEI, 1_100_000_000));
+    }
+
+    #[test]
+    fn test_escalation_floor_keeps_the_tip_within_max_fee_at_a_low_base_fee() {
+        // Base fee 0.2 gwei, p50 tip 0.14 gwei: fresh max fee is 0.54 gwei, under the floor.
+        let overrides = TransactionOverrides {
+            priority_fee_escalation_floor: Some(U256::from(GWEI)),
+            ..default_transaction_overrides()
+        };
+        let fresh = eip1559(540_000_000, 140_000_000);
+
+        // A tip sent under the old 1 gwei floor: both legs take the 10% bump.
+        let pending = eip1559(1_400_000_000, GWEI);
+        assert_eq!(
+            escalate_gas_price_if_needed(&pending, &fresh, &overrides),
+            eip1559(1_540_000_000, 1_100_000_000)
+        );
+
+        // Lander writes each escalation back before sending, and retries an
+        // underpriced replacement, so rounds compound. The tip must never pass
+        // max fee, which nodes reject outright.
+        for start in [pending, fresh.clone()] {
+            let mut price = start;
+            for _ in 0..40 {
+                price = escalate_gas_price_if_needed(&price, &fresh, &overrides);
+                let GasPrice::Eip1559 {
+                    max_fee,
+                    max_priority_fee,
+                } = price
+                else {
+                    panic!("expected an EIP-1559 price");
+                };
+                assert!(
+                    max_priority_fee <= max_fee,
+                    "{max_priority_fee} > {max_fee}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_escalation_floor_does_not_raise_a_low_tip() {
+        let overrides = TransactionOverrides {
+            priority_fee_escalation_floor: Some(U256::from(GWEI)),
+            ..default_transaction_overrides()
+        };
+        let pending = eip1559(40 * GWEI, 140_000_000);
+        let fresh = eip1559(30 * GWEI, 140_000_000);
+        assert_eq!(
+            escalate_gas_price_if_needed(&pending, &fresh, &overrides),
+            eip1559(44 * GWEI, 154_000_000)
+        );
     }
 
     #[test]

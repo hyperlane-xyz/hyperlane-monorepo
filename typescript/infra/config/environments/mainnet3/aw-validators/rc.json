@@ -8,9 +8,6 @@
   "base": {
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },
-  "blast": {
-    "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
-  },
   "bsc": {
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },
@@ -35,9 +32,6 @@
   "linea": {
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },
-  "lisk": {
-    "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
-  },
   "lukso": {
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },
@@ -51,9 +45,6 @@
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },
   "polygon": {
-    "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
-  },
-  "sei": {
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },
   "solanamainnet": {

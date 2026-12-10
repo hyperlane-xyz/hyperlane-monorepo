@@ -23,8 +23,6 @@ export class AleoSigner
   extends AleoProvider
   implements AltVM.ISigner<AleoTransaction, AleoReceipt>
 {
-  private static readonly WARP_SUFFIX_ALREADY_DEPLOYED_ERROR =
-    'already deployed, please choose another suffix';
   private readonly programManager: AnyProgramManager;
 
   static async connectWithSigner(
@@ -93,30 +91,16 @@ export class AleoSigner
       return 'credits';
     }
 
-    // If a file override is set, validate the override program isn't already deployed
+    // Explicit program IDs can resume at init after a previous deployment.
     const warpProgram =
       tokenType === TokenType.collateral ? 'hyp_collateral' : 'hyp_synthetic';
-    const overrideProgramId = getFileOverrideProgramId(warpProgram);
-    if (overrideProgramId) {
-      const isDeployed = await this.isProgramDeployed(overrideProgramId);
-      assert(
-        !isDeployed,
-        `${overrideProgramId} ${AleoSigner.WARP_SUFFIX_ALREADY_DEPLOYED_ERROR}`,
-      );
-      return ''; // suffix unused — program name comes from the override file
+    if (getFileOverrideProgramId(warpProgram) || this.skipSuffixes) {
+      return '';
     }
 
     const configuredSuffix = preferredSuffix || this.warpSuffix;
 
     if (configuredSuffix) {
-      const tokenProgramId = `${this.prefix}_warp_token_${configuredSuffix}.aleo`;
-
-      const isAlreadyDeployed = await this.isProgramDeployed(tokenProgramId);
-      assert(
-        !isAlreadyDeployed,
-        `Warp route with suffix ${configuredSuffix} ${AleoSigner.WARP_SUFFIX_ALREADY_DEPLOYED_ERROR}`,
-      );
-
       return configuredSuffix;
     }
 
@@ -181,6 +165,10 @@ export class AleoSigner
     }
 
     return programs.reduce((acc, p) => ({ ...acc, [p.name]: p.id }), {});
+  }
+
+  getProvider(): AltVM.IProvider<AleoTransaction> {
+    return this;
   }
 
   getSignerAddress(): string {

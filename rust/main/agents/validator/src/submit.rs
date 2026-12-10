@@ -1,15 +1,13 @@
+use eyre::{ensure, ContextCompat};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::vec;
 
 use futures::{future::join_all, FutureExt, StreamExt};
-use prometheus::IntGauge;
+use prometheus::{IntCounter, IntGauge};
 use tokio::{
-    sync::{watch, Notify},
+    sync::{oneshot, watch, Notify},
     time::sleep,
 };
 use tracing::{debug, error, info, warn};
@@ -20,7 +18,7 @@ use hyperlane_core::rpc_clients::call_and_retry_indefinitely;
 use hyperlane_core::{
     accumulator::incremental::{IncrementalMerkle, MerkleTreeSnapshot},
     Checkpoint, CheckpointAtBlock, CheckpointWithMessageId, HyperlaneChain, HyperlaneContract,
-    HyperlaneDomain, HyperlaneSignerExt, IncrementalMerkleAtBlock, H256,
+    HyperlaneDomain, HyperlaneSignerExt, IncrementalMerkleAtBlock, MerkleTreeInsertion, H256,
 };
 use hyperlane_core::{
     ChainResult, HyperlaneSigner, MerkleTreeHook, ReorgEvent, ReorgPeriod, SignedType,
@@ -28,17 +26,41 @@ use hyperlane_core::{
 use hyperlane_ethereum::{Signers, SingletonSignerHandle};
 
 use crate::checkpoint_consensus::{CheckpointConsensus, CheckpointReader};
-use crate::merkle_tree_hook_sync::{MerkleTreeRpcRecovery, RecoveryProgress};
+use crate::merkle_tree_hook_sync::{MerkleTreeRecovery, RecoveryProgress};
 use crate::reorg_reporter::ReorgReporter;
 use crate::server::ValidatorReadiness;
 
+pub(crate) struct VerifiedStart {
+    previous_tree: IncrementalMerkle,
+    last_insertion: (MerkleTreeInsertion, u64),
+}
+
+impl VerifiedStart {
+    /// The signing worker reads this leaf from RocksDB even if the socket is offline.
+    pub(crate) fn resume(
+        self,
+        db: &hyperlane_base::db::HyperlaneRocksDB,
+    ) -> eyre::Result<IncrementalMerkle> {
+        let (leaf, height) = self.last_insertion;
+        db.process_tree_insertion(&leaf, height)?;
+        Ok(self.previous_tree)
+    }
+}
+
 const IDLE_CHECKPOINT_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
+
+// A confirmed insertion can arrive before the RPC quorum sees its block.
+const CHECKPOINT_LAG_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 const CHECKPOINT_SAMPLE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 const CHECKPOINT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const REORG_STATUS_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+
+const REORG_STATUS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+const REORG_REPORT_TIMEOUT: Duration = Duration::from_secs(20);
 
 const CHECKPOINT_SUBMISSION_CHUNK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -151,14 +173,16 @@ pub(crate) struct ValidatorSubmitter {
     signer: Signers,
     merkle_tree_hook: Arc<dyn MerkleTreeHook>,
     checkpoint_syncer: Arc<dyn CheckpointSyncer>,
+    // Classic live and historical workers share the storage read/compare/write.
+    latest_index_lock: Arc<tokio::sync::Mutex<()>>,
     db: Arc<dyn HyperlaneDb>,
     metrics: ValidatorSubmitterMetrics,
     max_sign_concurrency: usize,
     reorg_reporter: Option<Arc<dyn ReorgReporter>>,
     readiness: Arc<ValidatorReadiness>,
+    reorg_halt: watch::Sender<bool>,
     checkpoint_wake: Option<Arc<Notify>>,
-    websocket_healthy: Option<Arc<AtomicBool>>,
-    rpc_recovery: Option<MerkleTreeRpcRecovery>,
+    insertion_recovery: Option<MerkleTreeRecovery>,
     recovery_progress: Arc<tokio::sync::Mutex<RecoveryProgress>>,
     historical_publication: bool,
     checkpoint_consensus: CheckpointConsensus,
@@ -190,14 +214,15 @@ impl ValidatorSubmitter {
             singleton_signer,
             signer,
             checkpoint_syncer,
+            latest_index_lock: Arc::default(),
             db,
             metrics,
             max_sign_concurrency,
             reorg_reporter,
             readiness,
+            reorg_halt: watch::channel(false).0,
             checkpoint_wake: None,
-            websocket_healthy: None,
-            rpc_recovery: None,
+            insertion_recovery: None,
             recovery_progress: Arc::default(),
             historical_publication: false,
             checkpoint_consensus: CheckpointConsensus::Majority,
@@ -209,31 +234,66 @@ impl ValidatorSubmitter {
         self
     }
 
-    pub(crate) fn with_websocket_health(mut self, health: Option<Arc<AtomicBool>>) -> Self {
-        self.websocket_healthy = health;
+    pub(crate) fn with_insertion_recovery(mut self, recovery: MerkleTreeRecovery) -> Self {
+        self.insertion_recovery = Some(recovery);
         self
     }
 
-    fn websocket_is_healthy(&self) -> bool {
-        self.websocket_healthy
-            .as_ref()
-            .is_some_and(|health| health.load(Ordering::Acquire))
+    fn has_pending_insertion(&self, next_index: u32) -> bool {
+        self.db
+            .retrieve_merkle_tree_insertion_by_leaf_index(&next_index)
+            .expect("Failed to fetch merkle tree insertion")
+            .is_some()
     }
 
-    pub(crate) fn with_rpc_recovery(mut self, recovery: MerkleTreeRpcRecovery) -> Self {
-        self.rpc_recovery = Some(recovery);
-        self
+    /// Both indexers persist before notifying. With no notification source, poll
+    /// the local DB at the configured RPC-indexing interval, not the RPC endpoint.
+    async fn wait_for_checkpoint_work(
+        &self,
+        next_index: u32,
+        last_rpc_audit: tokio::time::Instant,
+    ) {
+        while !self.has_pending_insertion(next_index) {
+            let audit_wait = if next_index == 0 {
+                IDLE_CHECKPOINT_AUDIT_INTERVAL
+            } else {
+                IDLE_CHECKPOINT_AUDIT_INTERVAL.saturating_sub(last_rpc_audit.elapsed())
+            };
+            if audit_wait.is_zero() {
+                return;
+            }
+            let wait = if self.checkpoint_wake.is_some() {
+                audit_wait
+            } else {
+                audit_wait.min(self.interval)
+            };
+            self.wait_for_checkpoint_check(wait).await;
+        }
     }
 
-    async fn wait_for_checkpoint_check(&self) {
+    async fn wait_for_checkpoint_check(&self, duration: Duration) {
         if let Some(checkpoint_wake) = &self.checkpoint_wake {
             tokio::select! {
-                _ = sleep(self.interval) => {}
+                _ = sleep(duration) => {}
                 _ = checkpoint_wake.notified() => {}
             }
         } else {
-            sleep(self.interval).await;
+            sleep(duration).await;
         }
+    }
+
+    fn checkpoint_lag_retry_interval(&self) -> Duration {
+        if self.checkpoint_wake.is_some() {
+            CHECKPOINT_LAG_RETRY_INTERVAL.min(self.interval)
+        } else {
+            self.interval
+        }
+    }
+
+    /// Keep the first stale retry fast, then back off until checkpoint progress resets it.
+    async fn wait_for_checkpoint_lag(&self, retry_interval: &mut Duration) {
+        sleep(*retry_interval).await;
+        *retry_interval = retry_interval.saturating_mul(2).min(self.interval);
     }
 
     fn checkpoint(&self, root: H256, index: u32) -> Checkpoint {
@@ -254,12 +314,13 @@ impl ValidatorSubmitter {
         }
     }
 
-    /// Submits signed checkpoints from index 0 until the target checkpoint (inclusive).
-    /// Runs idly forever once the target checkpoint is reached to avoid exiting the task.
+    /// Submits signed checkpoints from `tree` until the target checkpoint (inclusive),
+    /// then releases the tip worker's snapshot writes through `prefix_published`.
     pub(crate) async fn backfill_checkpoint_submitter(
         mut self,
         target_checkpoint: CheckpointAtBlock,
         mut tree: IncrementalMerkle,
+        prefix_published: oneshot::Sender<()>,
     ) {
         self.start_historical_publication(&tree);
         self.submit_checkpoints_until_correctness_checkpoint(&mut tree, &target_checkpoint)
@@ -268,8 +329,7 @@ impl ValidatorSubmitter {
         match MerkleTreeSnapshot::capture(&tree) {
             Ok(snapshot) => {
                 if let Err(err) = self
-                    .checkpoint_syncer
-                    .write_merkle_snapshot(&snapshot)
+                    .unless_reorg(self.checkpoint_syncer.write_merkle_snapshot(&snapshot))
                     .await
                 {
                     warn!(
@@ -283,6 +343,9 @@ impl ValidatorSubmitter {
                 warn!(?err, "Failed to capture merkle snapshot");
             }
         }
+        // Every checkpoint through the target is durable, and this worker's own
+        // snapshot write has finished, so later tip snapshots cannot be overtaken.
+        let _ = prefix_published.send(());
 
         info!(
             ?target_checkpoint,
@@ -293,8 +356,8 @@ impl ValidatorSubmitter {
         self.metrics.backfill_complete.set(1);
     }
 
-    /// Authenticate the replay frontier before starting indexing.
-    pub(crate) async fn restore_consensus_tree(&self) -> IncrementalMerkle {
+    /// Restore the last authenticated, fully published prefix.
+    pub(crate) async fn restore_published_tree(&self) -> IncrementalMerkle {
         let restored = self.restored_snapshot_tree(u32::MAX).await;
         if restored.is_some() {
             self.readiness.mark_operation_ready("checkpoint_snapshot");
@@ -303,29 +366,304 @@ impl ValidatorSubmitter {
         restored.unwrap_or_default()
     }
 
+    pub(crate) async fn bootstrap_frontier(
+        &self,
+        reader: &CheckpointReader,
+        recovery: &MerkleTreeRecovery,
+        explorer: Option<&crate::explorer::Explorer>,
+    ) -> Option<IncrementalMerkle> {
+        // On retry use the configured recovery source directly. With RPC indexing
+        // allowed, this bypasses a reachable Explorer serving incorrect leaves.
+        for (attempt, api) in [explorer, None].into_iter().enumerate() {
+            if attempt > 0 {
+                sleep(Duration::from_secs(1)).await;
+            }
+            // Each candidate shares a short count-lookup budget across its pages.
+            // It starts at the first RPC count lookup, after any Explorer read.
+            let count_lookup_deadlines: Vec<std::sync::OnceLock<tokio::time::Instant>> =
+                vec![std::sync::OnceLock::new(); reader.endpoint_count()];
+            let deadlines = &count_lookup_deadlines;
+            let bootstrap = async {
+                let start = self
+                    .chain_start(reader, move |slot, first, end, height| {
+                        recovery.frontier_page(api, first, end, height, &deadlines[slot])
+                    })
+                    .await?;
+                start.map(|start| start.resume(&recovery.db)).transpose()
+            };
+            match tokio::time::timeout(Duration::from_secs(45), bootstrap).await {
+                Ok(Ok(tree)) => return tree,
+                Ok(Err(err)) => warn!(?err, "On-chain frontier bootstrap unavailable"),
+                Err(_) => warn!("On-chain frontier bootstrap timed out"),
+            }
+        }
+        None
+    }
+
+    pub(crate) async fn chain_start<F, Fut>(
+        &self,
+        reader: &CheckpointReader,
+        page: F,
+    ) -> eyre::Result<Option<VerifiedStart>>
+    where
+        F: Fn(usize, u32, u32, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = eyre::Result<Vec<(MerkleTreeInsertion, u64)>>>,
+    {
+        let previous = self.checkpoint_syncer.latest_index().await?;
+        // The first checkpoint can be durable before its latest-index pointer.
+        // If storage cannot prove this is a fresh signer, replay from history.
+        if previous.is_some() || self.checkpoint_syncer.has_checkpoint_objects().await? {
+            return Ok(None);
+        }
+        let mut failure = None;
+        // Leave time for the outer bootstrap attempt to observe the failure.
+        let candidate_timeout = Duration::from_secs(40)
+            .checked_div(
+                u32::try_from(reader.endpoint_count()).expect("endpoint count fits in u32"),
+            )
+            .expect("nonempty endpoint set");
+        for slot in 0..reader.endpoint_count() {
+            let verified = tokio::time::timeout(candidate_timeout, async {
+                let candidate = reader.frontier(slot, &self.reorg_period).await?;
+                if candidate.count() == 0 {
+                    return Ok(None);
+                }
+                self.verify_frontier(reader, candidate, &|first, end, height| {
+                    page(slot, first, end, height)
+                })
+                .await
+            })
+            .await;
+            match verified {
+                Err(_) => {
+                    warn!(endpoint_index = slot, "Timed out verifying Merkle frontier");
+                    failure = Some(eyre::eyre!(
+                        "Timed out verifying Merkle frontier from endpoint {slot}"
+                    ));
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        ?err,
+                        endpoint_index = slot,
+                        "Could not verify Merkle frontier"
+                    );
+                    failure = Some(err);
+                }
+                Ok(Ok(None)) => continue,
+                Ok(Ok(Some(start))) => return Ok(Some(start)),
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
+    }
+
+    async fn verify_frontier<F, Fut>(
+        &self,
+        reader: &CheckpointReader,
+        candidate: IncrementalMerkleAtBlock,
+        page: &F,
+    ) -> eyre::Result<Option<VerifiedStart>>
+    where
+        F: Fn(u32, u32, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = eyre::Result<Vec<(MerkleTreeInsertion, u64)>>>,
+    {
+        let expected = self.checkpoint(candidate.root(), candidate.index());
+        let required = reader.consensus.required(reader.endpoint_count());
+        let mut stream = reader.frontier_checkpoint_stream(
+            &self.reorg_period,
+            candidate.block_height,
+            expected,
+            &self.metrics.checkpoint_reads,
+        );
+        let index = expected.index;
+        let mut votes = Vec::new();
+        let mut failure = None;
+        let valid_vote = |vote: &CheckpointAtBlock| {
+            vote.mailbox_domain == expected.mailbox_domain
+                && vote.merkle_tree_hook_address == expected.merkle_tree_hook_address
+                && (index..u32::MAX).contains(&vote.index)
+        };
+        enum FrontierUpdate {
+            Verified(eyre::Result<Box<VerifiedStart>>),
+            Vote(CheckpointAtBlock),
+        }
+        while let Some(vote) = stream.next().await {
+            if !valid_vote(&vote) {
+                continue;
+            }
+            votes.push(vote);
+            if votes.len() < required {
+                continue;
+            }
+            loop {
+                let update = {
+                    let verification =
+                        self.verify_frontier_votes(&candidate, &votes, page, required);
+                    tokio::pin!(verification);
+                    let mut stream_exhausted = false;
+                    loop {
+                        tokio::select! {
+                            result = &mut verification => break FrontierUpdate::Verified(result.map(Box::new)),
+                            vote = stream.next(), if !stream_exhausted => match vote {
+                                Some(vote) if valid_vote(&vote) => break FrontierUpdate::Vote(vote),
+                                Some(_) => {}
+                                None => stream_exhausted = true,
+                            },
+                        }
+                    }
+                };
+                match update {
+                    FrontierUpdate::Verified(Ok(start)) => return Ok(Some(*start)),
+                    FrontierUpdate::Verified(Err(err)) => {
+                        failure = Some(err);
+                        break;
+                    }
+                    // Recheck with the additional vote instead of waiting for a
+                    // distant page that the new vote may make unnecessary.
+                    FrontierUpdate::Vote(vote) => votes.push(vote),
+                }
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => eyre::bail!("Insufficient finalized checkpoints for frontier"),
+        }
+    }
+
+    async fn verify_frontier_votes<F, Fut>(
+        &self,
+        candidate: &IncrementalMerkleAtBlock,
+        votes: &[CheckpointAtBlock],
+        page: &F,
+        required: usize,
+    ) -> eyre::Result<VerifiedStart>
+    where
+        F: Fn(u32, u32, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = eyre::Result<Vec<(MerkleTreeInsertion, u64)>>>,
+    {
+        let mut tree = candidate.tree.clone();
+        let expected = self.checkpoint(tree.root(), tree.index());
+        let index = expected.index;
+        tree.count = index as usize;
+        let start = tree.clone();
+        // Verify the candidate leaf first, then extend through voted indices in
+        // order. A distant tip must not set the scan height for a nearer vote.
+        let end = votes
+            .iter()
+            .map(|v| v.index)
+            .max()
+            .and_then(|index| index.checked_add(1))
+            .context("Invalid frontier vote index")?;
+        let mut next = index;
+        let mut matching = 0usize;
+        let mut last_insertion = None;
+        while next < end {
+            let target = if next == index {
+                index
+            } else {
+                votes
+                    .iter()
+                    .filter(|v| v.index >= next)
+                    .map(|v| v.index)
+                    .min()
+                    .context("Missing next frontier vote")?
+            };
+            let page_end = target
+                .checked_add(1)
+                .context("Invalid frontier vote index")?;
+            let mut heights: Vec<_> = votes
+                .iter()
+                .filter(|v| v.index >= target)
+                .filter_map(|v| v.block_height)
+                .map(Some)
+                .collect();
+            heights.sort_unstable();
+            heights.dedup();
+            if target == index {
+                if let Some(height) = candidate.block_height {
+                    heights.retain(|voted| *voted != Some(height));
+                    heights.insert(0, Some(height));
+                }
+            }
+            let mut failure = eyre::eyre!("Missing frontier insertion {next}");
+            let mut leaves = None;
+            if heights.is_empty() {
+                heights.push(None);
+            }
+            for height in heights {
+                match page(next, page_end, height).await {
+                    Ok(rows) if !rows.is_empty() => {
+                        leaves = Some(rows);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => failure = err,
+                }
+            }
+            let leaves = match leaves {
+                Some(leaves) => leaves,
+                None => return Err(failure),
+            };
+            for (leaf, block) in leaves {
+                ensure!(
+                    leaf.index() == next && next < page_end,
+                    "Non-contiguous frontier insertions"
+                );
+                tree.ingest(leaf.message_id());
+                next = u32::try_from(tree.count())?;
+                if leaf.index() == index {
+                    ensure!(
+                        tree.root() == expected.root,
+                        "Frontier does not authenticate its last leaf"
+                    );
+                    last_insertion = Some((leaf, block));
+                }
+                // Pages end at the next voted index, so only that leaf can match a vote.
+                if leaf.index() == target {
+                    let root = tree.root();
+                    matching = matching.saturating_add(
+                        votes
+                            .iter()
+                            .filter(|v| v.index == leaf.index() && v.root == root)
+                            .count(),
+                    );
+                    if matching >= required {
+                        return Ok(VerifiedStart {
+                            previous_tree: start,
+                            last_insertion: last_insertion.context("Missing frontier tip")?,
+                        });
+                    }
+                }
+            }
+        }
+        eyre::bail!("On-chain frontier disagrees with configured RPC checkpoints")
+    }
+
     /// Authenticate indexed insertions against the configured endpoint threshold. Historical
     /// publication cannot block new verified messages.
     pub(crate) async fn consensus_checkpoint_submitter(
         mut self,
         reader: Arc<CheckpointReader>,
-        restored_tree: IncrementalMerkle,
+        restored_tree: Option<IncrementalMerkle>,
+        live_tree: IncrementalMerkle,
     ) {
         self.checkpoint_consensus = reader.consensus;
         let started = Instant::now();
         let mut initial_verification_complete = false;
-        self.record_tree_progress(&restored_tree).await;
+        self.record_tree_progress(&live_tree).await;
         let (history_target, history_targets) = watch::channel(None);
         let mut history = tokio::task::JoinSet::new();
-        history.spawn(
-            self.clone()
-                .checkpoint_history_submitter(restored_tree.clone(), history_targets),
-        );
-        let mut tree = CheckpointTree::new(restored_tree);
+        history.spawn(self.clone().checkpoint_history_submitter(
+            restored_tree,
+            live_tree.clone(),
+            history_targets,
+        ));
+        let mut tree = CheckpointTree::new(live_tree);
         let mut samples: Option<Vec<Option<CheckpointAtBlock>>> = None;
-        let mut sampled_at = tokio::time::Instant::now();
-        let mut next_rpc_attempt = sampled_at;
-        let mut sampled_batch = None;
         let mut last_rpc_audit = tokio::time::Instant::now();
+        let mut lag_retry_interval = self.checkpoint_lag_retry_interval();
         loop {
             // The single worker is cancelled when the signing task exits.
             if let Some(result) = history.try_join_next() {
@@ -334,27 +672,14 @@ impl ValidatorSubmitter {
             }
             let next_index =
                 u32::try_from(tree.committed.count()).expect("Merkle leaf count fits in u32");
-            // Count/progress probes cannot detect a same-count reorg. Retain a
-            // bounded authenticated root audit even while the stream is healthy.
-            let idle_audit_due = tree.committed.count() > 0
-                && last_rpc_audit.elapsed() >= IDLE_CHECKPOINT_AUDIT_INTERVAL;
-            if (self.rpc_recovery.is_none() || self.websocket_is_healthy())
-                && !idle_audit_due
-                && samples.is_none()
-                && self
-                    .db
-                    .retrieve_merkle_tree_insertion_by_leaf_index(&next_index)
-                    .expect("Failed to fetch merkle tree insertion")
-                    .is_none()
-            {
-                self.wait_for_checkpoint_check().await;
-                continue;
+            if samples.is_none() {
+                self.wait_for_checkpoint_work(next_index, last_rpc_audit)
+                    .await;
             }
-            if samples.is_none() || sampled_at.elapsed() >= CHECKPOINT_SAMPLE_REFRESH_INTERVAL {
-                // Notifications may wake insertion processing immediately, but may
-                // never accelerate checkpoint reads, including after RPC errors.
-                tokio::time::sleep_until(next_rpc_attempt).await;
-                let mut responses = reader.checkpoint_stream(&self.reorg_period);
+            let mut verified_batch = None;
+            if samples.is_none() || last_rpc_audit.elapsed() >= CHECKPOINT_SAMPLE_REFRESH_INTERVAL {
+                let mut responses =
+                    reader.checkpoint_stream(&self.reorg_period, &self.metrics.checkpoint_reads);
                 let mut received = vec![None; reader.endpoint_count()];
                 let mut verified = None;
                 let merge_response =
@@ -426,23 +751,21 @@ impl ValidatorSubmitter {
                         None => responses_done = true,
                     }
                 }
-                last_rpc_audit = tokio::time::Instant::now();
-                next_rpc_attempt = last_rpc_audit
-                    .checked_add(self.interval)
-                    .expect("checkpoint interval fits in Instant");
                 if received.iter().flatten().count() < reader.consensus.required(received.len()) {
                     self.readiness
                         .mark_operation_blocked("checkpoint_consensus_reads");
+                    // Notifications never bypass a failed RPC round's backoff.
+                    sleep(self.interval).await;
                     continue;
                 }
                 self.readiness
                     .mark_operation_ready("checkpoint_consensus_reads");
                 samples = Some(received);
-                sampled_at = tokio::time::Instant::now();
-                sampled_batch = verified;
+                last_rpc_audit = tokio::time::Instant::now();
+                verified_batch = verified;
             }
             let checkpoints = samples.as_ref().expect("checkpoint samples");
-            let mut batch = match sampled_batch.take() {
+            let mut batch = match verified_batch {
                 Some(batch) => batch,
                 None => self.verify_checkpoint_batch(&mut tree, checkpoints).await,
             };
@@ -453,8 +776,20 @@ impl ValidatorSubmitter {
                 }
             }
             match batch {
-                CheckpointBatch::WaitingForInsertions => {}
-                CheckpointBatch::WaitingForRpc => samples = None,
+                CheckpointBatch::WaitingForInsertions => {
+                    let refresh =
+                        CHECKPOINT_SAMPLE_REFRESH_INTERVAL.saturating_sub(last_rpc_audit.elapsed());
+                    let wait = if self.checkpoint_wake.is_some() {
+                        refresh
+                    } else {
+                        refresh.min(self.interval)
+                    };
+                    self.wait_for_checkpoint_check(wait).await;
+                }
+                CheckpointBatch::WaitingForRpc => {
+                    samples = None;
+                    sleep(self.interval).await;
+                }
                 CheckpointBatch::Verified { checkpoint, latest } => {
                     self.readiness.mark_operation_ready("checkpoint_recovery");
                     if !initial_verification_complete {
@@ -469,8 +804,12 @@ impl ValidatorSubmitter {
                         initial_verification_complete = true;
                     }
                     samples = None;
+                    let advanced = latest.is_some();
+                    if advanced {
+                        lag_retry_interval = self.checkpoint_lag_retry_interval();
+                    }
                     if let Some(latest) = latest {
-                        // Older indices are reconstructed by one worker from the DB.
+                        // Publish the tip first, then wake publication of intermediate indices.
                         self.sign_and_submit_checkpoints(std::iter::once(
                             latest.into_checkpoint(checkpoint.checkpoint),
                         ))
@@ -483,76 +822,152 @@ impl ValidatorSubmitter {
                         .latest_checkpoint_processed
                         .set(i64::from(checkpoint.index));
                     self.metrics.reached_initial_consistency.set(1);
+                    if self.checkpoint_wake.is_none()
+                        || (!advanced && self.has_pending_insertion(next_index))
+                    {
+                        self.wait_for_checkpoint_lag(&mut lag_retry_interval).await;
+                    }
                 }
             }
-            self.wait_for_checkpoint_check().await;
         }
     }
 
-    /// Coalesce newer targets while retrying old uploads. There is one worker
-    /// and one pending target, regardless of how long checkpoint storage stalls.
+    /// Publish every intermediate checkpoint from the live frontier independently of
+    /// pre-start history. Each channel retains only the newest target.
     async fn checkpoint_history_submitter(
         mut self,
-        mut tree: IncrementalMerkle,
+        restored: Option<IncrementalMerkle>,
+        mut live: IncrementalMerkle,
         mut targets: watch::Receiver<Option<CheckpointAtBlock>>,
     ) {
-        self.start_historical_publication(&tree);
+        if let Some(tree) = &restored {
+            self.start_historical_publication(tree);
+        }
         let started = Instant::now();
-        let mut initial_publication_complete = false;
-        while targets.changed().await.is_ok() {
-            let target = targets
-                .borrow_and_update()
-                .clone()
-                .expect("verified target");
-            if !initial_publication_complete {
+        // Startup authenticates this frontier by re-ingesting its last leaf.
+        let pre_start_target = restored
+            .as_ref()
+            .is_some_and(|tree| tree.count() < live.count())
+            .then(|| CheckpointAtBlock {
+                checkpoint: self.checkpoint(live.root(), live.index()),
+                block_height: None,
+            });
+        let (published, mut snapshots) = watch::channel(None);
+        let sign_live = async {
+            while targets.changed().await.is_ok() {
+                let target = targets
+                    .borrow_and_update()
+                    .clone()
+                    .expect("verified target");
+                let mut queue = self.verified_checkpoints(&mut live, &target, true).await;
+                // The live verifier already published this target before notifying us.
+                if queue.pop().is_some() && self.historical_publication {
+                    self.metrics.backfill_merkle_tree_leaf_count.inc();
+                }
+                self.submit_checkpoints(
+                    queue
+                        .into_iter()
+                        .map(|q| q.into_checkpoint(target.checkpoint)),
+                    false,
+                )
+                .await;
+                if self.historical_publication {
+                    published.send_replace(Some(live.clone()));
+                }
+            }
+            drop(published);
+        };
+        let finish_history = async {
+            // A live-only run cannot attest to a fully published prefix.
+            let Some(mut restored) = restored else { return };
+            let mut initial = true;
+            if let Some(target) = pre_start_target {
                 info!(
-                    domain = target.mailbox_domain,
-                    reconstructed_leaf_count = tree.count(),
-                    target_leaf_count = u64::from(target.index).saturating_add(1),
+                    reconstructed_leaf_count = restored.count(),
+                    through_index = target.index,
                     "Reconstructing historical checkpoints from cached insertions before publication"
                 );
-            }
-            let mut queue = self.verified_checkpoints(&mut tree, &target).await;
-            // The live submitter published this target before notifying us.
-            if queue.pop().is_some() {
-                self.metrics.backfill_merkle_tree_leaf_count.inc();
-            }
-            self.submit_checkpoints(
-                queue
-                    .into_iter()
-                    .map(|queued| queued.into_checkpoint(target.checkpoint)),
-                false,
-            )
-            .await;
-            // Only this worker writes snapshots, after every covered checkpoint
-            // is durable. Never snapshot the main loop's newer committed tree.
-            self.persist_consensus_snapshot(&tree).await;
-            self.metrics.backfill_complete.set(1);
-            if !initial_publication_complete {
+                let queue = self
+                    .verified_checkpoints(&mut restored, &target, true)
+                    .await;
+                self.submit_checkpoints(
+                    queue
+                        .into_iter()
+                        .map(|q| q.into_checkpoint(target.checkpoint)),
+                    false,
+                )
+                .await;
+                while !self.persist_consensus_snapshot(&restored).await {
+                    sleep(hyperlane_core::rpc_clients::RPC_RETRY_SLEEP_DURATION).await;
+                }
+                let progress = &self.metrics.historical_reconstruction_leaf_count;
+                progress.set(
+                    progress.get().max(
+                        i64::try_from(restored.count()).expect("Merkle leaf count fits in i64"),
+                    ),
+                );
+                self.metrics.backfill_complete.set(1);
                 info!(
-                    domain = target.mailbox_domain,
-                    through_index = target.index,
-                    root = ?tree.root(),
+                    domain = self.merkle_tree_hook.domain().id(),
+                    through_index = restored.index(),
+                    root = ?restored.root(),
                     elapsed = ?started.elapsed(),
                     "Initial historical checkpoint publication complete"
                 );
-                initial_publication_complete = true;
+                initial = false;
             }
-        }
+            while snapshots.changed().await.is_ok() {
+                let mut tree = snapshots
+                    .borrow_and_update()
+                    .clone()
+                    .expect("published tree");
+                // Only a contiguous, durable prefix can be restored on restart.
+                while !self.persist_consensus_snapshot(&tree).await {
+                    sleep(hyperlane_core::rpc_clients::RPC_RETRY_SLEEP_DURATION).await;
+                    if snapshots.has_changed().unwrap_or(false) {
+                        tree = snapshots
+                            .borrow_and_update()
+                            .clone()
+                            .expect("published tree");
+                    }
+                }
+                // Live replay may have finished while reconstruction was waiting on old leaves.
+                let progress = &self.metrics.historical_reconstruction_leaf_count;
+                progress.set(
+                    progress
+                        .get()
+                        .max(i64::from(tree.index()).saturating_add(1)),
+                );
+                self.metrics.backfill_complete.set(1);
+                if initial {
+                    info!(
+                        domain = self.merkle_tree_hook.domain().id(),
+                        through_index = tree.index(),
+                        root = ?tree.root(),
+                        elapsed = ?started.elapsed(),
+                        "Initial historical checkpoint publication complete"
+                    );
+                    initial = false;
+                }
+            }
+        };
+        tokio::join!(sign_live, finish_history);
     }
 
-    async fn persist_consensus_snapshot(&self, tree: &IncrementalMerkle) {
+    async fn persist_consensus_snapshot(&self, tree: &IncrementalMerkle) -> bool {
         let snapshot = MerkleTreeSnapshot::capture(tree).expect("verified nonempty tree");
-        match tokio::time::timeout(
-            REORG_STATUS_WRITE_TIMEOUT,
-            self.checkpoint_syncer.write_merkle_snapshot(&snapshot),
-        )
-        .await
+        match self
+            .unless_reorg(tokio::time::timeout(
+                REORG_STATUS_WRITE_TIMEOUT,
+                self.checkpoint_syncer.write_merkle_snapshot(&snapshot),
+            ))
+            .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => return true,
             Ok(Err(err)) => warn!(?err, "Failed to persist consensus snapshot"),
             Err(_) => warn!("Timed out persisting consensus snapshot"),
         }
+        false
     }
 
     async fn verify_checkpoint_batch(
@@ -730,7 +1145,7 @@ impl ValidatorSubmitter {
         tree: &mut CheckpointTree,
         checkpoints: &[Option<CheckpointAtBlock>],
     ) -> Option<CheckpointBatch> {
-        let recovery = self.rpc_recovery.as_ref()?;
+        let recovery = self.insertion_recovery.as_ref()?;
         // Ignore samples beyond the locally available suffix; a minority's invented
         // high index must not make recovery wait for nonexistent insertions.
         let mut target = checkpoints
@@ -771,10 +1186,7 @@ impl ValidatorSubmitter {
         let indices: BTreeSet<_> = checkpoints.iter().flatten().map(|c| c.index).collect();
         let mut recovered = CheckpointTree::new(tree.committed.clone());
         for (insertion, _) in &leaves {
-            recovered.ingest(
-                insertion.inner().message_id(),
-                indices.contains(&insertion.inner().index()),
-            );
+            recovered.ingest(insertion.message_id(), indices.contains(&insertion.index()));
             self.record_tree_progress(&recovered.accumulated).await;
         }
         let batch = self.evaluate_checkpoint_batch(&mut recovered, checkpoints);
@@ -803,8 +1215,43 @@ impl ValidatorSubmitter {
         Some(batch)
     }
 
-    /// Submits signed checkpoints indefinitely, starting from the `tree`.
-    pub(crate) async fn checkpoint_submitter(mut self, mut tree: IncrementalMerkle) {
+    /// Submits signed checkpoints indefinitely, starting from the `tree`. Snapshots are
+    /// persisted only after `prefix_published` resolves, once every checkpoint before
+    /// `tree` is durable. Without it (a live-only run) no snapshot is written.
+    pub(crate) async fn checkpoint_submitter(
+        self,
+        tree: IncrementalMerkle,
+        prefix_published: Option<oneshot::Receiver<()>>,
+    ) {
+        let Some(prefix_published) = prefix_published else {
+            return self.submit_tip(tree, None).await;
+        };
+        // Keep the newest durable frontier available while storage is retrying.
+        let (published, mut pending) = watch::channel(tree.clone());
+        let signer = self.clone();
+        let persist = async move {
+            // A dropped sender means the prefix was never published.
+            if prefix_published.await.is_err() {
+                return;
+            }
+            while pending.changed().await.is_ok() {
+                loop {
+                    let tree = pending.borrow_and_update().clone();
+                    if self.persist_consensus_snapshot(&tree).await {
+                        break;
+                    }
+                    sleep(hyperlane_core::rpc_clients::RPC_RETRY_SLEEP_DURATION).await;
+                }
+            }
+        };
+        tokio::join!(signer.submit_tip(tree, Some(published)), persist);
+    }
+
+    async fn submit_tip(
+        mut self,
+        mut tree: IncrementalMerkle,
+        snapshots: Option<watch::Sender<IncrementalMerkle>>,
+    ) {
         self.record_tree_progress(&tree).await;
         // How often to log checkpoint info - once every minute
         let checkpoint_info_log_period = Duration::from_secs(60);
@@ -823,38 +1270,23 @@ impl ValidatorSubmitter {
             true
         };
 
-        let mut next_rpc_attempt = tokio::time::Instant::now();
-        let mut last_rpc_audit = next_rpc_attempt;
+        let mut last_rpc_audit = tokio::time::Instant::now();
+        let mut lag_retry_interval = self.checkpoint_lag_retry_interval();
         loop {
-            // A healthy stream wakes us for new insertions. Keep RPC verification
-            // pending until those insertions reach the configured reorg depth.
-            if self.websocket_is_healthy()
-                && last_rpc_audit.elapsed() < IDLE_CHECKPOINT_AUDIT_INTERVAL
-                && self
-                    .db
-                    .retrieve_merkle_tree_insertion_by_leaf_index(
-                        &u32::try_from(tree.count()).expect("Merkle leaf count fits in u32"),
-                    )
-                    .expect("Failed to fetch merkle tree insertion")
-                    .is_none()
-            {
-                self.wait_for_checkpoint_check().await;
-                continue;
-            }
-            // WebSocket notifications may wake pending work, but cannot accelerate RPC reads.
-            tokio::time::sleep_until(next_rpc_attempt).await;
+            let next_index = u32::try_from(tree.count()).expect("Merkle leaf count fits in u32");
+            self.wait_for_checkpoint_work(next_index, last_rpc_audit)
+                .await;
+            let previous_count = tree.count();
             // Lag by reorg period because this is our correctness checkpoint.
             let latest_checkpoint = call_and_retry_indefinitely(|| {
                 let merkle_tree_hook = self.merkle_tree_hook.clone();
                 let reorg_period = self.reorg_period.clone();
+                self.metrics.checkpoint_reads.inc();
                 Box::pin(async move { merkle_tree_hook.latest_checkpoint(&reorg_period).await })
             })
             .await;
 
             last_rpc_audit = tokio::time::Instant::now();
-            next_rpc_attempt = last_rpc_audit
-                .checked_add(self.interval)
-                .expect("checkpoint interval fits in Instant");
 
             self.metrics
                 .set_latest_checkpoint_observed(&latest_checkpoint);
@@ -878,12 +1310,22 @@ impl ValidatorSubmitter {
                     tree_count = tree.count(),
                     "Latest checkpoint is behind tree, sleeping briefly"
                 );
-                self.wait_for_checkpoint_check().await;
+                self.wait_for_checkpoint_lag(&mut lag_retry_interval).await;
                 continue;
             }
             self.submit_checkpoints_until_correctness_checkpoint(&mut tree, &latest_checkpoint)
                 .await;
-            if let Some(recovery) = &mut self.rpc_recovery {
+            if let Some(sender) = snapshots
+                .as_ref()
+                .filter(|s| tree.count() != previous_count && !s.is_closed())
+            {
+                sender.send_replace(tree.clone());
+            }
+            if self.historical_publication {
+                self.metrics.backfill_complete.set(1);
+                self.historical_publication = false;
+            }
+            if let Some(recovery) = &mut self.insertion_recovery {
                 if let Some(height) = latest_checkpoint.block_height {
                     recovery.from_block = Some(height);
                 }
@@ -896,7 +1338,14 @@ impl ValidatorSubmitter {
             // Set that initial consistency has been reached on first loop run. Subsequent runs are idempotent.
             self.metrics.reached_initial_consistency.set(1);
 
-            self.wait_for_checkpoint_check().await;
+            if tree.count() > previous_count {
+                lag_retry_interval = self.checkpoint_lag_retry_interval();
+            }
+            if self.checkpoint_wake.is_none()
+                || (tree.count() == previous_count && self.has_pending_insertion(next_index))
+            {
+                self.wait_for_checkpoint_lag(&mut lag_retry_interval).await;
+            }
         }
     }
 
@@ -908,7 +1357,7 @@ impl ValidatorSubmitter {
         correctness_checkpoint: &CheckpointAtBlock,
     ) {
         let queue = self
-            .verified_checkpoints(tree, correctness_checkpoint)
+            .verified_checkpoints(tree, correctness_checkpoint, false)
             .await;
         self.sign_and_submit_checkpoints(
             queue
@@ -918,11 +1367,29 @@ impl ValidatorSubmitter {
         .await;
     }
 
+    async fn queue_insertion(
+        &self,
+        tree: &mut IncrementalMerkle,
+        message_id: H256,
+        queue: &mut Vec<QueuedCheckpoint>,
+    ) {
+        tree.ingest(message_id);
+        queue.push(QueuedCheckpoint {
+            root: tree.root(),
+            index: tree.index(),
+            message_id,
+        });
+        self.record_tree_progress(tree).await;
+    }
+
     /// Reconstruct a complete prefix and verify it before exposing checkpoints to signing.
+    /// A `consensus_target` was authenticated by checkpoint votes, so recovered leaves that
+    /// still disagree with it are an input failure from one log source, not a reorg.
     async fn verified_checkpoints(
         &self,
         tree: &mut IncrementalMerkle,
         correctness_checkpoint: &CheckpointAtBlock,
+        consensus_target: bool,
     ) -> Vec<QueuedCheckpoint> {
         self.record_tree_progress(tree).await;
         let start = Instant::now();
@@ -938,8 +1405,8 @@ impl ValidatorSubmitter {
         // checkpoint is reached.
         let mut checkpoint_queue = vec![];
         // Retain the last verified tree so untrusted websocket leaves can be
-        // replaced by RPC fallback without advancing the signing boundary.
-        let verified_tree = self.rpc_recovery.as_ref().map(|_| tree.clone());
+        // recovered and checked without advancing the signing boundary.
+        let verified_tree = self.insertion_recovery.as_ref().map(|_| tree.clone());
         let mut blocked_insertion_operation: Option<String> = None;
 
         // If the correctness checkpoint is ahead of the tree, we need to ingest more messages.
@@ -980,21 +1447,13 @@ impl ValidatorSubmitter {
                 }
             };
 
-            let message_id = insertion.message_id();
-            tree.ingest(message_id);
-
-            checkpoint_queue.push(QueuedCheckpoint {
-                root: tree.root(),
-                index: tree.index(),
-                message_id,
-            });
-            self.record_tree_progress(tree).await;
+            self.queue_insertion(tree, insertion.message_id(), &mut checkpoint_queue)
+                .await;
         }
 
-        if let (Some(recovery), Some(verified_tree)) = (&self.rpc_recovery, verified_tree) {
-            if !checkpoint_queue.is_empty()
-                && self.checkpoint(tree.root(), tree.index()) != correctness_checkpoint.checkpoint
-            {
+        let mut checkpoint = self.checkpoint(tree.root(), tree.index());
+        if let (Some(recovery), Some(verified_tree)) = (&self.insertion_recovery, verified_tree) {
+            if !checkpoint_queue.is_empty() && checkpoint != correctness_checkpoint.checkpoint {
                 let operation = format!(
                     "websocket_checkpoint_recovery[{}]",
                     correctness_checkpoint.index
@@ -1003,46 +1462,50 @@ impl ValidatorSubmitter {
                 warn!(
                     first_sequence = verified_tree.count(),
                     last_sequence = correctness_checkpoint.index,
-                    "WebSocket batch failed root verification; falling back to RPC indexing"
+                    "Indexed batch failed root verification; recovering insertions"
                 );
                 let first_sequence = u32::try_from(verified_tree.count())
                     .expect("Merkle tree count fits in u32 before the target checkpoint");
                 let leaves = loop {
-                    match recovery
+                    let leaves = match recovery
                         .fetch_insertions(first_sequence, correctness_checkpoint)
                         .await
                     {
-                        Ok(leaves) => break leaves,
+                        Ok(leaves) => leaves,
                         Err(err) => {
-                            warn!(
-                                ?err,
-                                "RPC fallback batch recovery failed; signing remains blocked"
-                            );
+                            warn!(?err, "Insertion recovery failed; signing remains blocked");
                             sleep(self.interval).await;
+                            continue;
                         }
-                    }
-                };
-                *tree = verified_tree;
-                self.record_tree_progress(tree).await;
-                checkpoint_queue.clear();
-                for (insertion, _) in &leaves {
-                    let message_id = insertion.inner().message_id();
-                    tree.ingest(message_id);
-                    checkpoint_queue.push(QueuedCheckpoint {
-                        root: tree.root(),
-                        index: tree.index(),
-                        message_id,
-                    });
+                    };
+                    *tree = verified_tree.clone();
                     self.record_tree_progress(tree).await;
-                }
+                    checkpoint_queue.clear();
+                    for (insertion, _) in &leaves {
+                        self.queue_insertion(tree, insertion.message_id(), &mut checkpoint_queue)
+                            .await;
+                    }
+                    checkpoint = self.checkpoint(tree.root(), tree.index());
+                    // One log source cannot disprove a consensus-verified root. Retry
+                    // without writing a permanent reorg flag.
+                    if consensus_target && checkpoint != correctness_checkpoint.checkpoint {
+                        warn!("Recovered insertions disagree with the consensus root; signing remains blocked");
+                        sleep(self.interval).await;
+                        continue;
+                    }
+                    break leaves;
+                };
                 // Only repair durable rows after the recovered batch passes the
                 // same checkpoint gate. Persistent disagreement still halts below.
-                if self.checkpoint(tree.root(), tree.index()) == correctness_checkpoint.checkpoint {
+                if checkpoint == correctness_checkpoint.checkpoint {
                     loop {
                         match recovery.store_verified_insertions(&leaves) {
                             Ok(()) => break,
                             Err(err) => {
-                                warn!(?err, "Persisting verified RPC recovery failed; signing remains blocked");
+                                warn!(
+                                    ?err,
+                                    "Persisting verified recovery failed; signing remains blocked"
+                                );
                                 sleep(self.interval).await;
                             }
                         }
@@ -1052,22 +1515,7 @@ impl ValidatorSubmitter {
             }
         }
 
-        let root = checkpoint_queue
-            .last()
-            .map(|checkpoint| checkpoint.root)
-            .unwrap_or_else(|| tree.root());
-
-        // At this point we know that correctness_checkpoint.index == tree.index().
-        assert_eq!(
-            correctness_checkpoint.index,
-            tree.index(),
-            "correctness checkpoint index {} != tree index {}",
-            correctness_checkpoint.index,
-            tree.index(),
-        );
-
-        let checkpoint = self.checkpoint(root, tree.index());
-
+        assert_eq!(checkpoint.index, correctness_checkpoint.index);
         self.verify_checkpoint(
             checkpoint,
             correctness_checkpoint,
@@ -1077,7 +1525,7 @@ impl ValidatorSubmitter {
 
         if !checkpoint_queue.is_empty() {
             info!(
-                ?root,
+                root = ?checkpoint.root,
                 queue_length = checkpoint_queue.len(),
                 elapsed = ?start.elapsed(),
                 "Checkpoint submitter reached correctness checkpoint"
@@ -1086,7 +1534,7 @@ impl ValidatorSubmitter {
         checkpoint_queue
     }
 
-    fn start_historical_publication(&mut self, tree: &IncrementalMerkle) {
+    pub(crate) fn start_historical_publication(&mut self, tree: &IncrementalMerkle) {
         self.historical_publication = true;
         // Restored snapshots cover checkpoints already published by this worker.
         self.metrics
@@ -1098,12 +1546,16 @@ impl ValidatorSubmitter {
     }
 
     async fn record_tree_progress(&self, tree: &IncrementalMerkle) {
-        let metric = if self.historical_publication {
-            &self.metrics.historical_reconstruction_leaf_count
+        let count = i64::try_from(tree.count()).expect("Merkle leaf count fits in i64");
+        if self.historical_publication {
+            // Report contiguous reconstruction when live and pre-start ranges run together.
+            let progress = &self.metrics.historical_reconstruction_leaf_count;
+            if progress.get().checked_add(1) == Some(count) {
+                progress.set(count);
+            }
         } else {
-            &self.metrics.merkle_tree_leaf_count
-        };
-        metric.set(i64::try_from(tree.count()).expect("Merkle leaf count fits in i64"));
+            self.metrics.merkle_tree_leaf_count.set(count);
+        }
         yield_during_merkle_replay(tree.count()).await;
     }
 
@@ -1116,6 +1568,8 @@ impl ValidatorSubmitter {
         // If the tree's checkpoint doesn't match the correctness checkpoint, something went wrong
         // and we bail loudly.
         if checkpoint != correctness_checkpoint.checkpoint {
+            self.reorg_halt.send_replace(true);
+            self.readiness.mark_operation_blocked("checkpoint_reorg");
             let reorg_event = ReorgEvent::new(
                 checkpoint.root,
                 correctness_checkpoint.root,
@@ -1130,41 +1584,56 @@ impl ValidatorSubmitter {
                 "Incorrect tree root. Most likely a reorg has occurred. Please reach out for help, this is a potentially serious error impacting signed messages. Do NOT forcefully resume operation of this validator. Keep it crashlooping or shut down until you receive support."
             );
 
-            // Lightweight mode uses its own endpoint verification. Extra
-            // diagnostic RPC reads can retry forever or ignore historical heights.
-            if report_rpc {
-                if let Some(height) = correctness_checkpoint.block_height {
-                    self.reorg_reporter
-                        .as_ref()
-                        .expect("normal-mode reorg reporter")
-                        .report_at_block(height)
-                        .await;
-                } else {
-                    info!("Blockchain does not support block height, reporting with reorg period");
-                    self.reorg_reporter
-                        .as_ref()
-                        .expect("normal-mode reorg reporter")
-                        .report_with_reorg_period(&self.reorg_period)
-                        .await;
-                }
-            }
+            // Persist the restart guard before best-effort diagnostics: an RPC can
+            // stall or retry indefinitely when the requested block was pruned.
+            let panic_message = "Incorrect tree root. Most likely a reorg has occurred. Please reach out for help, this is a potentially serious error impacting signed messages. Do NOT forcefully resume operation of this validator. Keep it crashlooping or shut down until you receive support.";
+            self.persist_reorg_guard(&reorg_event).await;
 
-            let mut panic_message = "Incorrect tree root. Most likely a reorg has occurred. Please reach out for help, this is a potentially serious error impacting signed messages. Do NOT forcefully resume operation of this validator. Keep it crashlooping or shut down until you receive support.".to_owned();
-            let write_status = self.checkpoint_syncer.write_reorg_status(&reorg_event);
-            let result = if report_rpc {
-                write_status.await
-            } else {
-                match tokio::time::timeout(REORG_STATUS_WRITE_TIMEOUT, write_status).await {
-                    Ok(result) => result,
-                    Err(_) => Err(eyre::eyre!("Timed out writing lightweight reorg status")),
+            // Checkpoint consensus uses its own endpoint verification.
+            // Bound the whole report, including optional diagnostic storage writes.
+            if report_rpc {
+                let report = async {
+                    let reporter = self
+                        .reorg_reporter
+                        .as_ref()
+                        .expect("normal-mode reorg reporter");
+                    if let Some(height) = correctness_checkpoint.block_height {
+                        reporter.report_at_block(height).await;
+                    } else {
+                        info!(
+                            "Blockchain does not support block height, reporting with reorg period"
+                        );
+                        reporter.report_with_reorg_period(&self.reorg_period).await;
+                    }
+                };
+                if tokio::time::timeout(REORG_REPORT_TIMEOUT, report)
+                    .await
+                    .is_err()
+                {
+                    warn!("Timed out collecting reorg diagnostics; halting validator");
                 }
-            };
-            if let Err(e) = result {
-                panic_message.push_str(&format!(
-                    " Reorg troubleshooting details couldn't be written to checkpoint storage: {e}"
-                ));
             }
             panic!("{panic_message}");
+        }
+    }
+
+    /// Stay halted until a durable guard prevents unprotected restarts.
+    async fn persist_reorg_guard(&self, reorg_event: &ReorgEvent) {
+        loop {
+            let result = tokio::time::timeout(
+                REORG_STATUS_WRITE_TIMEOUT,
+                self.checkpoint_syncer.write_reorg_status(reorg_event),
+            )
+            .await
+            .unwrap_or_else(|_| Err(eyre::eyre!("Timed out writing reorg status")));
+            match result {
+                Ok(()) => return,
+                Err(err) => {
+                    error!(?err, "Failed to persist reorg status; signing remains halted while retrying. Do NOT restart: checkpoint storage has no confirmed restart guard");
+                    // A restart without a durable guard could resume signing.
+                    sleep(REORG_STATUS_RETRY_INTERVAL).await;
+                }
+            }
         }
     }
 
@@ -1238,6 +1707,20 @@ impl ValidatorSubmitter {
         }
     }
 
+    // Every cloned live/historical submitter shares this irreversible halt.
+    // Drop pending signing/publication futures on reorg, then stay halted until
+    // the detecting worker persists the guard and terminates the process.
+    async fn unless_reorg<T>(&self, action: impl std::future::Future<Output = T>) -> T {
+        let mut halted = self.reorg_halt.subscribe();
+        tokio::select! {
+            biased;
+            _ = async {
+                let _ = halted.wait_for(|halted| *halted).await;
+            } => std::future::pending().await,
+            result = action => result,
+        }
+    }
+
     async fn sign_checkpoint(
         &self,
         checkpoint: CheckpointWithMessageId,
@@ -1245,7 +1728,7 @@ impl ValidatorSubmitter {
         let signer_retries = 5;
 
         for i in 0..signer_retries {
-            match self.signer.sign(checkpoint).await {
+            match self.unless_reorg(self.signer.sign(checkpoint)).await {
                 Ok(signed_checkpoint) => return Ok(signed_checkpoint),
                 Err(err) => {
                     tracing::warn!(
@@ -1267,7 +1750,9 @@ impl ValidatorSubmitter {
         );
 
         // Now try the singleton signer as a last resort
-        Ok(self.singleton_signer.sign(checkpoint).await?)
+        Ok(self
+            .unless_reorg(self.singleton_signer.sign(checkpoint))
+            .await?)
     }
 
     async fn sign_and_submit_checkpoint(
@@ -1276,8 +1761,7 @@ impl ValidatorSubmitter {
     ) -> ChainResult<bool> {
         let start = Instant::now();
         let existing = self
-            .checkpoint_syncer
-            .fetch_checkpoint(checkpoint.index)
+            .unless_reorg(self.checkpoint_syncer.fetch_checkpoint(checkpoint.index))
             .await?;
         tracing::trace!(
             elapsed=?start.elapsed(),
@@ -1290,6 +1774,32 @@ impl ValidatorSubmitter {
             if existing_signer == signer && existing.value == checkpoint {
                 debug!(index = checkpoint.index, "Checkpoint already submitted");
                 return Ok(false);
+            } else if existing_signer == signer
+                && existing.value.index == checkpoint.index
+                && existing.value.mailbox_domain == checkpoint.mailbox_domain
+                && existing.value.merkle_tree_hook_address == checkpoint.merkle_tree_hook_address
+            {
+                // A restart can replay a different finalized history without a restored
+                // frontier. Never sign a second value for an
+                // index we already signed, even if current RPCs agree with that value.
+                self.reorg_halt.send_replace(true);
+                self.readiness.mark_operation_blocked("checkpoint_reorg");
+                let reorg_event = ReorgEvent::new(
+                    existing.value.root,
+                    checkpoint.root,
+                    checkpoint.index,
+                    chrono::Utc::now().timestamp() as u64,
+                    self.reorg_period.clone(),
+                );
+                error!(
+                    existing_checkpoint = ?existing.value,
+                    proposed_checkpoint = ?checkpoint,
+                    "Refusing to overwrite a conflicting checkpoint signed by this validator"
+                );
+                self.persist_reorg_guard(&reorg_event).await;
+                panic!(
+                    "Conflicting checkpoint already signed by this validator; publication halted"
+                );
             } else {
                 warn!(
                     index = checkpoint.index,
@@ -1310,8 +1820,7 @@ impl ValidatorSubmitter {
         );
 
         let start = Instant::now();
-        self.checkpoint_syncer
-            .write_checkpoint(&signed_checkpoint)
+        self.unless_reorg(self.checkpoint_syncer.write_checkpoint(&signed_checkpoint))
             .await?;
         tracing::trace!(
             elapsed=?start.elapsed(),
@@ -1328,8 +1837,13 @@ impl ValidatorSubmitter {
             Box::pin(async move {
                 let start = Instant::now();
                 let result = self_clone
-                    .checkpoint_syncer
-                    .update_latest_index(index)
+                    .unless_reorg(async {
+                        let _guard = self_clone.latest_index_lock.lock().await;
+                        self_clone
+                            .checkpoint_syncer
+                            .update_latest_index(index)
+                            .await
+                    })
                     .await;
                 match result {
                     Ok(()) => self_clone
@@ -1495,6 +2009,7 @@ fn tree_exceeds_checkpoint(checkpoint: &Checkpoint, tree: &IncrementalMerkle) ->
 
 #[derive(Clone)]
 pub(crate) struct ValidatorSubmitterMetrics {
+    checkpoint_reads: IntCounter,
     merkle_tree_leaf_count: IntGauge,
     historical_reconstruction_leaf_count: IntGauge,
     backfill_merkle_tree_leaf_count: IntGauge,
@@ -1508,6 +2023,14 @@ impl ValidatorSubmitterMetrics {
     pub fn new(metrics: &CoreMetrics, mailbox_chain: &HyperlaneDomain) -> Self {
         let chain_name = mailbox_chain.name();
         Self {
+            checkpoint_reads: metrics
+                .new_int_counter(
+                    "validator_checkpoint_reads_total",
+                    "Checkpoint verification read attempts, including failed and timed-out endpoints",
+                    &["chain"],
+                )
+                .expect("Failed to register validator checkpoint read counter")
+                .with_label_values(&[chain_name]),
             merkle_tree_leaf_count: metrics
                 .validator_merkle_tree_leaf_count()
                 .with_label_values(&[chain_name, "verification"]),

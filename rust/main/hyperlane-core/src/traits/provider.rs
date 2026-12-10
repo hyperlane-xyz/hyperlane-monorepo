@@ -4,7 +4,10 @@ use async_trait::async_trait;
 use auto_impl::auto_impl;
 use thiserror::Error;
 
-use crate::{BlockInfo, ChainInfo, ChainResult, HyperlaneChain, TxnInfo, H256, H512, U256};
+use crate::{
+    BlockInfo, ChainCommunicationError, ChainInfo, ChainResult, HyperlaneChain, TxnInfo, H256,
+    H512, U256,
+};
 
 /// Interface for a provider. Allows abstraction over different provider types
 /// for different chains.
@@ -18,6 +21,23 @@ use crate::{BlockInfo, ChainInfo, ChainResult, HyperlaneChain, TxnInfo, H256, H5
 pub trait HyperlaneProvider: HyperlaneChain + Send + Sync + Debug {
     /// Get block info for a given block height
     async fn get_block_by_height(&self, height: u64) -> ChainResult<BlockInfo>;
+
+    /// Whether a failed block lookup proves that the height has no block.
+    fn is_block_unavailable(&self, _error: &ChainCommunicationError) -> bool {
+        false
+    }
+
+    /// Return a complete finalized observation only after independently establishing
+    /// that this provider no longer retains the requested checkpoint.
+    async fn finalized_state_after_pruning(
+        &self,
+        _checkpoint: u64,
+        _mailbox: H256,
+        _hook: H256,
+        _paymaster: H256,
+    ) -> ChainResult<Option<crate::FinalizedEventState>> {
+        Ok(None)
+    }
 
     /// Get txn info for a given txn hash
     async fn get_txn_by_hash(&self, hash: &H512) -> ChainResult<TxnInfo>;
@@ -35,6 +55,9 @@ pub trait HyperlaneProvider: HyperlaneChain + Send + Sync + Debug {
 /// Errors when querying for provider information.
 #[derive(Error, Debug)]
 pub enum HyperlaneProviderError {
+    /// A mined transaction receipt did not identify its block.
+    #[error("Provider did not return receipt block hash")]
+    NoReceiptBlockHash,
     /// The provider did not return the gas which was used
     #[error("Provider did not return gas used")]
     NoGasUsed,

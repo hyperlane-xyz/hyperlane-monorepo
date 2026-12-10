@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use solana_client::{
     client_error::ClientError,
@@ -32,6 +33,8 @@ use hyperlane_core::{rpc_clients::BlockNumberGetter, ChainCommunicationError, Ch
 
 use crate::error::HyperlaneSealevelError;
 use crate::tx_type::SealevelTxType;
+
+mod checkpoint;
 
 /// Wrapper struct around Solana's RpcClient
 #[derive(Clone)]
@@ -125,9 +128,29 @@ impl SealevelRpcClient {
         &self,
         pubkey: &Pubkey,
     ) -> ChainResult<Account> {
-        self.get_account_option_with_finalized_commitment(pubkey)
+        Ok(self
+            .get_account_with_finalized_commitment_and_context(pubkey)
             .await?
-            .ok_or_else(|| ChainCommunicationError::from_other_str("Could not find account data"))
+            .value)
+    }
+
+    /// Get an account and the slot at which it was read.
+    pub async fn get_account_with_finalized_commitment_and_context(
+        &self,
+        pubkey: &Pubkey,
+    ) -> ChainResult<Response<Account>> {
+        let response = self
+            .client
+            .get_account_with_commitment(pubkey, CommitmentConfig::finalized())
+            .await
+            .map_err(ChainCommunicationError::from_other)?;
+        let account = response.value.ok_or_else(|| {
+            ChainCommunicationError::from_other_str("Could not find account data")
+        })?;
+        Ok(Response {
+            context: response.context,
+            value: account,
+        })
     }
 
     /// get account option with finalized commitment
@@ -429,6 +452,29 @@ impl SealevelRpcClient {
         skip_preflight: bool,
     ) -> ChainResult<Signature> {
         match tx {
+            SealevelTxType::V1(_) => {
+                let wire = STANDARD.encode(tx.wire_bytes()?);
+                let config = RpcSendTransactionConfig {
+                    skip_preflight,
+                    encoding: Some(UiTransactionEncoding::Base64),
+                    preflight_commitment: Some(CommitmentConfig::default().commitment),
+                    ..Default::default()
+                };
+                let signature: String = self
+                    .client
+                    .send(RpcRequest::SendTransaction, json!([wire, config]))
+                    .await
+                    .map_err(ChainCommunicationError::from_other)?;
+                let signature = signature
+                    .parse::<Signature>()
+                    .map_err(ChainCommunicationError::from_other)?;
+                if Some(&signature) != tx.signature() {
+                    return Err(ChainCommunicationError::from_other_str(
+                        "RPC returned a different transaction signature",
+                    ));
+                }
+                Ok(signature)
+            }
             SealevelTxType::Legacy(t) => self.send_transaction(t, skip_preflight).await,
             SealevelTxType::Versioned(t) => {
                 self.send_versioned_transaction(t, skip_preflight).await
@@ -442,6 +488,21 @@ impl SealevelRpcClient {
         tx: &SealevelTxType,
     ) -> ChainResult<RpcSimulateTransactionResult> {
         match tx {
+            SealevelTxType::V1(_) => {
+                let wire = STANDARD.encode(tx.wire_bytes()?);
+                let config = RpcSimulateTransactionConfig {
+                    encoding: Some(UiTransactionEncoding::Base64),
+                    commitment: Some(CommitmentConfig::default()),
+                    replace_recent_blockhash: true,
+                    ..Default::default()
+                };
+                let response: Response<RpcSimulateTransactionResult> = self
+                    .client
+                    .send(RpcRequest::SimulateTransaction, json!([wire, config]))
+                    .await
+                    .map_err(ChainCommunicationError::from_other)?;
+                Ok(response.value)
+            }
             SealevelTxType::Legacy(t) => self.simulate_transaction(t).await,
             SealevelTxType::Versioned(t) => self.simulate_versioned_transaction(t).await,
         }
@@ -450,7 +511,19 @@ impl SealevelRpcClient {
 
 impl std::fmt::Debug for SealevelRpcClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RpcClient {{ url: {} }}", self.client.url())
+        f.debug_struct("SealevelRpcClient")
+            .field(
+                "rpc_host",
+                &url::Url::parse(&self.client.url())
+                    .ok()
+                    .and_then(|url| hyperlane_metric::utils::url_to_host_info(&url)),
+            )
+            .field("commitment", &self.client.commitment())
+            .field(
+                "max_supported_transaction_version",
+                &self.max_supported_transaction_version,
+            )
+            .finish_non_exhaustive()
     }
 }
 

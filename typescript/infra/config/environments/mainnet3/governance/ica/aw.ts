@@ -10,9 +10,6 @@ export const awIcas: ChainMap<Address> = {
   // owner chain
   // ethereum: '0x24c2160941cB0A75E1C2aA6B70Be3e6EC4FE3a29',
 
-  // keep safe-owned for now
-  // optimism: '0x1E2afA8d1B841c53eDe9474D188Cd4FcfEd40dDC',
-
   // Jul 2, 2025 - ICA 2.0 Migration
   // ----------------------------------------------------------
   apechain: '0x4745601a50CEE53b66221032318a2547D5741ae8',
@@ -20,8 +17,6 @@ export const awIcas: ChainMap<Address> = {
   avalanche: '0xe9232de913DfB7AC5E3e8dC3c3f48e2b7480889D',
   base: '0x61756c4beBC1BaaC09d89729E2cbaD8BD30c62B7',
   berachain: '0x602C75F468df1AC861862D8fdBFdf5f08d8Bdb88',
-  blast: '0xc242beF1ffd95C1b3B7e8d6bB87947d3ADb335Ad',
-  bob: '0xcBbB0A004177f12672fF02837AEB25d04bE74621',
   bsc: '0x269Af9E53192AF49a22ff47e30b89dE1375AE1fd',
   celo: '0x0691c077d180ca7615911b65DE4fA0B313d75aDd',
   coti: '0xBC6Fae7e5e18624F5892399BA29705e039E4c9fD',
@@ -32,13 +27,13 @@ export const awIcas: ChainMap<Address> = {
   ink: '0x92EdF061E46Dcf15941CA4D5F2d168f643079343',
   katana: '0x956993Aee1CFFA32942b5ddC6Db2E8620b85cfbC',
   linea: '0x7b3d694BdeAE8F496Cc5eD0736c5f734cd231079',
-  lisk: '0x7cB0e36Ec34C7c97A270bcBF64d4c967A22f1371',
   lukso: '0x4FE49931D3577c64B94cD1f1040A9781D41ACf95',
   mantle: '0x352A39EeeFCaaf13b157F869AD8ed69e7cf0a340',
   metal: '0x0F6c9f5753f03748fB61A8C7b038f1D7C2240C10',
   metis: '0xd37fD87a28A5702643a0f937de248E7673594528',
   mode: '0x7Ef84bbc24118619655031f6404d6C81BC1AB534',
   monad: '0x40DdDF59209dAA5aE927207ab697e66D51581D87',
+  optimism: '0x1E2afA8d1B841c53eDe9474D188Cd4FcfEd40dDC',
   polygon: '0x8708C96f9879805c2E54818865cbFF27fb64000D',
   sei: '0xd30AF4e3786995Aa89Ef58ec5f3280b73386a944',
   soneium: '0x1472ab941e43D5D9Eadf33661D884F1A1ce0Ecb7',
@@ -80,18 +75,22 @@ export const awIcas: ChainMap<Address> = {
   // ----------------------------------------------------------
   citrea: '0x682bc0Aca87491ECB3683911996F1d573F989141',
 
-  // May 25, 2026
-  // ----------------------------------------------------------
-  nesa: '0x1A41fdB5908A7bb48d923cc184402ef750c57C0b',
-
   // Jun 18, 2026
   // ----------------------------------------------------------
-  nexus: '0x488d1a010318941bF420FfcDc7aa8312b943C21E',
   robinhood: '0xaE3B79d7c9FBE5905fc5638Bb070dd356513d6fc',
-  tea: '0xD7CfFFE7B51B2113B959A8EbA6c40F338eD8A4d5',
 
   // Sep 10, 2026
   // ----------------------------------------------------------
   arc: '0x70905eBe9BA33Ab72ab2C51059B4048B835Ae744',
   viction: '0xacabBBa51DB75161274950aB57a466EAFB5F13B8',
+
+  // Nov 6, 2026 - Elysium (v2 router)
+  // ----------------------------------------------------------
+  elysium: '0xfA858c3c2352dE6fd77614544691F7704744F461',
+  // Nov 10, 2026 - Aevo (v2 router, core 9.0.5)
+  // ----------------------------------------------------------
+  aevo: '0xAB7b1f688A61e89bDf7a3C31F1F7061f268e69E3',
+
+  // Nov 30, 2026 - Collect (v2 router)
+  collect: '0xd45De5D926E4fdcFf5b9b6bb53D776dFC5DF7Cf3',
 } as const;

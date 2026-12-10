@@ -171,6 +171,11 @@ where
         &self.domain
     }
 
+    /// The independent chain indexer used for RPC recovery.
+    pub fn indexer(&self) -> &I {
+        &self.indexer
+    }
+
     /// Fetch logs directly from the underlying indexer without storing them.
     pub async fn fetch_logs_in_range(
         &self,
@@ -487,6 +492,9 @@ where
             // Update cursor
             if let Err(err) = cursor.update(logs, range).await {
                 warn!(?err, "Error updating cursor");
+                // A failed checkpoint can leave historical work immediately
+                // queryable. Bound retries just as for failed log storage.
+                sleep(SLEEP_DURATION).await;
             };
         }
     }
@@ -902,6 +910,82 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cursor_update_errors_delay_same_range_retries() {
+        #[derive(Debug)]
+        struct FailingCheckpointCursor(StdArc<AtomicUsize>);
+
+        #[async_trait]
+        impl ContractSyncCursor<HyperlaneMessage> for FailingCheckpointCursor {
+            async fn next_action(&mut self) -> Result<(CursorAction, Duration)> {
+                if self.0.load(Ordering::SeqCst) >= 3 {
+                    return pending().await;
+                }
+                Ok((CursorAction::Query(7..=9), Duration::ZERO))
+            }
+
+            fn latest_queried_block(&self) -> u32 {
+                6
+            }
+
+            async fn update(
+                &mut self,
+                _: Vec<(Indexed<HyperlaneMessage>, LogMeta)>,
+                range: RangeInclusive<u32>,
+            ) -> Result<()> {
+                assert_eq!(range, 7..=9, "retry must retain the uncheckpointed range");
+                if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                    eyre::bail!("checkpoint unavailable");
+                }
+                Ok(())
+            }
+        }
+
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let updates = StdArc::new(AtomicUsize::new(0));
+        let retries = fetch_retries_metric();
+        let task = tokio::spawn(ContractSync::<
+            HyperlaneMessage,
+            StoreResult,
+            FailingThenSuccessfulIndexer,
+        >::cursor_indexer_task(
+            test_domain(),
+            FailingThenSuccessfulIndexer {
+                failures: 0,
+                calls: calls.clone(),
+            },
+            Arc::new(Mutex::new(StoreResult {
+                stored: 0,
+                error: None,
+                calls: None,
+            })),
+            Box::new(FailingCheckpointCursor(updates.clone())),
+            None,
+            stored_logs_metric(),
+            indexed_height_metric(),
+            liveness_metric(),
+            retries.clone(),
+            fetch_backoff_metric(),
+        ));
+
+        run_pending_tasks().await;
+        for expected in 1..=2 {
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert_eq!(updates.load(Ordering::SeqCst), expected);
+            tokio::time::advance(Duration::from_secs(4)).await;
+            run_pending_tasks().await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert_eq!(updates.load(Ordering::SeqCst), expected);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            run_pending_tasks().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(updates.load(Ordering::SeqCst), 3);
+        assert_eq!(retries.get(), 0, "checkpoint errors are not fetch failures");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn repeated_fetch_errors_back_off_without_advancing_cursor() {
         let calls = StdArc::new(AtomicUsize::new(0));
         let updates = StdArc::new(AtomicUsize::new(0));
@@ -1274,15 +1358,15 @@ pub type SequenceAwareLogStore<T> = Arc<dyn HyperlaneSequenceAwareIndexerStore<T
 pub type SequencedDataContractSync<T> =
     SequenceAwareContractSync<T, Arc<dyn HyperlaneSequenceAwareIndexerStore<T>>>;
 
-#[async_trait]
-impl<T> ContractSyncer<T> for SequencedDataContractSync<T>
+impl<T> SequencedDataContractSync<T>
 where
     T: Indexable + Send + Sync + Debug + Clone + Eq + Hash + 'static,
 {
-    /// Returns a new cursor to be used for syncing dispatched messages from the indexer
-    async fn cursor(
+    /// Stop backward indexing at the authenticated sequence even when RPC ranges use blocks.
+    pub async fn cursor_from_sequence(
         &self,
         index_settings: IndexSettings,
+        first_sequence: u32,
     ) -> Result<Box<dyn ContractSyncCursor<T>>> {
         Ok(Box::new(
             ForwardBackwardSequenceAwareSyncCursor::new(
@@ -1295,8 +1379,22 @@ where
                 index_settings.mode,
                 index_settings.idle_sleep_duration,
             )
-            .await?,
+            .await?
+            .with_sequence_floor(first_sequence),
         ))
+    }
+}
+
+#[async_trait]
+impl<T> ContractSyncer<T> for SequencedDataContractSync<T>
+where
+    T: Indexable + Send + Sync + Debug + Clone + Eq + Hash + 'static,
+{
+    async fn cursor(
+        &self,
+        index_settings: IndexSettings,
+    ) -> Result<Box<dyn ContractSyncCursor<T>>> {
+        self.cursor_from_sequence(index_settings, 0).await
     }
 
     async fn sync(&self, label: &'static str, opts: SyncOptions<T>) {

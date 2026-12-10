@@ -1,5 +1,6 @@
 import {
   AltVM,
+  ArtifactManagerReadContext,
   ChainMetadataForAltVM,
   getProtocolProvider,
 } from '@hyperlane-xyz/provider-sdk';
@@ -19,7 +20,35 @@ import {
   RawRoutingIsmArtifactConfig,
   RoutingIsmArtifactConfig,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import { Logger, rootLogger } from '@hyperlane-xyz/utils';
+import {
+  Logger,
+  type NonEmptyArray,
+  isNonEmptyArray,
+  isNullish,
+  rootLogger,
+} from '@hyperlane-xyz/utils';
+
+/**
+ * Builds the ISM artifact manager context: the chain lookup's known domain
+ * ids, plus `context.readProvider` when one is given. Fields without a value
+ * are omitted, and no context is returned when neither is set.
+ */
+export function createIsmArtifactManagerContext(
+  chainLookup: ChainLookup,
+  context?: ArtifactManagerReadContext,
+):
+  | ({ knownDomainIds?: NonEmptyArray<number> } & ArtifactManagerReadContext)
+  | undefined {
+  const readProvider = context?.readProvider;
+  const knownDomainIds = [...chainLookup.getKnownDomainIds()];
+  const hasKnownDomainIds = isNonEmptyArray(knownDomainIds);
+  if (isNullish(readProvider)) {
+    return hasKnownDomainIds ? { knownDomainIds } : undefined;
+  }
+  return hasKnownDomainIds
+    ? { knownDomainIds, readProvider }
+    : { readProvider };
+}
 
 /**
  * Factory function to create an IsmReader instance.
@@ -28,6 +57,7 @@ import { Logger, rootLogger } from '@hyperlane-xyz/utils';
  *
  * @param chainMetadata Chain metadata for the target chain (protocol type is extracted from metadata.protocol)
  * @param chainLookup Chain lookup interface for resolving chain names and domain IDs
+ * @param context Optional context. See `ArtifactManagerReadContext` (provider-sdk) for `readProvider`
  * @returns An IsmReader instance
  *
  * @example
@@ -39,10 +69,14 @@ import { Logger, rootLogger } from '@hyperlane-xyz/utils';
 export function createIsmReader(
   chainMetadata: ChainMetadataForAltVM,
   chainLookup: ChainLookup,
+  context?: ArtifactManagerReadContext,
 ): IsmReader {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
   const artifactManager: IRawIsmArtifactManager =
-    protocolProvider.createIsmArtifactManager(chainMetadata);
+    protocolProvider.createIsmArtifactManager(
+      chainMetadata,
+      createIsmArtifactManagerContext(chainLookup, context),
+    );
 
   return new IsmReader(artifactManager, chainLookup);
 }

@@ -16,7 +16,12 @@ import {
   ModuleType,
   RpcConsensusType,
 } from '@hyperlane-xyz/sdk';
-import { Address, addressToBytes32, objMap } from '@hyperlane-xyz/utils';
+import {
+  Address,
+  addressToBytes32,
+  assert,
+  objMap,
+} from '@hyperlane-xyz/utils';
 
 import {
   AgentChainConfig,
@@ -31,8 +36,10 @@ import {
   MetricAppContext,
   chainMapMatchingList,
   consistentSenderRecipientMatchingList,
+  MetadexVoterAdapterTopology,
   icaMatchingList,
   matchingList,
+  metadexVoterMetricAppContexts,
   multiAddressChainMapMatchingList,
   routerMatchingList,
   senderMatchingList,
@@ -42,11 +49,14 @@ import { BaseScraperConfig } from '../../../src/config/agent/scraper.js';
 import { ALL_KEY_ROLES, Role } from '../../../src/roles.js';
 import { Contexts, RELEASE_CANDIDATE_INDEX_FROM } from '../../contexts.js';
 import { DockerImageRepos, mainnetDockerTags } from '../../docker.js';
-import { getDomainId, getWarpAddresses } from '../../registry.js';
-import { fallbackHedgeConfig } from '../utils.js';
+import {
+  getIcaRouterAddresses,
+  getDomainId,
+  getWarpAddresses,
+} from '../../registry.js';
+import { ccipReadAllowedDomains, fallbackHedgeConfig } from '../utils.js';
 
 import { environment, ethereumChainNames } from './chains.js';
-import { blacklistedMessageIds } from './customBlacklist.js';
 import aaveSenderAddresses from './misc-artifacts/aave-sender-addresses.json' with { type: 'json' };
 import fastpathTestRecipients from './fastpath/test-recipients.json' with { type: 'json' };
 import merklyErc20Addresses from './misc-artifacts/merkly-erc20-addresses.json' with { type: 'json' };
@@ -72,29 +82,26 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
   // Generally, we run all production validators in the Hyperlane context.
   [Role.Validator]: {
     abstract: true,
-    adichain: true,
+    aevo: true,
     aleo: true,
     apechain: true,
     arbitrum: true,
     arc: true,
     avalanche: true,
     base: true,
-    berachain: true,
-    blast: true,
-    bob: true,
     bsc: true,
-    carrchain: true,
     celestia: true,
     celo: true,
     citrea: true,
+    collect: true,
     coti: true,
     eclipsemainnet: true,
     eden: true,
     electroneum: true,
+    elysium: true,
     eni: true,
     ethereum: true,
     fluent: true,
-    forma: false, // relayer + scraper only
     fraxtal: true,
     galactica: true,
     gnosis: true,
@@ -105,76 +112,63 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
-    lisk: true,
     lukso: true,
     mantle: true,
     mantra: true,
-    megaeth: true,
     metal: true,
     metis: true,
     mitosis: true,
     mocachain: true,
     mode: true,
     monad: true,
-    nesa: false, // disabled — superseded by nesachain after the Nesa incident
     nesachain: true,
-    nexus: true,
     optimism: true,
     paradex: true,
     plasma: true,
     polygon: true,
     pulsechain: true,
-    radix: false, // disabled — removed from agent operations per request
+    radix: true,
     robinhood: true,
-    sei: true,
     solanamainnet: true,
     solaxy: true,
-    somnia: true,
     soneium: true,
     sonic: true,
     sonicsvm: true,
     stable: true,
     starknet: true,
     subtensor: true,
-
-    tac: true, // re-enabled 2026-09-07 — block production resumed
-    taiko: false, // temporarily disabled out of caution (Taiko network incident)
-    tea: true,
+    tempo: true,
     tron: true,
     unichain: true,
     viction: true,
     worldchain: true,
     xlayer: true,
     zerogravity: true,
-    zksync: true,
   },
   [Role.Relayer]: {
     abstract: true,
-    adichain: true,
+    aevo: true,
     aleo: true,
     apechain: true,
     arbitrum: true,
     arc: true,
     avalanche: true,
     base: true,
-    berachain: true,
-    blast: true,
-    bob: true,
     bsc: true,
-    carrchain: true,
     celestia: true,
     celo: true,
     citrea: true,
+    collect: true,
     coti: true,
     eclipsemainnet: true,
     eden: true,
     electroneum: true,
+    elysium: true,
     eni: true,
     ethereum: true,
     fluent: true,
-    forma: true,
     fraxtal: true,
     galactica: true,
     gnosis: true,
@@ -185,76 +179,63 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
-    lisk: true,
     lukso: true,
     mantle: true,
     mantra: true,
-    megaeth: true,
     metal: true,
     metis: true,
     mitosis: true,
     mocachain: true,
     mode: true,
     monad: true,
-    nesa: false, // disabled — superseded by nesachain after the Nesa incident
     nesachain: true,
-    nexus: true,
     optimism: true,
     paradex: true,
     plasma: true,
     polygon: true,
     pulsechain: true,
-    radix: false, // disabled — removed from agent operations per request
+    radix: true,
     robinhood: true,
-    sei: true,
     solanamainnet: true,
     solaxy: true,
-    somnia: true,
     soneium: true,
     sonic: true,
     sonicsvm: true,
     stable: true,
     starknet: true,
     subtensor: true,
-
-    tac: true, // re-enabled 2026-09-07 — block production resumed
-    taiko: false, // temporarily disabled out of caution (Taiko network incident)
-    tea: true,
+    tempo: true,
     tron: true,
     unichain: true,
     viction: true,
     worldchain: true,
     xlayer: true,
     zerogravity: true,
-    zksync: true,
   },
   [Role.Scraper]: {
     abstract: true,
-    adichain: true,
+    aevo: true,
     aleo: true,
     apechain: true,
     arbitrum: true,
     arc: true,
     avalanche: true,
     base: true,
-    berachain: true,
-    blast: true,
-    bob: true,
     bsc: true,
-    carrchain: true,
     celestia: true,
     celo: true,
     citrea: true,
+    collect: true,
     coti: true,
     eclipsemainnet: true,
     eden: true,
     electroneum: true,
+    elysium: true,
     eni: true,
     ethereum: true,
     fluent: true,
-    forma: true,
     fraxtal: true,
     galactica: true,
     gnosis: true,
@@ -265,43 +246,34 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
-    lisk: true,
     lukso: true,
     mantle: true,
     mantra: true,
-    megaeth: true,
     metal: true,
     metis: true,
     mitosis: true,
     mocachain: true,
     mode: true,
     monad: true,
-    nesa: false, // disabled — superseded by nesachain after the Nesa incident
     nesachain: true,
-    nexus: true,
     optimism: true,
     paradex: true,
     plasma: true,
     polygon: true,
     pulsechain: true,
-    radix: false, // disabled — removed from agent operations per request
+    radix: true,
     robinhood: true,
-    sei: true,
     solanamainnet: true,
     solaxy: true,
-    somnia: true,
     soneium: true,
     sonic: true,
     sonicsvm: true,
     stable: true,
     starknet: true,
     subtensor: true,
-
-    tac: true, // re-enabled 2026-09-07 — block production resumed
-    taiko: true,
-    tea: true,
+    tempo: true,
     tron: true,
     unichain: true,
     // Note: default rpc.viction.xyz endpoint can't be used for scraping (returns 429s).
@@ -309,14 +281,11 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     worldchain: true,
     xlayer: true,
     zerogravity: true,
-    zksync: true,
   },
 };
 
 // Chains not in our core set of supported chains, and supported ONLY by the scraper
-export const scraperOnlyChains: BaseScraperConfig['scraperOnlyChains'] = {
-  edgenchain: true,
-};
+export const scraperOnlyChains: BaseScraperConfig['scraperOnlyChains'] = {};
 
 export const hyperlaneContextAgentChainNames = getAgentChainNamesFromConfig(
   hyperlaneContextAgentChainConfig,
@@ -405,8 +374,14 @@ const contextBase = {
   },
 } as const;
 
+const messageActivityDatabaseUrlSecret =
+  'hyperlane-mainnet-relayer-postgres-writer-url';
+const diagnosticsDatabaseSecret =
+  'hyperlane-mainnet-relayer-postgres-reader-url';
+
 const scraperWebsocketUrl =
   'ws://scraper-proxy.mainnet3.svc.cluster.local:8383/agents';
+const validatorWebsocketUrl = 'wss://explorer-api.hyperlane.xyz/validators';
 
 const veloMessageModuleMatchingList = consistentSenderRecipientMatchingList(
   '0x2BbA7515F7cF114B45186274981888D8C2fBA15E',
@@ -422,7 +397,6 @@ const velodromeUniversalRouters: ChainMap<Address> = {
   celo: velodromeUniversalRouterOwner,
   fraxtal: velodromeUniversalRouterOwner,
   ink: velodromeUniversalRouterOwner,
-  lisk: velodromeUniversalRouterOwner,
   metal: velodromeUniversalRouterOwner,
   mode: velodromeUniversalRouterOwner,
   optimism: velodromeUniversalRouterOwner,
@@ -443,17 +417,106 @@ const icaV2RevealMatchingList = icaMatchingList(
   })),
 );
 
+const mevProtectedChains = ['arbitrum', 'arc', 'base', 'ethereum', 'robinhood'];
+const mevSubmission = Object.fromEntries(
+  mevProtectedChains.map((chain) => {
+    const [router, ...additionalRouters] = getIcaRouterAddresses(chain);
+    assert(router, `Missing ICA router for ${chain}`);
+    return [
+      chain,
+      {
+        icaRouter: addressToBytes32(router),
+        ...(additionalRouters.length > 0 && {
+          additionalIcaRouters: additionalRouters.map((router) =>
+            addressToBytes32(router),
+          ),
+        }),
+      },
+    ];
+  }),
+);
+
+// Aero MetaSwap staging MetaRouter, the same address on every chain.
+const metaswapStagingMetaRouters: ChainMap<Address> = {
+  arbitrum: '0xCde7a7B710c2DFB059af838f755fE25037Ba30D3',
+  base: '0xCde7a7B710c2DFB059af838f755fE25037Ba30D3',
+  optimism: '0xCde7a7B710c2DFB059af838f755fE25037Ba30D3',
+};
+
+// MetaSwaps with a destination swap send an ICA calls or commitment message owned
+// by the MetaRouter. Their token transfers use shared warp routers and their
+// reveals have no owner, so neither is matched here.
+const metaswapStagingMatchingList = [
+  IcaMessageType.CALLS,
+  IcaMessageType.COMMITMENT,
+].flatMap((messageType) =>
+  icaMatchingList(
+    objMap(metaswapStagingMetaRouters, (_, owner) => ({ messageType, owner })),
+  ),
+);
+
+// Aero v3 production adapters. Root: Base. Source: https://app.aero.xyz/docs/security/
+const aeroV3Adapters: ChainMap<{ rootAdapter: Address; leafAdapter: Address }> =
+  {
+    arbitrum: {
+      rootAdapter: '0xa365AdDAa935FD97C0815D41a6375dbB483D5C67',
+      leafAdapter: '0xe7eB27bf93a7a3cAa8B483Ec5f5EE6588bfD3886',
+    },
+    arc: {
+      rootAdapter: '0x247c86a3bBd88059aeF2E9D3AF0e90D2F3F5C8bf',
+      leafAdapter: '0x56632394f866761Fd86873E96A567720cE865682',
+    },
+    ethereum: {
+      rootAdapter: '0x0C54028e2aEFDF6E740513655dCe88Ae63Df96c9',
+      leafAdapter: '0x4AaFf8CFB43e2cefBbBF4c133c934DB6BA7E4C14',
+    },
+    ink: {
+      rootAdapter: '0x5aD9a3920a25CAA5ABD36CD35F1C57B48793FD03',
+      leafAdapter: '0x4AaFf8CFB43e2cefBbBF4c133c934DB6BA7E4C14',
+    },
+    optimism: {
+      rootAdapter: '0xE82457ff1049F1f63E51d634d2C96993b841B1Cb',
+      leafAdapter: '0x314BdC685aD3426d586860cf909e4D4f0279bF77',
+    },
+    robinhood: {
+      rootAdapter: '0xD9DC65A40e70517dA5F4F5cB1F9E5D4b59AA2910',
+      leafAdapter: '0x4AaFf8CFB43e2cefBbBF4c133c934DB6BA7E4C14',
+    },
+  };
+
+const aeroV3AdapterMatchingList = Object.entries(aeroV3Adapters).flatMap(
+  ([chain, { rootAdapter, leafAdapter }]) =>
+    chainMapMatchingList({ base: rootAdapter, [chain]: leafAdapter }),
+);
+
+const metaswapMetaRouters: ChainMap<Address> = Object.fromEntries(
+  ['base', ...Object.keys(aeroV3Adapters)].map((chain) => [
+    chain,
+    '0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98',
+  ]),
+);
+
+// Match the ICA owner, not the shared ICA or warp routers alone.
+const metaswapMatchingList = [
+  IcaMessageType.CALLS,
+  IcaMessageType.COMMITMENT,
+].flatMap((messageType) =>
+  icaMatchingList(
+    objMap(metaswapMetaRouters, (_, owner) => ({ messageType, owner })),
+  ),
+);
+
 const gasPaymentEnforcement: GasPaymentEnforcement[] = [
   {
     type: GasPaymentEnforcementPolicyType.None,
     matchingList: [
       { originDomain: getDomainId('starknet') },
       { originDomain: getDomainId('paradex') },
-      // Not a core chain
-      {
-        originDomain: getDomainId('forma'),
-        destinationDomain: getDomainId('celestia'),
-      },
+      // Sponsor both directions of the USDC/collect warp route.
+      ...chainMapMatchingList({
+        base: '0x00cf8144b03dEf4f97b6b143b06510d945E66C15',
+        collect: '0xcd849e612Aaa138f03698C3Edb42a34117BFF631',
+      }),
     ],
   },
   {
@@ -464,14 +527,13 @@ const gasPaymentEnforcement: GasPaymentEnforcement[] = [
       { destinationDomain: getDomainId('citrea') },
       // Temporary workaround due to funky Mantle gas amounts.
       { destinationDomain: getDomainId('mantle') },
-      // Not a core chain
-      { destinationDomain: getDomainId('forma') },
       // Being more generous with some Velo message module messages, which occasionally underpay
       ...veloMessageModuleMatchingList,
       // Superswap ICA matches on ICA owner address in message body
       ...superswapIcaV2CommitmentMatchingList,
-      // ICA reveal messages (does not filter on ICA owner)
-      ...icaV2RevealMatchingList,
+      // Temporary Aero v3 underpayment workaround; retain a 1-wei IGP payment.
+      ...aeroV3AdapterMatchingList,
+      ...metaswapMatchingList,
     ],
   },
   {
@@ -508,6 +570,22 @@ const stagingStHyperMatchingList = chainMapMatchingList({
   bsc: '0xf0c8c5fc69fCC3fA49C319Fdf422D8279756afE2',
   ethereum: '0x0C919509663cb273E156B706f065b9F7e6331891',
 });
+
+// Aero MetaDEX staging voter adapters. Root: base. Leaves: optimism, arbitrum.
+const metadexStagingTopology: MetadexVoterAdapterTopology = {
+  prefix: 'metadex_staging',
+  rootChain: 'base',
+  leaves: {
+    optimism: {
+      rootAdapter: '0x504E81562daFe4eFE87a4b3025F805eb0e9c5c15',
+      leafAdapters: ['0x1733cD126a227066963E9B636Ad49898d1224741'],
+    },
+    arbitrum: {
+      rootAdapter: '0xAfB6d2686b85c795E1b9324d4cBBED269D7f01A8',
+      leafAdapters: ['0xAAA49BD49A9bE1EAe5534EB35FC2c346afD7CA49'],
+    },
+  },
+};
 
 // Gets metric app contexts, including:
 // - all warp routes defined in WarpRouteIds, using addresses from the registry
@@ -599,6 +677,11 @@ const metricAppContextsGetter = (): MetricAppContext[] => {
         '0x36f586A30502AE3afb555b8aA4dCc05d233c2ecE',
       ),
     },
+    ...metadexVoterMetricAppContexts(metadexStagingTopology),
+    {
+      name: 'metaswap_ica_v3_staging',
+      matchingList: metaswapStagingMatchingList,
+    },
   ];
 };
 
@@ -681,9 +764,7 @@ const mediumValidatorChains = [
   'tron',
   'mode',
   'avalanche',
-  'blast',
   'soneium',
-  'taiko',
   'paradex',
   'gnosis',
   'mitosis',
@@ -706,52 +787,11 @@ const scraperResources = {
   },
 };
 
-// Blacklist matching list intended to be used by all contexts.
-const blacklist: MatchingList = [
-  ...blacklistedMessageIds.map((messageId) => ({
-    messageId,
-  })),
-  // legacy forma routes we are not relaying
-  {
-    destinationDomain: getDomainId('forma'),
-    recipientAddress: [
-      '0x4ca56fbecfe8431996c6b4ec8da140d4201338e8',
-      '0x0a5c7d4ee3d65b2581d5606f8081fc8d8be22319',
-      '0x74a26075fa2eec77936a56b0f9645d32a79b28af',
-      '0xfcee86f472d0c19fccdd3aedb89aa9cc0a1fb0d1',
-    ],
-  },
-  // legacy forma routes we are not relaying
-  {
-    originDomain: getDomainId('forma'),
-    senderAddress: [
-      '0x6052c5c075212f013c856bff015872914ed3492a',
-      '0xd5ebc5e5f38c2d8c91c43122a105327c1f0260b4',
-    ],
-  },
-  // routes on legacy pulsechain mailbox
-  {
-    destinationDomain: getDomainId('pulsechain'),
-    recipientAddress: [
-      '0x688B161745c4eCEc2Ce07DC385cF2B57D9980244',
-      '0x50d03965Ed30de5d246BdDa18E7B10A8904B8CF1',
-      '0xD110Cbf543c3b237aB3EC171D7117932A4807F9B',
-      '0x87353B9AA546F8cf7290DeD2d339C0Ec694d7144',
-      '0x5DD749B87FA2e456482adb231FB9c2b0302A3027',
-      '0xe227B51F5D7079fAa07b7621657e3aa5906d2185',
-      '0x867c1fd9341DEC12e4B779C35D7b7C475316b334',
-    ],
-  },
-  // StarkNet<>StarkNet messages
-  {
-    originDomain: getDomainId('starknet'),
-    destinationDomain: getDomainId('starknet'),
-  },
-  // Legacy nesa (domain 41443) NES route remains paused on-chain; keep it
-  // blacklisted. The live NES route was cut over to nesachain (NES/bsc), which
-  // is unpaused and must NOT be blacklisted.
-  ...warpRouteMatchingList(WarpRouteIds.NesaLegacyNES),
-];
+// Keep mutable runtime rules separate from the registry pin used for chain config.
+const runtimeDenylist = {
+  url: 'https://raw.githubusercontent.com/hyperlane-xyz/hyperlane-registry/main/deployments/relayer/mainnet-denylist.json',
+  pollIntervalSecs: 60,
+};
 
 const ismCacheConfigs: Array<IsmCacheConfig> = [
   {
@@ -793,15 +833,17 @@ const hyperlane: RootAgentConfig = {
   contextChainNames: hyperlaneContextAgentChainNames,
   rolesWithKeys: ALL_KEY_ROLES,
   relayer: {
+    messageActivityDatabaseUrlSecret,
+    mevSubmission,
     rpcConsensusType: RpcConsensusType.Fallback,
     ...fallbackHedgeConfig,
     websocketUrl: scraperWebsocketUrl,
-    websocketAuthorityEnabled: true,
     docker: {
       repo: DockerImageRepos.AGENT,
       tag: mainnetDockerTags.relayer,
     },
-    blacklist,
+    ccipReadAllowedDomains,
+    runtimeDenylist,
     gasPaymentEnforcement: gasPaymentEnforcement,
     metricAppContextsGetter,
     ismCacheConfigs,
@@ -831,13 +873,14 @@ const hyperlane: RootAgentConfig = {
       tag: mainnetDockerTags.validator,
     },
     rpcConsensusType: RpcConsensusType.Majority,
-    websocketUrl: scraperWebsocketUrl,
+    websocketUrl: validatorWebsocketUrl,
     chains: validatorChainConfig(Contexts.Hyperlane),
     resources: validatorResources,
     chainResourceOverrides: validatorChainResourceOverrides,
   },
   scraper: {
     scraperOnlyChains,
+    websocketConfigSecret: 'hyperlane-mainnet3-scraper3-websocket-config',
     rpcConsensusType: RpcConsensusType.Fallback,
     ...fallbackHedgeConfig,
     docker: {
@@ -847,6 +890,7 @@ const hyperlane: RootAgentConfig = {
     resources: scraperResources,
   },
   scraperProxy: {
+    diagnosticsDatabaseSecret,
     docker: {
       repo: DockerImageRepos.NODE_SERVICES,
       tag: mainnetDockerTags.scraperProxy,
@@ -867,16 +911,18 @@ const releaseCandidate: RootAgentConfig = {
   contextChainNames: hyperlaneContextAgentChainNames,
   rolesWithKeys: [Role.Relayer, Role.Validator],
   relayer: {
+    messageActivityDatabaseUrlSecret,
+    mevSubmission,
     rpcConsensusType: RpcConsensusType.Fallback,
     ...fallbackHedgeConfig,
     index: { from: RELEASE_CANDIDATE_INDEX_FROM },
     websocketUrl: scraperWebsocketUrl,
-    websocketAuthorityEnabled: true,
     docker: {
       repo: DockerImageRepos.AGENT,
       tag: mainnetDockerTags.relayerRC,
     },
-    blacklist,
+    ccipReadAllowedDomains,
+    runtimeDenylist,
     gasPaymentEnforcement,
     metricAppContextsGetter,
     ismCacheConfigs,
@@ -905,7 +951,7 @@ const releaseCandidate: RootAgentConfig = {
       tag: mainnetDockerTags.validatorRC,
     },
     rpcConsensusType: RpcConsensusType.Majority,
-    websocketUrl: scraperWebsocketUrl,
+    websocketUrl: validatorWebsocketUrl,
     chains: validatorChainConfig(Contexts.ReleaseCandidate),
     resources: validatorResources,
     chainResourceOverrides: validatorChainResourceOverrides,
@@ -919,6 +965,26 @@ const fastPathUsdcMatchingList = chainMapMatchingList({
   ethereum: '0xd4463cB3c90b3F49c673310BEC9bC18311134B47',
   citrea: '0x38E8720EBE02e7c5254F9De9F81440C7a770a9c6',
 });
+
+const fastPathEclipseUsdcMatchingList = warpRouteMatchingList(
+  WarpRouteIds.EclipseUSDC,
+).filter(
+  ({ originDomain, destinationDomain }) =>
+    ['arbitrum', 'base', 'ethereum'].some(
+      (chain) => originDomain === getDomainId(chain),
+    ) &&
+    destinationDomain !== getDomainId('eclipsemainnet') &&
+    destinationDomain !== getDomainId('solanamainnet'),
+);
+
+const fastPathVictionEthMatchingList = warpRouteMatchingList(
+  WarpRouteIds.VictionETH,
+).filter(
+  ({ originDomain, destinationDomain }) =>
+    ['arbitrum', 'base', 'ethereum'].some(
+      (chain) => originDomain === getDomainId(chain),
+    ) && destinationDomain !== getDomainId('viction'),
+);
 
 // Cross Collateral USDT - https://github.com/hyperlane-xyz/hyperlane-registry/blob/codex/nambrot-cross-collateral-deploy/deployments/warp_routes/USDT/ctusd-config.yaml
 const fastPathUsdtMatchingList = chainMapMatchingList({
@@ -999,31 +1065,45 @@ const fastPath: RootAgentConfig = {
     ],
     relayer: [
       'arbitrum',
+      'arc',
+      'avalanche',
       'base',
       'bsc',
       'citrea',
       'ethereum',
+      'hyperevm',
+      'ink',
       'katana',
+      'linea',
+      'monad',
+      'optimism',
       'polygon',
+      'robinhood',
+      'unichain',
+      'worldchain',
     ],
     scraper: [],
   },
   rolesWithKeys: [Role.Relayer, Role.Validator],
   relayer: {
+    messageActivityDatabaseUrlSecret,
     rpcConsensusType: RpcConsensusType.Fallback,
     ...fallbackHedgeConfig,
-    // Use RPC indexing until the scraper proxy supports fastpath streaming.
+    websocketUrl: scraperWebsocketUrl,
     docker: {
       repo: DockerImageRepos.AGENT,
       tag: mainnetDockerTags.relayerFastPath,
     },
     whitelist: [
       ...fastPathUsdcMatchingList,
+      ...fastPathEclipseUsdcMatchingList,
+      ...fastPathVictionEthMatchingList,
       ...fastPathUsdtMatchingList,
       ...fastPathCrossMoonpayMatchingList,
       ...fastPathTestRecipientMatchingList,
     ],
-    blacklist,
+    ccipReadAllowedDomains,
+    runtimeDenylist,
     gasPaymentEnforcement: fastPathGasPaymentEnforcement,
     reorgPeriodOverrides: fastPathReorgPeriodOverrides,
     ismCacheConfigs,
@@ -1037,7 +1117,7 @@ const fastPath: RootAgentConfig = {
   },
   validators: {
     rpcConsensusType: RpcConsensusType.Majority,
-    // Use RPC indexing until the scraper proxy supports fastpath streaming.
+    websocketUrl: validatorWebsocketUrl,
     docker: {
       repo: DockerImageRepos.AGENT,
       tag: mainnetDockerTags.validatorFastPath,

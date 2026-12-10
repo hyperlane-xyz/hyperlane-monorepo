@@ -29,14 +29,11 @@ export const awSafes: ChainMap<Address> = {
   // ---------------------------------------------------------------------------
   // abstract: '0xCB21F61A3c8139F18e635d45aD1e62A4A61d2c3D',
   // berachain: '0x5F7771EA40546e2932754C263455Cb0023a55ca7',
-  // blast: '0xaCD1865B262C89Fb0b50dcc8fB095330ae8F35b5',
-  // bob: '0x9e2fe7723b018d02cDE4f5cC1A9bC9C65b922Fc8',
   // fraxtal: '0x66e9f52800E9F89F0569fddc594Acd5EE609f762',
   // gnosis: '0x0Ac72fBc82c9c39F81242229631dfC38aA13031B',
   // igra: '0x0c205894f0cA786AB1693f232F4e19a60Af5c72B',
   // ink: '0x8DEe31BF7da558ee3224D22E224e172783CA8d70',
   // linea: '0xaCD1865B262C89Fb0b50dcc8fB095330ae8F35b5',
-  // lisk: '0x831d0b06DF466263c06FFcD467cf91c6FA57c62C',
   // mantle: '0x8aFE6EECc6CcB02aA20DA8Fff7d29aadEBbc2DCd',
   // metal: '0x41A4e3425c7FeE8711D1C1b2c2acc1879F849b45',
   // metis: '0xf6B817Cf8b4440F38951851cf1160969039966A2',
@@ -48,5 +45,4 @@ export const awSafes: ChainMap<Address> = {
   // sonic: '0x7f56412491D8E77331Ff0300d3C8E42A6D233FdC',
   // taiko: '0xa4864301d3fa2a3e68256309F9F0F570270a1BD0',
   // unichain: '0x028C71E99e23fD393DE4207486D1aF7FA2b26b33',
-  // zksync: '0x9C81aA0cC233e9BddeA426F5d395Ab5B65135450',
 };

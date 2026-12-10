@@ -38,6 +38,7 @@ import {
   type IRawFeeArtifactManager,
 } from '@hyperlane-xyz/provider-sdk/fee';
 import {
+  MockSigner,
   ProtocolType,
   hasProtocol,
   registerProtocol,
@@ -148,7 +149,7 @@ describe('WarpTokenWriter', () => {
     rpcUrls: [{ http: 'http://localhost:8545' }],
   };
 
-  beforeEach(() => {
+  beforeEach(async () => {
     // Create mock artifact manager
     mockArtifactManager = {
       readWarpToken: Sinon.stub<[string], Promise<DeployedWarpArtifact>>(),
@@ -160,9 +161,8 @@ describe('WarpTokenWriter', () => {
     };
 
     // Create minimal mock signer
-    mockSigner = {
-      getSignerAddress: () => OWNER_ADDRESS,
-    } as ISigner<AnnotatedTx, TxReceipt>;
+    mockSigner = await MockSigner.connectWithSigner();
+    Sinon.stub(mockSigner, 'getSignerAddress').returns(OWNER_ADDRESS);
 
     // Create mock chain lookup
     mockChainLookup = {
