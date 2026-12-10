@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { RpcProvider } from 'starknet';
 
 import { AltVM, ProtocolType } from '@hyperlane-xyz/provider-sdk';
+import { assert } from '@hyperlane-xyz/utils';
 
 import { normalizeStarknetAddressSafe } from '../contracts.js';
 import { StarknetAnnotatedTx, StarknetTxReceipt } from '../types.js';
@@ -298,5 +299,130 @@ describe('StarknetSigner sendAndConfirmTransaction', () => {
     expect(signer.getRawProvider().readSpecVersion()).to.equal('0.8.1');
     expect(String(error)).to.include('REJECTED');
     expect(String(error)).not.to.include('timed-out');
+  });
+});
+
+describe('StarknetSigner sendAndConfirmBatchTransactions', () => {
+  /** Records the multicalls and the deploys it sends, in order. */
+  class SendRecordingSigner extends StarknetSigner {
+    readonly sent: string[] = [];
+
+    constructor() {
+      super(
+        new RpcProvider({ nodeUrl: 'http://localhost:9545' }),
+        TEST_METADATA,
+        ['http://localhost:9545'],
+        '0x123',
+        '0x1111111111111111111111111111111111111111111111111111111111111111',
+      );
+      Reflect.set(this, 'account', {
+        execute: async (calls: Array<{ entrypoint: string }>) => {
+          this.sent.push(
+            `invoke:${calls.map(({ entrypoint }) => entrypoint).join(',')}`,
+          );
+          return { transaction_hash: `0x${this.sent.length}` };
+        },
+        waitForTransaction: async () => ({ isSuccess: () => true }),
+      });
+    }
+
+    override async sendAndConfirmTransaction(
+      transaction: StarknetAnnotatedTx,
+    ): Promise<StarknetTxReceipt> {
+      assert(transaction.kind === 'deploy', 'Expected only deploys here');
+      this.sent.push(`deploy:${transaction.contractName}`);
+      return { transactionHash: `0x${this.sent.length}` };
+    }
+  }
+
+  function invoke(entrypoint: string): StarknetAnnotatedTx {
+    return {
+      kind: 'invoke',
+      contractAddress: '0xabc',
+      entrypoint,
+      calldata: [],
+    };
+  }
+
+  function deploy(contractName: string): StarknetAnnotatedTx {
+    return { kind: 'deploy', contractName, constructorArgs: [] };
+  }
+
+  interface Case {
+    name: string;
+    transactions: StarknetAnnotatedTx[];
+    sent: string[];
+  }
+
+  const cases: Case[] = [
+    {
+      name: 'sends a single deploy on its own',
+      transactions: [deploy('mailbox')],
+      sent: ['deploy:mailbox'],
+    },
+    {
+      name: 'sends the invokes around a deploy in order',
+      transactions: [
+        invoke('a'),
+        invoke('b'),
+        deploy('ism'),
+        invoke('c'),
+        deploy('hook'),
+      ],
+      sent: ['invoke:a,b', 'deploy:ism', 'invoke:c', 'deploy:hook'],
+    },
+    {
+      name: 'sends invokes only as one multicall',
+      transactions: [invoke('a'), invoke('b'), invoke('c')],
+      sent: ['invoke:a,b,c'],
+    },
+  ];
+
+  for (const c of cases) {
+    it(c.name, async () => {
+      const signer = new SendRecordingSigner();
+
+      const receipt = await signer.sendAndConfirmBatchTransactions(
+        c.transactions,
+      );
+
+      expect(signer.sent).to.deep.equal(c.sent);
+      expect(receipt.transactionHash).to.equal(`0x${c.sent.length}`);
+    });
+  }
+
+  it('rejects a batch with a transaction of another kind before sending any', async () => {
+    const signer = new SendRecordingSigner();
+    const declare = JSON.parse('{"kind":"declare","contractName":"mailbox"}');
+
+    let error: unknown;
+    try {
+      await signer.sendAndConfirmBatchTransactions([invoke('a'), declare]);
+    } catch (caughtError) {
+      error = caughtError;
+    }
+
+    assert(error instanceof Error, 'Expected the batch to be rejected');
+    expect(error.message).to.equal(
+      'Unsupported Starknet transaction kind "declare"',
+    );
+    expect(signer.sent).to.deep.equal([]);
+  });
+
+  it('rejects an empty batch', async () => {
+    const signer = new SendRecordingSigner();
+
+    let error: unknown;
+    try {
+      await signer.sendAndConfirmBatchTransactions([]);
+    } catch (caughtError) {
+      error = caughtError;
+    }
+
+    assert(error instanceof Error, 'Expected the empty batch to be rejected');
+    expect(error.message).to.equal(
+      'Expected at least one Starknet transaction to send',
+    );
+    expect(signer.sent).to.deep.equal([]);
   });
 });
