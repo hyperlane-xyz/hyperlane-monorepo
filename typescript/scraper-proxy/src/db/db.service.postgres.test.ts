@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 
-import pg from 'pg';
-
 const connectionString = process.env.SCRAPER_TEST_DATABASE_URL;
 
 const SESSION_QUERY = `SELECT pg_backend_pid() AS pid,
