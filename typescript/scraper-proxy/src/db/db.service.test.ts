@@ -119,6 +119,45 @@ void it('keeps replica health from gating primary live queries', async (context)
   assert.match(metrics, /database_rows_total\{role="graphql_replica"\} 2/);
 });
 
+void it('names only allowlisted live SQL, never GraphQL SQL', async (context) => {
+  const sent: { name?: string; text: string }[] = [];
+  context.mock.method(
+    pg.Pool.prototype,
+    'query',
+    (query: string | pg.QueryConfig) => {
+      sent.push(
+        typeof query === 'string'
+          ? { text: query }
+          : { name: query.name, text: query.text },
+      );
+      return Promise.resolve({ rowCount: 0, rows: [] });
+    },
+  );
+  const { DbService } = await import('./db.service.js');
+  const { PREPARED_LIVE_QUERIES } = await import('../live/event-store.js');
+  const { EVENT_TYPES } = await import('../live/protocol.js');
+  const { LIVE_MESSAGE_FACTS_QUERY } =
+    await import('../live/provisional-message.js');
+  const db = new DbService();
+  context.after(() => db.close());
+
+  await db.queryLive(LIVE_MESSAGE_FACTS_QUERY, [[]]);
+  await db.queryValidator(LIVE_MESSAGE_FACTS_QUERY, [[]]);
+  await db.queryLive('SELECT 1');
+  await db.query(LIVE_MESSAGE_FACTS_QUERY);
+  assert.deepEqual(
+    sent.map(({ name }) => name),
+    ['live_message_facts', 'live_message_facts', undefined, undefined],
+  );
+  // node-pg rejects one name with two texts; Postgres truncates names at 63 bytes.
+  const names = [...PREPARED_LIVE_QUERIES.values()];
+  assert.equal(new Set(names).size, names.length);
+  // The map is keyed by text, so two builders yielding one text would drop a
+  // name: 4 fixed queries plus notified, head and confirmation per event type.
+  assert.equal(names.length, 4 + 3 * EVENT_TYPES.length);
+  for (const name of names) assert(Buffer.byteLength(name) <= 63, name);
+});
+
 void it('times out stalled replica connections', async (context) => {
   context.mock.method(Socket.prototype, 'connect', function () {
     return this;

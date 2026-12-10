@@ -4,6 +4,7 @@ import { assert } from '@hyperlane-xyz/utils/validation';
 import pg from 'pg';
 
 import { config } from '../config.js';
+import { PREPARED_LIVE_QUERIES } from '../live/event-store.js';
 import type { ScraperDbDatabase } from '../scraperdb/database.js';
 import {
   databaseQueries,
@@ -23,6 +24,15 @@ const IDLE_TIMEOUT_MS = 300_000;
 const SLOW_QUERY_MS = 1_000;
 const STATEMENT_TIMEOUT_MS = 15_000;
 export const MAX_PENDING_GRAPHQL_QUERIES = 25;
+// Live and validator reads are short index lookups. A parallel worker is a
+// process launch per query (2 workers made the facts query cost 4x the CPU),
+// and JIT compilation would dwarf any of them. GraphQL keeps server defaults.
+const LIVE_SESSION_SETUP =
+  'SET max_parallel_workers_per_gather = 0; SET jit = off';
+const LIVE_ROLES = new Set<DatabaseQueryRole>([
+  DatabaseQueryRole.LivePrimary,
+  DatabaseQueryRole.ValidatorPrimary,
+]);
 const EVENT_STREAM_SCHEMA_CHECKS = [
   'scraper_head_exists',
   'scraper_head_readable',
@@ -128,7 +138,13 @@ export class DbService implements ScraperDbDatabase {
     text: string,
     values: unknown[] = [],
   ): Promise<T[]> {
-    return this.run(this.live(), DatabaseQueryRole.LivePrimary, text, values);
+    return this.run(
+      this.live(),
+      DatabaseQueryRole.LivePrimary,
+      text,
+      values,
+      PREPARED_LIVE_QUERIES.get(text),
+    );
   }
 
   queryValidator<T extends pg.QueryResultRow>(
@@ -140,6 +156,7 @@ export class DbService implements ScraperDbDatabase {
       DatabaseQueryRole.ValidatorPrimary,
       text,
       values,
+      PREPARED_LIVE_QUERIES.get(text),
     );
   }
 
@@ -237,6 +254,13 @@ export class DbService implements ScraperDbDatabase {
       idleTimeoutMillis: IDLE_TIMEOUT_MS,
       max,
       min,
+      // pg-pool awaits this before handing a new client to its first query,
+      // and discards the client if it rejects.
+      onConnect: LIVE_ROLES.has(role)
+        ? async (client) => {
+            await client.query(LIVE_SESSION_SETUP);
+          }
+        : undefined,
     });
     pool.on('error', (error) =>
       this.logger.error(
@@ -251,11 +275,14 @@ export class DbService implements ScraperDbDatabase {
     role: DatabaseQueryRole,
     text: string,
     values: unknown[],
+    name?: string,
   ): Promise<T[]> {
     const id = ++this.nextQueryId;
     const started = Date.now();
     try {
-      const result = await pool.query<T>(text, values);
+      const result = await (name
+        ? pool.query<T>({ name, text, values })
+        : pool.query<T>(text, values));
       const duration = Date.now() - started;
       const rows = result.rowCount ?? 0;
       this.record(role, duration, rows);
