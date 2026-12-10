@@ -3,12 +3,12 @@ import { assert } from '@hyperlane-xyz/utils/validation';
 import { isRecord } from '../live/protocol.js';
 import type { MessageSelectArgs } from './scraperdb.service.js';
 
+const IDENTIFIERS = ['id', 'msg_id', 'origin_tx_hash', 'destination_tx_hash'];
+
 // Only unconditional conjuncts establish a bound. An OR branch cannot widen it.
-export function validateHistoryRequest(
-  args: MessageSelectArgs,
-  aggregate = false,
-): void {
+function inspect(where: unknown) {
   let identified = false;
+  let lookup = false;
   let provisional = false;
   let filtersDelivery = false;
   let predicates = 0;
@@ -27,13 +27,12 @@ export function validateHistoryRequest(
         continue;
       }
       if (!isRecord(value)) continue;
-      if (
-        required &&
-        ['id', 'msg_id', 'origin_tx_hash', 'destination_tx_hash'].includes(key)
-      ) {
+      if (required && IDENTIFIERS.includes(key)) {
+        const exact =
+          typeof value._eq === 'string' || typeof value._eq === 'number';
+        lookup ||= exact;
         identified ||=
-          typeof value._eq === 'string' ||
-          typeof value._eq === 'number' ||
+          exact ||
           (Array.isArray(value._in) &&
             value._in.length > 0 &&
             value._in.every((id) => typeof id === 'string'));
@@ -48,8 +47,22 @@ export function validateHistoryRequest(
         );
     }
   }
-  visit(args.where, true, 0);
+  visit(where, true, 0);
+  return { identified, lookup, provisional, filtersDelivery };
+}
 
+// An unconditional _eq on an identifier reaches one message or transaction
+// through an index whatever its value or the other filters. Lists keep
+// estimates: the planner may scan the id index for them instead.
+export function isHistoryLookup(where: unknown): boolean {
+  return inspect(where).lookup;
+}
+
+export function validateHistoryRequest(
+  args: MessageSelectArgs,
+  aggregate = false,
+): void {
+  const { identified, provisional, filtersDelivery } = inspect(args.where);
   const overlay = args.confirmations === 0 && provisional;
   assert(
     !aggregate || identified,

@@ -685,7 +685,7 @@ void it('checks bound variable values and fails closed on over-budget or missing
     {
       async query(sql, values) {
         calls.push(sql);
-        assert.deepEqual(values, ['123', 1]);
+        assert.deepEqual(values, ['\\x01', 1]);
         if (sql.startsWith('EXPLAIN (FORMAT JSON)')) {
           const cost = plans.shift();
           return cost === undefined
@@ -699,12 +699,12 @@ void it('checks bound variable values and fails closed on over-budget or missing
   );
   try {
     const query =
-      'query($id: bigint!){ message_view(where: {id: {_eq: $id}}, limit: 1) { id is_delivered } }';
+      'query($sender: bytea!){ message_view(where: {sender: {_eq: $sender}}, limit: 1) { id is_delivered } }';
     for (let i = 0; i < 3; i++) {
       const res = await app.inject({
         method: 'POST',
         url: '/graphql',
-        payload: { query, variables: { id: '123' } },
+        payload: { query, variables: { sender: '\\x01' } },
       });
       if (i < 2) assert.match(res.json().errors[0].message, /planning budget/);
       else
@@ -714,6 +714,121 @@ void it('checks bound variable values and fails closed on over-budget or missing
     }
     assert.equal(calls.length, 4);
     assert.equal(calls[2], 'EXPLAIN (FORMAT JSON) ' + calls[3]);
+  } finally {
+    await app.close();
+  }
+});
+
+void it('runs exact identifier lookups without a plan estimate', async () => {
+  const { createScraperProxyApp } = await import('./module.js');
+  const calls: string[] = [];
+  const app = await createScraperProxyApp({
+    async query(sql) {
+      calls.push(sql);
+      // Any estimate is over budget, so only lookups can succeed.
+      if (sql.startsWith('EXPLAIN'))
+        return [{ 'QUERY PLAN': [{ Plan: { 'Total Cost': 100_001 } }] }];
+      return sql.includes('COUNT(*)') ? [{ count: 0 }] : [];
+    },
+  });
+  const hash = `"\\\\x${'ab'.repeat(32)}"`;
+  const cases: [string, boolean][] = [
+    [
+      `{ message_view(where: {msg_id: {_eq: ${hash}}}, limit: 1) { id } }`,
+      true,
+    ],
+    ['{ message_view(where: {id: {_eq: 7}}) { id } }', true],
+    [
+      `{ message_view(where: {_and: [{send_occurred_at: {_is_null: false}}, {origin_tx_hash: {_eq: ${hash}}}]}, order_by: {nonce: asc}, limit: 500) { id } }`,
+      true,
+    ],
+    [
+      `{ message_view(where: {destination_tx_hash: {_eq: ${hash}}, sender: {_in: [${hash}]}}) { id } }`,
+      true,
+    ],
+    [
+      `{ message_view_aggregate(where: {msg_id: {_eq: ${hash}}}) { aggregate { count } nodes { id } } }`,
+      true,
+    ],
+    [
+      `{ a: message_view(where: {msg_id: {_eq: ${hash}}}) { id } b: message_view(where: {msg_id: {_eq: ${hash}}}) { id } c: message_view(where: {msg_id: {_eq: ${hash}}}) { id } }`,
+      true,
+    ],
+    // Lists, OR branches, absent values and other columns keep the estimate.
+    [`{ message_view(where: {msg_id: {_in: [${hash}]}}) { id } }`, false],
+    [
+      `{ message_view(where: {_or: [{msg_id: {_eq: ${hash}}}, {sender: {_eq: ${hash}}}]}) { id } }`,
+      false,
+    ],
+    [
+      'query($id: bytea) { message_view(where: {msg_id: {_eq: $id}}) { id } }',
+      false,
+    ],
+    [`{ message_view(where: {sender: {_eq: ${hash}}}) { id } }`, false],
+    [`{ raw_message_dispatch(where: {msg_id: {_eq: ${hash}}}) { id } }`, false],
+  ];
+  try {
+    for (const [query, lookup] of cases) {
+      calls.length = 0;
+      const res = await app.inject({
+        method: 'POST',
+        url: '/graphql',
+        payload: { query },
+      });
+      if (lookup) {
+        assert.equal(res.json().errors, undefined, query);
+        assert(calls.length > 0, query);
+        assert(!calls.some((sql) => sql.startsWith('EXPLAIN')), query);
+      } else {
+        assert.match(res.json().errors[0].message, /planning budget/, query);
+      }
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+void it('charges lookups to the operation budget', async () => {
+  const { createScraperProxyApp } = await import('./module.js');
+  const { LOOKUP_PLAN_COST } = await import('./scraperdb/scraperdb.service.js');
+  let reads = 0;
+  const app = await createScraperProxyApp({
+    async query(sql) {
+      if (sql.startsWith('EXPLAIN')) {
+        // Two sender reads and one recipient read leave LOOKUP_PLAN_COST - 1.
+        const cost = sql.includes('"sender"')
+          ? 99_800
+          : 250_000 - 2 * 99_800 - LOOKUP_PLAN_COST + 1;
+        return [{ 'QUERY PLAN': [{ Plan: { 'Total Cost': cost } }] }];
+      }
+      reads++;
+      return [];
+    },
+  });
+  const hash = `"\\\\x${'ab'.repeat(32)}"`;
+  try {
+    const heavy = `a: message_view(where: {sender: {_eq: ${hash}}}) { id }
+      b: message_view(where: {sender: {_eq: ${hash}}}) { id }
+      c: message_view(where: {recipient: {_eq: ${hash}}}) { id }`;
+    const cases: [string, boolean][] = [
+      ['', false],
+      [`d: message_view(where: {msg_id: {_eq: ${hash}}}) { id }`, true],
+    ];
+    for (const [lookup, rejected] of cases) {
+      reads = 0;
+      const result = await app.inject({
+        method: 'POST',
+        url: '/graphql',
+        payload: { query: `{ ${heavy} ${lookup} }` },
+      });
+      assert.equal(
+        result.json().errors?.[0].message.includes('operation exceeds') ??
+          false,
+        rejected,
+      );
+      // Whichever statement is admitted last is rejected.
+      assert.equal(reads, 3);
+    }
   } finally {
     await app.close();
   }

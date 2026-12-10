@@ -127,9 +127,12 @@ ordering. Identifier lookups support nonce ordering and counts. History
 offsets and distinct queries are disabled. Pages contain at most 500 rows.
 PostgreSQL estimates each history statement before execution. The maximum is
 100,000 estimated cost units per
-statement and 250,000 across the operation. The database statement timeout
-also applies. At most 25 GraphQL database statements may remain active or
-queued, including work whose HTTP client disconnected.
+statement and 250,000 across the operation. Lookups that require an exact
+`id`, `msg_id`, `origin_tx_hash` or `destination_tx_hash` (`_eq`) are index
+bound: they skip the estimate and count as 1,000, plus one per indexed chain
+for a provisional lookup. The database statement timeout also applies. At most
+25 GraphQL database statements may remain active or queued, including work
+whose HTTP client disconnected.
 
 For a combined live list:
 
