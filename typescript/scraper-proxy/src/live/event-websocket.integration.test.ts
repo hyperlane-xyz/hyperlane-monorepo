@@ -2505,6 +2505,40 @@ void it('keeps one failing frontier from blocking another domain', async () => {
   await waitUntil(() => eventSequences(messages).includes('52'));
 });
 
+void it('drains a validator domain queued mid-drain before a stalled one', async (context) => {
+  const [read, releaseRead] = hold();
+  const [stalled, releaseStalled] = hold();
+  let domainOneReads = 0;
+  mockQuery(context, async (sql, values) => {
+    if (sql.startsWith('SELECT id FROM domain'))
+      return values[0] === 1 || values[0] === 2 ? [{ id: values[0] }] : [];
+    if (sql.includes('/* head_events */') && values[0] === 1) {
+      // The first read times out late; any later read stalls until cleanup.
+      await (++domainOneReads === 1 ? read : stalled);
+      throw new Error('Query read timeout');
+    }
+    return fake.queryLive(sql, values);
+  });
+  try {
+    const [, firstMessages] = open(`${validatorsUrl}?domain=1`);
+    await waitFor(firstMessages, 'live_start_unavailable');
+    const [, secondMessages] = open(`${validatorsUrl}?domain=2`);
+    await waitFor(secondMessages, 'live_start_unavailable');
+    rows.set('52', { ...row(hookA, 52), block_number: '12', domain: 2 });
+    confirm(1, 12);
+    await waitUntil(() => domainOneReads === 1);
+    // Mid-read, domain 1 queues again and domain 2 queues its first range.
+    confirm(1, 13);
+    confirm(2, 12);
+    await sleep(150);
+    releaseRead();
+    await waitUntil(() => eventSequences(secondMessages).includes('52'), 50);
+  } finally {
+    releaseRead();
+    releaseStalled();
+  }
+});
+
 void it('drains a domain queued mid-drain before retrying another', async (context) => {
   const [read, releaseRead] = hold();
   let held = false;

@@ -1349,7 +1349,7 @@ export class EventWebSocketServer {
           this.failValidatorDomain(domain, error);
       }
     }
-    for (const domain of Array.from(this.validatorHeadRanges.keys())) {
+    for (const domain of pendingDomains(this.validatorHeadRanges)) {
       const range = takeHeadRange(this.validatorHeadRanges, domain);
       if (!range) continue;
       try {
@@ -1370,15 +1370,8 @@ export class EventWebSocketServer {
   }
 
   private async drainHeadNotifications(): Promise<void> {
-    // Read live keys so a domain queued mid-drain runs before any retry.
-    const attempted = new Set<number>();
     try {
-      for (;;) {
-        const domain = [...this.headRanges.keys()].find(
-          (key) => !attempted.has(key),
-        );
-        if (domain === undefined) break;
-        attempted.add(domain);
+      for (const domain of pendingDomains(this.headRanges)) {
         const range = takeHeadRange(this.headRanges, domain);
         if (!range) continue;
         const epoch = this.agentEpoch;
@@ -2077,6 +2070,20 @@ export class EventWebSocketServer {
 
   private sendError(socket: WebSocket, error: string): void {
     this.send(socket, { error, type: 'error' });
+  }
+}
+
+/**
+ * Yield each queued domain once per drain, reading live keys so a domain
+ * queued mid-drain runs in the same pass, ahead of any domain requeued for retry.
+ */
+function* pendingDomains(ranges: Map<number, HeadRange>): Generator<number> {
+  const attempted = new Set<number>();
+  for (;;) {
+    const domain = [...ranges.keys()].find((key) => !attempted.has(key));
+    if (domain === undefined) return;
+    attempted.add(domain);
+    yield domain;
   }
 }
 
