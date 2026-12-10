@@ -143,14 +143,13 @@ void it('bounds unfinished GraphQL database work independently of HTTP clients',
     await held;
     return { rowCount: 0, rows: [] };
   });
-  const { config } = await import('../config.js');
-  const { DbService } = await import('./db.service.js');
+  const { DbService, MAX_PENDING_GRAPHQL_QUERIES } =
+    await import('./db.service.js');
   const db = new DbService();
   context.after(() => db.close());
 
-  const pending = Array.from(
-    { length: config.DATABASE_MAX_PENDING_GRAPHQL_QUERIES },
-    () => db.query('SELECT 1'),
+  const pending = Array.from({ length: MAX_PENDING_GRAPHQL_QUERIES }, () =>
+    db.query('SELECT 1'),
   );
   await assert.rejects(
     db.query('SELECT rejected'),

@@ -3,7 +3,6 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import mercurius, { type MercuriusOptions } from 'mercurius';
 
 import type { DiagnosticsService } from '../diagnostics/service.js';
-import { config } from '../config.js';
 import {
   graphqlActiveRequestLimit,
   graphqlActiveRequests,
@@ -33,6 +32,8 @@ type RequestState = {
 };
 const logger = rootLogger.child({ module: 'GraphQL' });
 export const MAX_REQUEST_BYTES = 100 * 1_024;
+export const MAX_ACTIVE_REQUESTS = 25;
+export const MAX_ACTIVE_UPLOADS = 50;
 
 export type ScraperProxyAppOptions = {
   diagnostics?: DiagnosticsService;
@@ -44,7 +45,7 @@ export async function registerGraphqlRoute(
   db: ScraperDbDatabase,
   options: ScraperProxyAppOptions = {},
 ): Promise<void> {
-  graphqlActiveRequestLimit.set(config.GRAPHQL_MAX_ACTIVE_REQUESTS);
+  graphqlActiveRequestLimit.set(MAX_ACTIVE_REQUESTS);
   let activeRequests = 0;
   let activeUploads = 0;
   const uploadReleases = new WeakMap<FastifyRequest, () => void>();
@@ -55,7 +56,7 @@ export async function registerGraphqlRoute(
   // of execution slots; each admitted upload retains at most MAX_REQUEST_BYTES.
   app.addHook('onRequest', async (request, reply) => {
     if (request.method === 'GET') return;
-    if (activeUploads >= config.GRAPHQL_MAX_ACTIVE_UPLOADS) {
+    if (activeUploads >= MAX_ACTIVE_UPLOADS) {
       reply.code(503).header('retry-after', '1').header('connection', 'close');
       reply.raw.once('finish', () => request.raw.destroy());
       return reply.send('GraphQL upload capacity exceeded');
@@ -88,7 +89,7 @@ export async function registerGraphqlRoute(
 
   app.addHook('preHandler', async (request, reply) => {
     const started = Date.now();
-    if (activeRequests >= config.GRAPHQL_MAX_ACTIVE_REQUESTS) {
+    if (activeRequests >= MAX_ACTIVE_REQUESTS) {
       reply.code(503).header('retry-after', '1');
       recordRequest(started, 503, true);
       return reply.send('GraphQL request capacity exceeded');

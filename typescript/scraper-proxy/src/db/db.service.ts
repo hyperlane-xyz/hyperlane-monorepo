@@ -20,6 +20,9 @@ const MIN_POOL_CLIENTS = 5;
 const MAX_POOL_CLIENTS = 10;
 const MAX_VALIDATOR_POOL_CLIENTS = 5;
 const IDLE_TIMEOUT_MS = 300_000;
+const SLOW_QUERY_MS = 1_000;
+const STATEMENT_TIMEOUT_MS = 15_000;
+export const MAX_PENDING_GRAPHQL_QUERIES = 25;
 const EVENT_STREAM_SCHEMA_CHECKS = [
   'scraper_head_exists',
   'scraper_head_readable',
@@ -110,7 +113,7 @@ export class DbService implements ScraperDbDatabase {
     values: unknown[] = [],
   ): Promise<T[]> {
     assert(
-      this.pendingMainQueries < config.DATABASE_MAX_PENDING_GRAPHQL_QUERIES,
+      this.pendingMainQueries < MAX_PENDING_GRAPHQL_QUERIES,
       'GraphQL database query capacity exceeded',
     );
     this.pendingMainQueries++;
@@ -256,7 +259,7 @@ export class DbService implements ScraperDbDatabase {
       const duration = Date.now() - started;
       const rows = result.rowCount ?? 0;
       this.record(role, duration, rows);
-      if (duration >= config.DATABASE_SLOW_QUERY_MS) {
+      if (duration >= SLOW_QUERY_MS) {
         this.logger.warn(
           `slow query id=${id} role=${role} durationMs=${duration} rows=${rows} ${queryDetails(text, values)}`,
         );
@@ -291,7 +294,7 @@ function databaseOptions(connectionString: string): pg.ClientConfig {
   return {
     connectionString,
     query_timeout: config.DATABASE_QUERY_TIMEOUT_MS,
-    statement_timeout: config.DATABASE_STATEMENT_TIMEOUT_MS,
+    statement_timeout: STATEMENT_TIMEOUT_MS,
   };
 }
 

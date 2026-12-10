@@ -852,8 +852,8 @@ Startup validates the `scraper_head` table and its read privileges before
 accepting traffic. The diagnostics pool opens lazily; diagnostics downtime does
 not block startup.
 
-See [config.ts](src/config.ts) for connection, request, buffering, and
-rate limits.
+[config.ts](src/config.ts) lists the environment settings. Request, buffering,
+and rate limits are constants in their owning modules.
 
 The `hyperlane-node-services` image includes this service. The dedicated
 `scraper-proxy` Helm release syncs database URLs through ExternalSecrets.

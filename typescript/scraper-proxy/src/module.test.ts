@@ -258,7 +258,7 @@ void it('serializes the production query surface consistently', async () => {
 });
 
 void it('bounds concurrent pathological GraphQL requests', async () => {
-  const { config } = await import('./config.js');
+  const { MAX_ACTIVE_REQUESTS } = await import('./scraperdb/graphql.js');
   let started = 0;
   let release: (() => void) | undefined;
   const blocked = new Promise<void>((resolve) => {
@@ -278,11 +278,10 @@ void it('bounds concurrent pathological GraphQL requests', async () => {
     url: '/graphql',
   };
   try {
-    const active = Array.from(
-      { length: config.GRAPHQL_MAX_ACTIVE_REQUESTS },
-      () => app.inject(operation),
+    const active = Array.from({ length: MAX_ACTIVE_REQUESTS }, () =>
+      app.inject(operation),
     );
-    while (started < config.GRAPHQL_MAX_ACTIVE_REQUESTS) {
+    while (started < MAX_ACTIVE_REQUESTS) {
       await new Promise((resolve) => setImmediate(resolve));
     }
     const rejected = await app.inject(operation);
@@ -489,7 +488,7 @@ void it('does not cache pathological resolver failures', async () => {
 
 void it('keeps incomplete uploads outside GraphQL execution admission', async () => {
   const { createScraperProxyApp } = await import('./module.js');
-  const { config } = await import('./config.js');
+  const { MAX_ACTIVE_REQUESTS } = await import('./scraperdb/graphql.js');
   const app = await createScraperProxyApp({
     async query<T extends Record<string, unknown>>(): Promise<T[]> {
       return [];
@@ -500,7 +499,7 @@ void it('keeps incomplete uploads outside GraphQL execution admission', async ()
     await app.listen({ port: 0, host: '127.0.0.1' });
     const address = app.server.address();
     assert(address && typeof address !== 'string');
-    for (let i = 0; i < config.GRAPHQL_MAX_ACTIVE_REQUESTS; i++) {
+    for (let i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
       const socket = connect(address.port, '127.0.0.1');
       sockets.push(socket);
       await new Promise<void>((resolve) => socket.once('connect', resolve));
@@ -526,7 +525,7 @@ void it(
   { timeout: 10_000 },
   async () => {
     const { createScraperProxyApp } = await import('./module.js');
-    const { config } = await import('./config.js');
+    const { MAX_ACTIVE_UPLOADS } = await import('./scraperdb/graphql.js');
     let queries = 0;
     const app = await createScraperProxyApp({
       async query<T extends Record<string, unknown>>(): Promise<T[]> {
@@ -547,7 +546,7 @@ void it(
       assert(address && typeof address !== 'string');
       const payload = Buffer.alloc(102_399, ' ');
       payload[0] = '{'.charCodeAt(0);
-      for (let i = 0; i < config.GRAPHQL_MAX_ACTIVE_UPLOADS; i++) {
+      for (let i = 0; i < MAX_ACTIVE_UPLOADS; i++) {
         const socket = connect(address.port, '127.0.0.1');
         sockets.push(socket);
         await once(socket, 'connect');
@@ -598,7 +597,7 @@ void it(
       // Aborted uploads also return capacity; completed requests can reuse it.
       sockets.forEach((socket) => socket.destroy());
       await new Promise((resolve) => setTimeout(resolve, 25));
-      for (let i = 0; i < config.GRAPHQL_MAX_ACTIVE_UPLOADS + 1; i++) {
+      for (let i = 0; i < MAX_ACTIVE_UPLOADS + 1; i++) {
         assert.equal((await healthy()).statusCode, 200);
       }
     } finally {
