@@ -2,32 +2,38 @@ import { ethers } from 'ethers';
 
 import {
   ChainMap,
+  ChainSubmissionStrategy,
   HookConfig,
   HookType,
   HypTokenRouterConfig,
   IsmConfig,
   IsmType,
+  SubmitterMetadata,
   TokenFeeConfigInput,
   TokenFeeType,
   TokenType,
+  TxSubmitterType,
   WarpRouteDeployConfigMailboxRequiredSchema,
   XERC20TokenExtraBridgesLimits,
   XERC20Type,
   XERC20VSLimitConfig,
 } from '@hyperlane-xyz/sdk';
-import { Address, assert } from '@hyperlane-xyz/utils';
+import { Address, assert, eqAddress } from '@hyperlane-xyz/utils';
 
 import { RouterConfigWithoutOwner } from '../../../../../src/config/warp.js';
 import { getChainAddresses } from '../../../../registry.js';
+import { awSafes } from '../../governance/safe/aw.js';
 import { warpFeesIcas } from '../../governance/ica/warpFees.js';
-import { warpFeesSafes } from '../../governance/safe/warpFees.js';
 import { awTimelocks } from '../../governance/timelock/aw.js';
+import { WARP_FEES_TURNKEY_OWNER } from '../../governance/utils.js';
 import { DEPLOYER } from '../../owners.js';
 import { usdtTokenAddresses } from '../tokens.js';
 import { WarpRouteIds } from '../warpIds.js';
 import {
+  type FileSubmitterMetadata,
   getFixedRoutingFeeConfig,
   getRebalancingBridgesConfigFor,
+  getWarpFeeSubmitter,
   scaleDownConfig,
 } from './utils.js';
 
@@ -44,15 +50,12 @@ export const deploymentChains = [
   'soneium',
   'mode',
   'fraxtal',
-  'lisk',
   'metal',
-  'bob',
   'zerogravity',
   // Aug 6, 2026 - oUSDT expansion (new collateral/xERC20 legs, 6 decimals)
   'tron',
   'bsc',
   'arbitrum',
-  'tea',
 ] as const;
 const supportedCCIPChains = ['base', 'mode', 'optimism'];
 
@@ -68,6 +71,14 @@ type oUSDTTokenChainName = (typeof deploymentChains)[number];
 type TypedoUSDTTokenChainMap<T> = {
   [Key in oUSDTTokenChainName]: T;
 };
+type FeeSubmitterMetadata = SubmitterMetadata | FileSubmitterMetadata;
+type oUSDTSubmissionStrategy = Record<
+  oUSDTTokenChainName,
+  {
+    submitter: SubmitterMetadata;
+    feeSubmitter?: FeeSubmitterMetadata;
+  }
+>;
 
 const xERC20LockboxChains: oUSDTTokenChainName[] = ['celo', 'ethereum'];
 const collateralChains = [
@@ -118,7 +129,6 @@ const feeChains: oUSDTTokenChainName[] = [
   'tron',
   'bsc',
   'arbitrum',
-  'tea',
 ];
 // In-code quote signers (hyperlane-mainnet3-key-quotesigner GCP secret).
 const stagingQuoteSigners: Address[] = [
@@ -131,13 +141,13 @@ const productionQuoteSigners: Address[] = [
 const stagingFeeOwnerByChain: ChainMap<Address> = Object.fromEntries(
   feeChains.map((chain) => [chain, DEPLOYER]),
 );
+// Fee contracts rotated to Turnkey treasury custody (matches USDT/USDC/eni/eclipse convention). tron keeps its WarpFees ICA (TVM; the EVM Turnkey key is not used there).
 const productionFeeOwnerByChain: ChainMap<Address> = {
-  ethereum: warpFeesSafes.ethereum,
-  celo: warpFeesIcas.celo,
+  ethereum: WARP_FEES_TURNKEY_OWNER,
+  celo: WARP_FEES_TURNKEY_OWNER,
   tron: warpFeesIcas.tron,
-  bsc: warpFeesIcas.bsc,
-  arbitrum: warpFeesIcas.arbitrum,
-  tea: '0x37a5630cF1C8DCf2F8E1F601a2Ea9700ADaAff60',
+  bsc: WARP_FEES_TURNKEY_OWNER,
+  arbitrum: WARP_FEES_TURNKEY_OWNER,
 };
 
 // Environment-specific configuration
@@ -156,14 +166,11 @@ const productionBufferCapByChain: TypedoUSDTTokenChainMap<string> = {
   soneium: lowerBufferCap,
   mode: lowerBufferCap,
   fraxtal: lowerBufferCap,
-  lisk: lowerBufferCap,
   metal: lowerBufferCap,
-  bob: lowerBufferCap,
   zerogravity: middleBufferCap,
   tron: upperBufferCap,
   bsc: upperBufferCap,
   arbitrum: upperBufferCap,
-  tea: lowerBufferCap,
 };
 const productionDefaultRateLimitPerSecond = '5000000000'; // 5k/s = 5 * 10^3 ^ 10^6
 const middleRateLimitPerSecond = '2000000000'; // 2k/s = 2 * 10^3 ^ 10^6
@@ -178,21 +185,11 @@ const productionRateLimitByChain: TypedoUSDTTokenChainMap<string> = {
   soneium: lowerRateLimitPerSecond,
   mode: lowerRateLimitPerSecond,
   fraxtal: lowerRateLimitPerSecond,
-  lisk: lowerRateLimitPerSecond,
   metal: lowerRateLimitPerSecond,
-  bob: lowerRateLimitPerSecond,
   zerogravity: middleRateLimitPerSecond,
   tron: productionDefaultRateLimitPerSecond,
   bsc: productionDefaultRateLimitPerSecond,
   arbitrum: productionDefaultRateLimitPerSecond,
-  tea: lowerRateLimitPerSecond,
-};
-
-// These oUSDT legs still use their existing timelocks during offboarding.
-const offboardingTimelocks: ChainMap<Address> = {
-  bob: '0x790306c30eFeeAF3943ee3700C71D7B7812c85a1',
-  lisk: '0xfA96BCb61C7CbD7839689E807CD6d7FC27754Af3',
-  tea: '0x33AA12b4e8E79cA551Ca9D1F2eC7d2cE02129dd4',
 };
 
 const DPL_OWNED_CHAINS: oUSDTTokenChainName[] = [];
@@ -201,7 +198,7 @@ const productionOwnerByChain: TypedoUSDTTokenChainMap<string> =
     if (DPL_OWNED_CHAINS.includes(chain as oUSDTTokenChainName)) {
       acc[chain] = DEPLOYER;
     } else {
-      const timelock = awTimelocks[chain] ?? offboardingTimelocks[chain];
+      const timelock = awTimelocks[chain];
       assert(timelock, `Timelock for ${chain} not found`);
       acc[chain] = timelock;
     }
@@ -249,19 +246,17 @@ function isActiveBridge({ limits }: XERC20TokenExtraBridgesLimits): boolean {
   );
 }
 
+// Chainlink CCIP token pools that were registered as xERC20 minters. Chainlink
+// confirmed these minters can be removed, so each is now deactivated by zeroing
+// its limits on chain (filtered out of the generated config via isActiveBridge,
+// and emitting a removeBridge on warp apply). Kept here as a record of what was
+// once registered.
 const productionCCIPTokenPoolAddresses: ChainMap<Address> = {
   ethereum: '0xa3532633401AbFfbd15e6be825a45FB7F141469B',
   celo: '0x47Db76c9c97F4bcFd54D8872FDb848Cab696092d',
   base: '0xa760D20a91C076A57b270D3F7a3150421ab40591',
   optimism: '0x6a21a19aD44542d83F7f7FF45Aa31A62a36200de',
-  bob: '0xAFEd606Bd2CAb6983fC6F10167c98aaC2173D77f',
   zerogravity: '0xd7502CaBdb70c79382deF58FB6df3CdA69cb2A1b',
-};
-
-const productionCCIPTokenPoolLimits: XERC20VSLimitConfig = {
-  type: XERC20Type.Velo,
-  bufferCap: upperBufferCap,
-  rateLimitPerSecond: productionDefaultRateLimitPerSecond,
 };
 
 const productionExtraBridges: ChainMap<XERC20TokenExtraBridgesLimits[]> = {
@@ -276,13 +271,13 @@ const productionExtraBridges: ChainMap<XERC20TokenExtraBridgesLimits[]> = {
     },
     {
       lockbox: productionCCIPTokenPoolAddresses.ethereum,
-      limits: productionCCIPTokenPoolLimits,
+      limits: zeroLimits,
     },
   ],
   celo: [
     {
       lockbox: productionCCIPTokenPoolAddresses.celo,
-      limits: productionCCIPTokenPoolLimits,
+      limits: zeroLimits,
     },
   ],
   base: [
@@ -298,7 +293,7 @@ const productionExtraBridges: ChainMap<XERC20TokenExtraBridgesLimits[]> = {
     },
     {
       lockbox: productionCCIPTokenPoolAddresses.base,
-      limits: productionCCIPTokenPoolLimits,
+      limits: zeroLimits,
     },
   ],
   optimism: [
@@ -314,19 +309,13 @@ const productionExtraBridges: ChainMap<XERC20TokenExtraBridgesLimits[]> = {
     },
     {
       lockbox: productionCCIPTokenPoolAddresses.optimism,
-      limits: productionCCIPTokenPoolLimits,
-    },
-  ],
-  bob: [
-    {
-      lockbox: productionCCIPTokenPoolAddresses.bob,
-      limits: productionCCIPTokenPoolLimits,
+      limits: zeroLimits,
     },
   ],
   zerogravity: [
     {
       lockbox: productionCCIPTokenPoolAddresses.zerogravity,
-      limits: productionCCIPTokenPoolLimits,
+      limits: zeroLimits,
     },
   ],
 };
@@ -341,14 +330,11 @@ const productionTokenAddressesByChain: TypedoUSDTTokenChainMap<Address> = {
   soneium: productionXERC20TokenAddress,
   mode: productionXERC20TokenAddress,
   fraxtal: productionXERC20TokenAddress,
-  lisk: productionXERC20TokenAddress,
   metal: productionXERC20TokenAddress,
-  bob: productionXERC20TokenAddress,
   zerogravity: productionXERC20TokenAddress,
   tron: usdtTokenAddresses.tron,
   bsc: usdtTokenAddresses.bsc,
   arbitrum: usdtTokenAddresses.arbitrum,
-  tea: productionXERC20TokenAddress,
 };
 
 // Staging
@@ -387,14 +373,11 @@ const stagingTokenAddressesByChain: TypedoUSDTTokenChainMap<Address> = {
   soneium: stagingXERC20TokenAddress,
   mode: stagingXERC20TokenAddress,
   fraxtal: stagingXERC20TokenAddress,
-  lisk: stagingXERC20TokenAddress,
   metal: stagingXERC20TokenAddress,
-  bob: stagingXERC20TokenAddress,
   zerogravity: stagingXERC20TokenAddress,
   tron: usdtTokenAddresses.tron,
   bsc: usdtTokenAddresses.bsc,
   arbitrum: usdtTokenAddresses.arbitrum,
-  tea: stagingXERC20TokenAddress,
 };
 
 const stagingExtraBridges: ChainMap<XERC20TokenExtraBridgesLimits[]> = {
@@ -610,6 +593,8 @@ function generateoUSDTTokenConfig(
         return [chain, { ...collateralConfig, ...rebalancingConfig }];
       }
 
+      const activeBridges = extraBridges?.[chain]?.filter(isActiveBridge);
+
       return [
         chain,
         {
@@ -624,7 +609,7 @@ function generateoUSDTTokenConfig(
               rateLimitPerSecond: rateLimitPerSecondPerChain[chain],
               bufferCap: bufferCapPerChain[chain],
             },
-            extraBridges: extraBridges?.[chain]?.filter(isActiveBridge),
+            ...(activeBridges?.length ? { extraBridges: activeBridges } : {}),
           },
         },
       ];
@@ -668,4 +653,84 @@ export const getoUSDTTokenProductionWarpConfig = async (
     productionExtraBridges,
     productionOwnerOverridesByChain,
   );
+};
+
+export const getoUSDTStrategyConfig = (
+  configuredInterchainAccountRouter?: string,
+): ChainSubmissionStrategy => {
+  const originChain = 'ethereum';
+  const safeAddress = awSafes[originChain];
+  assert(safeAddress, `Missing AbacusWorks safe for ${originChain}`);
+  const originSafeSubmitter: SubmitterMetadata = {
+    type: TxSubmitterType.GNOSIS_TX_BUILDER,
+    chain: originChain,
+    safeAddress,
+    version: '1.0',
+  };
+
+  const originInterchainAccountRouter =
+    configuredInterchainAccountRouter ??
+    getChainAddresses()[originChain]?.interchainAccountRouter;
+  assert(
+    originInterchainAccountRouter,
+    `Could not fetch originInterchainAccountRouter for ${originChain}`,
+  );
+
+  const turnkeyFeeFilepath = `/tmp/ousdt-turnkey-fees-${Date.now()}.json`;
+  const getProposerSubmitter = (
+    chain: oUSDTTokenChainName,
+  ): SubmitterMetadata => {
+    if (chain === originChain) {
+      return originSafeSubmitter;
+    }
+
+    return {
+      type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+      chain: originChain,
+      destinationChain: chain,
+      owner: safeAddress,
+      originInterchainAccountRouter,
+      internalSubmitter: originSafeSubmitter,
+    };
+  };
+
+  const entries = deploymentChains.map(
+    (
+      chain,
+    ): [oUSDTTokenChainName, oUSDTSubmissionStrategy[oUSDTTokenChainName]] => {
+      assert(
+        !DPL_OWNED_CHAINS.includes(chain),
+        `DPL-owned oUSDT chain ${chain} is not supported by the submission strategy`,
+      );
+
+      const strategy: oUSDTSubmissionStrategy[oUSDTTokenChainName] = {
+        submitter: {
+          type: TxSubmitterType.TIMELOCK_CONTROLLER,
+          chain,
+          timelockAddress: productionOwnerByChain[chain],
+          proposerSubmitter: getProposerSubmitter(chain),
+        },
+      };
+
+      const feeOwner = productionFeeOwnerByChain[chain];
+      if (feeOwner) {
+        strategy.feeSubmitter = eqAddress(feeOwner, WARP_FEES_TURNKEY_OWNER)
+          ? {
+              type: 'file',
+              chain,
+              filepath: turnkeyFeeFilepath,
+            }
+          : getWarpFeeSubmitter(
+              chain,
+              originChain,
+              originInterchainAccountRouter,
+            );
+      }
+
+      return [chain, strategy];
+    },
+  );
+
+  // CAST: The CLI-specific file feeSubmitter is not represented by SDK types.
+  return Object.fromEntries(entries) as unknown as ChainSubmissionStrategy;
 };
