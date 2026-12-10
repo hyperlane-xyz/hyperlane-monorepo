@@ -4,14 +4,18 @@ import { stringify as yamlStringify } from 'yaml';
 import { z } from 'zod';
 
 import {
-  ChainSubmissionStrategy,
+  type ChainSubmissionStrategy,
+  type SubmitterMetadata,
   TxSubmitterType,
   WarpRouteDeployConfigSchema,
 } from '@hyperlane-xyz/sdk';
-import { assert, rootLogger } from '@hyperlane-xyz/utils';
+import { assert, eqAddress, rootLogger } from '@hyperlane-xyz/utils';
 import { writeYaml } from '@hyperlane-xyz/utils/fs';
 
-import { getWarpFeeSubmitter } from '../../../config/environments/mainnet3/warp/configGetters/utils.js';
+import {
+  type FileSubmitterMetadata,
+  getWarpFeeSubmitter,
+} from '../../../config/environments/mainnet3/warp/configGetters/utils.js';
 import { WARP_FEES_TURNKEY_OWNER } from '../../../config/environments/mainnet3/governance/utils.js';
 import { awSafes } from '../../../config/environments/mainnet3/governance/safe/aw.js';
 import { getChainAddresses } from '../../../config/registry.js';
@@ -32,10 +36,13 @@ const strategyFilePath = resolve(
 
 const ICA_OWNER_CHAIN = 'ethereum';
 const ICA_OWNER_SAFE = awSafes[ICA_OWNER_CHAIN];
+const TURNKEY_FEE_FILEPATH = '/tmp/ousdt-turnkey-fees.json';
+
+type FeeSubmitterMetadata = SubmitterMetadata | FileSubmitterMetadata;
 
 type ChainSubmissionStrategyWithFeeSubmitter =
   ChainSubmissionStrategy[string] & {
-    feeSubmitter?: ReturnType<typeof getWarpFeeSubmitter>;
+    feeSubmitter?: FeeSubmitterMetadata;
   };
 
 type OUSDTChainSubmissionStrategy = Record<
@@ -72,20 +79,20 @@ async function main() {
   for (const [chain, config] of Object.entries(parsed.data)) {
     const { ownerType } = await determineGovernanceType(chain, config.owner);
 
-    const ownerChainSubmitter = {
+    const ownerChainSubmitter: SubmitterMetadata = {
       chain: ICA_OWNER_CHAIN,
       type: TxSubmitterType.GNOSIS_TX_BUILDER,
       version: '1.0',
       safeAddress: ICA_OWNER_SAFE,
-    } as const;
+    };
 
-    const icaSubmitter = {
+    const icaSubmitter: SubmitterMetadata = {
       chain: ICA_OWNER_CHAIN,
       type: TxSubmitterType.INTERCHAIN_ACCOUNT,
       owner: ICA_OWNER_SAFE,
       destinationChain: chain,
       internalSubmitter: ownerChainSubmitter,
-    } as const;
+    };
 
     switch (ownerType) {
       case Owner.SAFE:
@@ -126,15 +133,25 @@ async function main() {
         break;
     }
 
-    if (
-      config.tokenFee !== undefined &&
-      config.tokenFee.owner === WARP_FEES_TURNKEY_OWNER
-    ) {
-      chainSubmissionStrategy[chain].feeSubmitter = getWarpFeeSubmitter(
-        chain,
-        ICA_OWNER_CHAIN,
-        originInterchainAccountRouter,
-      );
+    if (config.tokenFee !== undefined) {
+      const feeOwner = config.tokenFee.owner;
+      assert(feeOwner, `Missing tokenFee owner for ${chain}`);
+      // Turnkey-owned fee contracts are submitted from file; WarpFees-owned
+      // contracts still route through the WarpFees Safe/ICA.
+      chainSubmissionStrategy[chain].feeSubmitter = eqAddress(
+        feeOwner,
+        WARP_FEES_TURNKEY_OWNER,
+      )
+        ? {
+            chain,
+            filepath: TURNKEY_FEE_FILEPATH,
+            type: 'file',
+          }
+        : getWarpFeeSubmitter(
+            chain,
+            ICA_OWNER_CHAIN,
+            originInterchainAccountRouter,
+          );
     }
   }
 

@@ -1,15 +1,8 @@
 arbitrum:
   feeSubmitter:
-    chain: ethereum
-    destinationChain: arbitrum
-    internalSubmitter:
-      chain: ethereum
-      safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
-      type: gnosisSafeTxBuilder
-      version: "1"
-    originInterchainAccountRouter: "0xC00b94c115742f711a6F9EA90373c33e9B72A4A9"
-    owner: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
-    type: interchainAccount
+    chain: arbitrum
+    filepath: /tmp/ousdt-turnkey-fees.json
+    type: file
   submitter:
     chain: arbitrum
     proposerSubmitter:
@@ -41,16 +34,9 @@ base:
     type: timelockController
 bsc:
   feeSubmitter:
-    chain: ethereum
-    destinationChain: bsc
-    internalSubmitter:
-      chain: ethereum
-      safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
-      type: gnosisSafeTxBuilder
-      version: "1"
-    originInterchainAccountRouter: "0xC00b94c115742f711a6F9EA90373c33e9B72A4A9"
-    owner: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
-    type: interchainAccount
+    chain: bsc
+    filepath: /tmp/ousdt-turnkey-fees.json
+    type: file
   submitter:
     chain: bsc
     proposerSubmitter:
@@ -67,16 +53,9 @@ bsc:
     type: timelockController
 celo:
   feeSubmitter:
-    chain: ethereum
-    destinationChain: celo
-    internalSubmitter:
-      chain: ethereum
-      safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
-      type: gnosisSafeTxBuilder
-      version: "1"
-    originInterchainAccountRouter: "0xC00b94c115742f711a6F9EA90373c33e9B72A4A9"
-    owner: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
-    type: interchainAccount
+    chain: celo
+    filepath: /tmp/ousdt-turnkey-fees.json
+    type: file
   submitter:
     chain: celo
     proposerSubmitter:
@@ -94,9 +73,8 @@ celo:
 ethereum:
   feeSubmitter:
     chain: ethereum
-    safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
-    type: gnosisSafeTxBuilder
-    version: "1"
+    filepath: /tmp/ousdt-turnkey-fees.json
+    type: file
   submitter:
     chain: ethereum
     proposerSubmitter:
@@ -197,6 +175,17 @@ soneium:
     timelockAddress: "0x39d3c2Cf646447ee302178EDBe5a15E13B6F33aC"
     type: timelockController
 tron:
+  feeSubmitter:
+    chain: ethereum
+    destinationChain: tron
+    internalSubmitter:
+      chain: ethereum
+      safeAddress: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+      type: gnosisSafeTxBuilder
+      version: "1"
+    originInterchainAccountRouter: "0xC00b94c115742f711a6F9EA90373c33e9B72A4A9"
+    owner: "0x8Ff4c563f26db00e65bD93d9f662A51c304C09b0"
+    type: interchainAccount
   submitter:
     chain: tron
     proposerSubmitter:
