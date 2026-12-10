@@ -2422,6 +2422,77 @@ void it('retries a frontier until its rows can be loaded', async () => {
   await waitUntil(() => eventSequences(messages).includes('51'), 500);
 });
 
+// The scraper can rewind confirmation across an empty suffix, write a missing
+// row, and confirm forward again while the proxy still reads the old range.
+for (const { route, after, recovered } of [
+  { route: 'agents', after: 19, recovered: 17 },
+  { route: 'agents', after: 19, recovered: 20 },
+  { route: 'agents', after: 10, recovered: 17 },
+  { route: 'validators', after: 19, recovered: 17 },
+] as const) {
+  void it(`${route} read a replay at ${recovered} confirmed during range (${after}, 20]`, async (context) => {
+    const [read, releaseRead] = hold();
+    let heads = 0;
+    // Hold the first range after its snapshot, as if publication were slow.
+    mockQuery(context, async (sql, values) => {
+      const result = await fake.queryLive(sql, values);
+      if (sql.includes('/* head_events */') && ++heads === 1) await read;
+      return result;
+    });
+    let socket: WebSocket;
+    let messages: Record<string, unknown>[];
+    if (route === 'agents') {
+      [socket, messages] = open(url);
+      await waitFor(messages, 'ready');
+      subscribe(socket, [{ domains: [1], eventType: 'merkle_tree_insertion' }]);
+      await waitFor(messages, 'subscribed');
+    } else {
+      [socket, messages] = open(`${validatorsUrl}?domain=1`);
+      await waitFor(messages, 'live_start_unavailable');
+    }
+    head(1, {
+      previousConfirmedHeight: String(after),
+      confirmedHeight: '20',
+    });
+    await waitUntil(() => heads === 1);
+    head(1, { previousConfirmedHeight: '20', confirmedHeight: '15' });
+    rows.set('60', { ...row(hookA, 60), block_number: String(recovered) });
+    head(1, { previousConfirmedHeight: '15', confirmedHeight: '20' });
+    // Validators receive the replay through the next agent head batch.
+    await sleep(150);
+    releaseRead();
+    await waitUntil(() => eventSequences(messages).includes('60'), 50);
+    assert.equal(socket.readyState, WebSocket.OPEN);
+  });
+}
+
+void it('publishes each row once when a range extends while in flight', async (context) => {
+  const [read, releaseRead] = hold();
+  let heads = 0;
+  mockQuery(context, async (sql, values) => {
+    const result = await fake.queryLive(sql, values);
+    if (sql.includes('/* head_events */') && ++heads === 1) await read;
+    return result;
+  });
+  const [socket, messages] = open(url);
+  await waitFor(messages, 'ready');
+  subscribe(socket, [{ domains: [1], eventType: 'merkle_tree_insertion' }]);
+  await waitFor(messages, 'subscribed');
+  rows.set('61', { ...row(hookA, 61), block_number: '20' });
+  confirm(1, 20);
+  await waitUntil(() => heads === 1);
+  rows.set('62', { ...row(hookA, 62), block_number: '21' });
+  confirm(1, 21);
+  releaseRead();
+  await waitUntil(() => eventSequences(messages).includes('62'));
+  await sleep(150);
+  const sequences = eventSequences(messages);
+  assert.deepEqual(
+    sequences.filter((sequence) => sequence === '61' || sequence === '62'),
+    ['61', '62'],
+  );
+});
+
 void it('keeps one failing frontier from blocking another domain', async () => {
   const [socket, messages] = open(url);
   await waitFor(messages, 'ready');
@@ -2965,6 +3036,45 @@ void it('abandons an in-flight head range while listener shutdown is pending', a
     socket.terminate();
     await (stopped ?? stoppingEvents.stop());
     await closeHttp(stoppingHttp);
+  }
+});
+
+void it('closes a listener that connects after shutdown began', async () => {
+  const [listening, releaseListen] = hold();
+  let disconnect: (error?: Error) => void = () =>
+    assert.fail('listener not connected');
+  let attempts = 0;
+  let closedListeners = 0;
+  const reconnectingDb: EventDatabase = {
+    async listen(_channels, _handler, onDisconnect) {
+      if (++attempts > 1) await listening;
+      disconnect = onDisconnect;
+      return async () => {
+        closedListeners++;
+      };
+    },
+    async queryLive() {
+      return [];
+    },
+    async queryValidator() {
+      return [];
+    },
+  };
+  const reconnectingHttp = createServer();
+  const { EventWebSocketServer } = await import('./event-websocket.js');
+  const reconnecting = new EventWebSocketServer(reconnectingDb);
+  await listen(reconnectingHttp);
+  await reconnecting.start(reconnectingHttp);
+  try {
+    disconnect(new Error('listener connection lost'));
+    // The reconnect waits LISTENER_RETRY_MS, then blocks in listen().
+    await waitUntil(() => attempts === 2, 200);
+    await reconnecting.stop();
+    releaseListen();
+    await waitUntil(() => closedListeners === 1, 20);
+  } finally {
+    releaseListen();
+    await closeHttp(reconnectingHttp);
   }
 });
 

@@ -1166,11 +1166,17 @@ export class EventWebSocketServer {
 
   private async connectListener(): Promise<void> {
     try {
-      this.stopListening = await this.db.listen(
+      const stopListening = await this.db.listen(
         [EVENT_CHANNEL, EXPLORER_CHANNEL, HEAD_CHANNEL],
         (channel, payload) => this.queueNotification(channel, payload),
         (error) => this.listenerDisconnected(error),
       );
+      // stop() cannot see a listener that was still connecting.
+      if (this.stopped) {
+        await stopListening();
+        return;
+      }
+      this.stopListening = stopListening;
       this.listenerReady = true;
     } catch (error) {
       this.logger.error(`database listener failed: ${formatError(error)}`);
@@ -1341,7 +1347,9 @@ export class EventWebSocketServer {
           this.failValidatorDomain(domain, error);
       }
     }
-    for (const [domain, range] of this.validatorHeadRanges) {
+    for (const domain of Array.from(this.validatorHeadRanges.keys())) {
+      const range = takeHeadRange(this.validatorHeadRanges, domain);
+      if (!range) continue;
       try {
         for await (const rows of this.validatorStore.headEvents(
           'merkle_tree_insertion',
@@ -1355,14 +1363,15 @@ export class EventWebSocketServer {
       } catch (error) {
         this.failValidatorDomain(domain, error);
       }
-      this.releaseHeadRange(domain, range, this.validatorHeadRanges);
     }
     if (this.validatorHeadRanges.size) this.validatorUpdates.schedule();
   }
 
   private async drainHeadNotifications(): Promise<void> {
     try {
-      for (const [domain, range] of this.headRanges) {
+      for (const domain of Array.from(this.headRanges.keys())) {
+        const range = takeHeadRange(this.headRanges, domain);
+        if (!range) continue;
         try {
           await this.publishHeadRange(domain, range);
           this.headFailures.delete(domain);
@@ -1383,36 +1392,22 @@ export class EventWebSocketServer {
             this.failAgentDomain(domain, failure.original);
             if (failure.explorerAffected && this.explorerClients.size)
               this.failExplorerDomain(domain, failure.original);
-            this.releaseHeadRange(domain, range);
             this.headFailures.delete(domain);
+          } else {
+            extendHeadRange(
+              this.headRanges,
+              domain,
+              range.after,
+              range.through,
+            );
           }
-          continue;
         }
-        this.releaseHeadRange(domain, range);
       }
     } finally {
       if (this.headRanges.size)
         this.headUpdates.schedule(
           this.headFailures.size ? LISTENER_RETRY_MS : NOTIFICATION_BATCH_MS,
         );
-    }
-  }
-
-  /** Drop a handled range, keeping any extension that arrived meanwhile. */
-  private releaseHeadRange(
-    domain: number,
-    range: HeadRange,
-    ranges = this.headRanges,
-  ): void {
-    const current = ranges.get(domain);
-    if (!current) return;
-    if (current.through <= range.through) {
-      ranges.delete(domain);
-    } else {
-      ranges.set(domain, {
-        after: range.through,
-        through: current.through,
-      });
     }
   }
 
@@ -2071,6 +2066,19 @@ export class EventWebSocketServer {
   private sendError(socket: WebSocket, error: string): void {
     this.send(socket, { error, type: 'error' });
   }
+}
+
+/**
+ * Remove a range before reading it. Notifications during the read start a
+ * fresh range, including a replay below it after a confirmed rewind.
+ */
+function takeHeadRange(
+  ranges: Map<number, HeadRange>,
+  domain: number,
+): HeadRange | undefined {
+  const range = ranges.get(domain);
+  ranges.delete(domain);
+  return range;
 }
 
 /** Widen a domain's pending head range to cover (after, through]. */

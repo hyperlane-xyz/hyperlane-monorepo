@@ -323,3 +323,36 @@ void it('issues LISTEN statements one at a time on the listener client', async (
   assert.equal(maxActive, 1);
   await stop();
 });
+
+void it('reconnects a listener whose connection stops answering', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const queries: string[] = [];
+  let ended = 0;
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(pg.Client.prototype, 'query', async (sql: string) => {
+    queries.push(sql);
+    if (sql === 'SELECT 1') throw new Error('Query read timeout');
+    return { rows: [] };
+  });
+  context.mock.method(pg.Client.prototype, 'end', async () => {
+    ended++;
+  });
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const disconnects: unknown[] = [];
+  await db.listen(
+    ['a'],
+    () => {},
+    (error) => disconnects.push(error),
+  );
+  context.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.deepEqual(queries, ['LISTEN "a"', 'SELECT 1']);
+  assert.equal(disconnects.length, 1);
+  assert.match(String(disconnects[0]), /Query read timeout/);
+  assert.equal(ended, 1);
+  // A dropped listener is not probed again.
+  context.mock.timers.tick(60_000);
+  await setImmediate();
+  assert.equal(queries.length, 2);
+});
