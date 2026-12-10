@@ -18,7 +18,8 @@ import { isRecord } from '../live/protocol.js';
 import { cacheDirective } from './cache-config.js';
 import { stripUnusedVariables } from './request-compatibility.js';
 import {
-  MAX_GRAPHQL_TOKENS,
+  documentSizeError,
+  GRAPHQL_PARSE_OPTIONS,
   scraperProxyValidationRule,
 } from './validation.js';
 
@@ -106,13 +107,15 @@ export class GraphqlResponseCache {
     }
     let document: DocumentNode;
     try {
-      document = stripUnusedVariables(
-        parse(query, { maxTokens: MAX_GRAPHQL_TOKENS }),
-      );
+      document = stripUnusedVariables(parse(query, GRAPHQL_PARSE_OPTIONS));
     } catch {
       return null;
     }
-    if (validate(schema, document, VALIDATION_RULES).length) return null;
+    if (
+      documentSizeError(document) ||
+      validate(schema, document, VALIDATION_RULES).length
+    )
+      return null;
     const operation = getOperationAST(document, operationName);
     if (!operation || !cacheDirective(operation)) return null;
     const prepared = {

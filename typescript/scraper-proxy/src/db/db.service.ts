@@ -23,6 +23,9 @@ const MAX_VALIDATOR_POOL_CLIENTS = 5;
 const IDLE_TIMEOUT_MS = 300_000;
 const SLOW_QUERY_MS = 1_000;
 const STATEMENT_TIMEOUT_MS = 15_000;
+// A LISTEN-only connection never writes, so it cannot notice a peer that went
+// away without a reset (e.g. a zone failover). query_timeout bounds the probe.
+const LISTENER_HEALTH_MS = 30_000;
 export const MAX_PENDING_GRAPHQL_QUERIES = 25;
 // Live and validator reads are short index lookups. A parallel worker is a
 // process launch per query (2 workers made the facts query cost 4x the CPU),
@@ -59,22 +62,9 @@ export class DbService implements ScraperDbDatabase {
   private validatorPool?: pg.Pool;
   private readonly logger = rootLogger.child({ module: DbService.name });
 
+  // GraphQL connections open lazily, so their health cannot gate websockets.
   async start(): Promise<void> {
     await this.validateEventStreamSchema();
-    if (config.DATABASE_READ_REPLICA_URL) {
-      this.logger.info(
-        'GraphQL db role=read-replica; connections open lazily so replica health cannot gate websocket startup',
-      );
-    } else {
-      const started = Date.now();
-      const clients = await Promise.all(
-        Array.from({ length: MIN_POOL_CLIENTS }, () => this.pool().connect()),
-      );
-      clients.forEach((client) => client.release());
-      this.logger.info(
-        `warmed ${MIN_POOL_CLIENTS} GraphQL db connections role=primary in ${Date.now() - started}ms`,
-      );
-    }
   }
 
   async close(): Promise<void> {
@@ -167,9 +157,11 @@ export class DbService implements ScraperDbDatabase {
   ): Promise<() => Promise<void>> {
     const client = new pg.Client(databaseOptions(config.DATABASE_URL));
     let stopped = false;
+    let health: NodeJS.Timeout | undefined;
     const disconnect = (error?: Error): void => {
       if (stopped) return;
       stopped = true;
+      clearInterval(health);
       this.listeners.delete(client);
       onDisconnect(error);
     };
@@ -183,15 +175,38 @@ export class DbService implements ScraperDbDatabase {
       // One query at a time: pg deprecates queueing on a busy client.
       for (const channel of channels)
         await client.query(`LISTEN ${quoteIdentifier(channel)}`);
+      // An error can end the client between the last LISTEN and this line.
+      if (stopped) throw new Error('Listener disconnected during setup');
     } catch (error) {
       stopped = true;
       await client.end().catch(() => undefined);
       throw error;
     }
     this.listeners.add(client);
+    let probing = false;
+    const fail = (error: Error): void => {
+      disconnect(error);
+      client.end().catch(() => undefined);
+    };
+    health = setInterval(() => {
+      // A probe still pending a full interval later means the peer is gone,
+      // whatever DATABASE_QUERY_TIMEOUT_MS allows.
+      if (probing) return fail(new Error('Listener probe timed out'));
+      probing = true;
+      client.query('SELECT 1').then(
+        () => {
+          probing = false;
+        },
+        (error: unknown) =>
+          fail(
+            error instanceof Error ? error : new Error('Listener probe failed'),
+          ),
+      );
+    }, LISTENER_HEALTH_MS).unref();
     this.logger.info(`listening on ${channels.join(', ')}`);
     return async () => {
       stopped = true;
+      clearInterval(health);
       this.listeners.delete(client);
       await client.end();
     };
@@ -203,7 +218,7 @@ export class DbService implements ScraperDbDatabase {
       replicaUrl ?? config.DATABASE_URL,
       this.mainRole,
       MIN_POOL_CLIENTS,
-      replicaUrl ? config.DATABASE_QUERY_TIMEOUT_MS : undefined,
+      config.DATABASE_QUERY_TIMEOUT_MS,
     );
     return this.mainPool;
   }

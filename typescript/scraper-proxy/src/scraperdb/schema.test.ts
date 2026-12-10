@@ -211,6 +211,34 @@ void it('rejects excessive affected events before running a projection', async (
   assert.equal(calls, 1);
 });
 
+void it('estimates a provisional lookup unless its snapshot pins at most one message', async () => {
+  const cases: [string[], boolean][] = [
+    [[], false],
+    [['\\x01'], false],
+    [['\\x01', '\\x02'], true],
+  ];
+  for (const [messageIds, estimated] of cases) {
+    const explained: string[] = [];
+    const service = new ScraperDbService({
+      async query(sql) {
+        if (!sql.startsWith('EXPLAIN'))
+          return sql.includes('array_agg(domain)')
+            ? [{ message_ids: messageIds, domains: [], heights: [] }]
+            : [];
+        explained.push(sql);
+        return cheapPlan;
+      },
+    });
+    await service.selectMessages({
+      confirmations: 0,
+      where: { msg_id: { _eq: '\\x01' } },
+    });
+    // The snapshot scans the near-head window, so it is always estimated.
+    assert.match(explained[0], /array_agg\(domain\)/);
+    assert.equal(explained.length, estimated ? 2 : 1);
+  }
+});
+
 void it('keeps canonical aliases when a provisional snapshot exceeds the cap', async () => {
   const service = new ScraperDbService({
     async query(sql) {

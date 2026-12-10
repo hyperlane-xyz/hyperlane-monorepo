@@ -21,7 +21,8 @@ import {
 import { schema } from './schema.js';
 import { ScraperDbService } from './scraperdb.service.js';
 import {
-  MAX_GRAPHQL_TOKENS,
+  documentSizeError,
+  GRAPHQL_PARSE_OPTIONS,
   scraperProxyValidationRule,
 } from './validation.js';
 
@@ -197,7 +198,7 @@ export async function registerGraphqlRoute(
             minCount: 3,
           }
         : options.jit,
-    graphql: { parseOptions: { maxTokens: MAX_GRAPHQL_TOKENS } },
+    graphql: { parseOptions: GRAPHQL_PARSE_OPTIONS },
     path: '/graphql',
     context: () => ({ scraperDb: new ScraperDbService(db) }),
     resolvers: buildResolvers(options.diagnostics),
@@ -207,6 +208,11 @@ export async function registerGraphqlRoute(
   });
 
   app.graphql.addHook('preValidation', async (_schema, document) => {
+    // Runs before Mercurius validates or caches, so an oversized document
+    // neither pays the quadratic graphql-js rules nor stays in its error cache.
+    const sizeError = documentSizeError(document);
+    if (sizeError)
+      throw new mercurius.ErrorWithProps(sizeError, undefined, 400);
     // Mercurius caches this AST after validation; compatibility needs no separate
     // parse/print pass or query-text cache.
     Object.assign(document, stripUnusedVariables(document));
