@@ -155,15 +155,11 @@ import {
 } from '../submitters/types.js';
 import {
   type SafeTxBuilderPayload,
-  isSafeTxBuilderPayload,
-  splitSafeTxBuilderPayloads,
+  submitBatch,
   writeCombinedBundles,
+  writeReceipts,
 } from '../submitters/results.js';
-import {
-  indentYamlOrJson,
-  readYamlOrJson,
-  writeYamlOrJson,
-} from '../utils/files.js';
+import { indentYamlOrJson, readYamlOrJson } from '../utils/files.js';
 import { canSelfRelay, runSelfRelay } from '../utils/relay.js';
 
 import { validateWarpConfigForAltVM } from './configValidation.js';
@@ -2184,16 +2180,6 @@ function submitterProducesPayload(
 }
 
 /**
- * Submits a per-chain batch through the chain's submitter.
- */
-function submitChainBatch(
-  submitter: TxSubmitterBuilder<ProtocolType>,
-  txs: ChainTransactions,
-): ReturnType<TxSubmitterBuilder<ProtocolType>['submit']> {
-  return submitter.submit(...txs);
-}
-
-/**
  * Retries a chain submission with fresh payload/fee-error state per attempt, so
  * a failed attempt's payloads (e.g. an already-built schedule tx) are not
  * duplicated into the result of the attempt that succeeds.
@@ -2300,8 +2286,12 @@ export async function submitChainTransactions(
     ? [...transactions, ...feeTxs]
     : transactions;
 
-  return retryChainSubmission(
+  // The receipts of the attempt that succeeds, written once the submission
+  // can no longer be retried, so that a failing write never resends it.
+  let receiptsToWrite: Array<{ label: string; receipts: unknown }> = [];
+  const payloads = await retryChainSubmission(
     async (attempt) => {
+      receiptsToWrite = [];
       const { submitter, config } = await getSubmitterByStrategy({
         chain,
         context: params.context,
@@ -2309,37 +2299,31 @@ export async function submitChainTransactions(
         isExtendedChain,
       });
 
-      const transactionReceipts =
+      const main =
         mainTransactions.length > 0
-          ? await submitChainBatch(submitter, mainTransactions)
+          ? await submitBatch({
+              multiProvider: params.context.multiProvider,
+              chain,
+              submitter,
+              transactions: mainTransactions,
+            })
           : undefined;
-
-      const { safePayloads: mainSafePayloads, rest: mainReceipts } =
-        splitSafeTxBuilderPayloads(transactionReceipts);
-      attempt.safePayloads.push(...mainSafePayloads);
-
-      let mainRelayFailed = false;
-      if (!isSafeTxBuilderPayload(transactionReceipts)) {
-        if (!isEVMLike(protocol)) {
-          return;
-        }
-
-        if (mainReceipts) {
-          const receiptPath = `${params.receiptsDir}/${chain}-${
-            submitter.txSubmitterType
-          }-${Date.now()}-receipts.json`;
-          writeYamlOrJson(receiptPath, mainReceipts);
-          logGreen(
-            `Transaction receipts for ${protocol} chain ${chain} successfully written to ${receiptPath}`,
-          );
-        }
-
-        mainRelayFailed = await selfRelayReceipts({
-          params,
-          config,
-          receipts: mainReceipts,
+      attempt.safePayloads.push(...(main?.safePayloads ?? []));
+      if (!isNullish(main?.receipts)) {
+        receiptsToWrite.push({
+          label: submitter.txSubmitterType,
+          receipts: main.receipts,
         });
       }
+
+      if (!isEVMLike(protocol)) {
+        return;
+      }
+      const mainRelayFailed = await selfRelayReceipts({
+        params,
+        config,
+        receipts: main?.receipts,
+      });
 
       // Runs whenever fee txs were NOT merged into the main submission: either a
       // dedicated feeSubmitter is configured, or the main submitter broadcasts
@@ -2366,21 +2350,21 @@ export async function submitChainTransactions(
             );
             feeConfig = { submitter: chainStrategyEntry.feeSubmitter };
           }
-          const { safePayloads: feeSafePayloads, rest: feeReceipts } =
-            splitSafeTxBuilderPayloads(
-              await submitChainBatch(feeSubmitter, feeTxs),
-            );
-          attempt.safePayloads.push(...feeSafePayloads);
-          if (feeReceipts && isEVMLike(protocol)) {
-            const feeReceiptPath = `${params.receiptsDir}/${chain}-fee-${Date.now()}-receipts.json`;
-            writeYamlOrJson(feeReceiptPath, feeReceipts);
-            logGreen(
-              `Fee transaction receipts for ${protocol} chain ${chain} successfully written to ${feeReceiptPath}`,
-            );
+          const fee = await submitBatch({
+            multiProvider: params.context.multiProvider,
+            chain,
+            submitter: feeSubmitter,
+            transactions: feeTxs,
+          });
+          attempt.safePayloads.push(...fee.safePayloads);
+          if (!isNullish(fee.receipts)) {
+            receiptsToWrite.push({ label: 'fee', receipts: fee.receipts });
+          }
+          if (fee.receipts && isEVMLike(protocol)) {
             await selfRelayReceipts({
               params,
               config: feeConfig,
-              receipts: feeReceipts,
+              receipts: fee.receipts,
             });
           }
         } catch (error) {
@@ -2397,17 +2381,20 @@ export async function submitChainTransactions(
       // such as setFeeRecipient) and the fee-contract txs execute before
       // ownership changes.
       if (ownershipTxs.length > 0) {
-        const { safePayloads: ownershipSafePayloads, rest: ownershipReceipts } =
-          splitSafeTxBuilderPayloads(
-            await submitChainBatch(submitter, ownershipTxs),
-          );
-        attempt.safePayloads.push(...ownershipSafePayloads);
-        if (ownershipReceipts && isEVMLike(protocol)) {
-          const ownershipReceiptPath = `${params.receiptsDir}/${chain}-ownership-${Date.now()}-receipts.json`;
-          writeYamlOrJson(ownershipReceiptPath, ownershipReceipts);
-          logGreen(
-            `Ownership transaction receipts for ${protocol} chain ${chain} successfully written to ${ownershipReceiptPath}`,
-          );
+        const ownership = await submitBatch({
+          multiProvider: params.context.multiProvider,
+          chain,
+          submitter,
+          transactions: ownershipTxs,
+        });
+        attempt.safePayloads.push(...ownership.safePayloads);
+        if (!isNullish(ownership.receipts)) {
+          receiptsToWrite.push({
+            label: 'ownership',
+            receipts: ownership.receipts,
+          });
+        }
+        if (ownership.receipts && isEVMLike(protocol)) {
           // Relaying the ownership transfer before the main messages are
           // delivered would leave those messages without the owner's authority.
           if (mainRelayFailed) {
@@ -2418,7 +2405,7 @@ export async function submitChainTransactions(
             await selfRelayReceipts({
               params,
               config,
-              receipts: ownershipReceipts,
+              receipts: ownership.receipts,
             });
           }
         }
@@ -2429,6 +2416,16 @@ export async function submitChainTransactions(
     submitsThroughRoutingSender ? 1 : 5, // attempts
     100, // baseRetryMs
   );
+  for (const { label, receipts } of receiptsToWrite) {
+    writeReceipts({
+      receiptsDir: params.receiptsDir,
+      chain,
+      protocol,
+      label,
+      receipts,
+    });
+  }
+  return payloads;
 }
 
 /**

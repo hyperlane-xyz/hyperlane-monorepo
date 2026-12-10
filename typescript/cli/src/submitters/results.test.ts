@@ -2,13 +2,23 @@ import { expect } from 'chai';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import sinon from 'sinon';
+
+import {
+  TxSubmitterBuilder,
+  type TxSubmitterInterface,
+  TxSubmitterType,
+} from '@hyperlane-xyz/sdk';
+import { ProtocolType, rootLogger } from '@hyperlane-xyz/utils';
 
 import { readYamlOrJson } from '../utils/files.js';
 
 import {
+  type SafeTxBuilderPayload,
   splitSafeTxBuilderPayloads,
+  submitBatch,
   writeCombinedBundles,
-  writeSubmitResults,
+  writeReceipts,
 } from './results.js';
 
 describe('splitSafeTxBuilderPayloads', () => {
@@ -220,11 +230,12 @@ describe('writeCombinedBundles', () => {
   });
 });
 
-describe('writeSubmitResults', () => {
+describe('submitBatch', () => {
   const CHAIN = 'anvil2';
   const SAFE_A = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
   const SAFE_B = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
   const ACCESS_MANAGER = '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0';
+  const multiProvider = { getProtocol: () => ProtocolType.Ethereum };
   let directory: string;
 
   beforeEach(() => {
@@ -232,6 +243,7 @@ describe('writeSubmitResults', () => {
   });
 
   afterEach(() => {
+    sinon.restore();
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
@@ -242,6 +254,26 @@ describe('writeSubmitResults', () => {
       meta: { createdFromSafeAddress },
       transactions: [{ to: ACCESS_MANAGER, value: '0', data }],
     };
+  }
+
+  /** A submitter whose submission results in `result`. */
+  function submitterOf(result: unknown): TxSubmitterBuilder<ProtocolType> {
+    // CAST: test double returning the Safe payloads, deferred txs and
+    // receipts that submitters return, which are not typed as receipts.
+    const submitter = {
+      txSubmitterType: TxSubmitterType.JSON_RPC,
+      submit: async () => result,
+    } as unknown as TxSubmitterInterface<ProtocolType>;
+    return new TxSubmitterBuilder(submitter);
+  }
+
+  function submit(result: unknown) {
+    return submitBatch({
+      multiProvider,
+      chain: CHAIN,
+      submitter: submitterOf(result),
+      transactions: [],
+    });
   }
 
   const receipt = {
@@ -255,106 +287,197 @@ describe('writeSubmitResults', () => {
     chainId: 31337,
   };
 
-  interface WrittenFile {
-    file: string;
-    content: unknown;
-  }
-
   interface Case {
     name: string;
-    label: string;
     result: unknown;
-    expected: WrittenFile[];
+    expectedSafePayloads: SafeTxBuilderPayload[];
+    expectedReceipts: unknown;
   }
 
   const cases: Case[] = [
     {
-      name: 'nothing for no result',
-      label: 'gnosisSafe',
+      name: 'returns nothing for no result',
       result: undefined,
-      expected: [],
+      expectedSafePayloads: [],
+      expectedReceipts: undefined,
     },
     {
-      name: 'a bare Safe payload as a combined bundle of its Safe',
-      label: 'gnosisSafeTxBuilder',
+      name: 'returns a bare Safe payload apart',
       result: safePayload(SAFE_A, '0x01'),
-      expected: [
-        {
-          file: `combined-chainId31337-safe${SAFE_A.slice(0, 8)}`,
-          content: safePayload(SAFE_A, '0x01'),
-        },
-      ],
+      expectedSafePayloads: [safePayload(SAFE_A, '0x01')],
+      expectedReceipts: undefined,
     },
     {
-      name: 'receipts to the receipts file of the submitter',
-      label: 'jsonRpc',
+      name: 'returns receipts as receipts',
       result: [receipt],
-      expected: [{ file: `${CHAIN}-jsonRpc`, content: [receipt] }],
+      expectedSafePayloads: [],
+      expectedReceipts: [receipt],
     },
     {
-      name: 'an empty result to the receipts file of the submitter',
-      label: 'file',
+      name: 'returns an empty result as receipts',
       result: [],
-      expected: [{ file: `${CHAIN}-file`, content: [] }],
+      expectedSafePayloads: [],
+      expectedReceipts: [],
     },
     {
-      name: 'the payloads of a routed result as one bundle per Safe and its receipts apart',
-      label: 'routingSender',
+      name: 'returns the payloads of a routed result apart from its receipts',
       result: [
         receipt,
         safePayload(SAFE_A, '0x01'),
         safePayload(SAFE_B, '0x02'),
         safePayload(SAFE_A, '0x03'),
       ],
-      expected: [
-        {
-          file: `combined-chainId31337-safe${SAFE_A.slice(0, 8)}`,
-          content: {
-            version: '1.0',
-            chainId: '31337',
-            meta: { createdFromSafeAddress: SAFE_A },
-            transactions: [
-              { to: ACCESS_MANAGER, value: '0', data: '0x01' },
-              { to: ACCESS_MANAGER, value: '0', data: '0x03' },
-            ],
-          },
-        },
-        {
-          file: `combined-chainId31337-safe${SAFE_B.slice(0, 8)}`,
-          content: safePayload(SAFE_B, '0x02'),
-        },
-        { file: `${CHAIN}-routingSender`, content: [receipt] },
+      expectedSafePayloads: [
+        safePayload(SAFE_A, '0x01'),
+        safePayload(SAFE_B, '0x02'),
+        safePayload(SAFE_A, '0x03'),
+      ],
+      expectedReceipts: [receipt],
+    },
+    {
+      name: 'returns the payload of a timelock apart from its deferred execute txs',
+      result: [safePayload(SAFE_A, '0x01'), executeTx],
+      expectedSafePayloads: [safePayload(SAFE_A, '0x01')],
+      expectedReceipts: [executeTx],
+    },
+  ];
+
+  for (const c of cases) {
+    it(`${c.name}, writing nothing`, async () => {
+      const { safePayloads, receipts } = await submit(c.result);
+
+      expect(safePayloads).to.deep.equal(c.expectedSafePayloads);
+      expect(receipts).to.deep.equal(c.expectedReceipts);
+      expect(fs.readdirSync(directory)).to.deep.equal([]);
+    });
+  }
+
+  it('logs a failure, rethrows the original error and writes nothing', async () => {
+    const failure = new Error('broadcast failed');
+    const info = sinon.stub(rootLogger, 'info');
+    const submitter = new TxSubmitterBuilder<ProtocolType>({
+      txSubmitterType: TxSubmitterType.JSON_RPC,
+      submit: async () => {
+        throw failure;
+      },
+    });
+
+    const error = await submitBatch({
+      multiProvider,
+      chain: CHAIN,
+      submitter,
+      transactions: [],
+    }).then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+
+    info.restore();
+
+    expect(error).to.equal(failure);
+    expect(
+      info.getCalls().map(({ args }) => args.map(String).join(' ')),
+    ).to.include(
+      `⛔️ Failed to submit 0 transaction(s) on ${CHAIN}: broadcast failed`,
+    );
+    expect(fs.readdirSync(directory)).to.deep.equal([]);
+  });
+
+  interface UnknownProgressCase {
+    name: string;
+    submitterType: string;
+    expectedLogs: string[];
+  }
+
+  const unknownProgressCases: UnknownProgressCase[] = [
+    {
+      name: 'logs that an AltVM submitter that sends may have sent transactions before failing',
+      submitterType: 'jsonRPC',
+      expectedLogs: [
+        `⛔️ Failed to submit 0 transaction(s) on ${CHAIN}: send failed`,
+        `Transactions sent by an AltVM jsonRPC submitter before it failed are not reported, so some may have been sent: check ${CHAIN} before submitting again.`,
       ],
     },
     {
-      name: 'the payload of a timelock apart from its deferred execute txs',
-      label: 'timelockController',
-      result: [safePayload(SAFE_A, '0x01'), executeTx],
-      expected: [
-        {
-          file: `combined-chainId31337-safe${SAFE_A.slice(0, 8)}`,
-          content: safePayload(SAFE_A, '0x01'),
-        },
-        { file: `${CHAIN}-timelockController`, content: [executeTx] },
+      name: 'does not log that an AltVM file submitter may have sent transactions',
+      submitterType: 'file',
+      expectedLogs: [
+        `⛔️ Failed to submit 0 transaction(s) on ${CHAIN}: send failed`,
       ],
     },
   ];
 
-  for (const { name, label, result, expected } of cases) {
-    it(`writes ${name}`, () => {
-      const paths = writeSubmitResults({
-        receiptsDir: directory,
-        chain: CHAIN,
-        label,
-        result,
-      });
+  for (const c of unknownProgressCases) {
+    it(c.name, async () => {
+      // CAST: test double of a submitter of any type that fails.
+      const failing = {
+        txSubmitterType: c.submitterType,
+        submit: async () => {
+          throw new Error('send failed');
+        },
+      } as unknown as TxSubmitterInterface<ProtocolType>;
+      const info = sinon.stub(rootLogger, 'info');
 
-      const written: WrittenFile[] = paths.map((filePath) => ({
-        file: path.basename(filePath).replace(/-\d+-receipts\.json$/, ''),
-        content: readYamlOrJson(filePath),
-      }));
-      expect(written).to.deep.equal(expected);
-      expect(fs.readdirSync(directory)).to.have.lengthOf(expected.length);
+      await submitBatch({
+        multiProvider: { getProtocol: () => ProtocolType.Sealevel },
+        chain: CHAIN,
+        submitter: new TxSubmitterBuilder(failing),
+        transactions: [],
+      }).catch(() => undefined);
+
+      expect(
+        info.getCalls().map(({ args }) => args.map(String).join(' ')),
+      ).to.deep.equal(c.expectedLogs);
     });
   }
+});
+
+describe('writeReceipts', () => {
+  const CHAIN = 'anvil2';
+  let directory: string;
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'submit-receipts-'));
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  it('writes receipts with methods and bigints as their data to the file of the label, logging only its path', () => {
+    const withMethods = {
+      transactionHash: `0x${'cd'.repeat(32)}`,
+      slot: 42n,
+      receipt: { blockNumber: 7, isSuccess: () => true },
+    };
+    const info = sinon.stub(rootLogger, 'info');
+
+    const receiptPath = writeReceipts({
+      receiptsDir: directory,
+      chain: CHAIN,
+      protocol: ProtocolType.Sealevel,
+      label: 'jsonRPC',
+      receipts: [withMethods],
+    });
+
+    expect(fs.readdirSync(directory)).to.deep.equal([
+      path.basename(receiptPath),
+    ]);
+    expect(path.basename(receiptPath)).to.match(
+      new RegExp(`^${CHAIN}-jsonRPC-\\d+-receipts\\.json$`),
+    );
+    expect(readYamlOrJson(receiptPath)).to.deep.equal([
+      {
+        transactionHash: withMethods.transactionHash,
+        slot: '42',
+        receipt: { blockNumber: 7 },
+      },
+    ]);
+    expect(
+      info.getCalls().map(({ args }) => args.map(String).join(' ')),
+    ).to.deep.equal([
+      `Transaction receipts for ${ProtocolType.Sealevel} chain ${CHAIN} successfully written to ${receiptPath}`,
+    ]);
+  });
 });
