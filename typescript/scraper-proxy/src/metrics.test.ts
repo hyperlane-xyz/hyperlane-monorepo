@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Socket } from 'node:net';
 import { it } from 'node:test';
 
 import Fastify from 'fastify';
@@ -103,4 +104,38 @@ void it('serves current usage and limits from /metrics', async () => {
     await app.close();
     await db.close();
   }
+});
+
+void it('reports each pool its own waiting requests on the next scrape', async (context) => {
+  const { DbService } = await import('./db/db.service.js');
+  const { renderMetrics, setGaugeCollector } = await import('./metrics.js');
+  // Connections never complete until released, so the 11th main query waits
+  // for one of the pool's 10 clients.
+  let release = false;
+  const sockets: Socket[] = [];
+  context.mock.method(Socket.prototype, 'connect', function (this: Socket) {
+    sockets.push(this);
+    if (release) process.nextTick(() => this.destroy(new Error('released')));
+    return this;
+  });
+  const db = new DbService();
+  setGaugeCollector(() => db.collectMetrics());
+  const waiting = async () =>
+    Object.fromEntries(
+      [
+        ...(await renderMetrics()).matchAll(
+          /^hyperlane_scraper_proxy_database_pool_waiting_requests\{pool="(\w+)"\} (\d+)$/gm,
+        ),
+      ].map(([, pool, value]) => [pool, Number(value)]),
+    );
+  assert.deepEqual(await waiting(), { live: 0, main: 0, validator: 0 });
+  const queries = Array.from({ length: 11 }, () =>
+    db.query('SELECT 1').catch(() => undefined),
+  );
+  while (sockets.length < 10) await new Promise(setImmediate);
+  assert.deepEqual(await waiting(), { live: 0, main: 1, validator: 0 });
+  release = true;
+  for (const socket of sockets) socket.destroy(new Error('released'));
+  await Promise.all(queries);
+  await db.close();
 });

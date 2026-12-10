@@ -8,6 +8,8 @@ import { it } from 'node:test';
 process.env.DATABASE_URL = 'postgresql://postgres@127.0.0.1:1/unused';
 process.env.DATABASE_READ_REPLICA_URL = process.env.DATABASE_URL;
 
+const PREFIX = 'hyperlane_scraper_proxy_';
+
 // Default process_*/nodejs_* metrics vary by platform and are not ours.
 const EXPECTED_SURFACE = [
   'database_listener_connections gauge',
@@ -123,7 +125,10 @@ function metricSurface(body: string): string[] {
   }
   return [...types]
     .flatMap(([name, type]) => {
-      const metric = name.replace(/^hyperlane_scraper_proxy_/, '');
+      // Keep an unprefixed name whole, so a metric that lost its prefix fails.
+      const metric = name.startsWith(PREFIX)
+        ? name.slice(PREFIX.length)
+        : `unprefixed ${name}`;
       if (/^(process|nodejs)_/.test(metric)) return [];
       const keys = [...(labels.get(name) ?? [])].sort().join(',');
       return [keys ? `${metric} ${type} ${keys}` : `${metric} ${type}`];
