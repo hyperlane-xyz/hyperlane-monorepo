@@ -159,6 +159,9 @@ export {
 export type { LegacyTransaction } from './legacy-compat.js';
 export type { LegacyKeypair } from './types.js';
 
+// Printable (file submitter) transactions
+export type { ParsedPrintableSvmTransaction } from './printable.js';
+
 // PDA derivation
 export {
   deriveMultisigIsmAccessControlPda,

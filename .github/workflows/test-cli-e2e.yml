@@ -218,6 +218,8 @@ jobs:
           - hook-deploy
           # ISM Commands
           - ism
+          # Submit Commands
+          - submit
           # Warp Commands
           - warp-apply-ism-updates
           - warp-deploy
@@ -282,6 +284,8 @@ jobs:
           - core-apply-updates
           # ISM Commands
           - ism
+          # Submit Commands
+          - submit
           # Warp Commands
           - warp-deploy
           - warp-apply-ism-updates
@@ -349,6 +353,7 @@ jobs:
           - core-deploy
           - core-read
           - ism
+          - submit
           - warp-apply-hook-add-merkle
           - warp-apply-hook-replace-with-protocol-fee
           - warp-apply-hook-update-protocol-fee-config
@@ -518,6 +523,8 @@ jobs:
           - core-read
           # ISM Commands
           - ism
+          # Submit Commands
+          - submit
           # Warp Commands
           - warp-apply-hook-updates
           - warp-apply-ism-updates
@@ -556,6 +563,7 @@ jobs:
           - core-composite-ism
           - core-routing-message-id-multisig-ism
           - http-signer
+          - submit
     steps:
       - uses: actions/checkout@v7
         with:
@@ -587,6 +595,7 @@ jobs:
           - core-routing-message-id-multisig-ism
           - http-signer
           - hook-igp
+          - submit
           - warp-alt
           - warp-apply-routing-sender
           - warp-composite-ism

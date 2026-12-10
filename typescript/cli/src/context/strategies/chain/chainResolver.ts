@@ -18,7 +18,7 @@ import {
 
 import { CommandType } from '../../../commands/signCommands.js';
 import { readCoreDeployConfigs } from '../../../config/core.js';
-import { getTransactions } from '../../../config/submit.js';
+import { getTransactionChains } from '../../../config/submit.js';
 import { readChainSubmissionStrategy } from '../../../deploy/warp.js';
 import { type ExtendedSubmissionStrategy } from '../../../submitters/types.js';
 import {
@@ -592,9 +592,9 @@ async function resolveSubmitChains(
       'Expected transactions file path to be provided for submit command',
     );
 
-    const transactions = getTransactions(transactionFilePath, multiProvider);
-
-    const chains = new Set(transactions.map((tx) => tx.chain));
+    const chains = new Set(
+      getTransactionChains(transactionFilePath, multiProvider),
+    );
 
     if (argv.strategy) {
       const strategy = readChainSubmissionStrategy(argv.strategy);

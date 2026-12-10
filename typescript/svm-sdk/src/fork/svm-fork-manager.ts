@@ -2,14 +2,11 @@ import {
   type AddressesByLookupTableAddress,
   type Base64EncodedWireTransaction,
   type Commitment,
-  compileTransaction,
-  compressTransactionMessageUsingAddressLookupTables,
-  decompileTransactionMessage,
   getBase58Encoder,
   getBase64EncodedWireTransaction,
   getCompiledTransactionMessageDecoder,
+  getCompiledTransactionMessageEncoder,
   getTransactionDecoder,
-  prependTransactionMessageInstructions,
 } from '@solana/kit';
 
 import {
@@ -30,7 +27,10 @@ import {
 } from '../accounts/address-lookup-table.js';
 import { DEFAULT_COMPUTE_UNITS } from '../constants.js';
 import { type SolanaRpcClient, createRpc } from '../rpc.js';
-import { getComputeBudgetInstructions } from '../tx.js';
+import {
+  buildUnsignedTransactionBytes,
+  prependComputeUnitLimit,
+} from '../tx.js';
 
 import {
   FORK_IMPERSONATION_AIRDROP_LAMPORTS,
@@ -73,6 +73,7 @@ export interface SvmForkManagerConfig {
 const base58Encoder = getBase58Encoder();
 const transactionDecoder = getTransactionDecoder();
 const compiledMessageDecoder = getCompiledTransactionMessageDecoder();
+const compiledMessageEncoder = getCompiledTransactionMessageEncoder();
 
 /**
  * Fetches the addresses stored in each address-lookup table referenced by a
@@ -144,31 +145,19 @@ export async function buildForkReplayTransaction(
     compiledMessage,
   );
 
-  const message = decompileTransactionMessage(compiledMessage, {
+  const recompiled = prependComputeUnitLimit({
+    compiled: compiledMessage,
+    computeUnits: units,
     addressesByLookupTableAddress: addressLookupTables,
   });
-  const withComputeBudget = prependTransactionMessageInstructions(
-    getComputeBudgetInstructions(units),
-    message,
+  return getBase64EncodedWireTransaction(
+    transactionDecoder.decode(
+      buildUnsignedTransactionBytes(
+        recompiled.header.numSignerAccounts,
+        compiledMessageEncoder.encode(recompiled),
+      ),
+    ),
   );
-
-  if (isNullish(addressLookupTables)) {
-    return getBase64EncodedWireTransaction(
-      compileTransaction(withComputeBudget),
-    );
-  }
-
-  // Only versioned (v0) messages reference lookup tables, so a defined ALT map
-  // implies a non-legacy message; narrow so kit's compressor accepts it.
-  assert(
-    withComputeBudget.version === 0,
-    'address-lookup tables require a v0 transaction',
-  );
-  const recompressed = compressTransactionMessageUsingAddressLookupTables(
-    withComputeBudget,
-    addressLookupTables,
-  );
-  return getBase64EncodedWireTransaction(compileTransaction(recompressed));
 }
 
 /**

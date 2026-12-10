@@ -28,6 +28,9 @@ import {
 
 import { StarknetProvider } from './provider.js';
 
+const SENDABLE_TRANSACTION_KINDS: ReadonlySet<StarknetAnnotatedTx['kind']> =
+  new Set(['invoke', 'deploy']);
+
 export class StarknetSigner
   extends StarknetProvider
   implements AltVM.ISigner<StarknetAnnotatedTx, StarknetTxReceipt>
@@ -219,25 +222,52 @@ export class StarknetSigner
     return { transactionHash, receipt };
   }
 
+  /**
+   * Sends the consecutive invoke transactions as one multicall and each
+   * deploy transaction on its own, in order, and returns the receipt of the
+   * last one sent.
+   */
   async sendAndConfirmBatchTransactions(
     transactions: StarknetAnnotatedTx[],
   ): Promise<StarknetTxReceipt> {
-    const hasDeploy = transactions.some((tx) => tx.kind === 'deploy');
-    if (hasDeploy) {
-      throw new Error(
-        'Batch transactions with deploy operations are unsupported on Starknet signer',
-      );
-    }
-
-    const invokeTransactions = transactions.filter(
-      (tx): tx is StarknetInvokeTx => tx.kind === 'invoke',
+    assert(
+      transactions.length > 0,
+      'Expected at least one Starknet transaction to send',
+    );
+    // Checked before anything is sent: a transaction read from a file may be
+    // of any kind.
+    const unsupported = transactions.find(
+      ({ kind }) => !SENDABLE_TRANSACTION_KINDS.has(kind),
     );
     assert(
-      invokeTransactions.length === transactions.length,
-      'Batch transactions with non-invoke operations are unsupported on Starknet signer',
+      !unsupported,
+      `Unsupported Starknet transaction kind ${JSON.stringify(unsupported?.kind)}`,
     );
+    let receipt: StarknetTxReceipt | undefined;
+    let invokes: StarknetInvokeTx[] = [];
+    for (const transaction of transactions) {
+      if (transaction.kind === 'invoke') {
+        invokes.push(transaction);
+        continue;
+      }
+      if (invokes.length > 0) {
+        receipt = await this.executeInvokes(invokes);
+        invokes = [];
+      }
+      receipt = await this.sendAndConfirmTransaction(transaction);
+    }
+    if (invokes.length > 0) {
+      receipt = await this.executeInvokes(invokes);
+    }
+    assert(receipt, 'Expected a receipt for the Starknet transactions');
+    return receipt;
+  }
 
-    const calls: Call[] = invokeTransactions.flatMap(
+  /** Sends invoke transactions as one multicall. */
+  private async executeInvokes(
+    invokes: StarknetInvokeTx[],
+  ): Promise<StarknetTxReceipt> {
+    const calls: Call[] = invokes.flatMap(
       (invoke) =>
         invoke.calls ?? [
           {

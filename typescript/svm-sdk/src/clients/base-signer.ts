@@ -2,11 +2,13 @@ import {
   type Address,
   type AddressesByLookupTableAddress,
   type Base64EncodedWireTransaction,
+  type Blockhash,
   type Commitment,
   type GetSignatureStatusesApi,
   type KeyPairSigner,
   type ReadonlyUint8Array,
   type Signature,
+  type Transaction,
   type TransactionSigner,
   type partiallySignTransactionMessageWithSigners,
   addSignersToTransactionMessage,
@@ -17,6 +19,9 @@ import {
   getBase58Encoder,
   getBase64EncodedWireTransaction,
   getSignatureFromTransaction,
+  isTransactionModifyingSigner,
+  isTransactionPartialSigner,
+  partiallySignTransactionWithSigners,
 } from '@solana/kit';
 import {
   isSolanaError,
@@ -29,6 +34,7 @@ import type { ChainMetadataForAltVM } from '@hyperlane-xyz/provider-sdk/chain';
 import {
   assert,
   concurrentMap,
+  eqAddressSol,
   isNullish,
   type Logger,
   pollAsync,
@@ -41,6 +47,15 @@ import {
   convertLegacySolanaTransaction,
   isLegacySolanaTransaction,
 } from '../legacy-compat.js';
+import {
+  type ParsedPrintableSvmTransaction,
+  assertPrintableSvmTransactionMatchesWire,
+  assertPrintableSvmTransactionSendable,
+  getPrintableSvmTransactionLookupTables,
+  getPrintableSvmTransactionSigners,
+  getPrintableSvmTransactionWithBlockhash,
+  isPrintableSvmTransaction,
+} from '../printable.js';
 import { createRpc } from '../rpc.js';
 import {
   buildTransactionMessage,
@@ -244,44 +259,35 @@ export async function resolveAddressLookupTables(
   return Object.fromEntries(entries);
 }
 
+/** A recent blockhash and the last block height it is valid at. */
+type LatestBlockhash = Readonly<{
+  blockhash: Blockhash;
+  lastValidBlockHeight: bigint;
+}>;
+
+/** Signs the transaction to send with `latestBlockhash` as its lifetime. */
+type SignWithBlockhash = (
+  latestBlockhash: LatestBlockhash,
+) => Promise<Transaction>;
+
 /**
- * Builds, signs, and sends a transaction with a confirmed blockhash.
- * Retries on blockhash-not-found errors with backoff to handle
- * load-balanced RPC node desync. The `signMessage` strategy selects
+ * The {@link SignWithBlockhash} of an SvmTransaction: builds its message for
+ * the blockhash and signs it with the `signMessage` strategy, which selects
  * full vs partial signing.
  */
-async function signAndSend(params: {
+async function getTransactionMessageSigner(params: {
   rpc: SvmRpc;
   feePayer: TransactionSigner;
   tx: SendableSvmTransaction;
-  logger: Logger;
   signMessage: SignTransactionMessage;
-  skipPreflight?: boolean;
-  maxAttempts?: number;
-}): Promise<{
-  signature: Signature;
-  rawTx: Base64EncodedWireTransaction;
-  lastValidBlockHeight: bigint;
-}> {
-  const {
-    rpc,
-    feePayer,
-    tx,
-    logger,
-    signMessage,
-    skipPreflight,
-    maxAttempts = 5,
-  } = params;
+}): Promise<SignWithBlockhash> {
+  const { rpc, feePayer, tx, signMessage } = params;
   const resolvedAlts = await resolveAddressLookupTables(
     rpc,
     tx.addressLookupTables,
   );
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const { value: latestBlockhash } = await rpc
-      .getLatestBlockhash({ commitment: RPC_COMMITMENT_LEVEL })
-      .send();
-
+  return async (latestBlockhash) => {
     let txMessage = buildTransactionMessage({
       instructions: tx.instructions,
       version: tx.version,
@@ -302,7 +308,34 @@ async function signAndSend(params: {
       );
     }
 
-    const signedTx = await signMessage(txMessage);
+    return signMessage(txMessage);
+  };
+}
+
+/**
+ * Signs and sends a transaction with a confirmed blockhash.
+ * Retries on blockhash-not-found errors with backoff to handle
+ * load-balanced RPC node desync.
+ */
+async function signAndSend(params: {
+  rpc: SvmRpc;
+  logger: Logger;
+  sign: SignWithBlockhash;
+  skipPreflight: boolean;
+  maxAttempts?: number;
+}): Promise<{
+  signature: Signature;
+  rawTx: Base64EncodedWireTransaction;
+  lastValidBlockHeight: bigint;
+}> {
+  const { rpc, logger, sign, skipPreflight, maxAttempts = 5 } = params;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const { value: latestBlockhash } = await rpc
+      .getLatestBlockhash({ commitment: RPC_COMMITMENT_LEVEL })
+      .send();
+
+    const signedTx = await sign(latestBlockhash);
     assertIsTransactionWithinSizeLimit(signedTx);
     const signature = getSignatureFromTransaction(signedTx);
 
@@ -311,7 +344,7 @@ async function signAndSend(params: {
       await rpc
         .sendTransaction(rawTx, {
           encoding: 'base64',
-          skipPreflight: skipPreflight ?? tx.skipPreflight ?? false,
+          skipPreflight,
           // Set to 0 to avoid conflicts between the rpc/provider
           // retrying and the signer as it tracks and retries
           // pending txs manually
@@ -391,10 +424,10 @@ function checkSignatureResult(
  */
 async function awaitSlotAdvance(
   rpc: SvmRpc,
-  tx: SendableSvmTransaction,
+  waitForSlotAdvance: boolean | undefined,
   receipt: SvmReceipt,
 ): Promise<void> {
-  if (!tx.waitForSlotAdvance || isNullish(receipt.slot)) {
+  if (!waitForSlotAdvance || isNullish(receipt.slot)) {
     return;
   }
 
@@ -516,6 +549,34 @@ export async function sendWithConfirmation(params: {
   skipPreflight?: boolean;
 }): Promise<SvmReceipt> {
   const { rpc, feePayer, tx, logger, signMessage, skipPreflight } = params;
+  return sendSignedWithConfirmation({
+    rpc,
+    logger,
+    sign: await getTransactionMessageSigner({
+      rpc,
+      feePayer,
+      tx,
+      signMessage,
+    }),
+    skipPreflight: skipPreflight ?? tx.skipPreflight ?? false,
+    waitForSlotAdvance: tx.waitForSlotAdvance,
+  });
+}
+
+/**
+ * Sends the transaction `sign` signs for a recent blockhash, then polls for
+ * confirmation. On blockhash expiry, checks transaction history before
+ * signing it for a new blockhash and resubmitting, to prevent
+ * double-execution.
+ */
+async function sendSignedWithConfirmation(params: {
+  rpc: SvmRpc;
+  logger: Logger;
+  sign: SignWithBlockhash;
+  skipPreflight: boolean;
+  waitForSlotAdvance: boolean | undefined;
+}): Promise<SvmReceipt> {
+  const { rpc, logger, sign, skipPreflight, waitForSlotAdvance } = params;
   const maxBlockhashAttempts = 3;
   const pollIntervalMs = 2000;
 
@@ -527,10 +588,8 @@ export async function sendWithConfirmation(params: {
   ) {
     const { signature, rawTx, lastValidBlockHeight } = await signAndSend({
       rpc,
-      feePayer,
-      tx,
       logger,
-      signMessage,
+      sign,
       skipPreflight,
     });
     lastSignature = signature;
@@ -545,7 +604,7 @@ export async function sendWithConfirmation(params: {
       pollIntervalMs,
     });
     if (result) {
-      await awaitSlotAdvance(rpc, tx, result);
+      await awaitSlotAdvance(rpc, waitForSlotAdvance, result);
       return result;
     }
 
@@ -570,7 +629,7 @@ export async function sendWithConfirmation(params: {
 
     if (historyCheck?.confirmed) {
       const receipt = { signature, slot: historyCheck.slot };
-      await awaitSlotAdvance(rpc, tx, receipt);
+      await awaitSlotAdvance(rpc, waitForSlotAdvance, receipt);
       return receipt;
     }
 
@@ -591,7 +650,7 @@ export async function sendWithConfirmation(params: {
       });
 
       if (retry) {
-        await awaitSlotAdvance(rpc, tx, retry);
+        await awaitSlotAdvance(rpc, waitForSlotAdvance, retry);
         return retry;
       }
 
@@ -729,9 +788,22 @@ export abstract class BaseSvmSigner
     return false;
   }
 
+  /**
+   * The printable form of a transaction. A transaction already in printable
+   * form, such as one read back from a file, is returned as it is.
+   */
   async transactionToPrintableJson(
     transaction: AnnotatedSvmTransaction,
-  ): Promise<PrintableSvmTransaction> {
+  ): Promise<PrintableSvmTransaction>;
+  async transactionToPrintableJson(
+    transaction: ParsedPrintableSvmTransaction,
+  ): Promise<ParsedPrintableSvmTransaction>;
+  async transactionToPrintableJson(
+    transaction: AnnotatedSvmTransaction | ParsedPrintableSvmTransaction,
+  ): Promise<PrintableSvmTransaction | ParsedPrintableSvmTransaction> {
+    if (isPrintableSvmTransaction(transaction)) {
+      return transaction;
+    }
     return buildPrintableTransaction(
       this.rpc,
       this.signer.address,
@@ -765,17 +837,93 @@ export abstract class BaseSvmSigner
     });
   }
 
-  async sendAndConfirmTransaction(
-    transaction: WithExtraSigners<SendableSvmTransaction>,
+  /**
+   * Sends a printable transaction (see `transactionToPrintableJson`) as
+   * compiled, with a recent blockhash, once its readable fields are checked
+   * to describe the compiled message. A SetComputeUnitLimit instruction is
+   * prepended from its `computeUnits` when the message sets no limit (see
+   * getPrintableSvmTransactionWithBlockhash). Every account the message
+   * requires to sign, the fee payer included, must be this signer.
+   */
+  async sendPrintable(
+    transaction: ParsedPrintableSvmTransaction,
   ): Promise<SvmReceipt> {
-    const tx = isLegacySolanaTransaction(transaction)
-      ? await convertLegacySolanaTransaction(
-          transaction,
-          transaction.extraSigners,
-        )
-      : transaction;
+    const chain = this.chainMetadata.name;
+    const signerAddress = this.signer.address;
+    const missingSigners = getPrintableSvmTransactionSigners(
+      transaction,
+    ).filter((account) => !eqAddressSol(account, signerAddress));
+    assert(
+      missingSigners.length === 0,
+      `Cannot send the transaction on ${chain}: it requires the signature of ${missingSigners.join(', ')}, but the signer is ${signerAddress}`,
+    );
+    const signer = this.signer;
+    assert(
+      isTransactionModifyingSigner(signer) ||
+        isTransactionPartialSigner(signer),
+      'SVM signer must implement transaction modifying or partial signing',
+    );
 
-    const receipt = await this.send(tx);
+    const lookupTables = await resolveAddressLookupTables(
+      this.rpc,
+      getPrintableSvmTransactionLookupTables(transaction),
+    );
+    const withChain = <T>(build: () => T): T => {
+      try {
+        return build();
+      } catch (error: unknown) {
+        throw new Error(
+          `Cannot send the transaction on ${chain}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+    };
+    // Checked before the first blockhash is fetched, so a transaction that
+    // cannot be sent fails before anything is sent.
+    withChain(() =>
+      assertPrintableSvmTransactionSendable(transaction, lookupTables),
+    );
+    const getUnsigned = (latestBlockhash: LatestBlockhash): Transaction =>
+      withChain(() => {
+        assertPrintableSvmTransactionMatchesWire(transaction, lookupTables);
+        return getPrintableSvmTransactionWithBlockhash(
+          transaction,
+          latestBlockhash,
+          lookupTables,
+        );
+      });
+
+    return sendSignedWithConfirmation({
+      rpc: this.rpc,
+      logger: this.logger,
+      sign: (latestBlockhash) =>
+        partiallySignTransactionWithSigners(
+          [signer],
+          getUnsigned(latestBlockhash),
+        ),
+      skipPreflight: this.skipPreflight ?? false,
+      waitForSlotAdvance: transaction.waitForSlotAdvance,
+    });
+  }
+
+  async sendAndConfirmTransaction(
+    transaction:
+      | WithExtraSigners<SendableSvmTransaction>
+      | ParsedPrintableSvmTransaction,
+  ): Promise<SvmReceipt> {
+    let receipt: SvmReceipt;
+    if (isPrintableSvmTransaction(transaction)) {
+      receipt = await this.sendPrintable(transaction);
+    } else {
+      receipt = await this.send(
+        isLegacySolanaTransaction(transaction)
+          ? await convertLegacySolanaTransaction(
+              transaction,
+              transaction.extraSigners,
+            )
+          : transaction,
+      );
+    }
     return fetchTransactionMeta(this.rpc, this.logger, receipt, {
       maxSupportedTransactionVersion:
         this.chainMetadata.maxSupportedTransactionVersion ?? 0,

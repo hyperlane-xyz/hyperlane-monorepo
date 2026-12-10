@@ -1,6 +1,12 @@
 import { expect } from 'chai';
 import { BigNumber, Wallet, providers } from 'ethers';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import sinon from 'sinon';
@@ -17,8 +23,9 @@ import {
   testChainMetadata,
   testSealevelChain,
 } from '@hyperlane-xyz/sdk';
-import { ProtocolType } from '@hyperlane-xyz/utils';
+import { ProtocolType, assert, rootLogger } from '@hyperlane-xyz/utils';
 
+import { submitTransactions } from '../commands/submit.js';
 import { type WriteCommandContext } from '../context/types.js';
 import { EV5FileSubmitter } from '../submitters/EV5FileSubmitter.js';
 import { readYamlOrJson, writeYamlOrJson } from '../utils/files.js';
@@ -27,7 +34,6 @@ import {
   getTransactions,
   prepareExternalSubmission,
   runExternalSubmit,
-  runSubmit,
   validateExternalTransactions,
 } from './submit.js';
 
@@ -506,10 +512,10 @@ describe('external submission', () => {
       expect(transactions).to.have.length(2);
       expect(transactions[0].chain).to.equal('test1');
       expect(transactions[0].sender).to.equal(undefined);
-      expect(transactions[0].transaction.to).to.equal(tx.to);
-      expect(
-        BigNumber.from(transactions[0].transaction.value).toNumber(),
-      ).to.equal(5);
+      const { transaction: first } = transactions[0];
+      expect(first).to.have.property('to', tx.to);
+      assert('value' in first, 'Expected the EVM transaction to have a value');
+      expect(BigNumber.from(first.value).toNumber()).to.equal(5);
       expect(transactions[1]).to.deep.equal({
         chain: 'test2',
         sender: signer.address,
@@ -521,6 +527,17 @@ describe('external submission', () => {
     it('rejects an entry that is neither format', () => {
       expect(() =>
         getTransactions(writeTransactionsFile([{ to: tx.to }]), multiProvider),
+      ).to.throw(
+        'Transaction 1 of the transactions file has neither a chain nor a chainId',
+      );
+    });
+
+    it('rejects a raw transaction without a valid shape', () => {
+      expect(() =>
+        getTransactions(
+          writeTransactionsFile([{ chainId: tx.chainId, to: 1 }]),
+          multiProvider,
+        ),
       ).to.throw('Transactions file contains an invalid EVM transaction');
     });
 
@@ -581,7 +598,7 @@ describe('external submission', () => {
   });
 });
 
-describe('runSubmit', () => {
+describe('submitTransactions', () => {
   const CHAIN = 'test1';
   const OWNER_A = '0x7232Ad76d905ae9D8D00379359DDa744a7A21C46';
   const OWNER_B = '0x32e02dDB233958834fcB5E93b11E254F8D1EAd1b';
@@ -675,12 +692,11 @@ describe('runSubmit', () => {
   ): Promise<void> {
     const strategyPath = join(directory, 'strategy.yaml');
     writeYamlOrJson(strategyPath, { [CHAIN]: { submitter } });
-    await runSubmit({
+    await submitTransactions({
       context,
-      chain: CHAIN,
       transactions,
-      receiptsFilepath: receiptsDir,
       strategyPath,
+      receiptsFilepath: receiptsDir,
     });
   }
 
@@ -733,5 +749,42 @@ describe('runSubmit', () => {
         },
       },
     ]);
+  });
+
+  it('logs the EVM transactions sent before a failure and writes no results', async () => {
+    const failure = new Error('nonce too low');
+    const sent = '0x' + 'ab'.repeat(32);
+    sinon
+      .stub(EV5JsonRpcTxSubmitter.prototype, 'submit')
+      .rejects(
+        new EV5JsonRpcSubmissionError(
+          'second transaction failed',
+          [{ transactionHash: sent }],
+          failure,
+        ),
+      );
+    const info = sinon.stub(rootLogger, 'info');
+    let error: unknown;
+    try {
+      error = await submitWith(
+        { type: TxSubmitterType.JSON_RPC, chain: CHAIN },
+        [tx(OWNER_A, '0x01'), tx(OWNER_A, '0x02')],
+      ).then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+    } finally {
+      info.restore();
+    }
+
+    assert(
+      error instanceof EV5JsonRpcSubmissionError,
+      'Expected the jsonRpc error to be rethrown',
+    );
+    expect(error.cause).to.equal(failure);
+    expect(
+      info.getCalls().map(({ args }) => args.map(String).join(' ')),
+    ).to.include(`Transactions sent on ${CHAIN} before the failure: [${sent}]`);
+    expect(existsSync(receiptsDir)).to.equal(false);
   });
 });
