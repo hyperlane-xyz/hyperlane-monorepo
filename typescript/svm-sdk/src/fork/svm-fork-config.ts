@@ -1,14 +1,12 @@
 import { z } from 'zod';
 
-export const PrintableSvmTransactionSchema = z.object({
-  annotation: z.string().optional(),
-  instructions: z.array(z.unknown()).optional(),
-  computeUnits: z.number().optional(),
-  transaction_base58: z.string(),
-  message_base58: z.string().optional(),
-  waitForSlotAdvance: z.boolean().optional(),
-});
-export type SvmForkTransaction = z.infer<typeof PrintableSvmTransactionSchema>;
+import {
+  type ParsedPrintableSvmTransaction,
+  PrintableSvmTransactionSchema,
+} from '../printable.js';
+
+export { PrintableSvmTransactionSchema };
+export type SvmForkTransaction = ParsedPrintableSvmTransaction;
 
 const SvmTransactionWithMetadataSchema = z
   .object({
