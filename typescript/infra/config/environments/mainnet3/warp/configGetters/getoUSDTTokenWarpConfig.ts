@@ -2,23 +2,27 @@ import { ethers } from 'ethers';
 
 import {
   ChainMap,
+  ChainSubmissionStrategy,
   HookConfig,
   HookType,
   HypTokenRouterConfig,
   IsmConfig,
   IsmType,
+  SubmitterMetadata,
   TokenFeeConfigInput,
   TokenFeeType,
   TokenType,
+  TxSubmitterType,
   WarpRouteDeployConfigMailboxRequiredSchema,
   XERC20TokenExtraBridgesLimits,
   XERC20Type,
   XERC20VSLimitConfig,
 } from '@hyperlane-xyz/sdk';
-import { Address, assert } from '@hyperlane-xyz/utils';
+import { Address, assert, eqAddress } from '@hyperlane-xyz/utils';
 
 import { RouterConfigWithoutOwner } from '../../../../../src/config/warp.js';
 import { getChainAddresses } from '../../../../registry.js';
+import { awSafes } from '../../governance/safe/aw.js';
 import { warpFeesIcas } from '../../governance/ica/warpFees.js';
 import { awTimelocks } from '../../governance/timelock/aw.js';
 import { WARP_FEES_TURNKEY_OWNER } from '../../governance/utils.js';
@@ -26,8 +30,10 @@ import { DEPLOYER } from '../../owners.js';
 import { usdtTokenAddresses } from '../tokens.js';
 import { WarpRouteIds } from '../warpIds.js';
 import {
+  type FileSubmitterMetadata,
   getFixedRoutingFeeConfig,
   getRebalancingBridgesConfigFor,
+  getWarpFeeSubmitter,
   scaleDownConfig,
 } from './utils.js';
 
@@ -65,6 +71,14 @@ type oUSDTTokenChainName = (typeof deploymentChains)[number];
 type TypedoUSDTTokenChainMap<T> = {
   [Key in oUSDTTokenChainName]: T;
 };
+type FeeSubmitterMetadata = SubmitterMetadata | FileSubmitterMetadata;
+type oUSDTSubmissionStrategy = Record<
+  oUSDTTokenChainName,
+  {
+    submitter: SubmitterMetadata;
+    feeSubmitter?: FeeSubmitterMetadata;
+  }
+>;
 
 const xERC20LockboxChains: oUSDTTokenChainName[] = ['celo', 'ethereum'];
 const collateralChains = [
@@ -639,4 +653,84 @@ export const getoUSDTTokenProductionWarpConfig = async (
     productionExtraBridges,
     productionOwnerOverridesByChain,
   );
+};
+
+export const getoUSDTStrategyConfig = (
+  configuredInterchainAccountRouter?: string,
+): ChainSubmissionStrategy => {
+  const originChain = 'ethereum';
+  const safeAddress = awSafes[originChain];
+  assert(safeAddress, `Missing AbacusWorks safe for ${originChain}`);
+  const originSafeSubmitter: SubmitterMetadata = {
+    type: TxSubmitterType.GNOSIS_TX_BUILDER,
+    chain: originChain,
+    safeAddress,
+    version: '1.0',
+  };
+
+  const originInterchainAccountRouter =
+    configuredInterchainAccountRouter ??
+    getChainAddresses()[originChain]?.interchainAccountRouter;
+  assert(
+    originInterchainAccountRouter,
+    `Could not fetch originInterchainAccountRouter for ${originChain}`,
+  );
+
+  const turnkeyFeeFilepath = `/tmp/ousdt-turnkey-fees-${Date.now()}.json`;
+  const getProposerSubmitter = (
+    chain: oUSDTTokenChainName,
+  ): SubmitterMetadata => {
+    if (chain === originChain) {
+      return originSafeSubmitter;
+    }
+
+    return {
+      type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+      chain: originChain,
+      destinationChain: chain,
+      owner: safeAddress,
+      originInterchainAccountRouter,
+      internalSubmitter: originSafeSubmitter,
+    };
+  };
+
+  const entries = deploymentChains.map(
+    (
+      chain,
+    ): [oUSDTTokenChainName, oUSDTSubmissionStrategy[oUSDTTokenChainName]] => {
+      assert(
+        !DPL_OWNED_CHAINS.includes(chain),
+        `DPL-owned oUSDT chain ${chain} is not supported by the submission strategy`,
+      );
+
+      const strategy: oUSDTSubmissionStrategy[oUSDTTokenChainName] = {
+        submitter: {
+          type: TxSubmitterType.TIMELOCK_CONTROLLER,
+          chain,
+          timelockAddress: productionOwnerByChain[chain],
+          proposerSubmitter: getProposerSubmitter(chain),
+        },
+      };
+
+      const feeOwner = productionFeeOwnerByChain[chain];
+      if (feeOwner) {
+        strategy.feeSubmitter = eqAddress(feeOwner, WARP_FEES_TURNKEY_OWNER)
+          ? {
+              type: 'file',
+              chain,
+              filepath: turnkeyFeeFilepath,
+            }
+          : getWarpFeeSubmitter(
+              chain,
+              originChain,
+              originInterchainAccountRouter,
+            );
+      }
+
+      return [chain, strategy];
+    },
+  );
+
+  // CAST: The CLI-specific file feeSubmitter is not represented by SDK types.
+  return Object.fromEntries(entries) as unknown as ChainSubmissionStrategy;
 };
