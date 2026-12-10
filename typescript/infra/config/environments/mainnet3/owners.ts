@@ -88,7 +88,7 @@ export const chainOwners: ChainMap<OwnableConfig> = {
     owner: 'TODO: configure celestia owner',
   },
   radix: {
-    owner: 'account_rdx1280taxhhnuek02y59yapsg4kjtux954qkyufpwmy4dlfcxdrjzr7fj',
+    owner: 'account_rdx128g3fjumhp86z6jfjtfryj5rkx5v73sntckuhtjpk2e9n8m46nj0k5',
   },
   aleo: {
     owner: 'TODO: configure aleo owner',
