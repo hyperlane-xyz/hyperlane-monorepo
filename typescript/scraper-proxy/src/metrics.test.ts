@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Socket } from 'node:net';
 import { it } from 'node:test';
 
 import Fastify from 'fastify';
@@ -28,7 +29,7 @@ void it('serves current usage and limits from /metrics', async () => {
     'websocket_validator_pending_setups 0',
     'websocket_validator_setup_limit 32',
     'websocket_validator_reserved_connections 0',
-    'websocket_validator_shared_readers 0',
+    'websocket_validator_source_ranges 0',
     'websocket_validator_client_ips 0',
     'websocket_validator_max_connections_per_ip 0',
     'websocket_validator_client_message_limit_bytes 1024',
@@ -37,8 +38,8 @@ void it('serves current usage and limits from /metrics', async () => {
     'websocket_message_setup_limit_per_ip 2',
     'websocket_subscriptions{event_type="dispatch"} 0',
     'websocket_outbound_pending_bytes 0',
-    'websocket_explorer_pending_messages 0',
-    'websocket_explorer_pending_bytes 0',
+    'websocket_queued_messages{route="messages"} 0',
+    'websocket_queued_bytes{route="messages"} 0',
     'websocket_notification_queue{route="validators"} 0',
     'websocket_notification_queue_limit{route="agent"} 10000',
     'websocket_send_failures_total{reason="buffer_limit"} 0',
@@ -103,4 +104,38 @@ void it('serves current usage and limits from /metrics', async () => {
     await app.close();
     await db.close();
   }
+});
+
+void it('reports each pool its own waiting requests on the next scrape', async (context) => {
+  const { DbService } = await import('./db/db.service.js');
+  const { renderMetrics, setGaugeCollector } = await import('./metrics.js');
+  // Connections never complete until released, so the 11th main query waits
+  // for one of the pool's 10 clients.
+  let release = false;
+  const sockets: Socket[] = [];
+  context.mock.method(Socket.prototype, 'connect', function (this: Socket) {
+    sockets.push(this);
+    if (release) process.nextTick(() => this.destroy(new Error('released')));
+    return this;
+  });
+  const db = new DbService();
+  setGaugeCollector(() => db.collectMetrics());
+  const waiting = async () =>
+    Object.fromEntries(
+      [
+        ...(await renderMetrics()).matchAll(
+          /^hyperlane_scraper_proxy_database_pool_waiting_requests\{pool="(\w+)"\} (\d+)$/gm,
+        ),
+      ].map(([, pool, value]) => [pool, Number(value)]),
+    );
+  assert.deepEqual(await waiting(), { live: 0, main: 0, validator: 0 });
+  const queries = Array.from({ length: 11 }, () =>
+    db.query('SELECT 1').catch(() => undefined),
+  );
+  while (sockets.length < 10) await new Promise(setImmediate);
+  assert.deepEqual(await waiting(), { live: 0, main: 1, validator: 0 });
+  release = true;
+  for (const socket of sockets) socket.destroy(new Error('released'));
+  await Promise.all(queries);
+  await db.close();
 });

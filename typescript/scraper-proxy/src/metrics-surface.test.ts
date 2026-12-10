@@ -8,6 +8,8 @@ import { it } from 'node:test';
 process.env.DATABASE_URL = 'postgresql://postgres@127.0.0.1:1/unused';
 process.env.DATABASE_READ_REPLICA_URL = process.env.DATABASE_URL;
 
+const PREFIX = 'hyperlane_scraper_proxy_';
+
 // Default process_*/nodejs_* metrics vary by platform and are not ours.
 const EXPECTED_SURFACE = [
   'database_listener_connections gauge',
@@ -35,9 +37,7 @@ const EXPECTED_SURFACE = [
   'websocket_explorer_max_pending_bytes gauge',
   'websocket_explorer_max_pending_messages gauge',
   'websocket_explorer_pending_byte_limit gauge',
-  'websocket_explorer_pending_bytes gauge',
   'websocket_explorer_pending_message_limit gauge',
-  'websocket_explorer_pending_messages gauge',
   'websocket_listener_ready gauge',
   'websocket_max_client_buffered_bytes gauge',
   'websocket_message_client_ips gauge',
@@ -65,7 +65,6 @@ const EXPECTED_SURFACE = [
   'websocket_validator_pending_setups gauge',
   'websocket_validator_reserved_connections gauge',
   'websocket_validator_setup_limit gauge',
-  'websocket_validator_shared_readers gauge',
   'websocket_validator_source_bytes gauge',
   'websocket_validator_source_ranges gauge',
   'websocket_validator_source_rows gauge',
@@ -126,7 +125,10 @@ function metricSurface(body: string): string[] {
   }
   return [...types]
     .flatMap(([name, type]) => {
-      const metric = name.replace(/^hyperlane_scraper_proxy_/, '');
+      // Keep an unprefixed name whole, so a metric that lost its prefix fails.
+      const metric = name.startsWith(PREFIX)
+        ? name.slice(PREFIX.length)
+        : `unprefixed ${name}`;
       if (/^(process|nodejs)_/.test(metric)) return [];
       const keys = [...(labels.get(name) ?? [])].sort().join(',');
       return [keys ? `${metric} ${type} ${keys}` : `${metric} ${type}`];

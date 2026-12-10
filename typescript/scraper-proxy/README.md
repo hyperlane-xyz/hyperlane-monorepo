@@ -523,7 +523,7 @@ Validator metrics use the `hyperlane_scraper_proxy_` prefix:
 | `websocket_validator_subscriptions`                                                         | Active subscriptions by `domain` and `policy="canonical"` or `"custom"`                        |
 | `websocket_validator_reserved_connections`                                                  | Connections counted against the cap, including closing sockets and disconnected pending setups |
 | `websocket_validator_pending_setups`, `websocket_validator_setup_limit`                     | Unfinished DB setups and the global setup cap                                                  |
-| `websocket_validator_shared_readers`                                                        | Active custom validator ranges, one per domain across policies                                 |
+| `websocket_validator_source_ranges`                                                         | Active custom validator ranges, one per domain across policies                                 |
 | `websocket_queued_bytes`, `websocket_queued_messages`                                       | Queue backlog by `route` (`agent`, `validators`, `messages`)                                   |
 | `websocket_validator_client_ips`                                                            | Public IP budgets currently reserved                                                           |
 | `websocket_validator_max_connections_per_ip`, `websocket_validator_connection_limit_per_ip` | Largest public IP reservation count and its limit                                              |

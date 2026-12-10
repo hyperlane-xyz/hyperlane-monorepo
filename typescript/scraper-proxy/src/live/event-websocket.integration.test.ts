@@ -681,7 +681,7 @@ void it('samples a current boundary when joining an advanced shared validator re
   const boundary = await waitFor(messages, 'live_start');
   assert.equal(boundary.height, '11');
   assert.deepEqual(types(messages.slice(0, 2)), ['ready', 'live_start']);
-  assert.equal(await gauge(events, 'validatorSharedReaders'), 1);
+  assert.equal(await gauge(events, 'validatorSourceRanges'), 1);
 });
 
 void it('keeps deep public confirmations out of agent windows and read capacity', async (context) => {
@@ -869,7 +869,7 @@ void it('shares one custom reader and keeps reading while send completions are s
     }),
   );
   assert.equal(snapshots, 2);
-  assert.equal(await gauge(events, 'validatorSharedReaders'), 1);
+  assert.equal(await gauge(events, 'validatorSourceRanges'), 1);
   for (const height of [11, 12]) {
     advance(1, height, height - 1);
     await waitUntil(() => reads === height - 10);
@@ -880,7 +880,7 @@ void it('shares one custom reader and keeps reading while send completions are s
   assert.equal(completions.length, 2);
   completions.splice(0).forEach((complete) => complete());
   await closeAll(...clients.map(([socket]) => socket));
-  assert.equal(await gauge(events, 'validatorSharedReaders'), 0);
+  assert.equal(await gauge(events, 'validatorSourceRanges'), 0);
 });
 
 for (const eventType of ['dispatch', 'blocks']) {
@@ -2701,13 +2701,13 @@ void it('paces a full Explorer notification batch one send at a time', async (co
   await waitUntil(
     async () =>
       count(messages, 'message_upsert') === messageIds.length &&
-      (await gauge(events, 'explorerPendingMessages')) === 0,
+      (await gauge(events, 'queuedMessages', { route: 'messages' })) === 0,
   );
   assert.deepEqual(
     ofType(messages, 'message_upsert').map(({ data }) => record(data).msg_id),
     messageIds,
   );
-  assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
+  assert.equal(await gauge(events, 'queuedBytes', { route: 'messages' }), 0);
   assert.equal(await gauge(events, 'outboundPendingBytes'), 0);
   assert.equal(socket.readyState, WebSocket.OPEN);
   const batchSizes = explorerBatchSizes.slice(batchesBefore);
@@ -2735,8 +2735,8 @@ void it('sheds only an Explorer client that exceeds its queue limit', async (con
   await waitUntil(() => isClosed(slow));
   assert.equal(fast.readyState, WebSocket.OPEN);
   assert.equal(await connected('messages'), 1);
-  assert.equal(await gauge(events, 'explorerPendingMessages'), 0);
-  assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
+  assert.equal(await gauge(events, 'queuedMessages', { route: 'messages' }), 0);
+  assert.equal(await gauge(events, 'queuedBytes', { route: 'messages' }), 0);
   assert.match(
     await metricsRegistry.metrics(),
     /websocket_send_failures_total\{reason="queue_limit"\} 1/,
@@ -2751,14 +2751,14 @@ void it('releases a peer-closed Explorer queue immediately', async (context) => 
   await waitUntil(
     async () =>
       completions.length === 1 &&
-      (await gauge(events, 'explorerPendingMessages')) === 1,
+      (await gauge(events, 'queuedMessages', { route: 'messages' })) === 1,
   );
   socket.close();
   await waitUntil(
     async () => isClosed(socket) && (await connected('messages')) === 0,
   );
-  assert.equal(await gauge(events, 'explorerPendingMessages'), 0);
-  assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
+  assert.equal(await gauge(events, 'queuedMessages', { route: 'messages' }), 0);
+  assert.equal(await gauge(events, 'queuedBytes', { route: 'messages' }), 0);
 });
 
 void it('sheds a large stalled queue before a healthy browser at the global byte limit', async (context) => {
@@ -2793,7 +2793,10 @@ void it('sheds a large stalled queue before a healthy browser at the global byte
   }
   assert.equal(clients[3][0].readyState, WebSocket.OPEN);
   await waitUntil(() => clients.slice(0, 3).some(([s]) => isClosed(s)));
-  assert((await gauge(server, 'explorerPendingBytes')) <= totalPendingBytes);
+  assert(
+    (await gauge(server, 'queuedBytes', { route: 'messages' })) <=
+      totalPendingBytes,
+  );
 });
 
 void it('evicts the browser holding the most unshared bytes at the global byte limit', async (context) => {
@@ -2870,10 +2873,10 @@ void it('broadcasts UTF-8 text with byte-accurate queue accounting', async (cont
   for (const messageId of messageIds) explore(messageId.slice(2));
   await waitUntil(() => completions.length === 2);
   assert.equal(await gauge(events, 'outboundPendingBytes'), 2 * firstBytes);
-  assert.equal(await gauge(events, 'explorerPendingMessages'), 2);
+  assert.equal(await gauge(events, 'queuedMessages', { route: 'messages' }), 2);
   // Both clients queue the same shared buffer; the global budget counts it once.
   assert.equal(
-    await gauge(events, 'explorerPendingBytes'),
+    await gauge(events, 'queuedBytes', { route: 'messages' }),
     Buffer.byteLength(JSON.stringify(expected[1])),
   );
   for (const complete of completions.splice(0)) complete();
@@ -2886,7 +2889,7 @@ void it('broadcasts UTF-8 text with byte-accurate queue accounting', async (cont
   assert.equal(explorerQuery.includes('is_provisional'), false);
   for (const complete of completions.splice(0)) complete();
   assert.equal(await gauge(events, 'outboundPendingBytes'), 0);
-  assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
+  assert.equal(await gauge(events, 'queuedBytes', { route: 'messages' }), 0);
   await closeAll(...sockets);
   await waitUntil(async () => (await connected('messages')) === 0);
 });
