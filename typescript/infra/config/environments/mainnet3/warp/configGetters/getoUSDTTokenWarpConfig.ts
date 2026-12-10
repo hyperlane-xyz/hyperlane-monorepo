@@ -574,6 +574,8 @@ function generateoUSDTTokenConfig(
         return [chain, { ...collateralConfig, ...rebalancingConfig }];
       }
 
+      const activeBridges = extraBridges?.[chain]?.filter(isActiveBridge);
+
       return [
         chain,
         {
@@ -588,7 +590,7 @@ function generateoUSDTTokenConfig(
               rateLimitPerSecond: rateLimitPerSecondPerChain[chain],
               bufferCap: bufferCapPerChain[chain],
             },
-            extraBridges: extraBridges?.[chain]?.filter(isActiveBridge),
+            ...(activeBridges?.length ? { extraBridges: activeBridges } : {}),
           },
         },
       ];
