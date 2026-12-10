@@ -8,6 +8,7 @@ import {
   type LiveStartBoundary,
   type EventType,
   displayAddress,
+  endOfHeight,
   parseOptionalBlockHash,
   parseDatabaseDomain,
   parseId,
@@ -18,8 +19,6 @@ import { collectMessageFacts, type FactRow } from './message-facts.js';
 
 const GAS_PAYMENT_TRANSACTION = 'event_transaction';
 const GAS_PAYMENT_BLOCK = 'event_block';
-const FRONTIER_ID = 'frontier_id';
-const FRONTIER_HEIGHT = 'frontier_height';
 const CANONICAL_MESSAGE_COLUMNS = tables.message_view.columns
   .filter((column) => column !== 'is_provisional')
   .map(q)
@@ -143,36 +142,18 @@ export class EventStore {
     after: bigint,
     through: bigint,
   ): AsyncIterable<Row[]> {
-    const stream = STREAMS[eventType];
-    const height =
-      eventType === 'dispatch' ? 'origin_block_height' : 'block_number';
-    const { projection, joins } = eventQueryParts(eventType);
-    let cursorHeight = after;
-    let cursorId = 0n;
-    while (true) {
-      const rows = await this.db.queryLive<Row>(
-        `SELECT ${projection}, "event_row"."id" AS ${q(FRONTIER_ID)}, "event_row".${q(height)} AS ${q(FRONTIER_HEIGHT)} FROM (SELECT * FROM ${q(stream.table)} AS "frontier_row" WHERE "frontier_row".${q(stream.domain)}=$1 AND "frontier_row".${q(height)}>$2::bigint AND "frontier_row".${q(height)}<=$3::bigint AND ("frontier_row".${q(height)}>$4::bigint OR ("frontier_row".${q(height)}=$4::bigint AND "frontier_row"."id">$5::bigint)) ORDER BY "frontier_row".${q(height)}, "frontier_row"."id" LIMIT $6) AS "event_row"${joins} ORDER BY "event_row".${q(height)}, "event_row"."id"`,
-        [
-          signedUint32(domain),
-          after.toString(),
-          through.toString(),
-          cursorHeight.toString(),
-          cursorId.toString(),
-          config.EVENT_STREAM_BATCH_SIZE,
-        ],
-      );
-      const lastByHeight = rows.at(-1);
-      if (!lastByHeight) return;
-      const nextHeight = parseId(lastByHeight[FRONTIER_HEIGHT]);
-      const nextId = parseId(lastByHeight[FRONTIER_ID]);
+    for await (const rows of this.eventPages(
+      eventType,
+      true,
+      domain,
+      endOfHeight(after),
+      through,
+    )) {
       const events = rows.map(
-        ({ [FRONTIER_ID]: _id, [FRONTIER_HEIGHT]: _height, ...event }) => event,
+        ({ frontier_id: _id, frontier_height: _height, ...event }) => event,
       );
       events.sort((a, b) => compareRows(eventType, a, b));
       yield events;
-      cursorHeight = nextHeight;
-      cursorId = nextId;
-      if (rows.length < config.EVENT_STREAM_BATCH_SIZE) return;
     }
   }
 
@@ -236,43 +217,71 @@ export class EventStore {
     after: Position,
     through: bigint,
   ): AsyncIterable<ConfirmationRow> {
+    for await (const rows of this.eventPages(
+      eventType,
+      false,
+      domain,
+      after,
+      through,
+    ))
+      for (const { frontier_id, frontier_height, block_hash, ...row } of rows) {
+        const height = parseId(frontier_height);
+        yield {
+          position: [height, 0, parseId(frontier_id)],
+          message: {
+            ...eventMessage(eventType, row),
+            height: height.toString(),
+            blockHash: block_hash,
+          },
+        };
+      }
+  }
+
+  /** Pages of one domain's events after a (height, id) cursor, confirmed or not. */
+  private async *eventPages(
+    eventType: EventType,
+    confirmed: boolean,
+    domain: number,
+    after: Position,
+    through: bigint,
+  ): AsyncIterable<Row[]> {
     const stream = STREAMS[eventType];
-    const table = stream.table.replace('confirmed_', '');
+    const table = confirmed
+      ? stream.table
+      : stream.table.replace('confirmed_', '');
     const height =
       eventType === 'dispatch' ? 'origin_block_height' : 'block_number';
     const { projection, joins } = eventQueryParts(eventType);
     // Provisional Merkle writes need block identity for reconnect/reorg checks.
     // Keep the canonical wire projection compatible with existing validators.
     const blockHash =
-      eventType === 'merkle_tree_insertion' ? ', event_row.block_hash' : '';
-    let position = after;
-    while (true) {
-      const rows = await this.db.queryLive<Row>(
-        `/* confirmation_events */ SELECT ${projection}${blockHash}, event_row.id AS frontier_id, event_row.${q(height)} AS frontier_height
+      !confirmed && eventType === 'merkle_tree_insertion'
+        ? ', event_row.block_hash'
+        : '';
+    // Head reads start at endOfHeight(after). Without an id in the height
+    // index, the row comparison alone also scans every row at `after`.
+    const floor = confirmed ? ` AND ${q(height)}>$6::bigint` : '';
+    const sql = `/* ${confirmed ? 'head_events' : 'confirmation_events'} */ SELECT ${projection}${blockHash}, event_row.id AS frontier_id, event_row.${q(height)} AS frontier_height
          FROM (SELECT * FROM ${q(table)} WHERE ${q(stream.domain)}=$1
-           AND (${q(height)}, id)>($2::bigint,$3::bigint) AND ${q(height)}<=$4::bigint
+           AND (${q(height)}, id)>($2::bigint,$3::bigint)${floor} AND ${q(height)}<=$4::bigint
            ORDER BY ${q(height)}, id LIMIT $5) event_row${joins}
-         ORDER BY event_row.${q(height)}, event_row.id`,
-        [
-          signedUint32(domain),
-          position[0].toString(),
-          position[2].toString(),
-          through.toString(),
-          config.EVENT_STREAM_BATCH_SIZE,
-        ],
-      );
-      for (const { frontier_id, frontier_height, block_hash, ...row } of rows) {
-        position = [parseId(frontier_height), 0, parseId(frontier_id)];
-        yield {
-          position,
-          message: {
-            ...eventMessage(eventType, row),
-            height: position[0].toString(),
-            blockHash: block_hash,
-          },
-        };
-      }
+         ORDER BY event_row.${q(height)}, event_row.id`;
+    let [cursorHeight, , cursorId] = after;
+    while (true) {
+      const rows = await this.db.queryLive<Row>(sql, [
+        signedUint32(domain),
+        cursorHeight.toString(),
+        cursorId.toString(),
+        through.toString(),
+        config.EVENT_STREAM_BATCH_SIZE,
+        ...(confirmed ? [after[0].toString()] : []),
+      ]);
+      const last = rows.at(-1);
+      if (!last) return;
+      yield rows;
       if (rows.length < config.EVENT_STREAM_BATCH_SIZE) return;
+      cursorHeight = parseId(last.frontier_height);
+      cursorId = parseId(last.frontier_id);
     }
   }
 
