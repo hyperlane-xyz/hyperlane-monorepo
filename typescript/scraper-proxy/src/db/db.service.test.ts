@@ -135,6 +135,7 @@ void it('names only allowlisted live SQL, never GraphQL SQL', async (context) =>
   );
   const { DbService } = await import('./db.service.js');
   const { PREPARED_LIVE_QUERIES } = await import('../live/event-store.js');
+  const { EVENT_TYPES } = await import('../live/protocol.js');
   const { LIVE_MESSAGE_FACTS_QUERY } =
     await import('../live/provisional-message.js');
   const db = new DbService();
@@ -151,6 +152,9 @@ void it('names only allowlisted live SQL, never GraphQL SQL', async (context) =>
   // node-pg rejects one name with two texts; Postgres truncates names at 63 bytes.
   const names = [...PREPARED_LIVE_QUERIES.values()];
   assert.equal(new Set(names).size, names.length);
+  // The map is keyed by text, so two builders yielding one text would drop a
+  // name: 4 fixed queries plus notified, head and confirmation per event type.
+  assert.equal(names.length, 4 + 3 * EVENT_TYPES.length);
   for (const name of names) assert(Buffer.byteLength(name) <= 63, name);
 });
 
