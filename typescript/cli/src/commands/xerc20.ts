@@ -1,4 +1,3 @@
-import { groupBy } from 'lodash-es';
 import { stringify as yamlStringify } from 'yaml';
 import { type CommandModule } from 'yargs';
 
@@ -19,7 +18,6 @@ import {
   objFilter,
 } from '@hyperlane-xyz/utils';
 
-import { runSubmit } from '../config/submit.js';
 import {
   type CommandModuleWithContext,
   type CommandModuleWithWriteContext,
@@ -42,6 +40,7 @@ import {
   strategyCommandOption,
   warpRouteIdCommandOption,
 } from './options.js';
+import { submitTransactions as submitTransactionsByChain } from './submit.js';
 
 const XERC20_WARP_ROUTE_BUILDER = {
   'warp-route-id': warpRouteIdCommandOption,
@@ -259,18 +258,12 @@ async function submitTransactions(
     process.exit(1);
   }
 
-  const chainTransactions = groupBy(transactions, 'chain');
-
-  for (const [chain, txs] of Object.entries(chainTransactions)) {
-    await runSubmit({
-      context,
-      chain,
-      transactions: txs,
-      strategyPath: strategy,
-      receiptsFilepath: receipts,
-    });
-    logBlue(`Submission complete for chain ${chain}`);
-  }
+  await submitTransactionsByChain({
+    context,
+    transactions,
+    strategyPath: strategy,
+    receiptsFilepath: receipts,
+  });
 }
 
 function filterConfigByChain(

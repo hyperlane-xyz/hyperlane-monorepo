@@ -1,12 +1,17 @@
-import { stringify as yamlStringify } from 'yaml';
+import {
+  type ChainName,
+  type MultiProvider,
+  type ProtocolTransactionWithMetadata,
+  RoutingSenderSubmissionError,
+  type TxSubmitterBuilder,
+  hasSubmittedTransactions,
+} from '@hyperlane-xyz/sdk';
+import { type ProtocolType, isEVMLike } from '@hyperlane-xyz/utils';
 
-import { type ChainName } from '@hyperlane-xyz/sdk';
-import { isNullish } from '@hyperlane-xyz/utils';
+import { logGreen, logRed } from '../logger.js';
+import { writeYamlOrJson } from '../utils/files.js';
 
-import { logGray, logGreen } from '../logger.js';
-import { indentYamlOrJson, writeYamlOrJson } from '../utils/files.js';
-
-import { isRecord } from './types.js';
+import { CustomTxSubmitterType, isRecord } from './types.js';
 
 export type SafeTxBuilderPayload = {
   version: string;
@@ -92,34 +97,126 @@ export function writeCombinedBundles(
   return writtenPaths;
 }
 
+type SubmitResult = Awaited<
+  ReturnType<TxSubmitterBuilder<ProtocolType>['submit']>
+>;
+
 /**
- * Writes the result of a submission: its Safe TX Builder payloads as combined
- * bundles, one per Safe, and the rest to `<chain>-<label>-<ts>-receipts.json`.
- * Returns the paths written.
+ * Submits `transactions` on `chain` through `submitter` and returns its Safe
+ * TX Builder payloads apart from its other receipts, writing neither, so that
+ * callers write them once the submission can no longer be retried (see
+ * writeReceipts and writeCombinedBundles). On failure what is known to have
+ * been sent is logged and the error is rethrown unchanged.
  */
-export function writeSubmitResults({
+export async function submitBatch({
+  multiProvider,
+  chain,
+  submitter,
+  transactions,
+}: {
+  multiProvider: Pick<MultiProvider, 'getProtocol'>;
+  chain: ChainName;
+  submitter: TxSubmitterBuilder<ProtocolType>;
+  transactions: ProtocolTransactionWithMetadata<ProtocolType>[];
+}): Promise<{ safePayloads: SafeTxBuilderPayload[]; receipts: SubmitResult }> {
+  let result: SubmitResult;
+  try {
+    result = await submitter.submit(...transactions);
+  } catch (error: unknown) {
+    logSubmitFailure({
+      chain,
+      protocol: multiProvider.getProtocol(chain),
+      submitterType: submitter.txSubmitterType,
+      transactionCount: transactions.length,
+      error,
+    });
+    throw error;
+  }
+
+  const { safePayloads, rest: receipts } = splitSafeTxBuilderPayloads(result);
+  return { safePayloads, receipts };
+}
+
+/**
+ * Writes `receipts` to `<chain>-<label>-<ts>-receipts.json` in `receiptsDir`
+ * and logs the path written, not the receipts.
+ */
+export function writeReceipts({
   receiptsDir,
   chain,
+  protocol,
   label,
-  result,
+  receipts,
 }: {
   receiptsDir: string;
   chain: ChainName;
+  protocol: ProtocolType;
   label: string;
-  result: unknown;
-}): string[] {
-  if (isNullish(result)) return [];
-
-  logGray(
-    '🧾 Transaction receipts:\n\n',
-    indentYamlOrJson(yamlStringify(result, null, 2), 4),
+  receipts: unknown;
+}): string {
+  const receiptPath = `${receiptsDir}/${chain}-${label}-${Date.now()}-receipts.json`;
+  writeYamlOrJson(receiptPath, receipts, 'json');
+  logGreen(
+    `Transaction receipts for ${protocol} chain ${chain} successfully written to ${receiptPath}`,
   );
-  const { safePayloads, rest } = splitSafeTxBuilderPayloads(result);
-  const paths = writeCombinedBundles(receiptsDir, safePayloads);
-  if (!isNullish(rest)) {
-    const receiptPath = `${receiptsDir}/${chain}-${label}-${Date.now()}-receipts.json`;
-    writeYamlOrJson(receiptPath, rest, 'json');
-    paths.push(receiptPath);
+  return receiptPath;
+}
+
+/** The transaction hash or signature of a result, never its other fields. */
+function describeSubmitResult(result: unknown): string {
+  if (!isRecord(result)) return 'a result without a transaction hash';
+  if (typeof result.transactionHash === 'string') return result.transactionHash;
+  if (typeof result.signature === 'string') return result.signature;
+  if (isSafeTxBuilderPayload(result)) {
+    return `a Safe Transaction Builder payload (${result.transactions.length} transaction(s))`;
   }
-  return paths;
+  return 'a result without a transaction hash';
+}
+
+/**
+ * Logs what a failed submission is known to have sent: the results of the
+ * routingSender buckets completed before the failure, the transactions the
+ * EVM jsonRpc submitter broadcast, or, for an AltVM submitter, which does not
+ * report its progress, that some transactions may have been sent.
+ */
+function logSubmitFailure({
+  chain,
+  protocol,
+  submitterType,
+  transactionCount,
+  error,
+}: {
+  chain: ChainName;
+  protocol: ProtocolType;
+  submitterType: string;
+  transactionCount: number;
+  error: unknown;
+}): void {
+  logRed(
+    `⛔️ Failed to submit ${transactionCount} transaction(s) on ${chain}:`,
+    error instanceof Error ? error.message : String(error),
+  );
+  const unknownProgress = (failedSubmitterType: string) =>
+    isEVMLike(protocol) || failedSubmitterType === CustomTxSubmitterType.FILE
+      ? ''
+      : ` Transactions sent by an AltVM ${failedSubmitterType} submitter before it failed are not reported, so some may have been sent: check ${chain} before submitting again.`;
+  if (error instanceof RoutingSenderSubmissionError) {
+    const completed = error.completedResults.map(describeSubmitResult);
+    const failed = error.failedBucket;
+    const failedSentText = hasSubmittedTransactions(error.cause)
+      ? ` It had sent [${error.cause.submittedTransactions.map(({ transactionHash }) => transactionHash).join(', ')}] before failing.`
+      : unknownProgress(failed.submitterType);
+    logRed(
+      `Results of the routingSender buckets completed on ${chain} before the failure: [${completed.join(', ')}]. The ${failed.submitterType} submitter of ${'sender' in failed ? `sender ${failed.sender}` : 'the fallback'} failed with ${failed.transactionCount} transaction(s).${failedSentText}`,
+    );
+    return;
+  }
+  if (hasSubmittedTransactions(error)) {
+    logRed(
+      `Transactions sent on ${chain} before the failure: [${error.submittedTransactions.map(({ transactionHash }) => transactionHash).join(', ')}]`,
+    );
+    return;
+  }
+  const progress = unknownProgress(submitterType);
+  if (progress) logRed(progress.trim());
 }
