@@ -436,6 +436,15 @@ async fn estimate_eip1559_fees_default(
     // use the provided fee estimator function, or fallback to the default implementation.
     let (max_fee_per_gas, max_priority_fee_per_gas) = if let Some(es) = estimator {
         es(base_fee_per_gas, fee_history.reward)
+    } else if reward_percentile.is_some() {
+        // A configured percentile takes the plain median of its per-block rewards.
+        // The default estimator keeps only the rewards above the largest jump in the
+        // upper half: one block with a 100 gwei p50 tip among 0.01 gwei blocks made
+        // a 50 gwei estimate, and ethereum deliveries went out at the 5 gwei cap.
+        // Given one reward, the default estimator returns it with its usual surged
+        // base fee and 100,000 wei floor.
+        let median = median_nonzero_reward(&fee_history.reward);
+        eip1559_default_estimator(base_fee_per_gas, vec![vec![median]])
     } else {
         eip1559_default_estimator(base_fee_per_gas, fee_history.reward)
     };
@@ -444,6 +453,30 @@ async fn estimate_eip1559_fees_default(
         (base_fee_per_gas, max_fee_per_gas, max_priority_fee_per_gas),
         latest_block,
     ))
+}
+
+/// The median of each block's first-percentile reward, skipping zeros as the default
+/// estimator does. Zero when every reward is zero.
+fn median_nonzero_reward(rewards: &[Vec<EthersU256>]) -> EthersU256 {
+    let mut values: Vec<EthersU256> = rewards
+        .iter()
+        .filter_map(|block| block.first().copied())
+        .filter(|reward| !reward.is_zero())
+        .collect();
+    values.sort();
+    let upper = values.len() / 2;
+    let Some(high) = values.get(upper).copied() else {
+        return EthersU256::zero();
+    };
+    if values.len().is_multiple_of(2) {
+        if let Some(low) = upper.checked_sub(1).and_then(|index| values.get(index)) {
+            return low
+                .saturating_add(high)
+                .checked_div(2.into())
+                .unwrap_or(high);
+        }
+    }
+    high
 }
 
 fn priority_fee_cap(base_fee: EthersU256, overrides: &TransactionOverrides) -> EthersU256 {
@@ -1255,6 +1288,31 @@ mod tests {
             GasPrice::Eip1559 {
                 max_fee: gwei_milli(440 + 135).into(),
                 max_priority_fee: gwei_milli(135).into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_configured_percentile_ignores_one_outlier_block() {
+        // Ethereum fee history at block 26596373: one block's p50 tip is 99.9 gwei.
+        // The default estimator's jump rule priced the tip at the 5 gwei cap.
+        let rewards = [0, 0, 1, 3, 8, 10, 10, 10, 69, 99_928]
+            .into_iter()
+            .map(gwei_milli)
+            .collect();
+        let overrides = TransactionOverrides {
+            priority_fee_percentile: Some(50.0),
+            min_priority_fee_per_gas: Some(gwei_milli(50).into()),
+            ..Default::default()
+        };
+        let estimate =
+            estimate_with_configured_percentile(gwei_milli(70), rewards, &overrides).await;
+        // The median nonzero tip is 0.01 gwei, so the 0.05 gwei floor sets it.
+        assert_eq!(
+            estimate,
+            GasPrice::Eip1559 {
+                max_fee: gwei_milli(140 + 50).into(),
+                max_priority_fee: gwei_milli(50).into(),
             }
         );
     }
