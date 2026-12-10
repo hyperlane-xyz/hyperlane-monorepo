@@ -1,5 +1,37 @@
 # @hyperlane-xyz/sealevel-sdk
 
+## 46.1.0
+
+### Minor Changes
+
+- c3235bc: Sealevel writer flows were changed to read through the signer's connection instead of one built from chain metadata:
+
+  - A required `getProvider()` method was added to `ISigner`. It returns a provider that reads through the same connection the signer submits transactions through. The Sealevel, Cosmos, Radix, Aleo, Starknet and Tron signers and `MockSigner` were made to implement it by returning themselves.
+  - The context of every `ProtocolProvider.create*ArtifactManager` method gained an optional `readProvider` (`ArtifactManagerReadContext`), which a protocol may use to read through the caller's connection. Only the Sealevel provider was made to use it; the other protocol providers were left ignoring it. `createMailboxArtifactManager` and `createValidatorAnnounceArtifactManager` gained an optional context, and `createFeeArtifactManager` was changed to take a `FeeArtifactManagerContext` (`FeeReadContext` plus `readProvider`).
+  - `SealevelProtocolProvider` artifact managers were made to read through `readProvider.getRpc()` when a Sealevel `readProvider` is given and to reject any other provider. Without a `readProvider` they still read through the multi-URL failover client.
+  - The deploy-sdk writer factories (`createWarpTokenWriter`, `createCoreWriter`, `createIsmWriter`, `createHookWriter`, `createFeeWriter`) and the `WarpTokenWriter` and `CoreWriter` constructors were made to pass `signer.getProvider()` as `readProvider`, including to the nested ISM, hook and fee readers. Reads on non-Sealevel chains were left unchanged.
+  - `createIsmReader`, `createHookReader` and `createFeeReader`, and the `WarpTokenReader` and `CoreArtifactReader` constructors, gained an optional `readProvider` in their context. Read-only flows that pass none still read through the failover client.
+
+### Patch Changes
+
+- 5ae28be: Sealevel reads were made resilient to RPC throttling and outages:
+
+  - Artifact managers created by `SvmProtocolProvider` were switched to a read client that fails over across every configured RPC URL instead of using only the first.
+  - HTTP 429/502/503/504 responses, network failures and 20s attempt timeouts were made retryable, up to 4 attempts within a 60s per-request deadline.
+  - A failed URL was put on cooldown for the wait the server asks for (`Retry-After`, else `RateLimit-Reset` / `X-RateLimit-Reset`, else 15s, capped at 1 minute), shared by the clients of one provider instance.
+  - A URL answering 401/403 was made to be skipped for the rest of the request; other errors and caller aborts propagate unchanged.
+  - Retry logs were made to identify a URL only by its index and host, never its path, query or credentials.
+  - The first RPC URL was required to be a valid http(s) URL without embedded credentials; invalid backup URLs are skipped with a warning and duplicate URLs are kept once.
+  - Low-level writers were changed to read through the signer's RPC. deploy-sdk writer orchestration still reads through the failover client; that was deferred to a separate change.
+  - Program version queries were changed to use the fallback simulation payer only when the owner-paid simulation itself fails, not on RPC errors.
+  - Warp token type detection was changed to fetch its four type-specific PDAs with one `getMultipleAccounts` call.
+
+- Updated dependencies [5ae28be]
+- Updated dependencies [c3235bc]
+  - @hyperlane-xyz/utils@46.1.0
+  - @hyperlane-xyz/forking-sdk@10.0.5
+  - @hyperlane-xyz/provider-sdk@12.0.0
+
 ## 46.0.0
 
 ### Patch Changes
