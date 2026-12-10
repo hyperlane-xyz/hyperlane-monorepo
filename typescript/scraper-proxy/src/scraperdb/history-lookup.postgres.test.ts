@@ -84,15 +84,19 @@ void it(
         INSERT INTO "transaction"(id, block_id, hash, sender)
           SELECT k, k, sha256(('t' || k)::bytea), substring(sha256(('s' || k % 50)::bytea) FROM 1 FOR 20)
           FROM generate_series(1, 40000) k;
+        -- Messages 10001-10500 share one origin and one destination
+        -- transaction, like a batched dispatch and delivery.
         INSERT INTO message SELECT k, sha256(('m' || k)::bytea), k, k % 20 + 1, (k + 1) % 20 + 1,
           now(), substring(sha256(('s' || k % 50)::bytea) FROM 1 FOR 20),
-          substring(sha256(('r' || k % 50)::bytea) FROM 1 FOR 20), NULL, k, NULL
+          substring(sha256(('r' || k % 50)::bytea) FROM 1 FOR 20), NULL,
+          CASE WHEN k BETWEEN 10001 AND 10500 THEN 10001 ELSE k END, NULL
           FROM generate_series(1, 20000) k;
         INSERT INTO raw_message_dispatch SELECT k, sha256(('m' || k)::bytea), k, k % 20 + 1,
           (k + 1) % 20 + 1, now(), NULL, NULL, NULL, sha256(('t' || k)::bytea),
           sha256(('b' || k)::bytea), k, NULL FROM generate_series(1, 20000) k;
         INSERT INTO delivered_message SELECT k, sha256(('m' || k)::bytea), (k + 1) % 20 + 1,
-          now(), NULL, 20000 + k, k, NULL, NULL FROM generate_series(1, 20000) k;
+          now(), NULL, CASE WHEN k BETWEEN 10001 AND 10500 THEN 30001 ELSE 20000 + k END,
+          k, NULL, NULL FROM generate_series(1, 20000) k;
         INSERT INTO gas_payment SELECT k, sha256(('m' || k)::bytea), k % 20 + 1, 1, 1, k
           FROM generate_series(1, 20000) k;
         -- A near-head payment and delivery for one message, inside both
@@ -152,7 +156,14 @@ void it(
         { id: 'desc' },
         { nonce: 'asc' },
       ];
-      for (const [column, value] of Object.entries(lookups)) {
+      const cases: [string, string, number][] = [
+        ...Object.entries(lookups).map(
+          ([column, value]): [string, string, number] => [column, value, 1],
+        ),
+        ['origin_tx_hash', await hash(`sha256('t10001'::bytea)`), 500],
+        ['destination_tx_hash', await hash(`sha256('t30001'::bytea)`), 500],
+      ];
+      for (const [column, value, expected] of cases) {
         for (const order_by of orders) {
           statements.length = 0;
           const where = {
@@ -164,7 +175,7 @@ void it(
             order_by,
             limit: 500,
           });
-          assert.equal(rows.length, 1, column);
+          assert.equal(rows.length, expected, column);
           await service.count('message_view', { where });
           assert.deepEqual(explained, [], 'lookups skip the estimate');
           for (const statement of statements) {

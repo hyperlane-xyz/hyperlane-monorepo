@@ -218,7 +218,7 @@ export class DbService implements ScraperDbDatabase {
       replicaUrl ?? config.DATABASE_URL,
       this.mainRole,
       MIN_POOL_CLIENTS,
-      replicaUrl ? config.DATABASE_QUERY_TIMEOUT_MS : undefined,
+      config.DATABASE_QUERY_TIMEOUT_MS,
     );
     return this.mainPool;
   }

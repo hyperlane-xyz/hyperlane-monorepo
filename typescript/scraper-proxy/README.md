@@ -699,11 +699,13 @@ permission to switch to WebSocket authority.
    boundary. This marker does not replace independent validator root, block-hash,
    or confirmation checks.
 
-Live delivery is at least once. If the scraper rewinds confirmation and then
-confirms the same blocks again, rows in that overlap can be sent again. Drop an
-event only when its contents match the one already applied at that sequence or
-row ID. After a rollback, a replacement can reuse a sequence with different
-contents: treat that as a conflict and recover through RPC.
+Confirmation rewinds can resend rows: if the scraper rewinds confirmation and
+then confirms the same blocks again, rows in that overlap can be sent again.
+Drop an event only when its contents match the one already applied at that
+sequence or row ID. After a rollback, a replacement can reuse a sequence with
+different contents: treat that as a conflict and recover through RPC. Resends
+are not a delivery guarantee; events missed while disconnected still need the
+RPC recovery above.
 
 The boundary means RPC must cover through `height`, while the registered stream
 covers subsequent events above it under that stream's confirmation policy. It is
