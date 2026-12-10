@@ -1,5 +1,21 @@
 # @hyperlane-xyz/keyfunder
 
+## 0.1.56
+
+### Patch Changes
+
+- Updated dependencies [5ae28be]
+- Updated dependencies [9dac66d]
+- Updated dependencies [e3a8e29]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [c3235bc]
+  - @hyperlane-xyz/utils@46.1.0
+  - @hyperlane-xyz/sdk@46.1.0
+  - @hyperlane-xyz/tron-sdk@26.2.0
+  - @hyperlane-xyz/core@12.4.0
+  - @hyperlane-xyz/metrics@1.0.8
+
 ## 0.1.55
 
 ### Patch Changes

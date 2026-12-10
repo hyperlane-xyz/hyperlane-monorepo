@@ -1,5 +1,7 @@
 # @hyperlane-xyz/github-proxy
 
+## 46.1.0
+
 ## 46.0.0
 
 ## 45.2.0

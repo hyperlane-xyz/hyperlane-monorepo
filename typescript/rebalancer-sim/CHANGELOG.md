@@ -1,5 +1,22 @@
 # @hyperlane-xyz/rebalancer-sim
 
+## 0.2.49
+
+### Patch Changes
+
+- Updated dependencies [5ae28be]
+- Updated dependencies [9dac66d]
+- Updated dependencies [a25567b]
+- Updated dependencies [e3a8e29]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [c3235bc]
+  - @hyperlane-xyz/utils@46.1.0
+  - @hyperlane-xyz/sdk@46.1.0
+  - @hyperlane-xyz/rebalancer@29.2.1
+  - @hyperlane-xyz/provider-sdk@12.0.0
+  - @hyperlane-xyz/core@12.4.0
+
 ## 0.2.48
 
 ### Patch Changes
