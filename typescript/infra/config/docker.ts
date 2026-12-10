@@ -57,7 +57,7 @@ export const mainnetDockerTags: MainnetDockerTags = {
   keyFunder: 'fa8c137-20261120-114705',
   warpMonitor: '957cb09-20261021-152528',
   rebalancer: '957cb09-20261021-152528',
-  scraperProxy: 'ddd41b9-20261210-004217',
+  scraperProxy: '8e917e2-20261210-181434',
   feeQuoting: '12d899d-20260325-184337',
 };
 
@@ -72,5 +72,5 @@ export const testnetDockerTags: BaseDockerTags = {
   scraper: '6cd8dc7-20261210-000657',
   // standalone services
   keyFunder: '957cb09-20261021-152528',
-  scraperProxy: 'ddd41b9-20261210-004217',
+  scraperProxy: '8e917e2-20261210-181434',
 };
