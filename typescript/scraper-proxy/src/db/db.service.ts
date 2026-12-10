@@ -9,8 +9,8 @@ import {
   databaseQueries,
   DatabaseQueryRole,
   databaseQueryDuration,
+  databaseGauges,
   databaseRows,
-  type DatabaseMetricsSnapshot,
 } from '../metrics.js';
 import { quoteIdentifier } from '../scraperdb/tables.js';
 
@@ -19,7 +19,6 @@ const WHITESPACE_REGEX = /\s+/g;
 const MIN_POOL_CLIENTS = 5;
 const MAX_POOL_CLIENTS = 10;
 const MAX_VALIDATOR_POOL_CLIENTS = 5;
-const STATS_INTERVAL_MS = 60_000;
 const IDLE_TIMEOUT_MS = 300_000;
 const EVENT_STREAM_SCHEMA_CHECKS = [
   'scraper_head_exists',
@@ -35,14 +34,6 @@ const EVENT_STREAM_SCHEMA_QUERY = `
 );
 pg.types.setTypeParser(17, (value: string) => value);
 
-type Stats = {
-  errors: number;
-  maxMs: number;
-  queries: number;
-  rows: number;
-  totalMs: number;
-};
-
 export class DbService implements ScraperDbDatabase {
   private readonly listeners = new Set<pg.Client>();
   private mainPool?: pg.Pool;
@@ -53,8 +44,6 @@ export class DbService implements ScraperDbDatabase {
   private nextQueryId = 0;
   private livePool?: pg.Pool;
   private validatorPool?: pg.Pool;
-  private stats = newStats();
-  private statsTimer?: NodeJS.Timeout;
   private readonly logger = rootLogger.child({ module: DbService.name });
 
   async start(): Promise<void> {
@@ -73,11 +62,9 @@ export class DbService implements ScraperDbDatabase {
         `warmed ${MIN_POOL_CLIENTS} GraphQL db connections role=primary in ${Date.now() - started}ms`,
       );
     }
-    this.statsTimer = setInterval(() => this.logStats(), STATS_INTERVAL_MS);
   }
 
   async close(): Promise<void> {
-    if (this.statsTimer) clearInterval(this.statsTimer);
     const { livePool, mainPool, validatorPool } = this;
     const resources = [...this.listeners, livePool, validatorPool, mainPool];
     this.listeners.clear();
@@ -95,15 +82,27 @@ export class DbService implements ScraperDbDatabase {
     if (failures.length) throw failures[0];
   }
 
-  metricsSnapshot(): DatabaseMetricsSnapshot {
-    return {
-      listeners: this.listeners.size,
-      pools: {
-        live: poolMetrics(this.livePool),
-        main: poolMetrics(this.mainPool),
-        validator: poolMetrics(this.validatorPool, MAX_VALIDATOR_POOL_CLIENTS),
+  collectMetrics(): void {
+    const pools = {
+      live: { client: this.livePool, limit: MAX_POOL_CLIENTS },
+      main: { client: this.mainPool, limit: MAX_POOL_CLIENTS },
+      validator: {
+        client: this.validatorPool,
+        limit: MAX_VALIDATOR_POOL_CLIENTS,
       },
     };
+    const gauges = databaseGauges;
+    for (const [pool, { client, limit }] of Object.entries(pools)) {
+      const idle = client?.idleCount ?? 0;
+      gauges.poolConnections.set(
+        { pool, state: 'active' },
+        (client?.totalCount ?? 0) - idle,
+      );
+      gauges.poolConnections.set({ pool, state: 'idle' }, idle);
+      gauges.poolConnectionLimit.set({ pool }, limit);
+      gauges.poolWaitingRequests.set({ pool }, client?.waitingCount ?? 0);
+    }
+    gauges.listenerConnections.set(this.listeners.size);
   }
 
   async query<T extends pg.QueryResultRow>(
@@ -279,11 +278,6 @@ export class DbService implements ScraperDbDatabase {
     rows: number,
     failed = false,
   ): void {
-    this.stats.queries++;
-    this.stats.rows += rows;
-    this.stats.totalMs += duration;
-    this.stats.maxMs = Math.max(this.stats.maxMs, duration);
-    if (failed) this.stats.errors++;
     databaseQueries.inc({ outcome: failed ? 'error' : 'success', role });
     databaseQueryDuration.observe(
       { outcome: failed ? 'error' : 'success', role },
@@ -291,26 +285,6 @@ export class DbService implements ScraperDbDatabase {
     );
     databaseRows.inc({ role }, rows);
   }
-
-  private logStats(): void {
-    const { errors, maxMs, queries, rows, totalMs } = this.stats;
-    this.stats = newStats();
-    this.logger.info(
-      `db stats queries=${queries} errors=${errors} rows=${rows} avgMs=${queries ? Math.round(totalMs / queries) : 0} maxMs=${maxMs} poolTotal=${this.mainPool?.totalCount ?? 0} poolIdle=${this.mainPool?.idleCount ?? 0} poolWaiting=${this.mainPool?.waitingCount ?? 0}`,
-    );
-  }
-}
-
-function poolMetrics(
-  pool?: pg.Pool,
-  limit = MAX_POOL_CLIENTS,
-): DatabaseMetricsSnapshot['pools']['main'] {
-  return {
-    idle: pool?.idleCount ?? 0,
-    limit,
-    total: pool?.totalCount ?? 0,
-    waiting: pool?.waitingCount ?? 0,
-  };
 }
 
 function databaseOptions(connectionString: string): pg.ClientConfig {
@@ -319,10 +293,6 @@ function databaseOptions(connectionString: string): pg.ClientConfig {
     query_timeout: config.DATABASE_QUERY_TIMEOUT_MS,
     statement_timeout: config.DATABASE_STATEMENT_TIMEOUT_MS,
   };
-}
-
-function newStats(): Stats {
-  return { errors: 0, maxMs: 0, queries: 0, rows: 0, totalMs: 0 };
 }
 
 function json(value: unknown): string {

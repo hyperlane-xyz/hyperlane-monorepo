@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { Socket } from 'node:net';
 import { it } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 
 import pg from 'pg';
+import type { Gauge } from 'prom-client';
 import { rootLogger } from '@hyperlane-xyz/utils';
 
 process.env.DATABASE_URL ??= 'postgresql://scraper-proxy-test';
@@ -164,16 +166,49 @@ void it('bounds the validator pool and times out queued acquisition independentl
     return this;
   });
   const { DbService } = await import('./db.service.js');
+  const { databaseGauges } = await import('../metrics.js');
   const db = new DbService();
   context.after(() => db.close());
   const queries = Array.from({ length: 6 }, () =>
     db.queryValidator('SELECT 1'),
   );
-  const snapshot = db.metricsSnapshot();
-  assert.equal(snapshot.pools.validator.limit, 5);
-  assert.equal(snapshot.pools.validator.total, 5);
-  assert.equal(snapshot.pools.validator.waiting, 1);
-  assert.equal(snapshot.pools.live.total, 0);
+  db.collectMetrics();
+  const value = async (
+    gauge: Gauge<string>,
+    labels: Record<string, string>,
+  ): Promise<number> => {
+    const sample = (await gauge.get()).values.find((candidate) =>
+      isDeepStrictEqual(candidate.labels, labels),
+    );
+    assert(sample, JSON.stringify(labels));
+    return sample.value;
+  };
+  const total = async (pool: string) =>
+    (await value(databaseGauges.poolConnections, { pool, state: 'active' })) +
+    (await value(databaseGauges.poolConnections, { pool, state: 'idle' }));
+  assert.equal(
+    await value(databaseGauges.poolConnectionLimit, { pool: 'validator' }),
+    5,
+  );
+  assert.equal(
+    await value(databaseGauges.poolConnections, {
+      pool: 'validator',
+      state: 'active',
+    }),
+    5,
+  );
+  assert.equal(
+    await value(databaseGauges.poolConnections, {
+      pool: 'validator',
+      state: 'idle',
+    }),
+    0,
+  );
+  assert.equal(
+    await value(databaseGauges.poolWaitingRequests, { pool: 'validator' }),
+    1,
+  );
+  assert.equal(await total('live'), 0);
   const results = await Promise.allSettled(queries);
   for (const result of results) {
     assert(result.status === 'rejected');

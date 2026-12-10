@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { afterEach, beforeEach, it, type TestContext } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 
 import { WebSocket } from 'ws';
 import type { QueryResultRow } from 'pg';
@@ -9,6 +10,7 @@ import type { QueryResultRow } from 'pg';
 import { DiagnosticsService } from '../diagnostics/service.js';
 import {
   metricsRegistry,
+  websocketGauges,
   websocketNotificationQueueOverflows,
   websocketSendFailures,
 } from '../metrics.js';
@@ -374,23 +376,29 @@ void it('negotiates by URL and streams only canonical Merkle insertions for one 
     socket.send(JSON.stringify({ type: 'ping' }));
     await waitFor(messages, 'pong');
     assert.equal(messages.filter(({ type }) => type === 'event').length, 1);
-    assert.equal(events.metricsSnapshot().connections.agent, 0);
-    assert.equal(events.metricsSnapshot().connections.validators, 1);
-    assert.deepEqual(events.metricsSnapshot().validatorSubscriptions, [
-      { domain: 1, canonical: 1, custom: 0 },
+    assert.equal(await gauge(events, 'connections', { route: 'agent' }), 0);
+    assert.equal(
+      await gauge(events, 'connections', { route: 'validators' }),
+      1,
+    );
+    assert.deepEqual(await gaugeSeries(events, 'validatorSubscriptions'), [
+      { labels: { domain: '1', policy: 'canonical' }, value: 1 },
+      { labels: { domain: '1', policy: 'custom' }, value: 0 },
     ]);
     assert.equal(
-      events.metricsSnapshot().subscriptions.merkle_tree_insertion,
+      await gauge(events, 'subscriptions', {
+        event_type: 'merkle_tree_insertion',
+      }),
       0,
     );
-    assert.equal(events.metricsSnapshot().validatorClientIps, 1);
-    assert.equal(events.metricsSnapshot().validatorMaxConnectionsPerIp, 1);
+    assert.equal(await gauge(events, 'validatorClientIps'), 1);
+    assert.equal(await gauge(events, 'validatorMaxConnectionsPerIp'), 1);
     assert(validatorQueryCount > validatorQueriesBefore);
   } finally {
     rows.delete('99');
     socket.close();
     await waitUntil(() => socket.readyState === WebSocket.CLOSED);
-    assert.deepEqual(events.metricsSnapshot().validatorSubscriptions, []);
+    assert.deepEqual(await gaugeSeries(events, 'validatorSubscriptions'), []);
   }
 });
 
@@ -450,8 +458,11 @@ for (const failure of ['unavailable', 'database']) {
       failure !== 'database',
     );
     assert(!messages.some(({ type }) => type === 'ready'));
-    assert.equal(events.metricsSnapshot().validatorPendingSetups, 0);
-    assert.equal(events.metricsSnapshot().connections.validators, 0);
+    assert.equal(await gauge(events, 'validatorPendingSetups'), 0);
+    assert.equal(
+      await gauge(events, 'connections', { route: 'validators' }),
+      0,
+    );
   });
 }
 
@@ -480,7 +491,10 @@ void it('rejects validator subscription changes, binary frames, large frames and
       0,
     );
   }
-  await waitUntil(() => events.metricsSnapshot().connections.validators === 0);
+  await waitUntil(
+    async () =>
+      (await gauge(events, 'connections', { route: 'validators' })) === 0,
+  );
 });
 
 void it('limits validator IPs and total capacity independently from agents and messages', async () => {
@@ -508,10 +522,14 @@ void it('limits validator IPs and total capacity independently from agents and m
     }
     sockets[0]?.close();
     await waitUntil(
-      () => events.metricsSnapshot().connections.validators === 5,
+      async () =>
+        (await gauge(events, 'connections', { route: 'validators' })) === 5,
     );
     await open('203.0.113.11');
-    assert.equal(events.metricsSnapshot().connections.validators, 6);
+    assert.equal(
+      await gauge(events, 'connections', { route: 'validators' }),
+      6,
+    );
   } finally {
     sockets.forEach((socket) => socket.close());
     await waitUntil(() =>
@@ -567,19 +585,17 @@ void it('bounds setup work after disconnects and recovers capacity without creat
         socket.once('error', reject);
       });
     }
-    assert.equal(localEvents.metricsSnapshot().validatorPendingSetups, 32);
+    assert.equal(await gauge(localEvents, 'validatorPendingSetups'), 32);
     await upgradeRejected(endpoint, 503, '203.0.113.200');
     sockets.forEach((socket) => socket.close());
     await waitUntil(() =>
       sockets.every((socket) => socket.readyState === WebSocket.CLOSED),
     );
-    assert.equal(
-      localEvents.metricsSnapshot().validatorReservedConnections,
-      32,
-    );
+    assert.equal(await gauge(localEvents, 'validatorReservedConnections'), 32);
     release();
     await waitUntil(
-      () => localEvents.metricsSnapshot().validatorReservedConnections === 0,
+      async () =>
+        (await gauge(localEvents, 'validatorReservedConnections')) === 0,
     );
     assert.equal(initialize.mock.callCount(), 0);
     const replacement = new WebSocket(endpoint);
@@ -589,7 +605,8 @@ void it('bounds setup work after disconnects and recovers capacity without creat
     sockets.forEach((socket) => socket.terminate());
     release();
     await waitUntil(
-      () => localEvents.metricsSnapshot().validatorReservedConnections === 0,
+      async () =>
+        (await gauge(localEvents, 'validatorReservedConnections')) === 0,
     );
     await localEvents.stop();
     await new Promise<void>((resolve, reject) =>
@@ -621,8 +638,11 @@ void it('retains admission capacity until a rejected socket actually closes', as
     }
     sockets[0].send('{"type":"subscribe"}');
     await waitUntil(() => delayed.length === 1);
-    assert.equal(events.metricsSnapshot().connections.validators, 5);
-    assert.equal(events.metricsSnapshot().validatorReservedConnections, 6);
+    assert.equal(
+      await gauge(events, 'connections', { route: 'validators' }),
+      5,
+    );
+    assert.equal(await gauge(events, 'validatorReservedConnections'), 6);
     await upgradeRejected(`${validatorsUrl}?domain=1`, 503);
   } finally {
     delayed.forEach((socket) => original.call(socket, 1008));
@@ -658,7 +678,24 @@ void it('uses the validator pool for both canonical publication paths', async (c
     await waitFor(messages, 'ready');
     await waitFor(messages, 'live_start');
     notify('scraper_event', notification('1'));
+    // The batch timer can't fire before these reads: both settle in microtasks.
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'validators' }),
+      1,
+    );
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'agent' }),
+      0,
+    );
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'messages' }),
+      0,
+    );
     await waitFor(messages, 'event');
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'validators' }),
+      0,
+    );
     messages.length = 0;
     rows.set('987001', { ...row(hookA), block_number: '101' });
     notify(
@@ -824,7 +861,9 @@ for (const failure of ['head', 'queue']) {
               notification(String(500_000 + batch * 1_000 + index)),
             );
           await waitUntil(
-            () => events.metricsSnapshot().notificationQueue.agent === 0,
+            async () =>
+              (await gauge(events, 'notificationQueue', { route: 'agent' })) ===
+              0,
           );
         }
       }
@@ -914,7 +953,7 @@ void it('samples a current boundary when joining an advanced shared validator re
       messages.slice(0, 2).map(({ type }) => type),
       ['ready', 'live_start'],
     );
-    assert.equal(events.metricsSnapshot().validatorSharedReaders, 1);
+    assert.equal(await gauge(events, 'validatorSharedReaders'), 1);
   } finally {
     sockets.forEach((socket) => socket.close());
     await waitUntil(() =>
@@ -1032,8 +1071,8 @@ void it('keeps deep public confirmations out of agent windows and read capacity'
       privateRanges.every((values) => Number(values[1]) >= 1000),
       'no public prefix reached the live pool',
     );
-    assert.equal(events.metricsSnapshot().eventSource.ranges, 4);
-    assert.equal(events.metricsSnapshot().validatorSource.ranges, 4);
+    assert.equal(await gauge(events, 'eventSourceRanges'), 4);
+    assert.equal(await gauge(events, 'validatorSourceRanges'), 4);
     assert.equal(agent.readyState, WebSocket.OPEN);
   } finally {
     release();
@@ -1092,10 +1131,10 @@ for (const kind of ['canonical validator', 'public blocks']) {
               previousConfirmedHeight: '0',
             }),
           );
-        await waitUntil(() =>
+        await waitUntil(async () =>
           i === 0
             ? completions.length === 1
-            : events.metricsSnapshot().queues[route].messages === i,
+            : (await gauge(events, 'queuedMessages', { route })) === i,
         );
       }
       assert.equal(
@@ -1103,21 +1142,21 @@ for (const kind of ['canonical validator', 'public blocks']) {
         1,
         'one in-flight data frame per socket',
       );
-      assert.equal(events.metricsSnapshot().queues[route].messages, 4);
+      assert.equal(await gauge(events, 'queuedMessages', { route }), 4);
       agent.send(JSON.stringify({ type: 'ping' }));
       await waitFor(agentFrames, 'pong');
       assert.equal(agent.readyState, WebSocket.OPEN);
       assert.equal(socket.readyState, WebSocket.OPEN);
-      const beforeClose = events.metricsSnapshot().outboundPendingBytes;
+      const beforeClose = await gauge(events, 'outboundPendingBytes');
       assert(beforeClose > 0);
       socket.close();
       await waitUntil(
-        () =>
+        async () =>
           socket.readyState === WebSocket.CLOSED &&
-          events.metricsSnapshot().queues[route].messages === 0,
+          (await gauge(events, 'queuedMessages', { route })) === 0,
       );
       assert.equal(
-        events.metricsSnapshot().outboundPendingBytes,
+        await gauge(events, 'outboundPendingBytes'),
         0,
         'disconnect immediately releases the stalled reservation',
       );
@@ -1126,11 +1165,11 @@ for (const kind of ['canonical validator', 'public blocks']) {
       holdPong = true;
       agent.send(JSON.stringify({ type: 'ping' }));
       await waitUntil(() => completions.length === 1);
-      const agentReservation = events.metricsSnapshot().outboundPendingBytes;
+      const agentReservation = await gauge(events, 'outboundPendingBytes');
       assert(agentReservation > 0);
       lateCallback();
       assert.equal(
-        events.metricsSnapshot().outboundPendingBytes,
+        await gauge(events, 'outboundPendingBytes'),
         agentReservation,
         'late callbacks cannot subtract another reservation',
       );
@@ -1200,7 +1239,7 @@ void it('shares one custom reader and keeps reading while send completions are s
       }),
     );
     assert.equal(snapshots, 2);
-    assert.equal(events.metricsSnapshot().validatorSharedReaders, 1);
+    assert.equal(await gauge(events, 'validatorSharedReaders'), 1);
     for (const height of ['11', '12']) {
       notify(
         'scraper_head',
@@ -1224,7 +1263,7 @@ void it('shares one custom reader and keeps reading while send completions are s
     await waitUntil(() =>
       sockets.every((socket) => socket.readyState === WebSocket.CLOSED),
     );
-    assert.equal(events.metricsSnapshot().validatorSharedReaders, 0);
+    assert.equal(await gauge(events, 'validatorSharedReaders'), 0);
   }
 });
 
@@ -1962,20 +2001,21 @@ for (const route of ['agents', 'messages']) {
       }
       await waitUntil(() => snapshotStarted);
       if (route === 'messages')
-        assert.equal(events.metricsSnapshot().explorerPendingSetups, 1);
+        assert.equal(await gauge(events, 'messagePendingSetups'), 1);
       socket.close();
       await waitUntil(() => socket.readyState === WebSocket.CLOSED);
-      await waitUntil(() => {
-        const { connections } = events.metricsSnapshot();
-        return connections.agent === 0 && connections.messages === 0;
-      });
+      await waitUntil(
+        async () =>
+          (await gauge(events, 'connections', { route: 'agent' })) === 0 &&
+          (await gauge(events, 'connections', { route: 'messages' })) === 0,
+      );
       if (route === 'messages')
-        assert.equal(events.metricsSnapshot().explorerPendingSetups, 1);
+        assert.equal(await gauge(events, 'messagePendingSetups'), 1);
       release();
       // Let all async setup continuations finish after the held query resolves.
       await nextTurn();
       if (route === 'messages')
-        assert.equal(events.metricsSnapshot().explorerPendingSetups, 0);
+        assert.equal(await gauge(events, 'messagePendingSetups'), 0);
       assert.equal(initialize.mock.callCount(), 0);
       assert(!messages.some(({ type }) => type === 'subscribed'));
     } finally {
@@ -2141,7 +2181,9 @@ void it('bounds unfinished message setups per IP after disconnects', async (cont
     new WebSocket(`${messagesUrl}?blocks=true`, options),
   ];
   try {
-    await waitUntil(() => events.metricsSnapshot().explorerPendingSetups === 2);
+    await waitUntil(
+      async () => (await gauge(events, 'messagePendingSetups')) === 2,
+    );
     const rejected = new WebSocket(`${messagesUrl}?blocks=true`, options);
     const [code, reason] = await new Promise<[number, string]>((resolve) =>
       rejected.once('close', (closeCode, closeReason) =>
@@ -2155,9 +2197,11 @@ void it('bounds unfinished message setups per IP after disconnects', async (cont
     await waitUntil(() =>
       sockets.every(({ readyState }) => readyState === WebSocket.CLOSED),
     );
-    assert.equal(events.metricsSnapshot().explorerPendingSetups, 2);
+    assert.equal(await gauge(events, 'messagePendingSetups'), 2);
     release();
-    await waitUntil(() => events.metricsSnapshot().explorerPendingSetups === 0);
+    await waitUntil(
+      async () => (await gauge(events, 'messagePendingSetups')) === 0,
+    );
   } finally {
     release();
     sockets.forEach((socket) => socket.terminate());
@@ -2212,14 +2256,17 @@ void it('keeps agent capacity independent from Explorer capacity', async () => {
   assert.equal(ready.type, 'ready');
   assert.equal(ready.historicalStreaming, false);
   assert.equal(ready.streamCursorVersions, undefined);
-  assert.deepEqual(events.metricsSnapshot().connections, {
+  assert.deepEqual(await connections(events), {
     agent: 1,
     messages: 8,
     validators: 0,
   });
-  assert.equal(events.metricsSnapshot().messageClientIps, 8);
-  assert.equal(events.metricsSnapshot().limits.agentConnections, 2);
-  assert.equal(events.metricsSnapshot().limits.messageConnections, 8);
+  assert.equal(await gauge(events, 'messageClientIps'), 8);
+  assert.equal(await gauge(events, 'connectionLimit', { route: 'agent' }), 2);
+  assert.equal(
+    await gauge(events, 'connectionLimit', { route: 'messages' }),
+    8,
+  );
   explorers.forEach((socket) => socket.close());
   agent.close();
   await waitUntil(() =>
@@ -3636,7 +3683,10 @@ void it('disconnects only subscribers of a persistently failing domain', async (
     headQueryError = undefined;
     headQueryErrorDomain = undefined;
     for (const socket of sockets) socket.terminate();
-    await waitUntil(() => events.metricsSnapshot().connections.agent === 0);
+    await waitUntil(
+      async () =>
+        (await gauge(events, 'connections', { route: 'agent' })) === 0,
+    );
   }
 });
 
@@ -4057,7 +4107,10 @@ void it('bounds Explorer notifications without closing agents', async () => {
     }
     await waitUntil(() => explorer.readyState === WebSocket.CLOSED);
     assert.equal(agent.readyState, WebSocket.OPEN);
-    assert.equal(events.metricsSnapshot().notificationQueue.messages, 0);
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'messages' }),
+      0,
+    );
     assert.equal(await failures(), failuresBefore + 1);
   } finally {
     agent.close();
@@ -4088,7 +4141,10 @@ void it('bounds agent notifications without closing Explorer', async () => {
 
     await waitUntil(() => agent.readyState === WebSocket.CLOSED);
     assert.equal(explorer.readyState, WebSocket.OPEN);
-    assert.equal(events.metricsSnapshot().notificationQueue.agent, 0);
+    assert.equal(
+      await gauge(events, 'notificationQueue', { route: 'agent' }),
+      0,
+    );
     assert.match(
       await metricsRegistry.metrics(),
       /websocket_notification_queue_overflows_total\{route="agent"\} 1/,
@@ -4197,18 +4253,18 @@ void it('paces a full Explorer notification batch one send at a time', async (co
       }
     }
     await waitUntil(
-      () =>
+      async () =>
         messages.filter(({ type }) => type === 'message_upsert').length ===
           messageIds.length &&
-        events.metricsSnapshot().explorerPendingMessages === 0,
+        (await gauge(events, 'explorerPendingMessages')) === 0,
     );
     const upserts = messages.filter(({ type }) => type === 'message_upsert');
     assert.deepEqual(
       upserts.map(({ data }) => record(data).msg_id),
       messageIds,
     );
-    assert.equal(events.metricsSnapshot().explorerPendingBytes, 0);
-    assert.equal(events.metricsSnapshot().outboundPendingBytes, 0);
+    assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
+    assert.equal(await gauge(events, 'outboundPendingBytes'), 0);
     assert.equal(socket.readyState, WebSocket.OPEN);
     const batchSizes = explorerBatchSizes.slice(batchesBefore);
     assert.equal(
@@ -4250,9 +4306,9 @@ void it('sheds only an Explorer client that exceeds its queue limit', async (con
 
     await waitUntil(() => slow.readyState === WebSocket.CLOSED);
     assert.equal(fast.readyState, WebSocket.OPEN);
-    assert.equal(events.metricsSnapshot().connections.messages, 1);
-    assert.equal(events.metricsSnapshot().explorerPendingMessages, 0);
-    assert.equal(events.metricsSnapshot().explorerPendingBytes, 0);
+    assert.equal(await gauge(events, 'connections', { route: 'messages' }), 1);
+    assert.equal(await gauge(events, 'explorerPendingMessages'), 0);
+    assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
     assert.match(
       await metricsRegistry.metrics(),
       /websocket_send_failures_total\{reason="queue_limit"\} 1/,
@@ -4279,18 +4335,18 @@ void it('releases a peer-closed Explorer queue immediately', async (context) => 
     );
   }
   await waitUntil(
-    () =>
+    async () =>
       completions.length === 1 &&
-      events.metricsSnapshot().explorerPendingMessages === 1,
+      (await gauge(events, 'explorerPendingMessages')) === 1,
   );
   socket.close();
   await waitUntil(
-    () =>
+    async () =>
       socket.readyState === WebSocket.CLOSED &&
-      events.metricsSnapshot().connections.messages === 0,
+      (await gauge(events, 'connections', { route: 'messages' })) === 0,
   );
-  assert.equal(events.metricsSnapshot().explorerPendingMessages, 0);
-  assert.equal(events.metricsSnapshot().explorerPendingBytes, 0);
+  assert.equal(await gauge(events, 'explorerPendingMessages'), 0);
+  assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
   for (const complete of completions.splice(0)) complete();
 });
 
@@ -4390,7 +4446,7 @@ void it('sheds a large stalled queue before a healthy browser at the global byte
       sockets.slice(0, 3).some((s) => s.readyState === WebSocket.CLOSED),
     );
     assert(
-      localEvents.metricsSnapshot().explorerPendingBytes <= totalPendingBytes,
+      (await gauge(localEvents, 'explorerPendingBytes')) <= totalPendingBytes,
     );
   } finally {
     completions.splice(0).forEach((complete) => complete());
@@ -4543,11 +4599,11 @@ void it('broadcasts UTF-8 text with byte-accurate queue accounting', async (cont
       );
     }
     await waitUntil(() => completions.length === 2);
-    assert.equal(events.metricsSnapshot().outboundPendingBytes, 2 * firstBytes);
-    assert.equal(events.metricsSnapshot().explorerPendingMessages, 2);
+    assert.equal(await gauge(events, 'outboundPendingBytes'), 2 * firstBytes);
+    assert.equal(await gauge(events, 'explorerPendingMessages'), 2);
     // Both clients queue the same shared buffer; the global budget counts it once.
     assert.equal(
-      events.metricsSnapshot().explorerPendingBytes,
+      await gauge(events, 'explorerPendingBytes'),
       Buffer.byteLength(JSON.stringify(expected[1])),
     );
     for (const complete of completions.splice(0)) complete();
@@ -4563,12 +4619,15 @@ void it('broadcasts UTF-8 text with byte-accurate queue accounting', async (cont
       );
     }
     for (const complete of completions.splice(0)) complete();
-    assert.equal(events.metricsSnapshot().outboundPendingBytes, 0);
-    assert.equal(events.metricsSnapshot().explorerPendingBytes, 0);
+    assert.equal(await gauge(events, 'outboundPendingBytes'), 0);
+    assert.equal(await gauge(events, 'explorerPendingBytes'), 0);
   } finally {
     for (const complete of completions.splice(0)) complete();
     for (const socket of sockets) socket.terminate();
-    await waitUntil(() => events.metricsSnapshot().connections.messages === 0);
+    await waitUntil(
+      async () =>
+        (await gauge(events, 'connections', { route: 'messages' })) === 0,
+    );
   }
 });
 
@@ -4650,7 +4709,7 @@ void it('abandons an in-flight head range while listener shutdown is pending', a
     releaseRead();
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(
-      stoppingEvents.metricsSnapshot().notificationQueue.messages,
+      await gauge(stoppingEvents, 'notificationQueue', { route: 'messages' }),
       0,
     );
     assert.equal(reads, 1, 'shutdown must not read the rest of the range');
@@ -4710,11 +4769,14 @@ void it('does not report heartbeat cleanup as a send failure', async (context) =
     await waitUntil(() => socket.readyState === WebSocket.CLOSED);
     completions.shift()?.(new Error('write ECANCELED'));
     await waitUntil(
-      () => heartbeatEvents.metricsSnapshot().outboundPendingBytes === 0,
+      async () => (await gauge(heartbeatEvents, 'outboundPendingBytes')) === 0,
     );
 
     assert.equal(await sendFailureCount(), failuresBefore);
-    assert.equal(heartbeatEvents.metricsSnapshot().connections.messages, 0);
+    assert.equal(
+      await gauge(heartbeatEvents, 'connections', { route: 'messages' }),
+      0,
+    );
   } finally {
     for (const complete of completions.splice(0)) complete();
     if (socket.readyState !== WebSocket.CLOSED) socket.terminate();
@@ -4744,7 +4806,7 @@ void it('bounds failed validator negotiations even when the error frame exceeds 
   socket.on('error', () => {});
   try {
     await waitUntil(() => socket.readyState === WebSocket.CLOSED);
-    assert.equal(localEvents.metricsSnapshot().validatorReservedConnections, 0);
+    assert.equal(await gauge(localEvents, 'validatorReservedConnections'), 0);
   } finally {
     socket.terminate();
     await localEvents.stop();
@@ -4779,7 +4841,7 @@ void it('bounds aggregate Explorer outbound buffering when sends stall', async (
         messages.flat().some(({ type }) => type === 'message_upsert') &&
         closeCodes.includes(1006),
     );
-    assert(events.metricsSnapshot().outboundPendingBytes <= 1_024);
+    assert((await gauge(events, 'outboundPendingBytes')) <= 1_024);
   } finally {
     completions.splice(0).forEach((complete) => complete());
     sockets.forEach((socket) => socket.terminate());
@@ -5019,7 +5081,7 @@ void it(
             ),
           );
       }
-      assert.deepEqual(events.metricsSnapshot().connections, {
+      assert.deepEqual(await connections(events), {
         agent: 1,
         messages: 500,
         validators: 2000,
@@ -5105,7 +5167,7 @@ void it('disconnects over-budget subscriptions without starting readers', async 
     );
     await waitUntil(() => code !== undefined);
     assert.equal(code, 1008);
-    assert.equal(events.metricsSnapshot().eventSource.ranges, 0);
+    assert.equal(await gauge(events, 'eventSourceRanges'), 0);
   } finally {
     socket.terminate();
   }
@@ -5125,7 +5187,7 @@ void it('keeps pending agents alive when public traffic exceeds a small global b
   try {
     notify('scraper_event', notification('40000'));
     await waitUntil(() => completions.length === 1);
-    assert(events.metricsSnapshot().outboundPendingBytes > 512);
+    assert((await gauge(events, 'outboundPendingBytes')) > 512);
     notify(
       'scraper_explorer_event',
       JSON.stringify({ messageId: msgId.slice(2) }),
@@ -5424,4 +5486,37 @@ function captureMessages(socket: WebSocket): Record<string, unknown>[] {
   const messages: Record<string, unknown>[] = [];
   socket.on('message', (data) => messages.push(parseRecord(rawData(data))));
   return messages;
+}
+
+async function gaugeSeries(
+  server: EventWebSocketServer,
+  name: keyof typeof websocketGauges,
+): Promise<{ labels: object; value: number }[]> {
+  // Collect and read in one turn so the values belong to this server.
+  server.collectMetrics();
+  const { values } = await websocketGauges[name].get();
+  return values.map(({ labels, value }) => ({ labels, value }));
+}
+
+async function gauge(
+  server: EventWebSocketServer,
+  name: keyof typeof websocketGauges,
+  labels: Record<string, string> = {},
+): Promise<number> {
+  const matches = (await gaugeSeries(server, name)).filter((sample) =>
+    isDeepStrictEqual(sample.labels, labels),
+  );
+  assert.equal(matches.length, 1, `${name} ${JSON.stringify(labels)}`);
+  return matches[0].value;
+}
+
+async function connections(
+  server: EventWebSocketServer,
+): Promise<Record<string, number>> {
+  return Object.fromEntries(
+    (await gaugeSeries(server, 'connections')).map(({ labels, value }) => [
+      Reflect.get(labels, 'route'),
+      value,
+    ]),
+  );
 }

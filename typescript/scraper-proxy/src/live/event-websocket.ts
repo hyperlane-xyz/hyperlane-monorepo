@@ -15,10 +15,10 @@ import {
 import { config } from '../config.js';
 import type { DbService } from '../db/db.service.js';
 import {
-  type WebSocketMetricsSnapshot,
   websocketClientMessageRejections,
   websocketConnectionRejections,
   websocketConnections,
+  websocketGauges,
   websocketNotificationQueueOverflows,
   websocketSendFailures,
 } from '../metrics.js';
@@ -364,9 +364,9 @@ export class EventWebSocketServer {
     );
   }
 
-  metricsSnapshot(): WebSocketMetricsSnapshot {
-    const explorerQueue = this.explorerQueue.metrics();
-    const subscriptions: WebSocketMetricsSnapshot['subscriptions'] = {
+  collectMetrics(): void {
+    const gauges = websocketGauges;
+    const subscriptions: Record<EventType, number> = {
       delivery: 0,
       dispatch: 0,
       gas_payment: 0,
@@ -374,14 +374,13 @@ export class EventWebSocketServer {
     };
     const validatorSubscriptions = new Map<
       number,
-      { domain: number; canonical: number; custom: number }
+      Record<'canonical' | 'custom', number>
     >();
     for (const [socket, client] of this.clients) {
       if (this.validatorClients.has(socket)) {
         for (const request of client.subscriptions.values()) {
           for (const domain of request.domains ?? []) {
             const counts = validatorSubscriptions.get(domain) ?? {
-              domain,
               canonical: 0,
               custom: 0,
             };
@@ -396,73 +395,103 @@ export class EventWebSocketServer {
       for (const eventType of client.subscriptions.keys())
         subscriptions[eventType]++;
     }
-    const sockets = [...this.clients.keys(), ...this.explorerClients.keys()];
     const validatorIps = new Map<string, number>();
-    for (const { ip } of this.validatorClients.values())
+    let validatorPendingSetups = 0;
+    for (const { ip, pending } of this.validatorClients.values()) {
       validatorIps.set(ip, (validatorIps.get(ip) ?? 0) + 1);
-    const validatorConnections = this.validatorCount();
-    return {
-      connections: {
-        agent: this.clients.size - validatorConnections,
-        messages: this.explorerClients.size,
-        validators: validatorConnections,
-      },
-      validatorPendingSetups: [...this.validatorClients.values()].filter(
-        (client) => client.pending,
-      ).length,
-      explorerPendingSetups: this.explorerPendingSetups.size,
-      messageSource: this.messageSource.metrics(),
-      eventSource: this.eventSource.metrics(),
-      validatorSource: this.validatorSource.metrics(),
-      queues: {
-        agent: this.eventQueue.metrics(),
-        validators: this.validatorQueue.metrics(),
-        messages: explorerQueue,
-      },
-      validatorReservedConnections: this.validatorClients.size,
-      validatorSharedReaders: this.validatorSource.metrics().ranges,
-      validatorSubscriptions: [...validatorSubscriptions.values()],
-      validatorClientIps: validatorIps.size,
-      validatorMaxConnectionsPerIp: Math.max(0, ...validatorIps.values()),
-      explorerPendingMessages: explorerQueue.messages,
-      explorerPendingBytes: explorerQueue.bytes,
-      maxExplorerPendingBytes: explorerQueue.maxBytes,
-      maxExplorerPendingMessages: explorerQueue.maxMessages,
-      messageClientIps: this.explorerClientsByIp.size,
-      messageMaxConnectionsPerIp: Math.max(
-        0,
-        ...this.explorerClientsByIp.values(),
-      ),
-      limits: {
-        agentConnections: this.limits.maxAgentClients,
-        clientMessagesPerMinute: MAX_CLIENT_MESSAGES,
-        explorerPendingBytes: MAX_EXPLORER_PENDING_BYTES,
-        explorerPendingMessages: MAX_EXPLORER_PENDING_MESSAGES,
-        messageConnections: this.limits.maxExplorerClients,
-        messageConnectionsPerIp: MAX_EXPLORER_CLIENTS_PER_IP,
-        messageSetups: MAX_EXPLORER_PENDING_SETUPS,
-        messageSetupsPerIp: MAX_EXPLORER_PENDING_SETUPS_PER_IP,
-        validatorConnections: this.limits.maxValidatorClients,
-        validatorSetups: MAX_VALIDATOR_PENDING_SETUPS,
-        validatorConnectionsPerIp: this.limits.maxValidatorClientsPerIp,
-        validatorMessageBytes: MAX_VALIDATOR_MESSAGE_BYTES,
-        notificationEvents: MAX_PENDING_NOTIFICATIONS,
-        socketBufferedBytes: this.limits.maxBufferedBytes,
-        totalPendingBytes: this.limits.maxTotalBufferedBytes,
-      },
-      listenerReady: this.listenerReady,
-      maxClientBufferedBytes: sockets.reduce(
-        (max, socket) => Math.max(max, socket.bufferedAmount),
-        0,
-      ),
-      notificationQueue: {
-        agent: this.notifications.size,
-        messages: this.explorerNotifications.size,
-        validators: this.validatorNotifications.size,
-      },
-      outboundPendingBytes: this.pendingBytes,
-      subscriptions,
-    };
+      if (pending) validatorPendingSetups++;
+    }
+    const validators = this.validatorCount();
+    gauges.connections.set({ route: 'agent' }, this.clients.size - validators);
+    gauges.connections.set({ route: 'messages' }, this.explorerClients.size);
+    gauges.connections.set({ route: 'validators' }, validators);
+    const { limits } = this;
+    gauges.connectionLimit.set({ route: 'agent' }, limits.maxAgentClients);
+    gauges.connectionLimit.set(
+      { route: 'messages' },
+      limits.maxExplorerClients,
+    );
+    gauges.connectionLimit.set(
+      { route: 'validators' },
+      limits.maxValidatorClients,
+    );
+    gauges.validatorPendingSetups.set(validatorPendingSetups);
+    gauges.validatorConnectionLimitPerIp.set(limits.maxValidatorClientsPerIp);
+    gauges.validatorSubscriptions.reset();
+    for (const [domain, counts] of validatorSubscriptions)
+      for (const [policy, count] of Object.entries(counts))
+        gauges.validatorSubscriptions.set(
+          { domain: String(domain), policy },
+          count,
+        );
+    gauges.validatorSetupLimit.set(MAX_VALIDATOR_PENDING_SETUPS);
+    gauges.validatorReservedConnections.set(this.validatorClients.size);
+    const validatorSource = this.validatorSource.metrics();
+    gauges.validatorSharedReaders.set(validatorSource.ranges);
+    gauges.validatorClientIps.set(validatorIps.size);
+    gauges.validatorMaxConnectionsPerIp.set(
+      Math.max(0, ...validatorIps.values()),
+    );
+    gauges.validatorClientMessageLimitBytes.set(MAX_VALIDATOR_MESSAGE_BYTES);
+    const messageSource = this.messageSource.metrics();
+    gauges.messageSourceRanges.set(messageSource.ranges);
+    const eventSource = this.eventSource.metrics();
+    gauges.eventSourceRanges.set(eventSource.ranges);
+    gauges.eventSourceRows.set(eventSource.rows);
+    gauges.eventSourceBytes.set(eventSource.bytes);
+    gauges.validatorSourceRanges.set(validatorSource.ranges);
+    gauges.validatorSourceRows.set(validatorSource.rows);
+    gauges.validatorSourceBytes.set(validatorSource.bytes);
+    const explorerQueue = this.explorerQueue.metrics();
+    for (const [route, queue] of Object.entries({
+      agent: this.eventQueue.metrics(),
+      validators: this.validatorQueue.metrics(),
+      messages: explorerQueue,
+    })) {
+      gauges.queuedBytes.set({ route }, queue.bytes);
+      gauges.queuedMessages.set({ route }, queue.messages);
+    }
+    gauges.messageSourceChanges.set(messageSource.changes);
+    gauges.messageSourceFactBytes.set(messageSource.factBytes);
+    gauges.messagePendingSetups.set(this.explorerPendingSetups.size);
+    gauges.messageSetupLimit.set(MAX_EXPLORER_PENDING_SETUPS);
+    gauges.messageSetupLimitPerIp.set(MAX_EXPLORER_PENDING_SETUPS_PER_IP);
+    gauges.messageClientIps.set(this.explorerClientsByIp.size);
+    gauges.messageConnectionLimitPerIp.set(MAX_EXPLORER_CLIENTS_PER_IP);
+    gauges.messageMaxConnectionsPerIp.set(
+      Math.max(0, ...this.explorerClientsByIp.values()),
+    );
+    gauges.listenerReady.set(this.listenerReady ? 1 : 0);
+    gauges.clientMessageLimitPerMinute.set(MAX_CLIENT_MESSAGES);
+    for (const [eventType, count] of Object.entries(subscriptions))
+      gauges.subscriptions.set({ event_type: eventType }, count);
+    gauges.notificationQueue.set({ route: 'agent' }, this.notifications.size);
+    gauges.notificationQueue.set(
+      { route: 'messages' },
+      this.explorerNotifications.size,
+    );
+    gauges.notificationQueue.set(
+      { route: 'validators' },
+      this.validatorNotifications.size,
+    );
+    for (const route of ['agent', 'messages', 'validators'])
+      gauges.notificationQueueLimit.set({ route }, MAX_PENDING_NOTIFICATIONS);
+    gauges.explorerPendingBytes.set(explorerQueue.bytes);
+    gauges.explorerMaxPendingBytes.set(explorerQueue.maxBytes);
+    gauges.explorerPendingByteLimit.set(MAX_EXPLORER_PENDING_BYTES);
+    gauges.explorerPendingMessages.set(explorerQueue.messages);
+    gauges.explorerMaxPendingMessages.set(explorerQueue.maxMessages);
+    gauges.explorerPendingMessageLimit.set(MAX_EXPLORER_PENDING_MESSAGES);
+    gauges.outboundPendingBytes.set(this.pendingBytes);
+    gauges.outboundPendingByteLimit.set(limits.maxTotalBufferedBytes);
+    let maxBufferedBytes = 0;
+    for (const socket of [
+      ...this.clients.keys(),
+      ...this.explorerClients.keys(),
+    ])
+      maxBufferedBytes = Math.max(maxBufferedBytes, socket.bufferedAmount);
+    gauges.maxClientBufferedBytes.set(maxBufferedBytes);
+    gauges.clientBufferedByteLimit.set(limits.maxBufferedBytes);
   }
 
   private connectAgent(socket: WebSocket): void {
