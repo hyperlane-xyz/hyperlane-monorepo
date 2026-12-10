@@ -700,8 +700,10 @@ permission to switch to WebSocket authority.
    or confirmation checks.
 
 Live delivery is at least once. If the scraper rewinds confirmation and then
-confirms the same blocks again, rows in that overlap can be sent again. Drop
-events whose sequence or row ID was already applied.
+confirms the same blocks again, rows in that overlap can be sent again. Drop an
+event only when its contents match the one already applied at that sequence or
+row ID. After a rollback, a replacement can reuse a sequence with different
+contents: treat that as a conflict and recover through RPC.
 
 The boundary means RPC must cover through `height`, while the registered stream
 covers subsequent events above it under that stream's confirmation policy. It is

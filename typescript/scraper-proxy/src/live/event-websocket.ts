@@ -1370,8 +1370,15 @@ export class EventWebSocketServer {
   }
 
   private async drainHeadNotifications(): Promise<void> {
+    // Read live keys so a domain queued mid-drain runs before any retry.
+    const attempted = new Set<number>();
     try {
-      for (const domain of Array.from(this.headRanges.keys())) {
+      for (;;) {
+        const domain = [...this.headRanges.keys()].find(
+          (key) => !attempted.has(key),
+        );
+        if (domain === undefined) break;
+        attempted.add(domain);
         const range = takeHeadRange(this.headRanges, domain);
         if (!range) continue;
         const epoch = this.agentEpoch;

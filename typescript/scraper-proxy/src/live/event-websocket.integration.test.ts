@@ -2505,6 +2505,34 @@ void it('keeps one failing frontier from blocking another domain', async () => {
   await waitUntil(() => eventSequences(messages).includes('52'));
 });
 
+void it('drains a domain queued mid-drain before retrying another', async (context) => {
+  const [read, releaseRead] = hold();
+  let held = false;
+  mockQuery(context, async (sql, values) => {
+    if (sql.includes('/* head_events */') && values[0] === 1 && !held) {
+      held = true;
+      await read;
+    }
+    return fake.queryLive(sql, values);
+  });
+  const [socket, messages] = open(url);
+  await waitFor(messages, 'ready');
+  subscribe(socket, [{ domains: [1, 2], eventType: 'merkle_tree_insertion' }]);
+  await waitFor(messages, 'subscribed');
+  rows.set('52', { ...row(hookA, 52), block_number: '12', domain: 2 });
+  headQueryError = new Error('domain 1 unavailable');
+  headQueryErrorDomain = 1;
+  confirm(1, 12);
+  await waitUntil(() => held);
+  // Mid-read, domain 1 queues again and domain 2 queues its first range.
+  confirm(1, 13);
+  confirm(2, 12);
+  await sleep(150);
+  releaseRead();
+  // Domain 1 retries after LISTENER_RETRY_MS; domain 2 must not wait for it.
+  await waitUntil(() => eventSequences(messages).includes('52'), 50);
+});
+
 void it('disconnects only subscribers of a persistently failing domain', async () => {
   const clients = [1, 2].map((domain) =>
     liveAgent([{ domains: [domain], eventType: 'merkle_tree_insertion' }]),
