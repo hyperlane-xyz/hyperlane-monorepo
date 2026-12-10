@@ -4,6 +4,7 @@ import {
   GraphQLError,
   Kind,
   type OperationDefinitionNode,
+  type ParseOptions,
   type SelectionSetNode,
   type ValidationContext,
   type ValidationRule,
@@ -14,8 +15,43 @@ type Stat = keyof typeof LIMITS;
 type Stats = Record<Stat, number>;
 const STAT_NAMES: Stat[] = ['rootFields', 'fields', 'aliases', 'depth'];
 const MAX_WORK = 1_000;
-export const MAX_GRAPHQL_TOKENS = 10_000;
+// Explorer's default list inlines every mainnet domain ID into the query;
+// 10,000 tokens fits about 550 of them (235 mainnet chains today). Dropping
+// source locations shrinks what the Mercurius caches retain per query text;
+// error responses no longer carry `locations`.
+const MAX_GRAPHQL_TOKENS = 10_000;
+export const GRAPHQL_PARSE_OPTIONS: ParseOptions = {
+  maxTokens: MAX_GRAPHQL_TOKENS,
+  noLocation: true,
+};
 type WalkState = { introspection: boolean; work: number };
+
+// graphql-js validation is quadratic in same-named fields and also visits
+// unused fragments, so count every selection before it runs. A valid document
+// reaches each of its selections at least once in `walk`, so this never
+// rejects one the rule below would accept.
+export function documentSizeError(document: DocumentNode): string | undefined {
+  let fields = 0;
+  let selections = 0;
+  const sets: SelectionSetNode[] = [];
+  for (const definition of document.definitions)
+    if (
+      definition.kind === Kind.OPERATION_DEFINITION ||
+      definition.kind === Kind.FRAGMENT_DEFINITION
+    )
+      sets.push(definition.selectionSet);
+  for (let set = sets.pop(); set; set = sets.pop()) {
+    for (const selection of set.selections) {
+      if (++selections > MAX_WORK)
+        return `GraphQL query work exceeds maximum of ${MAX_WORK}`;
+      if (selection.kind === Kind.FIELD && ++fields > LIMITS.fields)
+        return `GraphQL query fields exceeds maximum of ${LIMITS.fields}`;
+      if (selection.kind !== Kind.FRAGMENT_SPREAD && selection.selectionSet)
+        sets.push(selection.selectionSet);
+    }
+  }
+  return undefined;
+}
 
 export const scraperProxyValidationRule: ValidationRule = (context) => ({
   Document: (document) => validate(context, document),

@@ -341,6 +341,26 @@ void it('rejects batch and oversized request bodies', async () => {
         excessiveTokens.body.includes('more that 10000 tokens'),
       excessiveTokens.body,
     );
+
+    // Unused fragments escape the operation walk; the size check sees them
+    // before graphql-js validation (quadratic in same-named fields) runs.
+    for (const query of [
+      `{ domain(limit: 1) { ${'id '.repeat(9_000)} } }`,
+      `query @cached(ttl: 5) { domain(limit: 1) { id } } fragment F on domain { ${'id '.repeat(9_000)} }`,
+    ]) {
+      const oversizedDocument = await app.inject({
+        method: 'POST',
+        payload: { query },
+        url: '/graphql',
+      });
+      assert.equal(oversizedDocument.statusCode, 400);
+      assert.deepEqual(
+        oversizedDocument
+          .json()
+          .errors.map(({ message }: { message: string }) => message),
+        ['GraphQL query fields exceeds maximum of 250'],
+      );
+    }
   } finally {
     await app.close();
   }
