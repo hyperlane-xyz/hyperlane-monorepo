@@ -192,6 +192,7 @@ contract IGPOffchainQuotingTest is Test {
 
     function test_deliveryDiscountDoesNotDiscountNativeDrop() public {
         uint128 amount = 1 ether;
+        igp.setNativeDropCap(DEST, amount);
         _submitTransient(address(0), DEST, address(this), 1e10, 1);
 
         bytes memory message = testMailbox.buildOutboundMessage(

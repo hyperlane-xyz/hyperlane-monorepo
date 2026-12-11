@@ -62,6 +62,9 @@ interface IInterchainGasPaymaster {
         uint256 gasOverhead
     );
 
+    /// @notice Emitted when the maximum native drop for a remote domain changes.
+    event NativeDropCapSet(uint32 indexed remoteDomain, uint128 cap);
+
     function payForGas(
         bytes32 _messageId,
         uint32 _destinationDomain,

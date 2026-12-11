@@ -47,7 +47,36 @@ contract NativeDropTest is Test {
         drop = Metadata.formatWithNativeDrop(0, handleGas, wallet, wallet, 1);
     }
 
+    function test_nativeDropCap() public {
+        vm.prank(wallet);
+        vm.expectRevert("Ownable: caller is not the owner");
+        igp.setNativeDropCap(domain, 1);
+
+        igp.setNativeDropCap(domain + 1, type(uint128).max);
+        vm.expectRevert("IGP: native drop exceeds cap");
+        igp.quoteDispatch(drop, message);
+
+        igp.setNativeDropCap(domain, 1);
+        uint256 fee = igp.quoteDispatch(drop, message);
+        bytes memory aboveCap = Metadata.formatWithNativeDrop(
+            0,
+            handleGas,
+            wallet,
+            wallet,
+            2
+        );
+        vm.expectRevert("IGP: native drop exceeds cap");
+        igp.quoteDispatch(aboveCap, message);
+        vm.expectRevert("IGP: native drop exceeds cap");
+        igp.postDispatch{value: 1 ether}(aboveCap, message);
+
+        igp.setNativeDropCap(domain, 0);
+        vm.expectRevert("IGP: native drop exceeds cap");
+        igp.postDispatch{value: fee}(drop, message);
+    }
+
     function test_fundedDropsForSameMessage() public {
+        igp.setNativeDropCap(domain, 1);
         uint256 deliveryFee = handleGas / 4;
         uint256 dropFee = igp.NATIVE_DROP_GAS() / 4 + 1; // One destination wei rounds up to one origin wei.
         uint256 fee = deliveryFee + dropFee;
@@ -94,6 +123,7 @@ contract NativeDropTest is Test {
     }
 
     function test_deliveryPaymentAloneCannotFundDrop() public {
+        igp.setNativeDropCap(domain, 1);
         vm.expectRevert("IGP: insufficient interchain gas payment");
         igp.postDispatch{value: handleGas / 4}(drop, message);
     }
@@ -129,6 +159,7 @@ contract NativeDropTest is Test {
     }
 
     function test_dropRequiresNonzeroOraclePrice() public {
+        igp.setNativeDropCap(domain, 1);
         oracle.setRemoteGasData(
             StorageGasOracle.RemoteGasDataConfig(domain, 0, 1)
         );
@@ -166,6 +197,8 @@ contract NativeDropForkTest is Test {
             assertEq(mailbox.quoteDispatch(1, app, "hello", ""), beforeQuote);
         }
         uint128 amount = 0.0001 ether;
+        vm.prank(igp.owner());
+        igp.setNativeDropCap(1, amount);
         bytes memory metadata = Metadata.formatWithNativeDrop(
             0,
             100_000,

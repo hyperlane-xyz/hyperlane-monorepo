@@ -82,6 +82,9 @@ contract InterchainGasPaymaster is
     mapping(uint32 destinationDomain => uint256 gasOverhead)
         public destinationGasOverhead;
 
+    /// @notice Maximum amount per funded drop, in destination native units. Zero disables drops.
+    mapping(uint32 destinationDomain => uint128 cap) public nativeDropCap;
+
     // ============ Events ============
 
     /**
@@ -205,6 +208,20 @@ contract InterchainGasPaymaster is
     ) external onlyOwner {
         destinationGasOverhead[_remoteDomain] = _gasOverhead;
         emit DestinationGasOverheadSet(_remoteDomain, _gasOverhead);
+    }
+
+    /**
+     * @notice Sets the maximum native drop for a remote domain.
+     * @dev Enable only when the oracle rate directly prices destination native units.
+     * @param _remoteDomain The remote domain.
+     * @param _cap The maximum payout in destination native units, or zero to disable drops.
+     */
+    function setNativeDropCap(
+        uint32 _remoteDomain,
+        uint128 _cap
+    ) external onlyOwner {
+        nativeDropCap[_remoteDomain] = _cap;
+        emit NativeDropCapSet(_remoteDomain, _cap);
     }
 
     /**
@@ -593,6 +610,11 @@ contract InterchainGasPaymaster is
         if (_amount == 0) {
             return 0;
         }
+
+        require(
+            _amount <= nativeDropCap[_destinationDomain],
+            "IGP: native drop exceeds cap"
+        );
 
         // A delivery discount must never subsidize a transfer of native tokens.
         (uint128 _rate, uint128 _gasPrice) = getExchangeRateAndGasPrice(
