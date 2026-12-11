@@ -25,6 +25,7 @@ import {Indexed} from "../../libs/Indexed.sol";
 import {EnumerableDomainSet} from "../../libs/EnumerableDomainSet.sol";
 
 // ============ External Imports ============
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -56,6 +57,8 @@ contract InterchainGasPaymaster is
 
     /// @notice The scale of gas oracle token exchange rates.
     uint256 internal constant TOKEN_EXCHANGE_RATE_SCALE = 1e10;
+    /// @notice Destination gas budget for the separate native payout transaction.
+    uint256 public constant NATIVE_DROP_GAS = 70_000;
     /// @notice default for user call if metadata not provided
     uint256 internal immutable DEFAULT_GAS_USAGE = 50_000;
     /// @notice Sentinel address for native gas oracle lookups in tokenGasOracles
@@ -78,6 +81,9 @@ contract InterchainGasPaymaster is
     /// @dev This replaces the gasOverhead field from destinationGasConfigs.
     mapping(uint32 destinationDomain => uint256 gasOverhead)
         public destinationGasOverhead;
+
+    /// @notice Maximum amount per funded drop, in destination native units. Zero disables drops.
+    mapping(uint32 destinationDomain => uint128 cap) public nativeDropCap;
 
     // ============ Events ============
 
@@ -205,6 +211,20 @@ contract InterchainGasPaymaster is
     }
 
     /**
+     * @notice Sets the maximum native drop for a remote domain.
+     * @dev Enable only when the oracle rate directly prices destination native units.
+     * @param _remoteDomain The remote domain.
+     * @param _cap The maximum payout in destination native units, or zero to disable drops.
+     */
+    function setNativeDropCap(
+        uint32 _remoteDomain,
+        uint128 _cap
+    ) external onlyOwner {
+        nativeDropCap[_remoteDomain] = _cap;
+        emit NativeDropCapSet(_remoteDomain, _cap);
+    }
+
+    /**
      * @notice Sets the beneficiary.
      * @param _beneficiary The new beneficiary.
      */
@@ -237,7 +257,8 @@ contract InterchainGasPaymaster is
             _destinationDomain,
             _gasLimit,
             _refundAddress,
-            _payment
+            _payment,
+            0
         );
     }
 
@@ -266,7 +287,8 @@ contract InterchainGasPaymaster is
             _destinationDomain,
             _gasLimit,
             msg.sender,
-            _payment
+            _payment,
+            0
         );
     }
 
@@ -440,15 +462,17 @@ contract InterchainGasPaymaster is
     // ============ Internal Functions ============
 
     /**
-     * @notice Internal helper to handle gas payments for both native and ERC20 tokens.
-     * @dev For native: checks msg.value >= payment and refunds overpayment to _payer.
-     *      For tokens: transfers exact payment amount from _payer.
-     * @param _feeToken The token to pay with, or NATIVE_TOKEN (address(0)) for native.
-     * @param _messageId The ID of the message to pay for.
-     * @param _destinationDomain The domain of the message's destination chain.
-     * @param _gasLimit The amount of destination gas to pay for.
-     * @param _payerOrRefundAddress For native: refund address. For tokens: address to transfer from.
-     * @param _payment The payment amount (from quoteGasPayment).
+     * @notice Collects payment for message delivery and an optional native drop.
+     * @dev Refunds excess native payment or pulls the exact ERC20 fee from the payer.
+     *      GasPayment records the delivery fee separately from the drop fee.
+     * @param _feeToken The origin fee token, or NATIVE_TOKEN for native payments.
+     * @param _messageId The ID of the message being paid for.
+     * @param _destinationDomain The domain where the message will be delivered.
+     * @param _gasLimit The destination gas units paid for message delivery.
+     * @param _payerOrRefundAddress The native refund recipient or the ERC20 payer.
+     * @param _gasPayment The delivery fee in the origin fee token's smallest units.
+     * @param _dropPayment The fee for the payout and its gas, in origin native units.
+     *      Zero for payments without a drop.
      */
     function _payForGas(
         address _feeToken,
@@ -456,8 +480,11 @@ contract InterchainGasPaymaster is
         uint32 _destinationDomain,
         uint256 _gasLimit,
         address _payerOrRefundAddress,
-        uint256 _payment
+        uint256 _gasPayment,
+        uint256 _dropPayment
     ) internal {
+        uint256 _payment = _gasPayment + _dropPayment;
+
         if (_feeToken == address(0)) {
             // Native payment: check msg.value and refund overpayment
             require(
@@ -490,7 +517,7 @@ contract InterchainGasPaymaster is
             );
         }
 
-        emit GasPayment(_messageId, _destinationDomain, _gasLimit, _payment);
+        emit GasPayment(_messageId, _destinationDomain, _gasLimit, _gasPayment);
     }
 
     /// @inheritdoc AbstractPostDispatchHook
@@ -512,7 +539,7 @@ contract InterchainGasPaymaster is
             metadata.gasLimit(DEFAULT_GAS_USAGE)
         );
 
-        uint256 _payment = _quoteGasPayment(
+        uint256 _gasPayment = _quoteGasPayment(
             _feeToken,
             _destinationDomain,
             _gasLimit,
@@ -523,14 +550,30 @@ contract InterchainGasPaymaster is
             ? metadata.refundAddress(message.senderAddress())
             : message.senderAddress();
 
+        (address _recipient, uint128 _amount) = metadata.nativeDrop();
+        uint256 _dropPayment = _quoteNativeDrop(_destinationDomain, _amount);
+
+        bytes32 _id = message.id();
+
         _payForGas(
             _feeToken,
-            message.id(),
+            _id,
             _destinationDomain,
             _gasLimit,
             _payerOrRefundAddress,
-            _payment
+            _gasPayment,
+            _dropPayment
         );
+
+        if (_amount != 0) {
+            emit NativeDropRequested(
+                _id,
+                _destinationDomain,
+                _recipient,
+                _amount,
+                _dropPayment
+            );
+        }
     }
 
     /// @inheritdoc AbstractPostDispatchHook
@@ -541,12 +584,51 @@ contract InterchainGasPaymaster is
         address _feeToken = metadata.feeToken(address(0));
         uint32 _destinationDomain = message.destination();
         uint256 _gasLimit = metadata.gasLimit(DEFAULT_GAS_USAGE);
+        (, uint128 _amount) = metadata.nativeDrop();
+
         return
+            _quoteNativeDrop(_destinationDomain, _amount) +
             _quoteGasPayment(
                 _feeToken,
                 _destinationDomain,
                 destinationGasLimit(_destinationDomain, _gasLimit),
                 message.senderAddress()
+            );
+    }
+
+    /**
+     * @notice Quotes the fee for a native drop and its payout transaction.
+     * @dev The oracle rate must price destination native units directly.
+     * @param _destinationDomain The domain where the relayer pays the recipient.
+     * @param _amount The payout in the destination native token's smallest units.
+     * @return The total fee in the origin native token's smallest units, rounded up.
+     */
+    function _quoteNativeDrop(
+        uint32 _destinationDomain,
+        uint128 _amount
+    ) internal view returns (uint256) {
+        if (_amount == 0) {
+            return 0;
+        }
+
+        require(
+            _amount <= nativeDropCap[_destinationDomain],
+            "IGP: native drop exceeds cap"
+        );
+
+        // A delivery discount must never subsidize a transfer of native tokens.
+        (uint128 _rate, uint128 _gasPrice) = getExchangeRateAndGasPrice(
+            _destinationDomain
+        );
+        require(_rate != 0 && _gasPrice != 0, "IGP: missing native drop price");
+
+        uint256 _destinationCost = NATIVE_DROP_GAS * _gasPrice + _amount;
+        return
+            Math.mulDiv(
+                _destinationCost,
+                _rate,
+                TOKEN_EXCHANGE_RATE_SCALE,
+                Math.Rounding.Up
             );
     }
 
