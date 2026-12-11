@@ -97,6 +97,48 @@ describe('warpRouteMetricMatchingList', () => {
     );
   });
 
+  it('matches a Tron router in hex or base58 on either end of a connection', () => {
+    const hex = '0xa614f803b6fd780986a42c78ec9c7f77e6ded13c';
+    const base58 = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    for (const [router, connection] of [
+      [hex, base58],
+      [base58, hex],
+    ]) {
+      const contexts = warpRouteMetricMatchingList('TEST/tron', {
+        tokens: [
+          {
+            ...token,
+            chainName: 'tron',
+            standard: TokenStandard.TronHypCollateral,
+            addressOrDenom: router,
+            connections: [{ token: `ethereum|base|${first}` }],
+          },
+          {
+            ...token,
+            chainName: 'base',
+            standard: ccr,
+            addressOrDenom: first,
+            connections: [{ token: `tron|tron|${connection}` }],
+          },
+        ],
+      });
+      expect(contexts).to.deep.equal([
+        {
+          originDomain: 728126428,
+          senderAddress: [addressToBytes32(hex)],
+          destinationDomain: 8453,
+          recipientAddress: [addressToBytes32(first)],
+        },
+        {
+          originDomain: 8453,
+          senderAddress: [addressToBytes32(first)],
+          destinationDomain: 728126428,
+          recipientAddress: [addressToBytes32(hex)],
+        },
+      ]);
+    }
+  });
+
   it('reports a dangling Hyperlane connection with its route and endpoint', () => {
     const incomplete = {
       tokens: route.tokens.filter((t) => t.addressOrDenom !== first),
