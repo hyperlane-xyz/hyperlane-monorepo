@@ -75,6 +75,7 @@ import {
   type WarpRouteDeployConfigMailboxRequired,
   WarpRouteDeployConfigSchema,
   TOKEN_CROSS_COLLATERAL_STANDARDS,
+  TOKEN_STANDARD_TO_PROTOCOL,
   XERC20_STANDARDS,
   WORMHOLE_LEAF_MATCHER,
   altVmChainLookup,
@@ -99,12 +100,14 @@ import {
   materializeCombinedHookIsmWarpConfig,
   normalizeScale,
   pairCombinedHookIsmConfigs,
+  parseTokenConnectionId,
   planWarpRouteHybrids,
   splitWarpCoreAndExtendedConfigs,
   throwIfNotMissingSelector,
   tokenTypeToStandard,
 } from '@hyperlane-xyz/sdk';
 import { mapHybridHookNodes } from '@hyperlane-xyz/sdk/hook/utils';
+import { tokenIdentifiersEqual } from '@hyperlane-xyz/sdk/token/TokenMetadata';
 import { mapHybridIsmNodes } from '@hyperlane-xyz/sdk/utils/ism';
 import {
   type Address,
@@ -1057,16 +1060,12 @@ export async function extendWarpRoute(
 
   // Get the non compatible chains that should not be unenrolled/removed after the extension
   // otherwise the update will generate unenroll transactions
-  const nonCompatibleWarpCoreConfigs: WarpCoreConfig['tokens'] = Object.entries(
-    warpCoreConfigByChain,
-  )
-    .filter(
-      ([chainName]) =>
-        !context.supportedProtocols.includes(
-          context.multiProvider.getProtocol(chainName),
-        ) && !!warpDeployConfig[chainName],
-    )
-    .map(([_, config]) => config);
+  const retainedTokens = warpCoreConfig.tokens.filter(
+    ({ chainName }) =>
+      !context.supportedProtocols.includes(
+        context.multiProvider.getProtocol(chainName),
+      ) && !!warpDeployConfig[chainName],
+  );
 
   const filteredExtendedChains = Object.keys(filteredExtendedConfigs);
   if (filteredExtendedChains.length === 0) {
@@ -1235,17 +1234,34 @@ export async function extendWarpRoute(
     await getWarpCoreConfig(params, mergedRouters, standards);
   WarpCoreConfigSchema.parse(updatedWarpCoreConfig);
 
-  // Re-add the non compatible chains to the warp core config so that expanding the config
-  // to get the proper remote routers and gas config works as expected
-  updatedWarpCoreConfig.tokens.push(...nonCompatibleWarpCoreConfigs);
-
-  // Preserve metadata fields from existing config that generateTokenConfigs doesn't include
-  // (e.g. logoURI, coinGeckoId, igpTokenAddressOrDenom, scale).
-  // Spread order ensures generated fields (address, decimals, connections) take precedence.
+  // getWarpCoreConfig only generated connections between the supported routers.
+  // Restore existing outgoing links to the routers skipped by this extension.
   updatedWarpCoreConfig.tokens = updatedWarpCoreConfig.tokens.map((token) => {
     const existingToken = warpCoreConfigByChain[token.chainName];
-    return existingToken ? { ...existingToken, ...token } : token;
+    const merged = { ...existingToken, ...token };
+    if (
+      !token.connections ||
+      !existingToken?.connections ||
+      !retainedTokens.length
+    )
+      return merged;
+    const retainedConnections = existingToken.connections.filter(
+      (connection) => {
+        const target = parseTokenConnectionId(connection.token);
+        return retainedTokens.some(
+          ({ chainName, standard, addressOrDenom }) =>
+            chainName === target.chainName &&
+            TOKEN_STANDARD_TO_PROTOCOL[standard] === target.protocol &&
+            tokenIdentifiersEqual(addressOrDenom, target.addressOrDenom),
+        );
+      },
+    );
+    return {
+      ...merged,
+      connections: [...token.connections, ...retainedConnections],
+    };
   });
+  updatedWarpCoreConfig.tokens.push(...retainedTokens);
 
   // Preserve top-level options if no updates
   if (warpCoreConfig.options) {
