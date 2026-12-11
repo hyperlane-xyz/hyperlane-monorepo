@@ -2011,10 +2011,10 @@ export function extractSafeAddressFromSubmitter(meta: unknown): string {
 /**
  * True when the submitter materializes its batch into a payload/file artifact
  * (or wraps one) instead of broadcasting transactions live. For these submitters
- * re-running submit() just rebuilds the artifact, so merging fee txs into the
- * main submission is safe and collapses to a single bundle / callRemote. Live
- * broadcasters (e.g. JSON_RPC, Gnosis Safe propose) are excluded so fee failures
- * cannot trigger a retried rebroadcast of already-submitted main txs.
+ * merging fee txs into the main submission collapses everything into a single
+ * bundle / callRemote. Live broadcasters (e.g. JSON_RPC, Gnosis Safe propose) are
+ * excluded so a fee tx failure stays a soft warning instead of aborting the main
+ * batch.
  */
 function submitterProducesPayload(
   submitter: ExtendedSubmissionStrategy['submitter'] | undefined,
@@ -2053,31 +2053,15 @@ function submitChainBatch(
   );
 }
 
-/**
- * Retries a chain submission with fresh payload/fee-error state per attempt, so
- * a failed attempt's payloads (e.g. an already-built schedule tx) are not
- * duplicated into the result of the attempt that succeeds.
- */
-export async function retryChainSubmission(
-  runAttempt: (attempt: ChainTxPayloads) => Promise<void>,
-  attempts: number,
-  baseRetryMs: number,
-): Promise<ChainTxPayloads> {
-  return retryAsync(
-    async () => {
-      const attempt: ChainTxPayloads = { safePayloads: [] };
-      await runAttempt(attempt);
-      return attempt;
-    },
-    attempts,
-    baseRetryMs,
-  );
-}
+// Building a submitter only reads (registry, Safe service, chain state), so it
+// is safe to retry; submit() is never retried because it may have broadcast.
+const SUBMITTER_BUILD_RETRY_ATTEMPTS = 5;
+const SUBMITTER_BUILD_BASE_RETRY_MS = 100;
 
 /**
  * Self-relays the message dispatched by the submitted receipts when `--relay`
  * is set and the strategy allows it. Relay errors are logged, not thrown, so a
- * failed relay does not re-run the already broadcast submission.
+ * failed relay does not fail the already broadcast submission.
  *
  * @returns true when a self-relay was attempted and failed
  */
@@ -2116,7 +2100,7 @@ async function selfRelayReceipts({
  * Returns Safe TX Builder payloads for main and fee when dedicated submitters produced them,
  * so callers can merge payloads across chains into combined files per chain ID.
  */
-async function submitChainTransactions(
+export async function submitChainTransactions(
   params: WarpApplyParams,
   chain: ChainName,
   transactions: TypedAnnotatedTransaction[],
@@ -2125,6 +2109,7 @@ async function submitChainTransactions(
   isExtendedChain: boolean,
 ): Promise<ChainTxPayloads> {
   const protocol = params.context.multiProvider.getProtocol(chain);
+  const result: ChainTxPayloads = { safePayloads: [] };
 
   // Read safe addresses once; used to key combined bundles by (chainId, safeAddress)
   // so payloads for two different Safes on the same origin chain stay separate.
@@ -2141,11 +2126,10 @@ async function submitChainTransactions(
   // Fee-contract-owner txs are merged into the main submission only when there is
   // no dedicated feeSubmitter AND the main submitter materializes a payload/file
   // artifact (e.g. Safe TX Builder, or an ICA wrapping one). For those, merging
-  // collapses everything into a single bundle / callRemote and re-running submit()
-  // just rebuilds the artifact. When the main submitter broadcasts live (e.g.
-  // JSON_RPC), merging would fold fee txs into the retried main submit() so a fee
-  // failure could rebroadcast already-mined router txs — instead those fee txs are
-  // submitted separately through the isolated try/catch below.
+  // collapses everything into a single bundle / callRemote. When the main
+  // submitter broadcasts live (e.g. JSON_RPC), the fee txs are submitted
+  // separately through the isolated try/catch below so a fee failure does not
+  // abort the main batch.
   const hasDedicatedFeeSubmitter = !isNullish(chainStrategyEntry?.feeSubmitter);
   const mergeFeeIntoMain =
     !hasDedicatedFeeSubmitter &&
@@ -2155,138 +2139,138 @@ async function submitChainTransactions(
     ? [...transactions, ...feeTxs]
     : transactions;
 
-  return retryChainSubmission(
-    async (attempt) => {
-      const { submitter, config } = await getSubmitterByStrategy({
+  const { submitter, config } = await retryAsync(
+    () =>
+      getSubmitterByStrategy({
         chain,
         context: params.context,
         strategyUrl: params.strategyUrl,
         isExtendedChain,
-      });
+      }),
+    SUBMITTER_BUILD_RETRY_ATTEMPTS,
+    SUBMITTER_BUILD_BASE_RETRY_MS,
+  );
 
-      const transactionReceipts =
-        mainTransactions.length > 0
-          ? await submitChainBatch(submitter, mainTransactions)
-          : undefined;
+  const transactionReceipts =
+    mainTransactions.length > 0
+      ? await submitChainBatch(submitter, mainTransactions)
+      : undefined;
 
-      const { safePayloads: mainSafePayloads, rest: mainReceipts } =
-        splitSafeTxBuilderPayloads(transactionReceipts, mainSafeAddress);
-      attempt.safePayloads.push(...mainSafePayloads);
+  const { safePayloads: mainSafePayloads, rest: mainReceipts } =
+    splitSafeTxBuilderPayloads(transactionReceipts, mainSafeAddress);
+  result.safePayloads.push(...mainSafePayloads);
 
-      let mainRelayFailed = false;
-      if (!isSafeTxBuilderPayload(transactionReceipts)) {
-        if (!isEVMLike(protocol)) {
-          return;
-        }
+  let mainRelayFailed = false;
+  if (!isSafeTxBuilderPayload(transactionReceipts)) {
+    if (!isEVMLike(protocol)) {
+      return result;
+    }
 
-        if (mainReceipts) {
-          const receiptPath = `${params.receiptsDir}/${chain}-${
-            submitter.txSubmitterType
-          }-${Date.now()}-receipts.json`;
-          writeYamlOrJson(receiptPath, mainReceipts);
-          logGreen(
-            `Transaction receipts for ${protocol} chain ${chain} successfully written to ${receiptPath}`,
-          );
-        }
+    if (mainReceipts) {
+      const receiptPath = `${params.receiptsDir}/${chain}-${
+        submitter.txSubmitterType
+      }-${Date.now()}-receipts.json`;
+      writeYamlOrJson(receiptPath, mainReceipts);
+      logGreen(
+        `Transaction receipts for ${protocol} chain ${chain} successfully written to ${receiptPath}`,
+      );
+    }
 
-        mainRelayFailed = await selfRelayReceipts({
-          params,
-          config,
-          receipts: mainReceipts,
-        });
-      }
+    mainRelayFailed = await selfRelayReceipts({
+      params,
+      config,
+      receipts: mainReceipts,
+    });
+  }
 
-      // Runs whenever fee txs were NOT merged into the main submission: either a
-      // dedicated feeSubmitter is configured, or the main submitter broadcasts
-      // live (so fee txs are kept out of the retried main submit() and isolated
-      // here). Intentionally wrapped in try/catch so a fee failure does NOT bubble
-      // up to retryAsync and re-run the main submit block (which would rebroadcast
-      // already-submitted main txs); the failure is surfaced as a soft warning via
-      // attempt.feeError instead.
-      if (!mergeFeeIntoMain && feeTxs.length > 0) {
-        try {
-          const dedicatedFeeSubmitter = await getFeeSubmitterByStrategy({
+  // Runs whenever fee txs were NOT merged into the main submission: either a
+  // dedicated feeSubmitter is configured, or the main submitter broadcasts
+  // live. Intentionally wrapped in try/catch so a fee failure does not fail the
+  // chain after its main txs were submitted; the failure is surfaced as a soft
+  // warning via result.feeError instead.
+  if (!mergeFeeIntoMain && feeTxs.length > 0) {
+    try {
+      const dedicatedFeeSubmitter = await retryAsync(
+        () =>
+          getFeeSubmitterByStrategy({
             chain,
             context: params.context,
             strategyUrl: params.strategyUrl,
-          });
-          // Fall back to the main submitter when no dedicated feeSubmitter is
-          // configured (live-broadcast strategies that opted out of merging).
-          const feeSubmitter = dedicatedFeeSubmitter ?? submitter;
-          let feeConfig: ExtendedSubmissionStrategy = config;
-          if (dedicatedFeeSubmitter) {
-            assert(
-              chainStrategyEntry?.feeSubmitter,
-              `Missing feeSubmitter strategy for ${chain}`,
-            );
-            feeConfig = { submitter: chainStrategyEntry.feeSubmitter };
-          }
-          const feeSafeAddressForBundle = dedicatedFeeSubmitter
-            ? feeSafeAddress
-            : mainSafeAddress;
-          const { safePayloads: feeSafePayloads, rest: feeReceipts } =
-            splitSafeTxBuilderPayloads(
-              await submitChainBatch(feeSubmitter, feeTxs),
-              feeSafeAddressForBundle,
-            );
-          attempt.safePayloads.push(...feeSafePayloads);
-          if (feeReceipts && isEVMLike(protocol)) {
-            const feeReceiptPath = `${params.receiptsDir}/${chain}-fee-${Date.now()}-receipts.json`;
-            writeYamlOrJson(feeReceiptPath, feeReceipts);
-            logGreen(
-              `Fee transaction receipts for ${protocol} chain ${chain} successfully written to ${feeReceiptPath}`,
-            );
-            await selfRelayReceipts({
-              params,
-              config: feeConfig,
-              receipts: feeReceipts,
-            });
-          }
-        } catch (error) {
-          attempt.feeError =
-            error instanceof Error ? error.message : String(error);
-          warnYellow(
-            `Error when submitting fee transactions for ${chain}`,
-            error,
-          );
-        }
+          }),
+        SUBMITTER_BUILD_RETRY_ATTEMPTS,
+        SUBMITTER_BUILD_BASE_RETRY_MS,
+      );
+      // Fall back to the main submitter when no dedicated feeSubmitter is
+      // configured (live-broadcast strategies that opted out of merging).
+      const feeSubmitter = dedicatedFeeSubmitter ?? submitter;
+      let feeConfig: ExtendedSubmissionStrategy = config;
+      if (dedicatedFeeSubmitter) {
+        assert(
+          chainStrategyEntry?.feeSubmitter,
+          `Missing feeSubmitter strategy for ${chain}`,
+        );
+        feeConfig = { submitter: chainStrategyEntry.feeSubmitter };
       }
+      const feeSafeAddressForBundle = dedicatedFeeSubmitter
+        ? feeSafeAddress
+        : mainSafeAddress;
+      const { safePayloads: feeSafePayloads, rest: feeReceipts } =
+        splitSafeTxBuilderPayloads(
+          await submitChainBatch(feeSubmitter, feeTxs),
+          feeSafeAddressForBundle,
+        );
+      result.safePayloads.push(...feeSafePayloads);
+      if (feeReceipts && isEVMLike(protocol)) {
+        const feeReceiptPath = `${params.receiptsDir}/${chain}-fee-${Date.now()}-receipts.json`;
+        writeYamlOrJson(feeReceiptPath, feeReceipts);
+        logGreen(
+          `Fee transaction receipts for ${protocol} chain ${chain} successfully written to ${feeReceiptPath}`,
+        );
+        await selfRelayReceipts({
+          params,
+          config: feeConfig,
+          receipts: feeReceipts,
+        });
+      }
+    } catch (error) {
+      result.feeError = error instanceof Error ? error.message : String(error);
+      warnYellow(`Error when submitting fee transactions for ${chain}`, error);
+    }
+  }
 
-      // Submit ownership txs last so the main batch (including router-owner calls
-      // such as setFeeRecipient) and the fee-contract txs execute before
-      // ownership changes.
-      if (ownershipTxs.length > 0) {
-        const { safePayloads: ownershipSafePayloads, rest: ownershipReceipts } =
-          splitSafeTxBuilderPayloads(
-            await submitChainBatch(submitter, ownershipTxs),
-            mainSafeAddress,
-          );
-        attempt.safePayloads.push(...ownershipSafePayloads);
-        if (ownershipReceipts && isEVMLike(protocol)) {
-          const ownershipReceiptPath = `${params.receiptsDir}/${chain}-ownership-${Date.now()}-receipts.json`;
-          writeYamlOrJson(ownershipReceiptPath, ownershipReceipts);
-          logGreen(
-            `Ownership transaction receipts for ${protocol} chain ${chain} successfully written to ${ownershipReceiptPath}`,
-          );
-          // Relaying the ownership transfer before the main messages are
-          // delivered would leave those messages without the owner's authority.
-          if (mainRelayFailed) {
-            warnYellow(
-              `Skipping self-relay of ownership transactions for ${chain} because the self-relay of its main transactions failed`,
-            );
-          } else {
-            await selfRelayReceipts({
-              params,
-              config,
-              receipts: ownershipReceipts,
-            });
-          }
-        }
+  // Submit ownership txs last so the main batch (including router-owner calls
+  // such as setFeeRecipient) and the fee-contract txs execute before
+  // ownership changes.
+  if (ownershipTxs.length > 0) {
+    const { safePayloads: ownershipSafePayloads, rest: ownershipReceipts } =
+      splitSafeTxBuilderPayloads(
+        await submitChainBatch(submitter, ownershipTxs),
+        mainSafeAddress,
+      );
+    result.safePayloads.push(...ownershipSafePayloads);
+    if (ownershipReceipts && isEVMLike(protocol)) {
+      const ownershipReceiptPath = `${params.receiptsDir}/${chain}-ownership-${Date.now()}-receipts.json`;
+      writeYamlOrJson(ownershipReceiptPath, ownershipReceipts);
+      logGreen(
+        `Ownership transaction receipts for ${protocol} chain ${chain} successfully written to ${ownershipReceiptPath}`,
+      );
+      // Relaying the ownership transfer before the main messages are
+      // delivered would leave those messages without the owner's authority.
+      if (mainRelayFailed) {
+        warnYellow(
+          `Skipping self-relay of ownership transactions for ${chain} because the self-relay of its main transactions failed`,
+        );
+      } else {
+        await selfRelayReceipts({
+          params,
+          config,
+          receipts: ownershipReceipts,
+        });
       }
-    },
-    5, // attempts
-    100, // baseRetryMs
-  );
+    }
+  }
+
+  return result;
 }
 
 /**

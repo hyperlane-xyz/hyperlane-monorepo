@@ -16,6 +16,7 @@ import { type IRegistry, PartialRegistry } from '@hyperlane-xyz/registry';
 import {
   ProtocolType,
   addressToBytes32,
+  assert,
   isNullish,
   rootLogger,
 } from '@hyperlane-xyz/utils';
@@ -23,6 +24,7 @@ import {
   type ChainMap,
   ContractVerifier,
   type DerivedTokenRouterConfig,
+  EV5JsonRpcTxSubmitter,
   EvmLayerZeroV2HookIsmModule,
   EvmWarpModule,
   EvmWarpRouteReader,
@@ -42,6 +44,7 @@ import {
   TokenMetadataMap,
   TokenType,
   TxSubmitterType,
+  type TypedAnnotatedTransaction,
   type WarpCoreConfig,
   type WarpRouteDeployConfigMailboxRequired,
   WormholeConsistencyType,
@@ -64,12 +67,12 @@ import {
   generateTokenConfigs,
   getSubmitterByStrategy,
   getWarpCoreConfig,
-  retryChainSubmission,
   runWarpRouteApply,
   runWarpRouteCombine,
   runWarpRouteDeploy,
   runWarpUpdatePlanning,
   splitSafeTxBuilderPayloads,
+  submitChainTransactions,
   transformDeployConfigForDisplay,
   withIntermediateWarpOwner,
 } from './warp.js';
@@ -1967,54 +1970,193 @@ describe('runWarpUpdatePlanning', () => {
   });
 });
 
-describe('retryChainSubmission', () => {
-  const payload = (description: string) => ({
-    version: '1.0',
-    chainId: '1',
-    meta: { description },
-    transactions: [],
-  });
+describe('submitChainTransactions', function () {
+  // Exhausting the submitter build retries sleeps 100+200+400+800ms.
+  this.timeout(10_000);
 
-  it('returns only the payloads and fee error of the successful attempt', async () => {
-    let calls = 0;
+  const chain = TestChainName.test1;
+  const TxBatch = {
+    Main: 'main',
+    Fee: 'fee',
+    Ownership: 'ownership',
+  } as const;
+  type TxBatch = (typeof TxBatch)[keyof typeof TxBatch];
 
-    const result = await retryChainSubmission(
-      async (attempt) => {
-        calls += 1;
-        if (calls === 1) {
-          attempt.safePayloads.push(payload('main-1'));
-          attempt.feeError = 'transient fee failure';
-          throw new Error('transient ownership batch failure');
-        }
-        attempt.safePayloads.push(payload('main-2'));
+  interface Case {
+    name: string;
+    dedicatedFeeSubmitter: boolean;
+    failingRegistryReads: number[];
+    failingBatch?: TxBatch;
+    expectedRejection?: string;
+    expectedResult?: Awaited<ReturnType<typeof submitChainTransactions>>;
+    expectedSubmittedBatches: TxBatch[];
+    expectedRegistryReads: number;
+  }
+
+  const cases: Case[] = [
+    {
+      name: 'retries a transient submitter build failure and submits each batch once',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [1],
+      expectedResult: { safePayloads: [] },
+      expectedSubmittedBatches: [TxBatch.Main, TxBatch.Fee, TxBatch.Ownership],
+      expectedRegistryReads: 2,
+    },
+    {
+      name: 'rethrows the submitter build failure once its attempts are exhausted',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [1, 2, 3, 4, 5],
+      expectedRejection: 'registry read 5 failed',
+      expectedSubmittedBatches: [],
+      expectedRegistryReads: 5,
+    },
+    {
+      name: 'retries a transient fee submitter build failure',
+      dedicatedFeeSubmitter: true,
+      failingRegistryReads: [2],
+      expectedResult: { safePayloads: [] },
+      expectedSubmittedBatches: [TxBatch.Main, TxBatch.Fee, TxBatch.Ownership],
+      expectedRegistryReads: 3,
+    },
+    {
+      name: 'reports an exhausted fee submitter build as a fee error',
+      dedicatedFeeSubmitter: true,
+      failingRegistryReads: [2, 3, 4, 5, 6],
+      expectedResult: {
+        safePayloads: [],
+        feeError: 'registry read 6 failed',
       },
-      2,
-      1,
-    );
+      expectedSubmittedBatches: [TxBatch.Main, TxBatch.Ownership],
+      expectedRegistryReads: 6,
+    },
+    {
+      name: 'does not resubmit a failed main batch',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [],
+      failingBatch: TxBatch.Main,
+      expectedRejection: 'main batch failed',
+      expectedSubmittedBatches: [TxBatch.Main],
+      expectedRegistryReads: 1,
+    },
+    {
+      name: 'reports a failed fee batch as a fee error and still submits ownership',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [],
+      failingBatch: TxBatch.Fee,
+      expectedResult: { safePayloads: [], feeError: 'fee batch failed' },
+      expectedSubmittedBatches: [TxBatch.Main, TxBatch.Fee, TxBatch.Ownership],
+      expectedRegistryReads: 1,
+    },
+    {
+      name: 'does not resubmit the main batch when the ownership batch fails',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [],
+      failingBatch: TxBatch.Ownership,
+      expectedRejection: 'ownership batch failed',
+      expectedSubmittedBatches: [TxBatch.Main, TxBatch.Fee, TxBatch.Ownership],
+      expectedRegistryReads: 1,
+    },
+  ];
 
-    expect(calls).to.equal(2);
-    expect(result).to.deep.equal({ safePayloads: [payload('main-2')] });
+  let directory: string;
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-chain-submit-'));
   });
 
-  it('rethrows once attempts are exhausted', async () => {
-    let calls = 0;
-    let message = '';
-    try {
-      await retryChainSubmission(
-        async () => {
-          calls += 1;
-          throw new Error(`attempt ${calls} failed`);
+  afterEach(() => {
+    sinon.restore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  const batch = (label: TxBatch): TypedAnnotatedTransaction[] => [
+    {
+      to: '0x1111111111111111111111111111111111111111',
+      annotation: label,
+    },
+  ];
+
+  for (const c of cases) {
+    it(c.name, async () => {
+      const registry = new PartialRegistry({
+        chainMetadata: testChainMetadata,
+      });
+      let registryReads = 0;
+      sinon.stub(registry, 'getAddresses').callsFake(() => {
+        registryReads += 1;
+        if (c.failingRegistryReads.includes(registryReads)) {
+          throw new Error(`registry read ${registryReads} failed`);
+        }
+        return {};
+      });
+
+      const submittedBatches: string[] = [];
+      sinon
+        .stub(EV5JsonRpcTxSubmitter.prototype, 'submit')
+        .callsFake(async (...txs) => {
+          const [first] = txs;
+          assert(first?.annotation, 'Submitted batch is missing its label');
+          submittedBatches.push(first.annotation);
+          if (first.annotation === c.failingBatch) {
+            throw new Error(`${first.annotation} batch failed`);
+          }
+          return [];
+        });
+
+      let strategyUrl: string | undefined;
+      if (c.dedicatedFeeSubmitter) {
+        strategyUrl = path.join(directory, 'strategy.yaml');
+        const strategy: ExtendedChainSubmissionStrategy = {
+          [chain]: {
+            submitter: { type: TxSubmitterType.JSON_RPC, chain },
+            feeSubmitter: { type: TxSubmitterType.JSON_RPC, chain },
+          },
+        };
+        writeYamlOrJson(strategyUrl, strategy);
+      }
+
+      const params: Parameters<typeof submitChainTransactions>[0] = {
+        context: {
+          altVmSigners: {},
+          altVmProviders: {},
+          chainMetadata: testChainMetadata,
+          key: {},
+          multiProtocolProvider: new MultiProtocolProvider(testChainMetadata),
+          multiProvider: new MultiProvider(testChainMetadata),
+          registry,
+          signer: Wallet.createRandom(),
+          skipConfirmation: true,
+          supportedProtocols: [ProtocolType.Ethereum],
         },
-        2,
-        1,
-      );
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
-    }
+        warpDeployConfig: {},
+        warpCoreConfig: { tokens: [] },
+        receiptsDir: directory,
+        strategyUrl,
+      };
 
-    expect(message).to.equal('attempt 2 failed');
-    expect(calls).to.equal(2);
-  });
+      let result:
+        | Awaited<ReturnType<typeof submitChainTransactions>>
+        | undefined;
+      let rejection: string | undefined;
+      try {
+        result = await submitChainTransactions(
+          params,
+          chain,
+          batch(TxBatch.Main),
+          batch(TxBatch.Fee),
+          batch(TxBatch.Ownership),
+          false,
+        );
+      } catch (error) {
+        rejection = error instanceof Error ? error.message : String(error);
+      }
+
+      expect(rejection).to.equal(c.expectedRejection);
+      expect(result).to.deep.equal(c.expectedResult);
+      expect(submittedBatches).to.deep.equal(c.expectedSubmittedBatches);
+      expect(registryReads).to.equal(c.expectedRegistryReads);
+    });
+  }
 });
 
 describe('transformDeployConfigForDisplay', () => {
