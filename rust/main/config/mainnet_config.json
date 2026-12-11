@@ -3547,7 +3547,7 @@
     "citrea": {
       "blockExplorers": [
         {
-          "apiUrl": "https://explorer.mainnet.citrea.xyz/api",
+          "apiUrl": "https://explorer-api.mainnet.citrea.xyz/api",
           "family": "blockscout",
           "name": "Citrea Explorer",
           "url": "https://explorer.mainnet.citrea.xyz"
@@ -3608,7 +3608,8 @@
       },
       "quotedCalls": "0x23D5c752a43F6A2562449197E57977ebC643C28c",
       "interchainAccountRouterV3": "0xD7392157C877391C0d3f935545914750d99EcAf8",
-      "quotedCallsV3": "0x531b723c76b66637100E10e2566e6574B30086E6"
+      "quotedCallsV3": "0x531b723c76b66637100E10e2566e6574B30086E6",
+      "batchContractAddress": "0x05a8D5b24d54f9e37B3646ded7fC984c6B04331a"
     },
     "eni": {
       "blockExplorers": [
@@ -3871,6 +3872,7 @@
       "quotedCalls": "0x3CBCa631A797fd4c6332Cd4435C92065AFb57ef8",
       "interchainAccountRouterV3": "0x5D095B73B82785Ba6B1E3B67476e9bE02515C296",
       "quotedCallsV3": "0xD126Ed458a6eD624AeE125Ef2F5285E80CEe980D",
+      "batchContractAddress": "0x0010C847707F5854223F42d3Ff3afCe535533E2b",
       "transactionOverrides": {
         "gasPrice": 1000000000000
       }
@@ -4290,7 +4292,8 @@
         "from": 16032
       },
       "interchainAccountRouterV3": "0x0991d28C3a7D3e292a7ca0FbF5168468DBfA3242",
-      "quotedCallsV3": "0x549F241472FccdA169E3202048aE2241231A7772"
+      "quotedCallsV3": "0x549F241472FccdA169E3202048aE2241231A7772",
+      "batchContractAddress": "0x83f647970B213675412b76e1cCDB55D0e35365fD"
     },
     "arc": {
       "blockExplorers": [
