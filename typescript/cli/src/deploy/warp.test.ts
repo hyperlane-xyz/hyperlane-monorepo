@@ -47,6 +47,7 @@ import {
   WormholeConsistencyType,
   contractDouble,
   testChainMetadata,
+  testSealevelChain,
 } from '@hyperlane-xyz/sdk';
 
 import { type WriteCommandContext } from '../context/types.js';
@@ -478,6 +479,122 @@ describe('the standards of the routers of a route', () => {
   });
 
   describe('extendWarpRoute', () => {
+    it('preserves each supported and skipped router and its directed connections during an EVM-only extension', async () => {
+      multiProvider.addChain(testSealevelChain);
+      const solana = testSealevelChain.name;
+      const firstRouter = '11111111111111111111111111111111';
+      const secondRouter = 'So11111111111111111111111111111111111111112';
+      const toSolana = { token: `sealevel|${solana}|${firstRouter}` };
+      const toExisting = {
+        token: `ethereum|${TestChainName.test1}|${MAILBOX}`,
+      };
+      const toSibling = { token: `ethereum|${TestChainName.test1}|${OWNER}` };
+      const toNew = { token: `ethereum|${TestChainName.test2}|${ROUTER}` };
+      const toThird = { token: `ethereum|${TestChainName.test3}|${veloToken}` };
+      const token = { name: 'USD Coin', symbol: 'USDC', decimals: 6 };
+      const retained = {
+        ...token,
+        chainName: solana,
+        standard: TokenStandard.SealevelHypCrossCollateral,
+        addressOrDenom: firstRouter,
+      };
+      const otherRetained = {
+        ...retained,
+        addressOrDenom: secondRouter,
+        connections: [toExisting, toSibling],
+      };
+      const sibling = {
+        ...token,
+        chainName: TestChainName.test1,
+        standard: TokenStandard.EvmHypCrossCollateralRouter,
+        addressOrDenom: OWNER,
+        symbol: 'USDT',
+        connections: [toSolana],
+      };
+      const warpCoreConfig: WarpCoreConfig = {
+        tokens: [
+          sibling,
+          {
+            ...token,
+            chainName: TestChainName.test1,
+            standard: TokenStandard.EvmHypCrossCollateralRouter,
+            addressOrDenom: MAILBOX,
+            connections: [toSolana, toSibling],
+          },
+          {
+            ...token,
+            chainName: TestChainName.test3,
+            standard: TokenStandard.EvmHypSynthetic,
+            addressOrDenom: veloToken,
+            connections: [toSibling],
+          },
+          retained,
+          otherRetained,
+        ],
+      };
+      const addWarpRoute = sinon.stub().resolves();
+      sinon
+        .stub(multiProvider, 'getSigner')
+        .returns(ethers.Wallet.createRandom());
+      sinon.stub(HypERC20Deployer.prototype, 'deploy').resolves({
+        [TestChainName.test2]: contractDouble<DeployedContracts>({
+          synthetic: contractDouble<HypERC20>({ address: ROUTER }),
+        }),
+      });
+      const synthetic = {
+        ...token,
+        type: TokenType.synthetic,
+        owner: OWNER,
+        mailbox: MAILBOX,
+      };
+      const written = await extendWarpRoute(
+        {
+          context: contractDouble<WriteCommandContext>({
+            altVmSigners: {},
+            multiProvider,
+            supportedProtocols: [ProtocolType.Ethereum],
+            registry: contractDouble<IRegistry>({
+              addWarpRoute,
+              addWarpRouteConfig: sinon.stub().resolves(),
+              getAddresses: sinon
+                .stub()
+                .resolves({ [TestChainName.test2]: {} }),
+            }),
+          }),
+          receiptsDir: '',
+          warpCoreConfig,
+          warpDeployConfig: {
+            [TestChainName.test1]: {
+              type: TokenType.crossCollateral,
+              token: standardToken,
+              owner: OWNER,
+              mailbox: MAILBOX,
+            },
+            [TestChainName.test2]: synthetic,
+            [TestChainName.test3]: synthetic,
+            [solana]: {
+              type: TokenType.crossCollateral,
+              token: firstRouter,
+              owner: firstRouter,
+              mailbox: firstRouter,
+            },
+          },
+        },
+        {},
+        warpCoreConfig,
+        {},
+      );
+
+      expect(addWarpRoute.calledOnceWith(written)).to.equal(true);
+      const [preservedSibling, existing, third, added, ...skipped] =
+        written.tokens;
+      expect(preservedSibling).to.deep.equal(sibling);
+      expect(existing.connections).to.deep.equal([toNew, toSolana, toSibling]);
+      expect(third.connections).to.deep.equal([toNew, toSibling]);
+      expect(added.connections).to.deep.equal([toExisting, toThird]);
+      expect(skipped).to.deep.equal([retained, otherRetained]);
+    });
+
     it('writes the standards resolved before the deployment, derived once per chain', async () => {
       const existing: WarpCoreConfig['tokens'][number] = {
         chainName: TestChainName.test1,
