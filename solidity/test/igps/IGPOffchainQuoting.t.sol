@@ -190,6 +190,31 @@ contract IGPOffchainQuotingTest is Test {
         assertEq(offchainFee, 90_000_000);
     }
 
+    function test_deliveryDiscountDoesNotDiscountNativeDrop() public {
+        uint128 amount = 1 ether;
+        _submitTransient(address(0), DEST, address(this), 1e10, 1);
+
+        bytes memory message = testMailbox.buildOutboundMessage(
+            DEST,
+            address(this).addressToBytes32(),
+            ""
+        );
+        bytes memory metadata = StandardHookMetadata.formatWithNativeDrop(
+            0,
+            GAS_LIMIT,
+            address(this),
+            address(this),
+            amount
+        );
+        uint256 delivery = GAS_LIMIT + GAS_OVERHEAD;
+        uint256 drop = amount + igp.NATIVE_DROP_GAS() * 100;
+        uint256 fee = igp.quoteDispatch(metadata, message);
+        assertEq(fee, delivery + drop);
+        vm.deal(address(this), fee);
+        igp.postDispatch{value: fee}(metadata, message);
+        assertEq(address(igp).balance, fee);
+    }
+
     function test_transientQuote_contextMismatch_fallsToOracle() public {
         // Submit transient for DEST
         _submitTransient(

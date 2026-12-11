@@ -21,6 +21,9 @@ pragma solidity >=0.8.0;
  * [34:66] Gas limit for message (uint256)
  * [66:86] Refund address (address)
  * [86:106] Fee token address (address) - OPTIONAL, read if length >= 106
+ * [106:126] Native drop recipient (address)
+ * [126:142] Native drop amount in destination native units (uint128)
+ * Include both drop fields together when paying natively, or omit both.
  *
  * Fee Token Semantics:
  * - When feeToken is address(0) or unspecified (metadata length < 106), fees are
@@ -53,6 +56,9 @@ library StandardHookMetadata {
     uint8 private constant GAS_LIMIT_OFFSET = 34;
     uint8 private constant REFUND_ADDRESS_OFFSET = 66;
     uint8 private constant FEE_TOKEN_OFFSET = 86;
+    uint8 private constant NATIVE_DROP_RECIPIENT_OFFSET = 106;
+    uint8 private constant NATIVE_DROP_AMOUNT_OFFSET = 126;
+    uint8 private constant NATIVE_DROP_END = NATIVE_DROP_AMOUNT_OFFSET + 16;
 
     uint16 public constant VARIANT = 1;
 
@@ -249,6 +255,57 @@ library StandardHookMetadata {
                 _refundAddress,
                 _feeToken
             );
+    }
+
+    /// @notice Requests a relayer-funded native transfer on the destination chain.
+    function formatWithNativeDrop(
+        uint256 _msgValue,
+        uint256 _gasLimit,
+        address _refundAddress,
+        address _recipient,
+        uint128 _amount
+    ) internal pure returns (bytes memory) {
+        return
+            abi.encodePacked(
+                VARIANT,
+                _msgValue,
+                _gasLimit,
+                _refundAddress,
+                address(0),
+                _recipient,
+                _amount
+            );
+    }
+
+    /// @return recipient Zero when the native drop extension is absent.
+    /// @return amount The requested amount in destination native units.
+    function nativeDrop(
+        bytes calldata _metadata
+    ) internal pure returns (address recipient, uint128 amount) {
+        if (_metadata.length <= NATIVE_DROP_RECIPIENT_OFFSET) {
+            return (address(0), 0);
+        }
+
+        require(
+            _metadata.length >= NATIVE_DROP_END,
+            "IGP: truncated native drop"
+        );
+        require(
+            feeToken(_metadata, address(0)) == address(0),
+            "IGP: native drop requires native payment"
+        );
+        recipient = address(
+            bytes20(
+                _metadata[NATIVE_DROP_RECIPIENT_OFFSET:NATIVE_DROP_AMOUNT_OFFSET]
+            )
+        );
+        amount = uint128(
+            bytes16(_metadata[NATIVE_DROP_AMOUNT_OFFSET:NATIVE_DROP_END])
+        );
+        require(
+            recipient != address(0) && amount != 0,
+            "IGP: invalid native drop"
+        );
     }
 
     function getRefundAddress(

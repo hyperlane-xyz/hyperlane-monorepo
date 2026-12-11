@@ -24,6 +24,23 @@ interface IInterchainGasPaymaster {
     );
 
     /**
+     * @notice Emitted on the origin when a destination native payout is funded.
+     * @dev Each log funds one payout. A message can have multiple funded payouts.
+     * @param messageId The ID of the associated message.
+     * @param destinationDomain The domain where the relayer pays the recipient.
+     * @param recipient The address receiving the payout.
+     * @param amount The payout in destination native token units.
+     * @param payment The origin native fee collected for the payout and its gas.
+     */
+    event NativeDropRequested(
+        bytes32 indexed messageId,
+        uint32 indexed destinationDomain,
+        address indexed recipient,
+        uint128 amount,
+        uint256 payment
+    );
+
+    /**
      * @notice Emitted when a token gas oracle is set.
      * @param feeToken The fee token address.
      * @param remoteDomain The remote domain.
