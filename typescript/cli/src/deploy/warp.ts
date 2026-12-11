@@ -1060,7 +1060,7 @@ export async function extendWarpRoute(
 
   // Get the non compatible chains that should not be unenrolled/removed after the extension
   // otherwise the update will generate unenroll transactions
-  const retainedTokens = warpCoreConfig.tokens.filter(
+  const skippedTokens = warpCoreConfig.tokens.filter(
     ({ chainName }) =>
       !context.supportedProtocols.includes(
         context.multiProvider.getProtocol(chainName),
@@ -1234,21 +1234,35 @@ export async function extendWarpRoute(
     await getWarpCoreConfig(params, mergedRouters, standards);
   WarpCoreConfigSchema.parse(updatedWarpCoreConfig);
 
-  // getWarpCoreConfig only generated connections between the supported routers.
-  // Restore existing outgoing links to the routers skipped by this extension.
+  // The deploy config manages one router per chain. Other records on that
+  // chain still belong to the route and keep their own metadata and edges.
+  const supportedSiblings = warpCoreConfig.tokens.filter(
+    (token) =>
+      filteredExistingConfigs[token.chainName] &&
+      warpCoreConfigByChain[token.chainName] !== token,
+  );
+  const multiRouter = supportedSiblings.length > 0;
+  const retainedTargets = multiRouter
+    ? warpCoreConfig.tokens.filter(
+        ({ chainName }) => warpDeployConfig[chainName],
+      )
+    : skippedTokens;
   updatedWarpCoreConfig.tokens = updatedWarpCoreConfig.tokens.map((token) => {
     const existingToken = warpCoreConfigByChain[token.chainName];
     const merged = { ...existingToken, ...token };
-    if (
-      !token.connections ||
-      !existingToken?.connections ||
-      !retainedTokens.length
-    )
+    if (!existingToken || !retainedTargets.length || !token.connections)
       return merged;
-    const retainedConnections = existingToken.connections.filter(
+    // For a multi-router chain the generated mesh cannot describe the old
+    // directed graph. Only connections to newly deployed routers are new.
+    const generated = multiRouter
+      ? token.connections.filter(({ token: id }) =>
+          Boolean(newDeployedContracts[parseTokenConnectionId(id).chainName]),
+        )
+      : token.connections;
+    const retainedConnections = (existingToken.connections ?? []).filter(
       (connection) => {
         const target = parseTokenConnectionId(connection.token);
-        return retainedTokens.some(
+        return retainedTargets.some(
           ({ chainName, standard, addressOrDenom }) =>
             chainName === target.chainName &&
             TOKEN_STANDARD_TO_PROTOCOL[standard] === target.protocol &&
@@ -1258,10 +1272,13 @@ export async function extendWarpRoute(
     );
     return {
       ...merged,
-      connections: [...token.connections, ...retainedConnections],
+      connections: [...generated, ...retainedConnections],
     };
   });
-  updatedWarpCoreConfig.tokens.push(...retainedTokens);
+  // Chain-keyed consumers take the last router on a chain. Keep the same
+  // managed router last when putting its siblings back into the artifact.
+  updatedWarpCoreConfig.tokens.unshift(...supportedSiblings);
+  updatedWarpCoreConfig.tokens.push(...skippedTokens);
 
   // Preserve top-level options if no updates
   if (warpCoreConfig.options) {

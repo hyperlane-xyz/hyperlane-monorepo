@@ -479,7 +479,7 @@ describe('the standards of the routers of a route', () => {
   });
 
   describe('extendWarpRoute', () => {
-    it('preserves directed connections to retained Solana routers during an EVM-only extension', async () => {
+    it('preserves each supported and skipped router and its directed connections during an EVM-only extension', async () => {
       multiProvider.addChain(testSealevelChain);
       const solana = testSealevelChain.name;
       const firstRouter = '11111111111111111111111111111111';
@@ -488,7 +488,9 @@ describe('the standards of the routers of a route', () => {
       const toExisting = {
         token: `ethereum|${TestChainName.test1}|${MAILBOX}`,
       };
+      const toSibling = { token: `ethereum|${TestChainName.test1}|${OWNER}` };
       const toNew = { token: `ethereum|${TestChainName.test2}|${ROUTER}` };
+      const toThird = { token: `ethereum|${TestChainName.test3}|${veloToken}` };
       const token = { name: 'USD Coin', symbol: 'USDC', decimals: 6 };
       const retained = {
         ...token,
@@ -499,16 +501,32 @@ describe('the standards of the routers of a route', () => {
       const otherRetained = {
         ...retained,
         addressOrDenom: secondRouter,
-        connections: [toExisting],
+        connections: [toExisting, toSibling],
+      };
+      const sibling = {
+        ...token,
+        chainName: TestChainName.test1,
+        standard: TokenStandard.EvmHypCrossCollateralRouter,
+        addressOrDenom: OWNER,
+        symbol: 'USDT',
+        connections: [toSolana],
       };
       const warpCoreConfig: WarpCoreConfig = {
         tokens: [
+          sibling,
           {
             ...token,
             chainName: TestChainName.test1,
             standard: TokenStandard.EvmHypCrossCollateralRouter,
             addressOrDenom: MAILBOX,
-            connections: [toSolana],
+            connections: [toSolana, toSibling],
+          },
+          {
+            ...token,
+            chainName: TestChainName.test3,
+            standard: TokenStandard.EvmHypSynthetic,
+            addressOrDenom: veloToken,
+            connections: [toSibling],
           },
           retained,
           otherRetained,
@@ -553,6 +571,7 @@ describe('the standards of the routers of a route', () => {
               mailbox: MAILBOX,
             },
             [TestChainName.test2]: synthetic,
+            [TestChainName.test3]: synthetic,
             [solana]: {
               type: TokenType.crossCollateral,
               token: firstRouter,
@@ -567,9 +586,12 @@ describe('the standards of the routers of a route', () => {
       );
 
       expect(addWarpRoute.calledOnceWith(written)).to.equal(true);
-      const [existing, added, ...skipped] = written.tokens;
-      expect(existing.connections).to.deep.equal([toNew, toSolana]);
-      expect(added.connections).to.deep.equal([toExisting]);
+      const [preservedSibling, existing, third, added, ...skipped] =
+        written.tokens;
+      expect(preservedSibling).to.deep.equal(sibling);
+      expect(existing.connections).to.deep.equal([toNew, toSolana, toSibling]);
+      expect(third.connections).to.deep.equal([toNew, toSibling]);
+      expect(added.connections).to.deep.equal([toExisting, toThird]);
       expect(skipped).to.deep.equal([retained, otherRetained]);
     });
 
