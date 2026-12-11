@@ -1291,3 +1291,12 @@ export {
   findAsymmetricLayerZeroV2Routes,
 } from './layerzero/types.js';
 export { submitEvmLikeTransaction } from './signers/evm/transaction.js';
+export {
+  assertCosmosAddressPrefix,
+  connectCosmosChainClient,
+  deriveCosmosAddressFromPrivateKey,
+  isCosmosProtocol,
+  isValidCosmosBech32Address,
+  type ConnectCosmosChainClientDeps,
+  type CosmosChainClient,
+} from './signers/cosmos/keyfunder.js';
