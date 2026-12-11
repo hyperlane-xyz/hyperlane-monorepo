@@ -1,3 +1,15 @@
+## [4.1.0] - 2026-12-11
+
+* feat(relayer): collect multisig signatures alongside reorg checks (#10102)
+* feat(relayer): submit Solana v1 transactions (#10225)
+* feat: sign reveal lookups over the delivered message (#10152)
+* fix(agents): share one fallback client across ISM handles per destination (#10249)
+* fix(relayer): allowlist CCIP read domains (#10108)
+* fix(relayer): read allowContractCallCaching from its own key (#10106)
+* fix(relayer): tighten Solana v1 follow-ups (#10228)
+* fix: point dead docs links at current pages (#10105)
+* refactor(agents): delete dead code and share relayer message filters (#10243)
+
 ## [4.0.0] - 2026-11-17
 
 * feat(infra): enable runtime denylists for mainnet and testnet (#9957)

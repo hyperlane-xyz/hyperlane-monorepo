@@ -1,3 +1,14 @@
+## [4.1.0] - 2026-12-11
+
+* feat(agents): price ethereum relayer tips from the p50 fee history (#10217)
+* fix(agents): hold or defer lander fees the signer balance cannot cover (#10224)
+* fix(agents): share one fallback client across ISM handles per destination (#10249)
+* fix(lander): drop already-delivered MEV preflight reverts (#10107)
+* fix(lander): drop transactions whose gas estimate reverts (#10222)
+* fix(lander): price a configured tip percentile from the plain median (#10255)
+* fix(lander): start Aleo retry interval after broadcast (#10114)
+* refactor(agents): delete dead code and share relayer message filters (#10243)
+
 ## [4.0.0] - 2026-11-17
 
 * fix(katana): use network fee estimates for relayers (#9939)
