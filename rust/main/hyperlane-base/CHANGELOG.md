@@ -1,3 +1,11 @@
+## [4.1.0] - 2026-12-11
+
+* feat(agents): price ethereum relayer tips from the p50 fee history (#10217)
+* fix(agents): recover and back off backward block gaps (#10117)
+* fix(agents): share one fallback client across ISM handles per destination (#10249)
+* fix: point dead docs links at current pages (#10105)
+* refactor(agents): delete dead code and share relayer message filters (#10243)
+
 ## [4.0.0] - 2026-11-17
 
 * feat(validator)!: remove lightweight mode and WebSocket replay (#10038)

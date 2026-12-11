@@ -1,3 +1,10 @@
+## [4.1.0] - 2026-12-11
+
+* feat(validator): bootstrap from verified on-chain Merkle frontiers (#10158)
+* fix(agents): address validator and scraper post-merge findings (#10210)
+* fix(agents): share one fallback client across ISM handles per destination (#10249)
+* refactor(agents): delete dead code and share relayer message filters (#10243)
+
 ## [4.0.0] - 2026-11-17
 
 * feat(infra): deploy Tempo core, V3 routers, and agents (#9914)

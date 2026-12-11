@@ -1,3 +1,8 @@
+## [4.1.0] - 2026-12-11
+
+* fix(cosmos): decode Injective EthAccount with prost and drop protobuf 2 (#10094)
+* refactor(agents): delete dead code and share relayer message filters (#10243)
+
 ## [3.0.0] - 2026-10-23
 
 * fix(agents): redact signer private keys from Debug output and errors (#9866)
