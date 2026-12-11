@@ -48,13 +48,18 @@ describe('chunkInstructionsBySize', () => {
     // enough that several fit in each real chunk.
     const items = await Promise.all(
       Array.from({ length: 8 }, (_, domain) =>
-        getSetCompositeIsmDomainInstruction(PROGRAM_ADDRESS, owner, domain, {
-          kind: 'multisigMessageId',
-          validators: manyValidators(10).map((v) =>
-            Uint8Array.from(Buffer.from(v.slice(2), 'hex')),
-          ),
-          threshold: 5,
-        }),
+        getSetCompositeIsmDomainInstruction(
+          PROGRAM_ADDRESS,
+          owner.address,
+          domain,
+          {
+            kind: 'multisigMessageId',
+            validators: manyValidators(10).map((v) =>
+              Uint8Array.from(Buffer.from(v.slice(2), 'hex')),
+            ),
+            threshold: 5,
+          },
+        ),
       ),
     );
 
@@ -72,7 +77,7 @@ describe('chunkInstructionsBySize', () => {
   it('throws a clear error when a single item alone exceeds the size limit', async () => {
     const hugeInstruction = await getSetCompositeIsmDomainInstruction(
       PROGRAM_ADDRESS,
-      owner,
+      owner.address,
       0,
       {
         kind: 'multisigMessageId',
@@ -107,13 +112,18 @@ describe('chunkInstructionsBySize', () => {
   it('applies reservedBytes to every chunk and to the alone-exceeds check', async () => {
     const items = await Promise.all(
       Array.from({ length: 8 }, (_, domain) =>
-        getSetCompositeIsmDomainInstruction(PROGRAM_ADDRESS, owner, domain, {
-          kind: 'multisigMessageId',
-          validators: manyValidators(10).map((v) =>
-            Uint8Array.from(Buffer.from(v.slice(2), 'hex')),
-          ),
-          threshold: 5,
-        }),
+        getSetCompositeIsmDomainInstruction(
+          PROGRAM_ADDRESS,
+          owner.address,
+          domain,
+          {
+            kind: 'multisigMessageId',
+            validators: manyValidators(10).map((v) =>
+              Uint8Array.from(Buffer.from(v.slice(2), 'hex')),
+            ),
+            threshold: 5,
+          },
+        ),
       ),
     );
     const reservedBytes = 300;
@@ -167,14 +177,14 @@ describe('chunkInstructionsBySize', () => {
 
     const collidingIx = await getSetCompositeIsmDomainInstruction(
       SYSTEM_PROGRAM_ADDRESS,
-      owner,
+      owner.address,
       0,
       ismNode,
     );
     const { address: distinctProgramId } = await generateKeyPairSigner();
     const distinctIx = await getSetCompositeIsmDomainInstruction(
       distinctProgramId,
-      owner,
+      owner.address,
       0,
       ismNode,
     );
