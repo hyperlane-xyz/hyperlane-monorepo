@@ -30,6 +30,7 @@ import {
   runWarpRouteCombine,
   runWarpRouteDeploy,
 } from '../deploy/warp.js';
+import { runWarpRouteDuster } from '../duster/runner.js';
 import { runWarpRouteBalances } from '../balances/warp.js';
 import { runWarpRouteFees } from '../fees/warp.js';
 import {
@@ -88,6 +89,7 @@ export const warpCommand: CommandModule = {
       .command(check)
       .command(combine)
       .command(deploy)
+      .command(duster)
       .command(fork)
       .command(getFees)
       .command(init)
@@ -822,6 +824,165 @@ export const rebalancer: CommandModuleWithWriteContext<{
       }
     } catch (e: any) {
       errorRed(`Rebalancer error: ${util.format(e)}`);
+      process.exit(1);
+    }
+  },
+};
+
+export const duster: CommandModuleWithContext<
+  WarpRouteOptions & {
+    config?: string;
+    chains?: string[];
+    origins?: string[];
+    dustAmount?: string;
+    maxRecipientBalance?: string;
+    minTransferAmount?: string;
+    minFunderBalance?: string;
+    lookbackBlocks?: number;
+    maxBlockRange?: number;
+    confirmations?: number;
+    pollInterval?: number;
+    cooldownMs?: number;
+    maxDustsPerCycle?: number;
+    stateFile?: string;
+    once?: boolean;
+    dryRun?: boolean;
+  }
+> = {
+  command: 'duster',
+  aliases: ['dust'],
+  describe:
+    'Observe Warp Route transfers and fund zero- or low-gas recipients with native gas token dust',
+  builder: {
+    ...WARP_ROUTE_OPTIONS,
+    config: {
+      type: 'string',
+      description: 'Path to a warp duster configuration file (.json or .yaml)',
+      demandOption: false,
+      alias: ['dusterConfig', 'configFile'],
+    },
+    chains: stringArrayOptionConfig({
+      description: 'Filter destination EVM chains to observe and dust',
+      alias: 'c',
+      demandOption: false,
+    }),
+    origins: stringArrayOptionConfig({
+      description:
+        'Optional allowed origin chain names or domain IDs to filter incoming transfers',
+      demandOption: false,
+    }),
+    'dust-amount': {
+      type: 'string',
+      description:
+        'Amount of native gas token to send to eligible recipients (in human-readable native units, default: "0.0001")',
+      demandOption: false,
+    },
+    'max-recipient-balance': {
+      type: 'string',
+      description:
+        'Maximum native token balance (in human-readable native units) for a recipient to qualify for dusting (default: "0")',
+      demandOption: false,
+    },
+    'min-transfer-amount': {
+      type: 'string',
+      description:
+        'Minimum warped token transfer amount (in human-readable token units) required to trigger dusting',
+      demandOption: false,
+    },
+    'min-funder-balance': {
+      type: 'string',
+      description:
+        'Minimum native balance (in human-readable native units) to retain in the duster wallet',
+      demandOption: false,
+    },
+    'lookback-blocks': {
+      type: 'number',
+      description:
+        'Number of confirmed blocks before head to backfill on startup when no state cursor exists (default: 0)',
+      demandOption: false,
+    },
+    'max-block-range': {
+      type: 'number',
+      description: 'Maximum block range per eth_getLogs query (default: 2000)',
+      demandOption: false,
+    },
+    confirmations: {
+      type: 'number',
+      description:
+        'Explicit confirmation block depth before processing events (defaults to chain reorgPeriod)',
+      demandOption: false,
+    },
+    'poll-interval': {
+      type: 'number',
+      description: 'Polling interval in ms in daemon mode (default: 10000)',
+      demandOption: false,
+    },
+    'cooldown-ms': {
+      type: 'number',
+      description:
+        'Per-recipient cooldown window in ms before re-dusting (default: 86400000)',
+      demandOption: false,
+    },
+    'max-dusts-per-cycle': {
+      type: 'number',
+      description:
+        'Maximum dust transactions sent per chain per poll cycle (default: 50)',
+      demandOption: false,
+    },
+    'state-file': {
+      type: 'string',
+      description:
+        'Optional JSON file path to persist processed block cursors and dusted recipient timestamps',
+      demandOption: false,
+    },
+    once: {
+      type: 'boolean',
+      description: 'Run a single scan-and-dust cycle and exit (default: false)',
+      demandOption: false,
+      default: false,
+    },
+    'dry-run': {
+      type: 'boolean',
+      description:
+        'Observe transfers and log eligible recipients without sending transactions (default: false)',
+      demandOption: false,
+      default: false,
+    },
+  },
+  handler: async (args) => {
+    logCommandHeader('Hyperlane Warp Route Recipient Duster');
+    try {
+      const summary = await runWarpRouteDuster({
+        context: args.context,
+        warpRouteId: args.warpRouteId,
+        configPath: args.config,
+        chains: args.chains,
+        origins: args.origins,
+        dustAmount: args.dustAmount,
+        maxRecipientBalance: args.maxRecipientBalance,
+        minTransferAmount: args.minTransferAmount,
+        minFunderBalance: args.minFunderBalance,
+        lookbackBlocks: args.lookbackBlocks,
+        maxBlockRange: args.maxBlockRange,
+        confirmations: args.confirmations,
+        pollInterval: args.pollInterval,
+        cooldownMs: args.cooldownMs,
+        maxDustsPerCycle: args.maxDustsPerCycle,
+        stateFile: args.stateFile,
+        once: args.once,
+        dryRun: args.dryRun,
+      });
+      if (
+        summary &&
+        (summary.totalFailed > 0 || summary.totalCheckpointErrors > 0)
+      ) {
+        errorRed(
+          `Warp duster cycle completed with ${summary.totalFailed} failed dust transfer(s) and ${summary.totalCheckpointErrors} checkpoint error(s)`,
+        );
+        process.exit(1);
+      }
+    } catch (e: unknown) {
+      errorRed(`Warp duster error: ${util.format(e)}`);
       process.exit(1);
     }
   },

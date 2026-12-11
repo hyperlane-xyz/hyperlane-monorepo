@@ -543,6 +543,42 @@ export function hyperlaneWarpQuoteReadRaw({
         --verbosity debug`;
 }
 
+export function hyperlaneWarpDusterRaw({
+  configPath,
+  warpRouteId,
+  chains,
+  dustAmount,
+  lookbackBlocks,
+  stateFile,
+  once = true,
+  dryRun,
+  privateKey,
+}: {
+  configPath?: string;
+  warpRouteId?: string;
+  chains?: string[];
+  dustAmount?: string;
+  lookbackBlocks?: number;
+  stateFile?: string;
+  once?: boolean;
+  dryRun?: boolean;
+  privateKey?: string;
+}): ProcessPromise {
+  return $`env -u HYP_KEY -u HYP_KEY_ETHEREUM ${localTestRunCmdPrefix()} hyperlane warp duster \
+        --registry ${REGISTRY_PATH} \
+        ${configPath ? ['--config', configPath] : []} \
+        ${warpRouteId ? ['--warp-route-id', warpRouteId] : []} \
+        ${chains && chains.length > 0 ? chains.flatMap((c) => ['--chains', c]) : []} \
+        ${dustAmount ? ['--dust-amount', dustAmount] : []} \
+        ${lookbackBlocks !== undefined ? ['--lookback-blocks', String(lookbackBlocks)] : []} \
+        ${stateFile ? ['--state-file', stateFile] : []} \
+        ${once ? ['--once'] : []} \
+        ${dryRun ? ['--dry-run'] : []} \
+        ${privateKey ? getKeyFlags(privateKey) : []} \
+        --verbosity debug \
+        --yes`;
+}
+
 type ReadWarpConfigOptions = {
   // Preserve chains not returned by `warp read` (which may only output the queried chain).
   preserveExistingChains?: boolean;
