@@ -483,6 +483,7 @@ export function warpRouteMetricMatchingList(
     for (const { token, type } of source.connections ?? []) {
       if (type && type !== TokenConnectionType.Hyperlane) continue;
       const target = parseTokenConnectionId(token);
+      if (target.chainName === source.chainName) continue;
       const recipient = routerBytes32(target.addressOrDenom, target.protocol);
       const registered = tokens.some(
         ({ chainName, standard, addressOrDenom }) =>
@@ -492,7 +493,6 @@ export function warpRouteMetricMatchingList(
           routerBytes32(addressOrDenom, target.protocol) === recipient,
       );
       assert(registered, `Missing connected router in ${routeId}: ${token}`);
-      if (target.chainName === source.chainName) continue;
 
       assert(
         source.addressOrDenom,
