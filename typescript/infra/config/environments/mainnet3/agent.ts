@@ -44,6 +44,7 @@ import {
   routerMatchingList,
   senderMatchingList,
   warpRouteMatchingList,
+  warpRouteMetricMatchingList,
 } from '../../../src/config/agent/relayer.js';
 import { BaseScraperConfig } from '../../../src/config/agent/scraper.js';
 import { ALL_KEY_ROLES, Role } from '../../../src/roles.js';
@@ -53,6 +54,7 @@ import {
   getIcaRouterAddresses,
   getDomainId,
   getWarpAddresses,
+  getWarpCoreConfig,
 } from '../../registry.js';
 import { ccipReadAllowedDomains, fallbackHedgeConfig } from '../utils.js';
 
@@ -604,7 +606,10 @@ const metricAppContextsGetter = (): MetricAppContext[] => {
       delete ousdtAddresses['worldchain'];
       warpMatchingList = matchingList(ousdtAddresses);
     } else {
-      warpMatchingList = warpRouteMatchingList(warpRouteId);
+      warpMatchingList = warpRouteMetricMatchingList(
+        warpRouteId,
+        getWarpCoreConfig(warpRouteId),
+      );
     }
 
     return {
