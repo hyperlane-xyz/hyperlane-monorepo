@@ -187,6 +187,12 @@ export function proxyAdminUpdateTxs(
 ): AnnotatedEV5Transaction[] {
   const transactions: AnnotatedEV5Transaction[] = [];
 
+  // Unproxied contract: no on-chain ProxyAdmin to update or transfer.
+  const actualProxyAdminAddress = actualConfig.proxyAdmin?.address;
+  if (!actualProxyAdminAddress) {
+    return transactions;
+  }
+
   const parsedChainId =
     typeof chainId === 'string' ? parseInt(chainId) : chainId;
 
@@ -225,7 +231,7 @@ export function proxyAdminUpdateTxs(
       // two owner values are the same and produces an empty tx batch if they are
       ...transferOwnershipTransactions(
         parsedChainId,
-        actualOwnershipConfig.address!,
+        actualProxyAdminAddress,
         actualOwnershipConfig,
         expectedOwnershipConfig,
       ),
