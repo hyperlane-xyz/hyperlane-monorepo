@@ -561,7 +561,7 @@ jobs:
         run: |
           cd typescript/infra
           pnpm tsx ./scripts/agents/update-agent-config.ts -e ${{ matrix.environment }}
-          CHANGES=$(git status -s . :/rust/main/config)
+          CHANGES=$(git status -s . :/rust/main/config :/rust/main/app-contexts)
           if [[ ! -z $CHANGES ]]; then
             echo "Changes found in agent config: $CHANGES"
             exit 1
