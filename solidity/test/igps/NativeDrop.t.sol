@@ -218,21 +218,51 @@ contract NativeDropForkTest is Test {
         );
         assertEq(fee, plainQuote + dropPayment);
 
-        vm.expectEmit(false, true, true, true, address(igp));
-        emit IInterchainGasPaymaster.NativeDropRequested(
-            bytes32(0),
-            1,
-            address(0xBEEF),
+        uint256 balance = address(igp).balance;
+        vm.recordLogs();
+        bytes32 id = mailbox.dispatch{value: fee}(1, app, "hello", metadata);
+        _assertNativeDrop(
+            vm.getRecordedLogs(),
+            address(igp),
+            id,
             amount,
             dropPayment
         );
-        uint256 balance = address(igp).balance;
-        bytes32 id = mailbox.dispatch{value: fee}(1, app, "hello", metadata);
         assertEq(mailbox.latestDispatchedId(), id);
         uint256 deliveryPayment = igp.quoteGasPayment(
             1,
             igp.destinationGasLimit(1, 100_000)
         );
         assertEq(address(igp).balance - balance, deliveryPayment + dropPayment);
+    }
+
+    function _assertNativeDrop(
+        Vm.Log[] memory logs,
+        address igp,
+        bytes32 id,
+        uint128 amount,
+        uint256 payment
+    ) private pure {
+        uint256 count;
+        for (uint256 i = 0; i < logs.length; ++i) {
+            Vm.Log memory entry = logs[i];
+            if (
+                entry.emitter == igp &&
+                entry.topics.length > 0 &&
+                entry.topics[0] ==
+                IInterchainGasPaymaster.NativeDropRequested.selector
+            ) {
+                ++count;
+                assertEq(entry.topics.length, 4);
+                assertEq(entry.topics[1], id);
+                assertEq(entry.topics[2], bytes32(uint256(1)));
+                assertEq(
+                    entry.topics[3],
+                    bytes32(uint256(uint160(address(0xBEEF))))
+                );
+                assertEq(entry.data, abi.encode(amount, payment));
+            }
+        }
+        assertEq(count, 1, "expected one native drop request");
     }
 }
