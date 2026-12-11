@@ -119,6 +119,9 @@ export class EvmCoreModule extends HyperlaneModule<
   ): Promise<AnnotatedEV5Transaction[]> {
     CoreConfigSchema.parse(expectedConfig);
 
+    // Read before any on-chain side effect so a failed read deploys nothing.
+    const actualConfig = await this.read();
+
     // Deploy QuotedCalls if not yet present and enabled for this chain.
     if (
       shouldDeployQuotedCalls(expectedConfig) &&
@@ -145,8 +148,6 @@ export class EvmCoreModule extends HyperlaneModule<
         'Deployed QuotedCalls',
       );
     }
-
-    const actualConfig = await this.read();
 
     const transactions: AnnotatedEV5Transaction[] = [
       ...(await this.createDefaultIsmUpdateTxs(actualConfig, expectedConfig)),
