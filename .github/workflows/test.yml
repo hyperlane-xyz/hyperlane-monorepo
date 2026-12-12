@@ -135,6 +135,7 @@ jobs:
       base_sha: ${{ steps.determine-sha.outputs.base_sha }}
       current_sha: ${{ steps.determine-sha.outputs.current_sha }}
       skip_ts: ${{ steps.decide.outputs.skip_ts }}
+      run_agent_configs: ${{ steps.decide.outputs.skip_ts != 'true' || (steps.context.outputs.should_skip != 'true' && steps.check-app-contexts.outputs.has_changes == 'true') }}
       run_lint_prettier: ${{ steps.decide.outputs.run_lint_prettier }}
       run_cli_e2e: ${{ steps.decide.outputs.run_cli_e2e }}
       ci_tier: ${{ steps.decide.outputs.ci_tier }}
@@ -173,6 +174,14 @@ jobs:
           head_sha: ${{ steps.determine-sha.outputs.current_sha }}
           path_pattern: '(rust/|\.github/|typescript/Dockerfile|typescript/docker-entrypoint\.sh)'
           path_pattern_only: 'true'
+
+      - name: Check if bundled agent app contexts changed
+        id: check-app-contexts
+        uses: ./.github/actions/check-path-changes
+        with:
+          base_sha: ${{ steps.determine-sha.outputs.base_sha }}
+          head_sha: ${{ steps.determine-sha.outputs.current_sha }}
+          path_pattern: 'rust/main/app-contexts/'
 
       - name: Check if workflow files changed
         id: check-github
@@ -541,7 +550,7 @@ jobs:
   agent-configs:
     runs-on: depot-ubuntu-24.04
     needs: [change-detection]
-    if: needs.change-detection.outputs.skip_ts != 'true'
+    if: needs.change-detection.outputs.run_agent_configs == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -561,7 +570,7 @@ jobs:
         run: |
           cd typescript/infra
           pnpm tsx ./scripts/agents/update-agent-config.ts -e ${{ matrix.environment }}
-          CHANGES=$(git status -s . :/rust/main/config)
+          CHANGES=$(git status -s . :/rust/main/config :/rust/main/app-contexts)
           if [[ ! -z $CHANGES ]]; then
             echo "Changes found in agent config: $CHANGES"
             exit 1
