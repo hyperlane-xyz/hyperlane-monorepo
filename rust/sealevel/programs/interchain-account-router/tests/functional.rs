@@ -1,6 +1,18 @@
+//! Functional tests for the Sealevel interchain account router.
+
 use account_utils::SizedData;
 use borsh::{BorshDeserialize, BorshSerialize};
 use hyperlane_core::{Decode, Encode, HyperlaneMessage, H256, U256};
+use hyperlane_sealevel_connection_client::{
+    gas_router::GasRouterConfig, router::RemoteRouterConfig,
+};
+use hyperlane_sealevel_fee::{
+    accounts::{FeeData, LeafFeeConfig},
+    fee_account_pda_seeds,
+    fee_math::{FeeDataStrategy, FeeParams},
+    instruction::init_fee_instruction,
+};
+use hyperlane_sealevel_igp::accounts::InterchainGasPaymasterType;
 use hyperlane_sealevel_interchain_account_router::{
     accounts::{config_address, interchain_account_address, RouterConfig, RouterConfigAccount},
     instruction::{
@@ -24,9 +36,13 @@ use hyperlane_sealevel_message_recipient_interface::{
 };
 use hyperlane_sealevel_test_ism::test_client::TestIsmTestClient;
 use hyperlane_sealevel_token_lib::{
-    accounts::{HyperlaneToken, HyperlaneTokenAccount},
+    accounts::{FeeConfig, HyperlaneToken, HyperlaneTokenAccount},
     hyperlane_token_pda_seeds,
-    instruction::{set_interchain_security_module_instruction, transfer_ownership_instruction},
+    instruction::{
+        enroll_remote_routers_instruction, set_destination_gas_configs, set_fee_config_instruction,
+        set_igp_instruction, set_interchain_security_module_instruction,
+        transfer_ownership_instruction,
+    },
 };
 use hyperlane_sealevel_token_native::plugin::NativePlugin;
 use hyperlane_test_utils::{
@@ -41,7 +57,9 @@ use solana_program::{
     pubkey::Pubkey,
     rent::Rent,
 };
-use solana_program_test::*;
+use solana_program_test::{
+    processor, tokio, BanksClientError, ProgramTest, ProgramTestBanksClientExt, ProgramTestContext,
+};
 use solana_sdk::{
     account::Account,
     signature::Signer,
@@ -51,6 +69,8 @@ use solana_sdk::{
 
 const ROUTER: Pubkey = Pubkey::new_from_array([41; 32]);
 const WARP: Pubkey = Pubkey::new_from_array([42; 32]);
+const FEE: Pubkey = Pubkey::new_from_array([43; 32]);
+const SECOND_WARP: Pubkey = Pubkey::new_from_array([44; 32]);
 const ORIGIN: u32 = 1;
 const DESTINATION: u32 = 1399811149;
 
@@ -64,9 +84,13 @@ fn body(calls: Vec<Call>) -> InterchainAccountMessage {
 }
 
 fn message(body: InterchainAccountMessage) -> HyperlaneMessage {
+    message_with_nonce(body, 0)
+}
+
+fn message_with_nonce(body: InterchainAccountMessage, nonce: u32) -> HyperlaneMessage {
     HyperlaneMessage {
         version: 3,
-        nonce: 0,
+        nonce,
         origin: ORIGIN,
         sender: [22; 32].into(),
         destination: DESTINATION,
@@ -197,16 +221,31 @@ impl TestContext {
             WARP,
             processor!(hyperlane_sealevel_token_native::processor::process_instruction),
         );
-        let (token, bump) = Pubkey::find_program_address(hyperlane_token_pda_seeds!(), &WARP);
-        let token_state = HyperlaneTokenAccount::from(HyperlaneToken::<NativePlugin> {
-            bump,
-            owner: Some(ica()),
-            interchain_security_module: Some(hyperlane_sealevel_test_ism::id()),
-            ..Default::default()
-        });
-        let mut data = vec![0; token_state.size()];
-        token_state.store_in_slice(&mut data).unwrap();
-        test.add_account(token, rent_exempt_account(WARP, data));
+        test.add_program(
+            "hyperlane_sealevel_token_native",
+            SECOND_WARP,
+            processor!(hyperlane_sealevel_token_native::processor::process_instruction),
+        );
+        test.add_program(
+            "hyperlane_sealevel_fee",
+            FEE,
+            processor!(hyperlane_sealevel_fee::processor::process_instruction),
+        );
+        let token = Pubkey::find_program_address(hyperlane_token_pda_seeds!(), &WARP).0;
+        for program_id in [WARP, SECOND_WARP] {
+            let (token_key, bump) =
+                Pubkey::find_program_address(hyperlane_token_pda_seeds!(), &program_id);
+            let token_state = HyperlaneTokenAccount::from(HyperlaneToken::<NativePlugin> {
+                bump,
+                mailbox: mailbox_id(),
+                owner: Some(ica()),
+                interchain_security_module: Some(hyperlane_sealevel_test_ism::id()),
+                ..Default::default()
+            });
+            let mut data = vec![0; token_state.size()];
+            token_state.store_in_slice(&mut data).unwrap();
+            test.add_account(token_key, rent_exempt_account(program_id, data));
+        }
         test.add_account(
             get_program_data_address(&ROUTER),
             rent_exempt_account(
@@ -483,6 +522,168 @@ async fn handle_executes_warp_calls_and_mailbox_prevents_replay() {
         test.deliver(&message).await,
         InstructionError::Custom(MailboxError::MessageAlreadyProcessed as u32),
     );
+}
+
+#[tokio::test]
+async fn maintains_warp_route_through_mailbox() {
+    let mut test = TestContext::new().await;
+    test.fund(ica(), 1_000_000_000);
+
+    let fee_salt = H256::zero();
+    let fee_account = Pubkey::find_program_address(fee_account_pda_seeds!(fee_salt), &FEE).0;
+    test.submit(
+        init_fee_instruction(
+            FEE,
+            test.context.payer.pubkey(),
+            fee_salt,
+            Pubkey::new_unique(),
+            FeeData::Leaf(LeafFeeConfig {
+                strategy: FeeDataStrategy::Linear(FeeParams {
+                    max_fee: 1,
+                    half_amount: 1,
+                }),
+                signers: None,
+            }),
+            DESTINATION,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let ism = Pubkey::new_unique();
+    let igp_program = Pubkey::new_unique();
+    let igp_account = Pubkey::new_unique();
+    let new_owner = Pubkey::new_unique();
+    let fee_config = FeeConfig {
+        fee_program: FEE,
+        fee_account,
+    };
+    let batches = [
+        vec![
+            enroll_remote_routers_instruction(
+                WARP,
+                ica(),
+                vec![RemoteRouterConfig {
+                    domain: ORIGIN,
+                    router: Some(H256::repeat_byte(7)),
+                }],
+            )
+            .unwrap(),
+            set_destination_gas_configs(
+                WARP,
+                ica(),
+                vec![GasRouterConfig {
+                    domain: ORIGIN,
+                    gas: Some(200_000),
+                }],
+            )
+            .unwrap(),
+        ],
+        vec![
+            set_interchain_security_module_instruction(WARP, ica(), Some(ism)).unwrap(),
+            set_igp_instruction(
+                WARP,
+                ica(),
+                Some((igp_program, InterchainGasPaymasterType::Igp(igp_account))),
+            )
+            .unwrap(),
+        ],
+        vec![
+            set_fee_config_instruction(WARP, ica(), mailbox_id(), Some(fee_config.clone()))
+                .unwrap(),
+        ],
+        vec![transfer_ownership_instruction(WARP, ica(), Some(new_owner)).unwrap()],
+    ];
+    for (nonce, calls) in batches.into_iter().enumerate() {
+        let message = message_with_nonce(
+            body(calls.into_iter().map(native_call).collect()),
+            nonce.try_into().unwrap(),
+        );
+        test.deliver(&message).await.unwrap();
+        assert!(test.delivered(&message).await);
+    }
+
+    let state = test.token_state().await;
+    assert_eq!(
+        state.remote_routers.get(&ORIGIN),
+        Some(&H256::repeat_byte(7))
+    );
+    assert_eq!(state.destination_gas.get(&ORIGIN), Some(&200_000));
+    assert_eq!(state.interchain_security_module, Some(ism));
+    assert_eq!(
+        state.interchain_gas_paymaster,
+        Some((igp_program, InterchainGasPaymasterType::Igp(igp_account)))
+    );
+    assert_eq!(state.fee_config, Some(fee_config));
+    assert_eq!(state.owner, Some(new_owner));
+
+    let stale_owner_call = message_with_nonce(
+        body(vec![native_call(
+            set_interchain_security_module_instruction(WARP, ica(), None).unwrap(),
+        )]),
+        4,
+    );
+    assert_instruction_error(
+        test.deliver(&stale_owner_call).await,
+        InstructionError::InvalidArgument,
+    );
+    assert!(!test.delivered(&stale_owner_call).await);
+    assert_eq!(
+        test.token_state().await.interchain_security_module,
+        Some(ism)
+    );
+}
+
+#[tokio::test]
+async fn retries_route_expansion_after_funding_ica() {
+    let mut test = TestContext::new().await;
+    let message = message(body(vec![native_call(
+        enroll_remote_routers_instruction(
+            WARP,
+            ica(),
+            vec![RemoteRouterConfig {
+                domain: ORIGIN,
+                router: Some(H256::repeat_byte(7)),
+            }],
+        )
+        .unwrap(),
+    )]));
+    assert!(test.deliver(&message).await.is_err());
+    assert!(!test.delivered(&message).await);
+    assert!(test.token_state().await.remote_routers.is_empty());
+
+    test.fund(ica(), 1_000_000_000);
+    test.context.warp_to_slot(100).unwrap();
+    test.deliver(&message).await.unwrap();
+    assert_eq!(
+        test.token_state().await.remote_routers.get(&ORIGIN),
+        Some(&H256::repeat_byte(7))
+    );
+    assert!(test.delivered(&message).await);
+}
+
+#[tokio::test]
+async fn transfers_ownership_of_multiple_warp_routes_in_one_message() {
+    let mut test = TestContext::new().await;
+    let new_owner = Pubkey::new_unique();
+    let calls = [WARP, SECOND_WARP]
+        .into_iter()
+        .map(|program_id| {
+            native_call(transfer_ownership_instruction(program_id, ica(), Some(new_owner)).unwrap())
+        })
+        .collect();
+    let message = message(body(calls));
+    test.deliver(&message).await.unwrap();
+    for program_id in [WARP, SECOND_WARP] {
+        let token = Pubkey::find_program_address(hyperlane_token_pda_seeds!(), &program_id).0;
+        let account = test.account(token).await.unwrap();
+        let state = HyperlaneTokenAccount::<NativePlugin>::fetch(&mut account.data.as_slice())
+            .unwrap()
+            .into_inner();
+        assert_eq!(state.owner, Some(new_owner));
+    }
+    assert!(test.delivered(&message).await);
 }
 
 #[tokio::test]

@@ -53,6 +53,7 @@ impl InterchainAccountMessage {
                 ])
             })
             .collect();
+
         let payload = ethabi::encode(&[Token::Array(calls)]);
         [
             &[0],
@@ -69,6 +70,7 @@ impl InterchainAccountMessage {
         if body.len() < 97 || body[0] != 0 {
             return Err(InvalidInstructionData);
         }
+
         let call_type = ParamType::Tuple(vec![
             ParamType::FixedBytes(32),
             ParamType::Uint(256),
@@ -79,6 +81,7 @@ impl InterchainAccountMessage {
         let Some(Token::Array(calls)) = tokens.pop() else {
             return Err(InvalidInstructionData);
         };
+
         let calls = calls
             .into_iter()
             .map(|token| {
@@ -88,6 +91,7 @@ impl InterchainAccountMessage {
                 else {
                     return Err(InvalidInstructionData);
                 };
+
                 Ok(Call {
                     to: H256::from_slice(&to),
                     value: U256(value.0),
@@ -95,6 +99,7 @@ impl InterchainAccountMessage {
                 })
             })
             .collect::<Result<Vec<_>, ProgramError>>()?;
+
         Ok(Self {
             owner: H256::from_slice(&body[1..33]),
             ism: H256::from_slice(&body[33..65]),
