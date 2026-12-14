@@ -5193,7 +5193,11 @@ async fn healthy_websocket_idle_audit_detects_same_count_consensus_reorg() {
             committed,
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert!(!recorded.load(Ordering::SeqCst));
+        tokio::time::advance(Duration::from_secs(2)).await;
         assert!(task.await.unwrap_err().is_panic());
         assert!(recorded.load(Ordering::SeqCst));
     }
@@ -6020,7 +6024,7 @@ async fn single_checkpoint_websocket_skips_idle_reads_and_verifies_pending_inser
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     available.store(2, Ordering::SeqCst);
     wake.notify_one();
     for _ in 0..10 {
@@ -6071,7 +6075,11 @@ async fn healthy_websocket_idle_audit_detects_same_count_single_provider_reorg()
     submitter.checkpoint_syncer = Arc::new(syncer);
     let task = tokio::spawn(submitter.checkpoint_submitter(committed, None));
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(59)).await;
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    assert!(!recorded.load(Ordering::SeqCst));
+    tokio::time::advance(Duration::from_secs(2)).await;
     assert!(task.await.unwrap_err().is_panic());
     assert!(recorded.load(Ordering::SeqCst));
 }

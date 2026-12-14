@@ -663,9 +663,6 @@ impl ValidatorSubmitter {
         let mut tree = CheckpointTree::new(live_tree);
         let mut samples: Option<Vec<Option<CheckpointAtBlock>>> = None;
         let mut last_rpc_audit = tokio::time::Instant::now();
-        // Authenticate a restored nonempty tip immediately. Failed RPC rounds
-        // retry after their backoff instead of entering the idle audit gate.
-        let mut retry_rpc = tree.committed.count() > 0;
         let mut lag_retry_interval = self.checkpoint_lag_retry_interval();
         loop {
             // The single worker is cancelled when the signing task exits.
@@ -675,7 +672,7 @@ impl ValidatorSubmitter {
             }
             let next_index =
                 u32::try_from(tree.committed.count()).expect("Merkle leaf count fits in u32");
-            if samples.is_none() && !retry_rpc {
+            if samples.is_none() {
                 self.wait_for_checkpoint_work(next_index, last_rpc_audit)
                     .await;
             }
@@ -758,7 +755,6 @@ impl ValidatorSubmitter {
                     self.readiness
                         .mark_operation_blocked("checkpoint_consensus_reads");
                     // Notifications never bypass a failed RPC round's backoff.
-                    retry_rpc = true;
                     sleep(self.interval).await;
                     continue;
                 }
@@ -792,11 +788,9 @@ impl ValidatorSubmitter {
                 }
                 CheckpointBatch::WaitingForRpc => {
                     samples = None;
-                    retry_rpc = true;
                     sleep(self.interval).await;
                 }
                 CheckpointBatch::Verified { checkpoint, latest } => {
-                    retry_rpc = false;
                     self.readiness.mark_operation_ready("checkpoint_recovery");
                     if !initial_verification_complete {
                         info!(
@@ -1277,14 +1271,11 @@ impl ValidatorSubmitter {
         };
 
         let mut last_rpc_audit = tokio::time::Instant::now();
-        let mut retry_rpc = tree.count() > 0;
         let mut lag_retry_interval = self.checkpoint_lag_retry_interval();
         loop {
             let next_index = u32::try_from(tree.count()).expect("Merkle leaf count fits in u32");
-            if !retry_rpc {
-                self.wait_for_checkpoint_work(next_index, last_rpc_audit)
-                    .await;
-            }
+            self.wait_for_checkpoint_work(next_index, last_rpc_audit)
+                .await;
             let previous_count = tree.count();
             // Lag by reorg period because this is our correctness checkpoint.
             let latest_checkpoint = call_and_retry_indefinitely(|| {
@@ -1314,7 +1305,6 @@ impl ValidatorSubmitter {
             // In this case, we just sleep a bit until we fetch a new latest checkpoint
             // that at least meets the tree.
             if tree_exceeds_checkpoint(&latest_checkpoint, &tree) {
-                retry_rpc = true;
                 debug!(
                     ?latest_checkpoint,
                     tree_count = tree.count(),
@@ -1323,7 +1313,6 @@ impl ValidatorSubmitter {
                 self.wait_for_checkpoint_lag(&mut lag_retry_interval).await;
                 continue;
             }
-            retry_rpc = false;
             self.submit_checkpoints_until_correctness_checkpoint(&mut tree, &latest_checkpoint)
                 .await;
             if let Some(sender) = snapshots
