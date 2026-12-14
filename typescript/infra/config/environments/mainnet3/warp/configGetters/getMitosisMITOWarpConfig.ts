@@ -9,12 +9,17 @@ import {
 
 import { RouterConfigWithoutOwner } from '../../../../../src/config/warp.js';
 
-// Mitosis (customer) EOA. Still owns the ISMs; the proxyAdmins on both chains
-// were handed off to the customer governance timelocks on 2025-09-23, so
-// proxyAdmin ownership is expected to be the per-chain timelock, not this EOA.
+// Mitosis (customer) EOA. Still owns the ISMs except the bsc fallback routing
+// ISM; the proxyAdmins on both chains were handed off to the customer
+// governance timelocks on 2025-09-23, so proxyAdmin ownership is expected to be
+// the per-chain timelock, not this EOA.
 const mitosisOwner = '0x8f51e8e0Ce90CC1B6E60a3E434c7E63DeaD13612';
 const mitosisTimelockOwner = '0x1248163200964459971c7cC9631909132AD28C27';
 const bscTimelockOwner = '0x1248163214D9A0D6F02932A245370D3fD9613A82';
+// Mitosis 2-of-3 governance Safe on bsc (schedules/executes bsc timelock
+// batches). The EOA transferred the bsc fallback routing ISM to it on
+// 2026-12-13 (tx 0x2c6d29a8d244dfcb97e92415d87a4248870f22cf1ffbfbda0c55a517e7448806).
+const mitosisBscSafeOwner = '0xd55F863AB2Cb0D21F3946c3171aF07eE5Fb53152';
 
 const mitosisBscValidators = [
   '0x340058f071e8376c2ecff219e1e6620deea8a3c7',
@@ -110,7 +115,7 @@ export const getMitosisMITOWarpConfig = async (
       modules: [
         {
           type: IsmType.FALLBACK_ROUTING,
-          owner: mitosisOwner,
+          owner: mitosisBscSafeOwner,
           domains: {
             mitosis: mitosisBscIsmConfig,
           },

@@ -721,6 +721,10 @@ export abstract class BaseSvmSigner
     return { rpc: createRpc(rpcUrl), rpcUrls: [rpcUrl, ...otherRpcUrls] };
   }
 
+  getProvider(): AltVM.IProvider<SvmTransaction> {
+    return this;
+  }
+
   getSignerAddress(): string {
     return this.signer.address;
   }

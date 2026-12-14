@@ -185,3 +185,61 @@ async fn test_transaction_uuid_overwrite_and_multiple_keys() {
         Some(tx_uuid1)
     );
 }
+
+#[tokio::test]
+async fn test_clear_nonce_and_tx_links_clears_both_links_only_for_given_nonce_and_tx() {
+    let (_, _, nonce_db) = tmp_dbs();
+    let signer = Address::random();
+    let nonce = U256::from(5);
+    let tx_uuid = TransactionUuid::random();
+    let other_nonce = U256::from(6);
+    let other_tx_uuid = TransactionUuid::random();
+
+    for (n, uuid) in [(&nonce, &tx_uuid), (&other_nonce, &other_tx_uuid)] {
+        nonce_db
+            .store_transaction_uuid_by_nonce_and_signer_address(n, &signer, uuid)
+            .await
+            .unwrap();
+        nonce_db
+            .store_nonce_by_transaction_uuid(&signer, uuid, n)
+            .await
+            .unwrap();
+    }
+
+    nonce_db
+        .clear_nonce_and_tx_links(&nonce, &signer, &tx_uuid)
+        .await
+        .unwrap();
+
+    // Both links of the given nonce and transaction are cleared.
+    assert_eq!(
+        nonce_db
+            .retrieve_transaction_uuid_by_nonce_and_signer_address(&nonce, &signer)
+            .await
+            .unwrap(),
+        Some(TransactionUuid::default())
+    );
+    assert_eq!(
+        nonce_db
+            .retrieve_nonce_by_transaction_uuid(&signer, &tx_uuid)
+            .await
+            .unwrap(),
+        Some(U256::MAX)
+    );
+
+    // Links of another nonce and transaction are kept.
+    assert_eq!(
+        nonce_db
+            .retrieve_transaction_uuid_by_nonce_and_signer_address(&other_nonce, &signer)
+            .await
+            .unwrap(),
+        Some(other_tx_uuid.clone())
+    );
+    assert_eq!(
+        nonce_db
+            .retrieve_nonce_by_transaction_uuid(&signer, &other_tx_uuid)
+            .await
+            .unwrap(),
+        Some(other_nonce)
+    );
+}

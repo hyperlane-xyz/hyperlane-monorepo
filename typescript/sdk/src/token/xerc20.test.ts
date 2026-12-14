@@ -3,7 +3,7 @@ import chaiAsPromised from 'chai-as-promised';
 import { ethers } from 'ethers';
 import sinon from 'sinon';
 
-import { assert } from '@hyperlane-xyz/utils';
+import { assert, ensure0x, strip0x } from '@hyperlane-xyz/utils';
 
 import { TestChainName } from '../consts/testChains.js';
 import { EIP1967_IMPLEMENTATION_SLOT } from '../deploy/proxy.js';
@@ -11,14 +11,29 @@ import { MultiProvider } from '../providers/MultiProvider.js';
 import { EvmEventLogsReader } from '../rpc/evm/EvmEventLogsReader.js';
 import { GetEventLogsResponse } from '../rpc/evm/types.js';
 import { viemLogFromGetEventLogsResponse } from '../rpc/evm/utils.js';
+import {
+  AEVO_ABSENT_SELECTORS,
+  AEVO_OWNER_SELECTORS,
+  AEVO_SELECTORS,
+  AEVO_USDC_IMPLEMENTATION,
+  AEVO_USDC_PROXY,
+  AEVO_WETH_IMPLEMENTATION,
+  aevoTokenCode,
+  aevoUsdcImplementationSlotValue,
+} from '../test/aevoTokenFixture.js';
 
+import { TokenStandard } from './TokenStandard.js';
 import { XERC20TokenExtraBridgesLimits, XERC20Type } from './types.js';
 import {
+  AEVO_OUTSTANDING_SELECTOR,
+  AEVO_XERC20_SELECTORS,
   BRIDGE_LIMITS_SET_EVENT_SELECTOR,
   CONFIGURATION_CHANGED_EVENT_SELECTOR,
+  XERC20_AEVO_ABI,
 } from './xerc20-abi.js';
 import {
   UnknownXERC20TypeError,
+  deriveEvmXERC20Standard,
   deriveXERC20TokenType,
   getExtraLockBoxConfigs,
   latestConfigurationPerBridge,
@@ -42,15 +57,44 @@ function storageAddress(address: string): string {
   return ethers.utils.hexZeroPad(address, 32);
 }
 
+// A token that carries the four selectors that identify an Aevo token, with
+// and without the getter of what a minter has minted.
+const aevoSelectorsCode = AEVO_XERC20_SELECTORS.map(strip0x).join('');
+const aevoCodeWithoutOutstanding = ensure0x(aevoSelectorsCode);
+const aevoCodeWithOutstanding = ensure0x(
+  `${aevoSelectorsCode}${strip0x(AEVO_OUTSTANDING_SELECTOR)}`,
+);
+
+// A node that is not reachable for a call is no answer to whether the token has
+// the getter, unlike a call that reverts without data.
+const TRANSPORT_FAILURE = Object.assign(new Error('429 Too Many Requests'), {
+  code: 'SERVER_ERROR',
+  status: 429,
+});
+
+// The provider answered with nothing, which is not a revert of the token either.
+const EMPTY_PROVIDER_RESPONSE = new Error('Invalid response from provider');
+
 interface Case {
   name: string;
+  // The token the type is derived for, the proxy at PROXY_ADDRESS unless set.
+  address?: string;
   // Bytecode returned by provider.getCode() keyed by address.
   code: Record<string, string>;
   // Storage values returned by provider.getStorageAt() keyed by slot. When a
   // slot is omitted the stub throws, proving the derivation never reads it.
   storage: Record<string, string>;
   expected: { type: XERC20Type } | { errorIncludes: string };
+  // What the token answers to the call of its outstanding getter, which only
+  // the derivation of the standard of an Aevo token makes. When it is omitted
+  // the stub throws, proving no such call is made.
+  outstanding?: 'answers' | 'reverts' | 'fails' | 'empty';
+  // Set when the type is derived but the standard of the token is not.
+  standardErrorIncludes?: string;
 }
+
+const NO_GETTER_ERROR = (token: string) =>
+  `Unable to derive the standard of ${token}. It carries the Aevo XERC20 limit selectors but not the outstanding getter 0x963aee20`;
 
 const cases: Case[] = [
   {
@@ -121,6 +165,147 @@ const cases: Case[] = [
     expected: { type: XERC20Type.Standard },
   },
   {
+    // The recorded Aevo USDC proxy holds none of the selectors itself, so the
+    // type can only come from the implementation its slot points to.
+    name: 'returns Aevo for the real USDC proxy through its implementation',
+    address: AEVO_USDC_PROXY,
+    code: {
+      [AEVO_USDC_PROXY]: aevoTokenCode(AEVO_USDC_PROXY),
+      [AEVO_USDC_IMPLEMENTATION]: aevoTokenCode(AEVO_USDC_IMPLEMENTATION),
+    },
+    storage: {
+      [EIP1967_IMPLEMENTATION_SLOT]: aevoUsdcImplementationSlotValue(),
+    },
+    outstanding: 'answers',
+    expected: { type: XERC20Type.Aevo },
+  },
+  {
+    // The implementation carries every Aevo selector, so the proxy path must
+    // never be consulted.
+    name: 'returns Aevo for the real WETH implementation without inspecting a proxy',
+    address: AEVO_WETH_IMPLEMENTATION,
+    code: {
+      [AEVO_WETH_IMPLEMENTATION]: aevoTokenCode(AEVO_WETH_IMPLEMENTATION),
+    },
+    storage: {},
+    outstanding: 'answers',
+    expected: { type: XERC20Type.Aevo },
+  },
+  {
+    name: 'prefers Standard over Aevo when both selector sets are present',
+    code: {
+      [PROXY_ADDRESS]: `${aevoTokenCode(AEVO_USDC_IMPLEMENTATION)}${setLimitsSelector}`,
+    },
+    storage: {},
+    expected: { type: XERC20Type.Standard },
+  },
+  {
+    name: 'prefers Velo over Aevo when both selector sets are present',
+    code: {
+      [PROXY_ADDRESS]: `${aevoTokenCode(AEVO_USDC_IMPLEMENTATION)}${setBufferCapSelector}`,
+    },
+    storage: {},
+    expected: { type: XERC20Type.Velo },
+  },
+  {
+    name: 'returns Aevo for a token whose getter answers',
+    code: { [PROXY_ADDRESS]: aevoCodeWithOutstanding },
+    storage: {},
+    outstanding: 'answers',
+    expected: { type: XERC20Type.Aevo },
+  },
+  {
+    // The four selectors identify the type, as they always did, and only the
+    // standard needs the getter the Aevo adapter reads its limits with.
+    name: 'returns Aevo for a token without the outstanding getter, which has no Aevo standard',
+    code: { [PROXY_ADDRESS]: aevoCodeWithoutOutstanding },
+    storage: {},
+    outstanding: 'reverts',
+    expected: { type: XERC20Type.Aevo },
+    standardErrorIncludes: NO_GETTER_ERROR(PROXY_ADDRESS),
+  },
+  {
+    // The bytecode of the proxy carries the management selectors, so the
+    // implementation is never inspected, and the getter is in the
+    // implementation: whether the token has it is what the token answers.
+    name: 'returns Aevo for a proxy that carries the management selectors itself and whose getter answers',
+    code: { [PROXY_ADDRESS]: aevoCodeWithoutOutstanding },
+    storage: {},
+    outstanding: 'answers',
+    expected: { type: XERC20Type.Aevo },
+  },
+  {
+    name: 'returns Aevo for a proxy whose implementation holds the getter',
+    code: {
+      [PROXY_ADDRESS]: '0xdead',
+      [IMPLEMENTATION_ADDRESS]: aevoCodeWithOutstanding,
+    },
+    storage: {
+      [EIP1967_IMPLEMENTATION_SLOT]: storageAddress(IMPLEMENTATION_ADDRESS),
+    },
+    outstanding: 'answers',
+    expected: { type: XERC20Type.Aevo },
+  },
+  {
+    name: 'returns Aevo for a proxy whose implementation lacks the outstanding getter, which has no Aevo standard',
+    code: {
+      [PROXY_ADDRESS]: '0xdead',
+      [IMPLEMENTATION_ADDRESS]: aevoCodeWithoutOutstanding,
+    },
+    storage: {
+      [EIP1967_IMPLEMENTATION_SLOT]: storageAddress(IMPLEMENTATION_ADDRESS),
+    },
+    outstanding: 'reverts',
+    expected: { type: XERC20Type.Aevo },
+    standardErrorIncludes: NO_GETTER_ERROR(PROXY_ADDRESS),
+  },
+  {
+    // A call that cannot be made says nothing of the getter: it is thrown, and
+    // not read as a token without it.
+    name: 'returns Aevo for a token whose getter cannot be called, and fails its standard with the failure of the call',
+    code: { [PROXY_ADDRESS]: aevoCodeWithoutOutstanding },
+    storage: {},
+    outstanding: 'fails',
+    expected: { type: XERC20Type.Aevo },
+    standardErrorIncludes: '429 Too Many Requests',
+  },
+  {
+    name: 'returns Aevo for a token whose getter call gets an empty response from the provider, and fails its standard with that response',
+    code: { [PROXY_ADDRESS]: aevoCodeWithoutOutstanding },
+    storage: {},
+    outstanding: 'empty',
+    expected: { type: XERC20Type.Aevo },
+    standardErrorIncludes: EMPTY_PROVIDER_RESPONSE.message,
+  },
+  {
+    // Standard wins over Aevo, so the missing getter says nothing of it.
+    name: 'prefers Standard over Aevo for a token without the outstanding getter',
+    code: {
+      [PROXY_ADDRESS]: `${aevoCodeWithoutOutstanding}${setLimitsSelector}`,
+    },
+    storage: {},
+    expected: { type: XERC20Type.Standard },
+  },
+  {
+    // Missing one selector means the token cannot be read and written through
+    // the Aevo interface, so it is not taken for one.
+    name: 'throws when only some of the Aevo selectors are present',
+    code: {
+      [PROXY_ADDRESS]: ensure0x(
+        AEVO_XERC20_SELECTORS.slice(1).map(strip0x).join(''),
+      ),
+    },
+    storage: {
+      [EIP1967_IMPLEMENTATION_SLOT]: storageAddress(
+        ethers.constants.AddressZero,
+      ),
+    },
+    expected: {
+      errorIncludes:
+        'does not implement Standard, Velodrome or Aevo XERC20 interface',
+    },
+  },
+  {
     // Nothing behind the address to inspect, so the zero implementation must
     // not be fetched as though it were one.
     name: 'throws when the implementation slot is empty',
@@ -132,7 +317,7 @@ const cases: Case[] = [
     },
     expected: {
       errorIncludes:
-        'does not implement Standard or Velodrome XERC20 interface',
+        'does not implement Standard, Velodrome or Aevo XERC20 interface',
     },
   },
   {
@@ -147,7 +332,7 @@ const cases: Case[] = [
     },
     expected: {
       errorIncludes:
-        'does not implement Standard or Velodrome XERC20 interface',
+        'does not implement Standard, Velodrome or Aevo XERC20 interface',
     },
   },
   {
@@ -157,7 +342,68 @@ const cases: Case[] = [
     storage: {},
     expected: { errorIncludes: 'Contract has no bytecode' },
   },
+  {
+    // The slot points to an address that holds nothing, so there is no
+    // implementation to inspect, which says nothing of the type of the token.
+    name: 'throws when the implementation of the proxy has no bytecode',
+    code: { [PROXY_ADDRESS]: '0xdead', [IMPLEMENTATION_ADDRESS]: '0x' },
+    storage: {
+      [EIP1967_IMPLEMENTATION_SLOT]: storageAddress(IMPLEMENTATION_ADDRESS),
+    },
+    expected: {
+      errorIncludes: `Its EIP-1967 implementation ${IMPLEMENTATION_ADDRESS} has no bytecode`,
+    },
+  },
 ];
+
+// Answers the code and storage reads of the case, and throws for any other.
+function stubChain(
+  sandbox: sinon.SinonSandbox,
+  multiProvider: MultiProvider,
+  c: Case,
+): void {
+  const provider = multiProvider.getProvider(TestChainName.test1);
+
+  sandbox.stub(provider, 'getCode').callsFake(async (addressOrName) => {
+    const target = await addressOrName;
+    const code = c.code[target];
+    if (code === undefined) {
+      throw new Error(`Unexpected getCode call for ${target}`);
+    }
+    return code;
+  });
+  sandbox
+    .stub(provider, 'getStorageAt')
+    .callsFake(async (_addressOrName, position) => {
+      const slot = await position;
+      const value = typeof slot === 'string' ? c.storage[slot] : undefined;
+      if (value === undefined) {
+        throw new Error(`Unexpected getStorageAt call for slot ${slot}`);
+      }
+      return value;
+    });
+  sandbox.stub(provider, 'call').callsFake(async (transaction) => {
+    const to = await transaction.to;
+    const data = await transaction.data;
+    if (
+      c.outstanding === undefined ||
+      to !== (c.address ?? PROXY_ADDRESS) ||
+      typeof data !== 'string' ||
+      !data.startsWith(AEVO_OUTSTANDING_SELECTOR)
+    ) {
+      throw new Error(`Unexpected call to ${to} with ${data}`);
+    }
+    if (c.outstanding === 'fails') throw TRANSPORT_FAILURE;
+    if (c.outstanding === 'empty') throw EMPTY_PROVIDER_RESPONSE;
+    if (c.outstanding === 'reverts') {
+      throw Object.assign(new Error('call revert exception'), {
+        code: 'CALL_EXCEPTION',
+        data: '0x',
+      });
+    }
+    return ethers.utils.hexZeroPad('0x00', 32);
+  });
+}
 
 describe('deriveXERC20TokenType', () => {
   let sandbox: sinon.SinonSandbox;
@@ -174,32 +420,13 @@ describe('deriveXERC20TokenType', () => {
 
   for (const c of cases) {
     it(c.name, async () => {
-      const provider = multiProvider.getProvider(TestChainName.test1);
-
-      sandbox.stub(provider, 'getCode').callsFake(async (addressOrName) => {
-        const target = await addressOrName;
-        const code = c.code[target];
-        if (code === undefined) {
-          throw new Error(`Unexpected getCode call for ${target}`);
-        }
-        return code;
-      });
-      sandbox
-        .stub(provider, 'getStorageAt')
-        .callsFake(async (_addressOrName, position) => {
-          const slot = await position;
-          const value = typeof slot === 'string' ? c.storage[slot] : undefined;
-          if (value === undefined) {
-            throw new Error(`Unexpected getStorageAt call for slot ${slot}`);
-          }
-          return value;
-        });
+      stubChain(sandbox, multiProvider, c);
 
       if ('type' in c.expected) {
         const type = await deriveXERC20TokenType(
           multiProvider,
           TestChainName.test1,
-          PROXY_ADDRESS,
+          c.address ?? PROXY_ADDRESS,
         );
         expect(type).to.equal(c.expected.type);
       } else {
@@ -208,7 +435,7 @@ describe('deriveXERC20TokenType', () => {
           await deriveXERC20TokenType(
             multiProvider,
             TestChainName.test1,
-            PROXY_ADDRESS,
+            c.address ?? PROXY_ADDRESS,
           );
         } catch (e) {
           if (e instanceof Error) {
@@ -220,6 +447,145 @@ describe('deriveXERC20TokenType', () => {
       }
     });
   }
+});
+
+describe('deriveEvmXERC20Standard', () => {
+  let sandbox: sinon.SinonSandbox;
+  let multiProvider: MultiProvider;
+
+  beforeEach(() => {
+    sandbox = sinon.createSandbox();
+    multiProvider = MultiProvider.createTestMultiProvider();
+  });
+
+  afterEach(() => {
+    sandbox.restore();
+  });
+
+  const standardOf: Record<XERC20Type, TokenStandard> = {
+    [XERC20Type.Standard]: TokenStandard.EvmHypXERC20,
+    [XERC20Type.Velo]: TokenStandard.EvmHypVSXERC20,
+    [XERC20Type.Aevo]: TokenStandard.EvmHypAevoXERC20,
+  };
+
+  // The standard follows the type of the token, and a token of no known type
+  // keeps the standard of an xERC20 router instead of failing the export. A
+  // token that cannot be read at all is no answer, and is rejected, as is an
+  // Aevo token the Aevo adapter could not read the limits of.
+  function rejection(c: Case): string | undefined {
+    if (c.standardErrorIncludes !== undefined) return c.standardErrorIncludes;
+    return 'errorIncludes' in c.expected &&
+      c.expected.errorIncludes.includes('has no bytecode')
+      ? c.expected.errorIncludes
+      : undefined;
+  }
+
+  function expectedStandard(c: Case): TokenStandard {
+    return 'type' in c.expected
+      ? standardOf[c.expected.type]
+      : TokenStandard.EvmHypXERC20;
+  }
+
+  for (const { outstanding, failure } of [
+    { outstanding: 'fails', failure: TRANSPORT_FAILURE },
+    { outstanding: 'empty', failure: EMPTY_PROVIDER_RESPONSE },
+  ]) {
+    it(`rethrows ${failure.message} of the call of the getter as it is, not as a token without it`, async () => {
+      const c = cases.find((c) => c.outstanding === outstanding);
+      assert(c, 'Expected a case whose getter cannot be called');
+      stubChain(sandbox, multiProvider, c);
+
+      await expect(
+        deriveEvmXERC20Standard(
+          multiProvider,
+          TestChainName.test1,
+          c.address ?? PROXY_ADDRESS,
+        ),
+      ).to.be.rejectedWith(failure);
+    });
+  }
+
+  for (const c of cases) {
+    const rejected = rejection(c);
+
+    it(`${c.name}: ${rejected === undefined ? expectedStandard(c) : 'is rejected'}`, async () => {
+      stubChain(sandbox, multiProvider, c);
+      const derive = deriveEvmXERC20Standard(
+        multiProvider,
+        TestChainName.test1,
+        c.address ?? PROXY_ADDRESS,
+      );
+
+      if (rejected === undefined) {
+        expect(await derive).to.equal(expectedStandard(c));
+      } else {
+        await expect(derive).to.be.rejectedWith(rejected);
+      }
+    });
+  }
+});
+
+describe('Aevo token fixture', () => {
+  const aevoSelectors = Object.values(AEVO_SELECTORS);
+  const absentSelectors = AEVO_ABSENT_SELECTORS;
+
+  it('detects on the selectors the Aevo adapter encodes', () => {
+    expect(AEVO_XERC20_SELECTORS).to.have.members(aevoSelectors);
+  });
+
+  // The owner of the token is read and handed over through two more functions,
+  // which do not identify it.
+  it('encodes the owner functions with the selectors the token carries', () => {
+    const abi = new ethers.utils.Interface(XERC20_AEVO_ABI);
+
+    expect(abi.getSighash('owner')).to.equal(AEVO_OWNER_SELECTORS.owner);
+    expect(abi.getSighash('setOwner')).to.equal(AEVO_OWNER_SELECTORS.setOwner);
+    for (const selector of Object.values(AEVO_OWNER_SELECTORS)) {
+      expect(AEVO_XERC20_SELECTORS).to.not.include(selector);
+    }
+  });
+
+  for (const implementation of [
+    AEVO_USDC_IMPLEMENTATION,
+    AEVO_WETH_IMPLEMENTATION,
+  ]) {
+    it(`carries every Aevo selector and no Standard or Velodrome one in ${implementation}`, () => {
+      const code = aevoTokenCode(implementation);
+      for (const selector of aevoSelectors) {
+        expect(code).to.include(strip0x(selector));
+      }
+      for (const selector of absentSelectors) {
+        expect(code).to.not.include(strip0x(selector));
+      }
+    });
+
+    it(`carries the outstanding getter in ${implementation}`, () => {
+      expect(aevoTokenCode(implementation)).to.include('963aee20');
+    });
+
+    it(`carries owner() and setOwner(address) in ${implementation}`, () => {
+      const code = aevoTokenCode(implementation);
+      for (const selector of Object.values(AEVO_OWNER_SELECTORS)) {
+        expect(code).to.include(strip0x(selector));
+      }
+    });
+  }
+
+  it('records a proxy that holds none of the selectors itself', () => {
+    const code = aevoTokenCode(AEVO_USDC_PROXY);
+    expect((code.length - 2) / 2).to.equal(657);
+    for (const selector of [
+      ...aevoSelectors,
+      ...absentSelectors,
+      AEVO_OUTSTANDING_SELECTOR,
+    ]) {
+      expect(code).to.not.include(strip0x(selector));
+    }
+  });
+
+  it('pins the selector of the outstanding getter', () => {
+    expect(AEVO_OUTSTANDING_SELECTOR).to.equal('0x963aee20');
+  });
 });
 
 describe('UnknownXERC20TypeError', () => {
@@ -256,6 +622,32 @@ describe('UnknownXERC20TypeError', () => {
     }
 
     expect(thrown).to.be.instanceOf(UnknownXERC20TypeError);
+  });
+
+  it('is not thrown when the implementation of the proxy has no bytecode', async () => {
+    const provider = multiProvider.getProvider(TestChainName.test1);
+    sandbox
+      .stub(provider, 'getCode')
+      .callsFake(async (address) =>
+        (await address) === IMPLEMENTATION_ADDRESS ? '0x' : '0xdead',
+      );
+    sandbox
+      .stub(provider, 'getStorageAt')
+      .resolves(storageAddress(IMPLEMENTATION_ADDRESS));
+
+    let thrown: unknown;
+    try {
+      await deriveXERC20TokenType(
+        multiProvider,
+        TestChainName.test1,
+        PROXY_ADDRESS,
+      );
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).to.be.instanceOf(Error);
+    expect(thrown).to.not.be.instanceOf(UnknownXERC20TypeError);
   });
 
   it('is not thrown when the bytecode cannot be read at all', async () => {
@@ -611,6 +1003,47 @@ describe('getExtraLockBoxConfigs', () => {
       expect(result).to.deep.equal(c.expected);
     });
   }
+
+  describe('of an Aevo token', () => {
+    interface Case {
+      name: string;
+      type: XERC20Type | undefined;
+    }
+
+    // Which other contracts may mint an Aevo token is not modelled, so nothing
+    // is scanned and no limit is read, whether the caller knew the type or not.
+    const cases: Case[] = [
+      {
+        name: 'answers none when the caller passes the type',
+        type: XERC20Type.Aevo,
+      },
+      { name: 'answers none when it derives the type', type: undefined },
+    ];
+
+    for (const c of cases) {
+      it(c.name, async () => {
+        const provider = multiProvider.getProvider(TestChainName.test1);
+        sandbox
+          .stub(provider, 'getCode')
+          .resolves(aevoTokenCode(AEVO_USDC_IMPLEMENTATION));
+        sandbox.stub(provider, 'call').rejects(new Error('Unexpected call'));
+        sandbox
+          .stub(EvmEventLogsReader.prototype, 'getLogsByTopic')
+          .rejects(new Error('Unexpected log read'));
+
+        const result = await getExtraLockBoxConfigs({
+          chain: TestChainName.test1,
+          xERC20Address: XERC20_ADDRESS,
+          multiProvider,
+          warpRouteAddress: WARP_ROUTER,
+          type: c.type,
+        });
+
+        expect(result).to.deep.equal([]);
+        sinon.assert.notCalled(deploymentBlock);
+      });
+    }
+  });
 
   interface TopicCase {
     name: string;

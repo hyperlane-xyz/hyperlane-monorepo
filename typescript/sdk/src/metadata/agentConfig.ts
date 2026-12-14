@@ -852,6 +852,9 @@ export const ScraperAgentConfigSchema = AgentConfigSchema.extend({
 
 export type ScraperConfig = z.infer<typeof ScraperAgentConfigSchema>;
 
+const PUBLIC_EXPLORER_WEBSOCKET_URL =
+  'wss://explorer-api.hyperlane.xyz/validators';
+
 export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
   db: z
     .string()
@@ -931,11 +934,31 @@ export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
   lightweight: z
     .never()
     .optional()
-    .describe('Removed: RPC indexing is required.'),
+    .describe(
+      'Removed. Use allowRpcIndexingFallback: false with explorerApiUrl to avoid routine RPC log indexing.',
+    ),
   leightweigt: z
     .never()
     .optional()
-    .describe('Removed: RPC indexing is required.'),
+    .describe(
+      'Removed. Use allowRpcIndexingFallback: false with explorerApiUrl to avoid routine RPC log indexing.',
+    ),
+  skipAnnounce: z
+    .boolean()
+    .optional()
+    .describe(
+      'Test only. Skip on-chain announcement. With a verified on-chain frontier, publish from its tip and skip pre-start history. Otherwise use normal sync.',
+    ),
+  allowRpcIndexingFallback: z
+    .boolean()
+    .optional()
+    .describe(
+      'Allow routine RPC insertion indexing when Explorer is unavailable. Defaults to true. When false, a healthy WebSocket waits for missing Explorer pages and historical fill retries Explorer. Root mismatches and WebSocket session failures can still use RPC logs. Checkpoint verification always uses configured RPCs.',
+    ),
+  explorerApiUrl: z
+    .url({ protocol: /^https?$/ })
+    .optional()
+    .describe('Explorer GraphQL endpoint for confirmed Merkle insertions.'),
   websocketUrl: z
     .url()
     .refine((url) => WEBSOCKET_URL_PREFIX_REGEX.test(url), {
@@ -955,8 +978,24 @@ export const ValidatorAgentConfigSchema = AgentConfigSchema.extend({
     }, 'Must use /validators without query parameters')
     .optional()
     .describe(
-      'Live Merkle tree insertions from /validators without query parameters. RPC indexes history and recovers gaps before an RPC-verified live-start handoff. Checkpoint roots are verified through configured RPCs before signing.',
+      'Live Merkle tree insertions from /validators without query parameters. Explorer or RPC supplies history before an RPC-verified live-start handoff. Checkpoint roots are verified through configured RPCs before signing.',
     ),
+}).superRefine((config, ctx) => {
+  // Mirror the validator: only the public WebSocket implies a GraphQL endpoint.
+  // Unset websocketUrl depends on the origin domain type, which Rust checks.
+  if (
+    config.allowRpcIndexingFallback === false &&
+    !config.explorerApiUrl &&
+    config.websocketUrl &&
+    config.websocketUrl !== PUBLIC_EXPLORER_WEBSOCKET_URL
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['explorerApiUrl'],
+      message:
+        'Set explorerApiUrl when allowRpcIndexingFallback is false with a custom websocketUrl',
+    });
+  }
 });
 
 export type ValidatorConfig = z.infer<typeof ValidatorAgentConfigSchema>;

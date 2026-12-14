@@ -34,7 +34,10 @@ export function createFeeWriter(
 ): FeeWriter | null {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
   const artifactManager: IRawFeeArtifactManager | null =
-    protocolProvider.createFeeArtifactManager(chainMetadata, context);
+    protocolProvider.createFeeArtifactManager(chainMetadata, {
+      knownRoutersPerDomain: context.knownRoutersPerDomain,
+      readProvider: signer.getProvider(),
+    });
 
   if (!artifactManager) {
     return null;

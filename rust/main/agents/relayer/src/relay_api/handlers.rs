@@ -19,6 +19,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 use crate::msg::{
+    message_filters::{MessageFilters, Rejection},
     pending_message::{MessageContext, PendingMessage},
     QueueOperationBatch,
 };
@@ -204,10 +205,7 @@ pub struct ServerState {
     rate_limiter: Option<Arc<RwLock<RateLimiter>>>,
     tx_hash_cache: Option<Arc<Mutex<TxHashCache>>>,
     cors_origins: Vec<String>,
-    message_whitelist: Option<Arc<crate::settings::matching_list::MatchingList>>,
-    message_blacklist: Option<Arc<crate::settings::matching_list::MatchingList>>,
-    address_blacklist: Option<Arc<crate::msg::blacklist::AddressBlacklist>>,
-    runtime_denylist: Option<Arc<crate::msg::runtime_denylist::RuntimeDenylist>>,
+    message_filters: MessageFilters,
 }
 
 impl ServerState {
@@ -229,10 +227,7 @@ impl ServerState {
             rate_limiter: None,
             tx_hash_cache: None,
             cors_origins: Vec::new(),
-            message_whitelist: None,
-            message_blacklist: None,
-            address_blacklist: None,
-            runtime_denylist: None,
+            message_filters: MessageFilters::default(),
         }
     }
 
@@ -259,35 +254,8 @@ impl ServerState {
         self
     }
 
-    pub fn with_message_whitelist(
-        mut self,
-        whitelist: Arc<crate::settings::matching_list::MatchingList>,
-    ) -> Self {
-        self.message_whitelist = Some(whitelist);
-        self
-    }
-
-    pub fn with_message_blacklist(
-        mut self,
-        blacklist: Arc<crate::settings::matching_list::MatchingList>,
-    ) -> Self {
-        self.message_blacklist = Some(blacklist);
-        self
-    }
-
-    pub fn with_runtime_denylist(
-        mut self,
-        denylist: Arc<crate::msg::runtime_denylist::RuntimeDenylist>,
-    ) -> Self {
-        self.runtime_denylist = Some(denylist);
-        self
-    }
-
-    pub fn with_address_blacklist(
-        mut self,
-        blacklist: Arc<crate::msg::blacklist::AddressBlacklist>,
-    ) -> Self {
-        self.address_blacklist = Some(blacklist);
+    pub fn with_message_filters(mut self, filters: MessageFilters) -> Self {
+        self.message_filters = filters;
         self
     }
 }
@@ -684,51 +652,20 @@ async fn relay_work(
             "Classified message app context"
         );
 
-        // Apply message filtering (whitelist, blacklist, address blacklist)
-        if let Some(whitelist) = &state.message_whitelist {
-            if !whitelist.msg_matches(&extracted.message, true) {
-                warn!(message_id = ?extracted.message_id, "Rejecting message not on whitelist");
-                state.record_failure("message_not_whitelisted");
-                return Err(ServerError::InvalidRequest(
-                    "Message not whitelisted".to_string(),
-                ));
-            }
-        }
-
-        if let Some(blacklist) = &state.message_blacklist {
-            if blacklist.msg_matches(&extracted.message, false) {
-                warn!(message_id = ?extracted.message_id, "Rejecting blacklisted message");
-                state.record_failure("message_blacklisted");
-                return Err(ServerError::InvalidRequest(
-                    "Message blacklisted".to_string(),
-                ));
-            }
-        }
-
-        if let Some(blacklist) = &state.address_blacklist {
-            if let Some(blacklisted_address) =
-                blacklist.find_blacklisted_address(&extracted.message)
-            {
-                warn!(
-                    message_id = ?extracted.message_id,
-                    address = %hex::encode(blacklisted_address),
-                    "Rejecting message involving blacklisted address"
-                );
-                state.record_failure("message_blacklisted_address");
-                return Err(ServerError::InvalidRequest("Message rejected".to_string()));
-            }
-        }
-
-        if let Some(denylist) = &state.runtime_denylist {
-            if let Some(reason) = denylist.deny_reason_for_message(&extracted.message) {
-                warn!(
-                    message_id = ?extracted.message_id,
-                    %reason,
-                    "Rejecting message matching runtime denylist"
-                );
-                state.record_failure("message_runtime_denylisted");
-                return Err(ServerError::InvalidRequest("Message rejected".to_string()));
-            }
+        if let Some(rejection) = state.message_filters.rejection(&extracted.message).await {
+            let (metric, error) = match &rejection {
+                Rejection::NotWhitelisted => ("message_not_whitelisted", "Message not whitelisted"),
+                Rejection::Blacklisted => ("message_blacklisted", "Message blacklisted"),
+                Rejection::AddressBlacklisted(_) => {
+                    ("message_blacklisted_address", "Message rejected")
+                }
+                Rejection::RuntimeDenylisted(_) | Rejection::OriginSignerDenylisted(_) => {
+                    ("message_runtime_denylisted", "Message rejected")
+                }
+            };
+            warn!(message_id = ?extracted.message_id, ?rejection, "Rejecting message");
+            state.record_failure(metric);
+            return Err(ServerError::InvalidRequest(error.to_string()));
         }
 
         let send_channel = send_channels

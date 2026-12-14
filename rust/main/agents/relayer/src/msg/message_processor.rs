@@ -10,14 +10,12 @@ use futures::future::join_all;
 use futures_util::future::try_join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use maplit::hashmap;
-use num_traits::Zero;
 use prometheus::{IntCounterVec, IntGaugeVec};
-use tokio::sync::MutexGuard;
 use tokio::sync::{broadcast::Sender, mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_metrics::TaskMonitor;
-use tracing::{debug, error, info, info_span, instrument, trace, warn, Instrument};
+use tracing::{debug, error, info_span, instrument, trace, warn, Instrument};
 
 use hyperlane_base::db::{HyperlaneDb, HyperlaneRocksDB};
 use hyperlane_base::CoreMetrics;
@@ -26,9 +24,7 @@ use hyperlane_core::{
     ConfirmReason, HyperlaneDomain, HyperlaneDomainProtocol, PendingOperationResult,
     PendingOperationStatus, QueueOperation, QueuePrepareResult, ReprepareReason, SubmissionStage,
 };
-use lander::{
-    DispatcherEntrypoint, Entrypoint, FullPayload, LanderError, PayloadStatus, PayloadUuid,
-};
+use lander::{DispatcherEntrypoint, Entrypoint, FullPayload, PayloadUuid};
 
 use crate::msg::pending_message::CONFIRM_DELAY;
 use crate::server::operations::message_retry::MessageRetryRequest;
@@ -354,26 +350,6 @@ impl MessageProcessor {
                     self.metrics.clone(),
                     self.db.clone(),
                     self.lander_denylist.clone(),
-                ),
-            ))
-            .expect("spawning tokio task from Builder is infallible")
-    }
-
-    #[allow(unused)]
-    fn create_lander_confirm_task(&self, entrypoint: Arc<DispatcherEntrypoint>) -> JoinHandle<()> {
-        let name = Self::task_name("confirm_lander::", &self.domain);
-        tokio::task::Builder::new()
-            .name(&name)
-            .spawn(TaskMonitor::instrument(
-                &self.task_monitor,
-                confirm_lander_task(
-                    entrypoint,
-                    self.domain.clone(),
-                    self.prepare_queue.clone(),
-                    self.confirm_queue.clone(),
-                    self.max_batch_size,
-                    self.metrics.clone(),
-                    self.db.clone(),
                 ),
             ))
             .expect("spawning tokio task from Builder is infallible")
@@ -1015,140 +991,6 @@ async fn confirm_classic_task<E: Entrypoint + Send + Sync + 'static>(
             sleep(CONFIRM_POLL_INTERVAL).await;
         }
     }
-}
-
-// TODO this function should be revisited in depth when we decide to re-enable Lander for
-// TODO confirmation stage of MessageProcessor, since the logic here
-// TODO does not take into account the payloads which were reverted as part of a batch.
-#[instrument(skip_all, fields(%domain))]
-async fn confirm_lander_task(
-    entrypoint: Arc<DispatcherEntrypoint>,
-    domain: HyperlaneDomain,
-    prepare_queue: OpQueue,
-    mut confirm_queue: OpQueue,
-    max_batch_size: u32,
-    metrics: MessageProcessorMetrics,
-    db: Arc<dyn HyperlaneDb>,
-) {
-    let recv_limit = max_batch_size as usize;
-    loop {
-        // Pick the next message to try confirming.
-        let batch = confirm_queue.pop_many(recv_limit).await;
-
-        if batch.is_empty() {
-            // queue is empty so give some time before checking again to prevent burning CPU
-            sleep(Duration::from_millis(200)).await;
-            continue;
-        }
-        // cannot use `join_all` here because db reads are blocking
-        let payload_uuid_results = batch
-            .into_iter()
-            .map(|op| {
-                let message_id = op.id();
-                (op, db.retrieve_payload_uuids_by_message_id(&message_id))
-            })
-            .collect::<Vec<_>>();
-
-        let payload_status_result_futures = payload_uuid_results
-            .into_iter()
-            .map(|(op, result)| async {
-                let message_id = op.id();
-                match result {
-                    Ok(Some(ids)) if !ids.is_empty() => {
-                        let op_futures = ids
-                            .into_iter()
-                            .map(|id| async {
-                                let status = entrypoint.payload_status(id.clone()).await;
-                                (id, status)
-                            })
-                            .collect::<Vec<_>>();
-                        let op_results = join_all(op_futures).await;
-                        Some((op, op_results))
-                    }
-                    Ok(Some(_)) | Ok(None) | Err(_) => {
-                        debug!(?op, ?message_id, "No payload uuid found for message id",);
-                        send_back_on_failed_submission(
-                            op,
-                            prepare_queue.clone(),
-                            &metrics,
-                            Some(&ReprepareReason::ErrorRetrievingPayloadUuids),
-                        )
-                        .await;
-                        None
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let payload_status_results = join_all(payload_status_result_futures)
-            .await
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-
-        let confirmed_operations = Arc::new(Mutex::new(0));
-        let confirm_futures = payload_status_results
-            .into_iter()
-            .map(|(op, status_results)| async {
-                let status_results_len = status_results.len();
-                let successes = filter_status_results(status_results);
-
-                if status_results_len > successes.len() {
-                    warn!(?op, "Error retrieving payload status",);
-                    send_back_on_failed_submission(
-                        op,
-                        prepare_queue.clone(),
-                        &metrics,
-                        Some(&ReprepareReason::ErrorRetrievingPayloadStatus),
-                    )
-                    .await;
-                    return;
-                }
-
-                let finalized = !successes.iter().any(|(_, status)| !status.is_finalized());
-
-                if finalized {
-                    {
-                        let mut lock: MutexGuard<i32> = confirmed_operations.lock().await;
-                        *lock = lock.saturating_add(1);
-                    }
-                    confirm_operation(
-                        op,
-                        domain.clone(),
-                        prepare_queue.clone(),
-                        confirm_queue.clone(),
-                        metrics.clone(),
-                    )
-                    .await;
-                } else {
-                    info!(?op, ?successes, "Operation not finalized yet");
-                    process_confirm_result(
-                        op,
-                        prepare_queue.clone(),
-                        confirm_queue.clone(),
-                        metrics.clone(),
-                        PendingOperationResult::Confirm(ConfirmReason::SubmittedBySelf),
-                    )
-                    .await;
-                }
-            })
-            .collect::<Vec<_>>();
-        let _ = join_all(confirm_futures).await;
-        if confirmed_operations.lock().await.is_zero() {
-            // None of the operations are ready, so wait for a little bit
-            // before checking again to prevent burning CPU
-            sleep(Duration::from_millis(500)).await;
-        }
-    }
-}
-
-fn filter_status_results(
-    status_results: Vec<(PayloadUuid, Result<PayloadStatus, LanderError>)>,
-) -> Vec<(PayloadUuid, PayloadStatus)> {
-    status_results
-        .into_iter()
-        .filter_map(|(id, result)| Some((id, result.ok()?)))
-        .collect::<Vec<_>>()
 }
 
 async fn confirm_operation(

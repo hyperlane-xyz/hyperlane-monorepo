@@ -13,14 +13,12 @@ use prometheus::{
 };
 use tokio::sync::RwLock;
 
-use ethers_prometheus::middleware::MiddlewareMetrics;
 use hyperlane_core::{HyperlaneDomain, H160};
 use hyperlane_metric::prometheus_metric::PrometheusClientMetrics;
 
 use crate::cache::MeteredCacheMetrics;
 use crate::metrics::{
     cache::create_cache_metrics, json_rpc_client::create_json_rpc_client_metrics,
-    provider::create_provider_metrics,
 };
 
 /// Macro to prefix a string with the namespace.
@@ -82,9 +80,6 @@ pub struct CoreMetrics {
     /// quorum provider.
     client_metrics: OnceLock<PrometheusClientMetrics>,
     cache_metrics: OnceLock<MeteredCacheMetrics>,
-
-    /// Set of provider-specific metrics. These only need to get created once.
-    provider_metrics: OnceLock<MiddlewareMetrics>,
 
     /// Metrics that are used to observe validator sets.
     pub validator_metrics: ValidatorObservabilityMetricManager,
@@ -445,7 +440,6 @@ impl CoreMetrics {
             chain_init_latency,
 
             client_metrics: OnceLock::new(),
-            provider_metrics: OnceLock::new(),
             cache_metrics: OnceLock::new(),
 
             validator_metrics: ValidatorObservabilityMetricManager::new(
@@ -457,15 +451,6 @@ impl CoreMetrics {
     /// Get the prometheus registry for this core metrics instance.
     pub fn registry(&self) -> Registry {
         self.registry.clone()
-    }
-
-    /// Create the provider metrics attached to this core metrics instance.
-    pub fn provider_metrics(&self) -> MiddlewareMetrics {
-        self.provider_metrics
-            .get_or_init(|| {
-                create_provider_metrics(self).expect("Failed to create provider metrics!")
-            })
-            .clone()
     }
 
     /// Create the json rpc provider metrics attached to this core metrics

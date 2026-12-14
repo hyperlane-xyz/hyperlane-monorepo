@@ -561,7 +561,12 @@
       "quotedCalls": "0xe38E2E3B4d9Aef4556e62e4D2B1e6Fc155bCc985",
       "universalRouter": "0x52dd779c1b5eeb54d5f218EfA72D52117ca04115",
       "interchainAccountRouterV3": "0xD61F078592CeD81449a7405d837Ff1B963b830EA",
-      "quotedCallsV3": "0x7411773a3Fe643CAc5F3af5794dF7D1BdC24a670"
+      "quotedCallsV3": "0x7411773a3Fe643CAc5F3af5794dF7D1BdC24a670",
+      "transactionOverrides": {
+        "priorityFeePercentile": 50,
+        "minPriorityFeePerGas": 50000000,
+        "priorityFeeEscalationFloor": 1000000000
+      }
     },
     "fraxtal": {
       "aggregationHook": "0xa37d61cda0De8096F03d08897Bb1c43E654bdc32",
@@ -791,7 +796,10 @@
       "technicalStack": "other",
       "quotedCalls": "0x9a5eEF9010ea9C3418dc01B1b92da3cA3D5ca03C",
       "interchainAccountRouterV3": "0x4974e1e9576BC4381d3368A0eB6Ef82E24c8b495",
-      "quotedCallsV3": "0xdf78607Cc222Ef72D803000bD7c05A80f22B2f9b"
+      "quotedCallsV3": "0xdf78607Cc222Ef72D803000bD7c05A80f22B2f9b",
+      "transactionOverrides": {
+        "priorityFeeCap": 500000000
+      }
     },
     "lukso": {
       "aggregationHook": "0xCdc658e149534058B2d7798807571205cA6763f9",
@@ -3406,7 +3414,13 @@
       },
       "quotedCalls": "0x3F644D1ACd89848BcA7003D537ebA6Eb02417232",
       "interchainAccountRouterV3": "0xdFdf9b8B608e7d2bF7fC2E464c1cDd284ec43858",
-      "quotedCallsV3": "0xA205e9979e0beE2fBD1DD23e702cA98a118BCd5c"
+      "quotedCallsV3": "0xA205e9979e0beE2fBD1DD23e702cA98a118BCd5c",
+      "availability": {
+        "reasons": [
+          "deprecated"
+        ],
+        "status": "disabled"
+      }
     },
     "stable": {
       "blockExplorers": [
@@ -3533,7 +3547,7 @@
     "citrea": {
       "blockExplorers": [
         {
-          "apiUrl": "https://explorer.mainnet.citrea.xyz/api",
+          "apiUrl": "https://explorer-api.mainnet.citrea.xyz/api",
           "family": "blockscout",
           "name": "Citrea Explorer",
           "url": "https://explorer.mainnet.citrea.xyz"
@@ -3594,7 +3608,8 @@
       },
       "quotedCalls": "0x23D5c752a43F6A2562449197E57977ebC643C28c",
       "interchainAccountRouterV3": "0xD7392157C877391C0d3f935545914750d99EcAf8",
-      "quotedCallsV3": "0x531b723c76b66637100E10e2566e6574B30086E6"
+      "quotedCallsV3": "0x531b723c76b66637100E10e2566e6574B30086E6",
+      "batchContractAddress": "0x05a8D5b24d54f9e37B3646ded7fC984c6B04331a"
     },
     "eni": {
       "blockExplorers": [
@@ -3857,6 +3872,7 @@
       "quotedCalls": "0x3CBCa631A797fd4c6332Cd4435C92065AFb57ef8",
       "interchainAccountRouterV3": "0x5D095B73B82785Ba6B1E3B67476e9bE02515C296",
       "quotedCallsV3": "0xD126Ed458a6eD624AeE125Ef2F5285E80CEe980D",
+      "batchContractAddress": "0x0010C847707F5854223F42d3Ff3afCe535533E2b",
       "transactionOverrides": {
         "gasPrice": 1000000000000
       }
@@ -4276,7 +4292,8 @@
         "from": 16032
       },
       "interchainAccountRouterV3": "0x0991d28C3a7D3e292a7ca0FbF5168468DBfA3242",
-      "quotedCallsV3": "0x549F241472FccdA169E3202048aE2241231A7772"
+      "quotedCallsV3": "0x549F241472FccdA169E3202048aE2241231A7772",
+      "batchContractAddress": "0x83f647970B213675412b76e1cCDB55D0e35365fD"
     },
     "arc": {
       "blockExplorers": [
@@ -4571,7 +4588,8 @@
       "domainId": 201400007,
       "gasCurrencyCoinGeckoId": "ethereum",
       "index": {
-        "from": 81612
+        "from": 81612,
+        "chunk": 999
       },
       "name": "collect",
       "nativeToken": {

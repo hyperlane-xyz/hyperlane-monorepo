@@ -168,6 +168,26 @@ impl Store {
         .await
     }
 
+    pub(in crate::near_head) async fn confirmed_frontier(
+        &self,
+        height: u64,
+    ) -> Result<(ethers::types::H256, IncrementalMerkle)> {
+        let row = self.db.query_one(sql(
+            "SELECT c.hash AS anchor,s.* FROM scraper_head h JOIN scraper_checkpoint c
+               ON (c.domain,c.height)=(h.domain,h.confirmed_height)
+             LEFT JOIN merkle_tree_snapshot s ON s.domain=h.domain
+             WHERE h.domain=$1 AND c.height=$2 AND (s.domain IS NULL OR
+               (s.confirmed_height,s.block_hash,s.merkle_tree_hook)=(c.height,c.hash,h.merkle_tree_hook))",
+            vec![self.domain(), number(height)?],
+        )).await?.ok_or_else(|| eyre::eyre!("Stale confirmed Merkle snapshot"))?;
+        let tree = if row.try_get::<Option<i32>>("", "domain")?.is_some() {
+            restore(&row)?.ok_or_else(|| eyre::eyre!("Invalid confirmed Merkle snapshot"))?
+        } else {
+            IncrementalMerkle::default()
+        };
+        Ok((hash(&row, "anchor")?.into(), tree))
+    }
+
     /// The caller already holds the head lock. Only read the newly confirmed
     /// height range, even when the domain has millions of historical leaves.
     pub(super) async fn advance_snapshot(

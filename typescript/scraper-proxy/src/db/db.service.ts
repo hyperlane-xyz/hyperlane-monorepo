@@ -1,16 +1,17 @@
-import { rootLogger, type Logger } from '@hyperlane-xyz/utils';
+import { rootLogger } from '@hyperlane-xyz/utils';
 import { formatError } from '@hyperlane-xyz/utils/errors';
 import { assert } from '@hyperlane-xyz/utils/validation';
 import pg from 'pg';
 
 import { config } from '../config.js';
+import { PREPARED_LIVE_QUERIES } from '../live/event-store.js';
 import type { ScraperDbDatabase } from '../scraperdb/database.js';
 import {
   databaseQueries,
   DatabaseQueryRole,
   databaseQueryDuration,
+  databaseGauges,
   databaseRows,
-  type DatabaseMetricsSnapshot,
 } from '../metrics.js';
 import { quoteIdentifier } from '../scraperdb/tables.js';
 
@@ -19,8 +20,22 @@ const WHITESPACE_REGEX = /\s+/g;
 const MIN_POOL_CLIENTS = 5;
 const MAX_POOL_CLIENTS = 10;
 const MAX_VALIDATOR_POOL_CLIENTS = 5;
-const STATS_INTERVAL_MS = 60_000;
 const IDLE_TIMEOUT_MS = 300_000;
+const SLOW_QUERY_MS = 1_000;
+const STATEMENT_TIMEOUT_MS = 15_000;
+// A LISTEN-only connection never writes, so it cannot notice a peer that went
+// away without a reset (e.g. a zone failover). query_timeout bounds the probe.
+const LISTENER_HEALTH_MS = 30_000;
+export const MAX_PENDING_GRAPHQL_QUERIES = 25;
+// Live and validator reads are short index lookups. A parallel worker is a
+// process launch per query (2 workers made the facts query cost 4x the CPU),
+// and JIT compilation would dwarf any of them. GraphQL keeps server defaults.
+const LIVE_SESSION_SETUP =
+  'SET max_parallel_workers_per_gather = 0; SET jit = off';
+const LIVE_ROLES = new Set<DatabaseQueryRole>([
+  DatabaseQueryRole.LivePrimary,
+  DatabaseQueryRole.ValidatorPrimary,
+]);
 const EVENT_STREAM_SCHEMA_CHECKS = [
   'scraper_head_exists',
   'scraper_head_readable',
@@ -35,14 +50,6 @@ const EVENT_STREAM_SCHEMA_QUERY = `
 );
 pg.types.setTypeParser(17, (value: string) => value);
 
-type Stats = {
-  errors: number;
-  maxMs: number;
-  queries: number;
-  rows: number;
-  totalMs: number;
-};
-
 export class DbService implements ScraperDbDatabase {
   private readonly listeners = new Set<pg.Client>();
   private mainPool?: pg.Pool;
@@ -53,36 +60,14 @@ export class DbService implements ScraperDbDatabase {
   private nextQueryId = 0;
   private livePool?: pg.Pool;
   private validatorPool?: pg.Pool;
-  private stats = newStats();
-  private statsTimer?: NodeJS.Timeout;
+  private readonly logger = rootLogger.child({ module: DbService.name });
 
-  constructor(
-    private readonly logger: Logger = rootLogger.child({
-      module: DbService.name,
-    }),
-  ) {}
-
+  // GraphQL connections open lazily, so their health cannot gate websockets.
   async start(): Promise<void> {
     await this.validateEventStreamSchema();
-    if (config.DATABASE_READ_REPLICA_URL) {
-      this.logger.info(
-        'GraphQL db role=read-replica; connections open lazily so replica health cannot gate websocket startup',
-      );
-    } else {
-      const started = Date.now();
-      const clients = await Promise.all(
-        Array.from({ length: MIN_POOL_CLIENTS }, () => this.pool().connect()),
-      );
-      clients.forEach((client) => client.release());
-      this.logger.info(
-        `warmed ${MIN_POOL_CLIENTS} GraphQL db connections role=primary in ${Date.now() - started}ms`,
-      );
-    }
-    this.statsTimer = setInterval(() => this.logStats(), STATS_INTERVAL_MS);
   }
 
   async close(): Promise<void> {
-    if (this.statsTimer) clearInterval(this.statsTimer);
     const { livePool, mainPool, validatorPool } = this;
     const resources = [...this.listeners, livePool, validatorPool, mainPool];
     this.listeners.clear();
@@ -100,15 +85,27 @@ export class DbService implements ScraperDbDatabase {
     if (failures.length) throw failures[0];
   }
 
-  metricsSnapshot(): DatabaseMetricsSnapshot {
-    return {
-      listeners: this.listeners.size,
-      pools: {
-        live: poolMetrics(this.livePool),
-        main: poolMetrics(this.mainPool),
-        validator: poolMetrics(this.validatorPool, MAX_VALIDATOR_POOL_CLIENTS),
+  collectMetrics(): void {
+    const pools = {
+      live: { client: this.livePool, limit: MAX_POOL_CLIENTS },
+      main: { client: this.mainPool, limit: MAX_POOL_CLIENTS },
+      validator: {
+        client: this.validatorPool,
+        limit: MAX_VALIDATOR_POOL_CLIENTS,
       },
     };
+    const gauges = databaseGauges;
+    for (const [pool, { client, limit }] of Object.entries(pools)) {
+      const idle = client?.idleCount ?? 0;
+      gauges.poolConnections.set(
+        { pool, state: 'active' },
+        (client?.totalCount ?? 0) - idle,
+      );
+      gauges.poolConnections.set({ pool, state: 'idle' }, idle);
+      gauges.poolConnectionLimit.set({ pool }, limit);
+      gauges.poolWaitingRequests.set({ pool }, client?.waitingCount ?? 0);
+    }
+    gauges.listenerConnections.set(this.listeners.size);
   }
 
   async query<T extends pg.QueryResultRow>(
@@ -116,7 +113,7 @@ export class DbService implements ScraperDbDatabase {
     values: unknown[] = [],
   ): Promise<T[]> {
     assert(
-      this.pendingMainQueries < config.DATABASE_MAX_PENDING_GRAPHQL_QUERIES,
+      this.pendingMainQueries < MAX_PENDING_GRAPHQL_QUERIES,
       'GraphQL database query capacity exceeded',
     );
     this.pendingMainQueries++;
@@ -131,7 +128,13 @@ export class DbService implements ScraperDbDatabase {
     text: string,
     values: unknown[] = [],
   ): Promise<T[]> {
-    return this.run(this.live(), DatabaseQueryRole.LivePrimary, text, values);
+    return this.run(
+      this.live(),
+      DatabaseQueryRole.LivePrimary,
+      text,
+      values,
+      PREPARED_LIVE_QUERIES.get(text),
+    );
   }
 
   queryValidator<T extends pg.QueryResultRow>(
@@ -143,6 +146,7 @@ export class DbService implements ScraperDbDatabase {
       DatabaseQueryRole.ValidatorPrimary,
       text,
       values,
+      PREPARED_LIVE_QUERIES.get(text),
     );
   }
 
@@ -153,9 +157,11 @@ export class DbService implements ScraperDbDatabase {
   ): Promise<() => Promise<void>> {
     const client = new pg.Client(databaseOptions(config.DATABASE_URL));
     let stopped = false;
+    let health: NodeJS.Timeout | undefined;
     const disconnect = (error?: Error): void => {
       if (stopped) return;
       stopped = true;
+      clearInterval(health);
       this.listeners.delete(client);
       onDisconnect(error);
     };
@@ -166,20 +172,41 @@ export class DbService implements ScraperDbDatabase {
     client.on('end', disconnect);
     try {
       await client.connect();
-      await Promise.all(
-        channels.map((channel) =>
-          client.query(`LISTEN ${quoteIdentifier(channel)}`),
-        ),
-      );
+      // One query at a time: pg deprecates queueing on a busy client.
+      for (const channel of channels)
+        await client.query(`LISTEN ${quoteIdentifier(channel)}`);
+      // An error can end the client between the last LISTEN and this line.
+      if (stopped) throw new Error('Listener disconnected during setup');
     } catch (error) {
       stopped = true;
       await client.end().catch(() => undefined);
       throw error;
     }
     this.listeners.add(client);
+    let probing = false;
+    const fail = (error: Error): void => {
+      disconnect(error);
+      client.end().catch(() => undefined);
+    };
+    health = setInterval(() => {
+      // A probe still pending a full interval later means the peer is gone,
+      // whatever DATABASE_QUERY_TIMEOUT_MS allows.
+      if (probing) return fail(new Error('Listener probe timed out'));
+      probing = true;
+      client.query('SELECT 1').then(
+        () => {
+          probing = false;
+        },
+        (error: unknown) =>
+          fail(
+            error instanceof Error ? error : new Error('Listener probe failed'),
+          ),
+      );
+    }, LISTENER_HEALTH_MS).unref();
     this.logger.info(`listening on ${channels.join(', ')}`);
     return async () => {
       stopped = true;
+      clearInterval(health);
       this.listeners.delete(client);
       await client.end();
     };
@@ -191,7 +218,7 @@ export class DbService implements ScraperDbDatabase {
       replicaUrl ?? config.DATABASE_URL,
       this.mainRole,
       MIN_POOL_CLIENTS,
-      replicaUrl ? config.DATABASE_QUERY_TIMEOUT_MS : undefined,
+      config.DATABASE_QUERY_TIMEOUT_MS,
     );
     return this.mainPool;
   }
@@ -242,6 +269,13 @@ export class DbService implements ScraperDbDatabase {
       idleTimeoutMillis: IDLE_TIMEOUT_MS,
       max,
       min,
+      // pg-pool awaits this before handing a new client to its first query,
+      // and discards the client if it rejects.
+      onConnect: LIVE_ROLES.has(role)
+        ? async (client) => {
+            await client.query(LIVE_SESSION_SETUP);
+          }
+        : undefined,
     });
     pool.on('error', (error) =>
       this.logger.error(
@@ -256,15 +290,18 @@ export class DbService implements ScraperDbDatabase {
     role: DatabaseQueryRole,
     text: string,
     values: unknown[],
+    name?: string,
   ): Promise<T[]> {
     const id = ++this.nextQueryId;
     const started = Date.now();
     try {
-      const result = await pool.query<T>(text, values);
+      const result = await (name
+        ? pool.query<T>({ name, text, values })
+        : pool.query<T>(text, values));
       const duration = Date.now() - started;
       const rows = result.rowCount ?? 0;
       this.record(role, duration, rows);
-      if (duration >= config.DATABASE_SLOW_QUERY_MS) {
+      if (duration >= SLOW_QUERY_MS) {
         this.logger.warn(
           `slow query id=${id} role=${role} durationMs=${duration} rows=${rows} ${queryDetails(text, values)}`,
         );
@@ -286,11 +323,6 @@ export class DbService implements ScraperDbDatabase {
     rows: number,
     failed = false,
   ): void {
-    this.stats.queries++;
-    this.stats.rows += rows;
-    this.stats.totalMs += duration;
-    this.stats.maxMs = Math.max(this.stats.maxMs, duration);
-    if (failed) this.stats.errors++;
     databaseQueries.inc({ outcome: failed ? 'error' : 'success', role });
     databaseQueryDuration.observe(
       { outcome: failed ? 'error' : 'success', role },
@@ -298,38 +330,14 @@ export class DbService implements ScraperDbDatabase {
     );
     databaseRows.inc({ role }, rows);
   }
-
-  private logStats(): void {
-    const { errors, maxMs, queries, rows, totalMs } = this.stats;
-    this.stats = newStats();
-    this.logger.info(
-      `db stats queries=${queries} errors=${errors} rows=${rows} avgMs=${queries ? Math.round(totalMs / queries) : 0} maxMs=${maxMs} poolTotal=${this.mainPool?.totalCount ?? 0} poolIdle=${this.mainPool?.idleCount ?? 0} poolWaiting=${this.mainPool?.waitingCount ?? 0}`,
-    );
-  }
-}
-
-function poolMetrics(
-  pool?: pg.Pool,
-  limit = MAX_POOL_CLIENTS,
-): DatabaseMetricsSnapshot['pools']['main'] {
-  return {
-    idle: pool?.idleCount ?? 0,
-    limit,
-    total: pool?.totalCount ?? 0,
-    waiting: pool?.waitingCount ?? 0,
-  };
 }
 
 function databaseOptions(connectionString: string): pg.ClientConfig {
   return {
     connectionString,
     query_timeout: config.DATABASE_QUERY_TIMEOUT_MS,
-    statement_timeout: config.DATABASE_STATEMENT_TIMEOUT_MS,
+    statement_timeout: STATEMENT_TIMEOUT_MS,
   };
-}
-
-function newStats(): Stats {
-  return { errors: 0, maxMs: 0, queries: 0, rows: 0, totalMs: 0 };
 }
 
 function json(value: unknown): string {

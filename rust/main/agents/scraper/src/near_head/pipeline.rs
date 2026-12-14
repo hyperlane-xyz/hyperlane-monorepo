@@ -11,7 +11,24 @@ use super::{
     store::{State, Store},
 };
 
+#[cfg(test)]
 pub(super) async fn observe(source: &dyn Source, store: &Store) -> Result<State> {
+    Ok(observe_cached(
+        source,
+        store,
+        &mut CountCache::default(),
+        MIN_CONFIRMATION_LEASE,
+    )
+    .await?
+    .0)
+}
+
+pub(super) async fn observe_cached(
+    source: &dyn Source,
+    store: &Store,
+    cache: &mut CountCache,
+    lease: Duration,
+) -> Result<(State, bool)> {
     let state = store
         .state()
         .await?
@@ -20,7 +37,20 @@ pub(super) async fn observe(source: &dyn Source, store: &Store) -> Result<State>
         !state.halted,
         "Reorg crossed published history; operator repair required"
     );
-    let head = source.header(BlockSelector::Latest).await?;
+    let observation = source.header(BlockSelector::Latest).await;
+    if !matches!(&observation, Ok(head) if head.height >= state.indexed) {
+        if let Some(proof) = source.pruned_checkpoint(state.indexed).await? {
+            match source.fresh_header(state.indexed.into()).await {
+                Err(_) => return recover_pruned(source, store, &state, proof, cache, lease).await,
+                Ok(header) if state.indexed == state.confirmed && header.hash != state.hash => {
+                    store.pause(true).await?;
+                    eyre::bail!("Reorg crossed published history; operator repair required");
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+    let head = observation?;
     if head.height < state.indexed {
         // A lagging RPC can report an older head without disproving our stored
         // chain. Pause until it catches up; only a hash mismatch proves a reorg.
@@ -32,7 +62,17 @@ pub(super) async fn observe(source: &dyn Source, store: &Store) -> Result<State>
         let header = if height == head.height {
             head.clone()
         } else {
-            source.header(BlockSelector::Height(height)).await?
+            match source.header(height.into()).await {
+                // A diverged provisional tip can walk back to a pruned ancestor.
+                // Recovery replays from the confirmed frontier and rechecks it.
+                Err(error) => {
+                    let Some(proof) = source.pruned_checkpoint(height).await? else {
+                        return Err(error);
+                    };
+                    return recover_pruned(source, store, &state, proof, cache, lease).await;
+                }
+                Ok(header) => header,
+            }
         };
         if store.hash(height).await? == Some(header.hash) {
             break header;
@@ -54,10 +94,168 @@ pub(super) async fn observe(source: &dyn Source, store: &Store) -> Result<State>
         verify(source, &head).await?;
     }
     store.observe(&state, &ancestor, &head).await?;
+    Ok((
+        store
+            .state()
+            .await?
+            .ok_or_else(|| eyre::eyre!("Missing observed state"))?,
+        false,
+    ))
+}
+
+/// Verify the four native sequences and the full Merkle frontier before replacing an
+/// unreadable checkpoint. Keep one complete event block; ordinary ingestion pages the rest.
+async fn recover_pruned(
+    source: &dyn Source,
+    store: &Store,
+    state: &State,
+    proof: hyperlane_core::FinalizedEventState,
+    cache: &mut CountCache,
+    lease: Duration,
+) -> Result<(State, bool)> {
+    let end = proof.block.number;
+    ensure!(
+        end > state.indexed,
+        "Finalized proof is behind indexed history"
+    );
+    let boundary = source.fresh_header(end.into()).await?;
+    ensure!(
+        boundary.height == end && boundary.hash == proof.block.hash.into(),
+        "Finalized block hash disagrees with state"
+    );
+    let (anchor, mut tree) = store.confirmed_frontier(state.confirmed).await?;
+    // Recheck even at `indexed == confirmed`: the read that triggered recovery
+    // can fail on one RPC while another still serves a conflicting hash.
+    if let Ok(header) = source.fresh_header(state.confirmed.into()).await {
+        if header.hash != anchor {
+            store.pause(true).await?;
+            eyre::bail!("Reorg crossed published history; operator repair required");
+        }
+    }
+    let mut counts = store
+        .sequence_counts_through((state.indexed != state.confirmed).then_some(state.confirmed))
+        .await?;
+    ensure!(
+        tree.count() == counts[3] as usize && proof.tree.count() == proof.counts[3] as usize,
+        "Merkle snapshot and insertion count disagree"
+    );
+    let mut first_block = None;
+    let mut cursor = state.confirmed;
+    while counts != proof.counts {
+        ensure!(
+            cursor < end
+                && counts
+                    .iter()
+                    .zip(proof.counts)
+                    .all(|(stored, finalized)| *stored <= finalized),
+            "Finalized sequence counts disagree"
+        );
+        let page = source
+            .events_after(cursor.saturating_add(1), end, counts)
+            .await?;
+        ensure!(
+            cursor < page.through && page.through <= end,
+            "Invalid native sequence coverage"
+        );
+        counts = advance_sequences(&page.events, counts)?;
+        for event in page.events {
+            ensure!(
+                event.block_number > cursor && event.block_number <= page.through,
+                "Event outside native sequence coverage"
+            );
+            if let source::EventData::Insertion { message_id, .. } = &event.data {
+                tree.ingest(*message_id);
+            }
+            ensure!(
+                !matches!(
+                    event.data,
+                    source::EventData::Delivery(_) | source::EventData::Gas { .. }
+                ) || event.sequence.is_some(),
+                "Missing native event sequence"
+            );
+            let (height, events) =
+                first_block.get_or_insert_with(|| (event.block_number, Vec::new()));
+            ensure!(
+                event.block_number >= *height,
+                "Unordered native event blocks"
+            );
+            if event.block_number == *height {
+                events.push(event);
+            } else if event.block_number <= state.indexed {
+                let header = source.header(event.block_number.into()).await?;
+                ensure!(
+                    event.block_hash.is_zero() || event.block_hash == header.hash,
+                    "Provisional event belongs to another fork"
+                );
+            }
+        }
+        cursor = page.through;
+    }
+    ensure!(
+        tree == proof.tree,
+        "Finalized Merkle tree disagrees with replay"
+    );
+    let (header, events) = match first_block {
+        Some((height, mut events)) => {
+            let header = source.fresh_header(height.into()).await?;
+            bind_events(&header, &mut events)?;
+            (header, events)
+        }
+        None => (boundary.clone(), vec![]),
+    };
+    verify(source, &boundary).await?;
+    let mut expected = state.clone();
+    expected.head = end;
+    let mut event_slots = cache.event_slots;
+    for event in &events {
+        record_slot(&mut event_slots, event);
+    }
+    let wrote_events = !events.is_empty();
+    // Native pagination can outlast the original writer lease. The append also
+    // checks both stored frontiers under lock before replacing provisional rows.
+    store.claim(lease).await?;
     store
-        .state()
-        .await?
-        .ok_or_else(|| eyre::eyre!("Missing observed state"))
+        .append_checked(&expected, &[(header, events)], Some(anchor))
+        .await?;
+    cache.event_slots = event_slots;
+    cache.boundary = None;
+    cache.proven_through = None;
+    warn!(
+        domain = store.domain,
+        from = state.indexed,
+        through = end,
+        "Recovered pruned checkpoint from finalized event history"
+    );
+    Ok((
+        store
+            .state()
+            .await?
+            .ok_or_else(|| eyre::eyre!("Missing recovered state"))?,
+        wrote_events,
+    ))
+}
+
+fn record_slot(slots: &mut [u64; 3], event: &source::Event) {
+    let slot = match &event.data {
+        source::EventData::Dispatch(_) => Some(&mut slots[0]),
+        source::EventData::Delivery(_) => Some(&mut slots[1]),
+        source::EventData::Gas { .. } => Some(&mut slots[2]),
+        source::EventData::Insertion { .. } => None,
+    };
+    if let Some(slot) = slot {
+        *slot = (*slot).max(event.block_number);
+    }
+}
+
+fn bind_events(header: &Header, events: &mut [source::Event]) -> Result<()> {
+    for event in events {
+        ensure!(
+            event.block_hash.is_zero() || event.block_hash == header.hash,
+            "Range contains logs from another fork"
+        );
+        event.block_hash = header.hash;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +268,16 @@ pub(super) struct CountCache {
     pub(super) proven_through: Option<u64>,
     /// Latest indexed slots for dispatch, delivery, and gas payment.
     pub(super) event_slots: [u64; 3],
+}
+
+/// Sequence sources page by nonce internally. Only block-indexed reads need
+/// their height range limited by the configured chunk size.
+fn page_end(source: &dyn Source, after: u64, head: u64, chunk_size: u64) -> u64 {
+    if source.indexes_by_sequence() {
+        head
+    } else {
+        head.min(after.saturating_add(chunk_size))
+    }
 }
 
 /// Returns (more indexing work, appended events).
@@ -104,24 +312,13 @@ pub(super) async fn ingest_cached(
             counts
         }
     };
-    let requested_end = if source.indexes_by_sequence() {
-        // Sequence paging is already bounded by its configured page size. Use
-        // the observed head as the block boundary so sparse-slot chains do not
-        // turn a sequence page into thousands of one-slot ingestion cycles.
-        available_head
-    } else {
-        available_head.min(state.indexed.saturating_add(chunk_size))
-    };
+    let requested_end = page_end(source, state.indexed, available_head, chunk_size);
     if source.has_events_after(start_counts).await? == Some(false) {
         let boundary = source
             .range_end(state.indexed, requested_end, available_head)
             .await?;
         ensure!(
-            source
-                .fresh_header(BlockSelector::Height(state.indexed))
-                .await?
-                .hash
-                == state.hash,
+            source.fresh_header(state.indexed.into()).await?.hash == state.hash,
             "Indexed boundary changed during range fetch"
         );
         verify(source, &boundary).await?;
@@ -154,14 +351,54 @@ pub(super) async fn ingest_cached(
         source.events_after(state.indexed.saturating_add(1), end, start_counts),
         end_counts,
     )?;
-    if end_counts.is_none()
-        && batch
-            .events
-            .iter()
-            .any(|event| event.block_number <= state.confirmed)
-    {
-        eyre::bail!("Event range crossed confirmed history");
-    }
+    // Native sequence pages can reveal a late event behind the block cursor.
+    let overlaps_indexed = batch.events.iter().any(|e| e.block_number <= state.indexed);
+    ensure!(
+        !overlaps_indexed || source.indexes_by_sequence(),
+        "Event outside requested block range"
+    );
+    let sequences = advance_sequences(&batch.events, start_counts);
+    // Indexed-boundary counts cover only dispatches and insertions. A forward
+    // gap in those streams can leave the prefix complete; other gaps cannot.
+    let unprovable_gap = sequences.is_err()
+        && advance_sequences(
+            batch.events.iter().filter(|event| {
+                matches!(
+                    event.data,
+                    source::EventData::Delivery(_) | source::EventData::Gas { .. }
+                )
+            }),
+            start_counts,
+        )
+        .is_err();
+    let replay_provisional = overlaps_indexed
+        || unprovable_gap
+        || count_cache.proven_through.unwrap_or(state.confirmed) < state.indexed;
+    let validated_counts = match sequences.and_then(|counts| {
+        ensure!(!overlaps_indexed, "Sequence page overlaps indexed history");
+        ensure!(
+            end_counts.is_none_or(|end| end == [counts[0], counts[3]]),
+            "Incomplete event range"
+        );
+        Ok(counts)
+    }) {
+        Ok(counts) => counts,
+        Err(error) => {
+            if state.indexed == state.confirmed || replay_provisional {
+                count_cache
+                    .retry_gap(source, store, state, chunk_size)
+                    .await?;
+            } else if !matches!(
+                source.counts(state.hash).await,
+                Ok(Some(counts)) if counts == [start_counts[0], start_counts[3]]
+            ) {
+                // A forward omission can coexist with a complete, publishable prefix.
+                // Invalidate its cached proof only if the indexed boundary fails revalidation.
+                count_cache.proven_through = None;
+            }
+            return Err(error);
+        }
+    };
     ensure!(
         batch.through > state.indexed,
         "Event batch made no block progress"
@@ -174,44 +411,13 @@ pub(super) async fn ingest_cached(
     }
     let events = batch.events;
     let event_count = events.len();
-    let validated_counts = match advance_sequences(&events, start_counts) {
-        Ok(counts) => counts,
-        Err(error) => {
-            if state.indexed > state.confirmed {
-                store.rewind_to_confirmed(state).await?;
-            }
-            count_cache.boundary = None;
-            return Err(error);
-        }
-    };
-    if let Some(end_counts) = end_counts {
-        if validated_counts[0] != end_counts[0] || validated_counts[3] != end_counts[1] {
-            // With an unproven provisional suffix the missing events may be in an
-            // earlier range; replay it instead of failing the same way forever.
-            // Otherwise everything before this range is proven and a retry suffices.
-            let unproven = count_cache.proven_through.unwrap_or(state.confirmed) < state.indexed;
-            if unproven && state.indexed > state.confirmed {
-                store.rewind_to_confirmed(state).await?;
-                count_cache.boundary = None;
-            }
-            eyre::bail!("Incomplete event range");
-        }
-    }
     let mut event_slots = count_cache.event_slots;
     for event in events {
         ensure!(
             event.block_number > state.indexed && event.block_number <= end,
             "Event outside requested range"
         );
-        let slot = match &event.data {
-            source::EventData::Dispatch(_) => Some(&mut event_slots[0]),
-            source::EventData::Delivery(_) => Some(&mut event_slots[1]),
-            source::EventData::Gas { .. } => Some(&mut event_slots[2]),
-            source::EventData::Insertion { .. } => None,
-        };
-        if let Some(slot) = slot {
-            *slot = (*slot).max(event.block_number);
-        }
+        record_slot(&mut event_slots, &event);
         by_block.entry(event.block_number).or_default().push(event);
     }
     // Empty ranges still advance, using only their end header as a checkpoint.
@@ -225,15 +431,7 @@ pub(super) async fn ingest_cached(
                 } else {
                     source.header(BlockSelector::Height(height)).await?
                 };
-                ensure!(
-                    events
-                        .iter()
-                        .all(|event| event.block_hash.is_zero() || event.block_hash == header.hash),
-                    "Range contains logs from another fork"
-                );
-                for event in &mut events {
-                    event.block_hash = header.hash;
-                }
+                bind_events(&header, &mut events)?;
                 Ok::<_, eyre::Report>((header, events))
             }
         })
@@ -241,11 +439,7 @@ pub(super) async fn ingest_cached(
         .try_collect()
         .await?;
     ensure!(
-        source
-            .fresh_header(BlockSelector::Height(state.indexed))
-            .await?
-            .hash
-            == state.hash,
+        source.fresh_header(state.indexed.into()).await?.hash == state.hash,
         "Indexed boundary changed during range fetch"
     );
     verify(source, &boundary).await?;
@@ -258,7 +452,80 @@ pub(super) async fn ingest_cached(
     Ok((end < state.head, event_count > 0))
 }
 
-pub(super) fn advance_sequences(events: &[source::Event], mut next: [u32; 4]) -> Result<[u32; 4]> {
+impl CountCache {
+    /// A forward retry cannot see a sequence behind its confirmed cursor. Reread
+    /// the retained empty suffix only on a gap, using the source's native paging.
+    pub(super) async fn retry_gap(
+        &mut self,
+        source: &dyn Source,
+        store: &Store,
+        state: &State,
+        chunk_size: u64,
+    ) -> Result<()> {
+        self.boundary = None;
+        self.proven_through = None;
+        let confirmed;
+        let state = if state.indexed > state.confirmed {
+            store.rewind_to_confirmed(state).await?;
+            confirmed = store
+                .state()
+                .await?
+                .ok_or_else(|| eyre::eyre!("Missing rewound head"))?;
+            &confirmed
+        } else {
+            state
+        };
+        let Some(height) = store.empty_suffix_anchor(state.confirmed).await? else {
+            return Ok(());
+        };
+        let sequences = store.sequence_counts().await?;
+        let mut cursor = height;
+        while cursor < state.confirmed {
+            let end = page_end(source, cursor, state.confirmed, chunk_size);
+            let batch = source
+                .events_after(cursor.saturating_add(1), end, sequences)
+                .await?;
+            ensure!(
+                cursor < batch.through && batch.through <= end,
+                "Invalid gap retry range"
+            );
+            for event in &batch.events {
+                ensure!(
+                    event.block_number > cursor && event.block_number <= batch.through,
+                    "Event outside gap retry range"
+                );
+                if advance_sequences(std::slice::from_ref(event), sequences)? == sequences {
+                    continue;
+                }
+                let header = source.fresh_header(event.block_number.into()).await?;
+                ensure!(
+                    event.block_hash.is_zero() || event.block_hash == header.hash,
+                    "Cannot verify historical sequence on the canonical chain"
+                );
+                let anchor = source.fresh_header(height.into()).await?;
+                ensure!(
+                    source.fresh_header(state.confirmed.into()).await?.hash == state.hash,
+                    "Confirmed block changed during gap retry"
+                );
+                store.rewind(state, Some(&anchor)).await?;
+                warn!(
+                    domain = store.domain,
+                    height,
+                    missing_at = event.block_number,
+                    "Replaying missing sequence behind confirmed cursor"
+                );
+                return Ok(());
+            }
+            cursor = batch.through;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn advance_sequences<'a>(
+    events: impl IntoIterator<Item = &'a source::Event>,
+    mut next: [u32; 4],
+) -> Result<[u32; 4]> {
     const STREAMS: [&str; 4] = ["dispatch", "delivery", "gas payment", "insertion"];
     for event in events {
         let (stream, index) = match &event.data {
@@ -365,12 +632,8 @@ pub(super) async fn confirm_leased_through(
         );
     }
     // A sparse boundary must be checked against the indexed range's canonical tip.
-    let indexed_hash = source
-        .fresh_header(BlockSelector::Height(state.indexed))
-        .await?
-        .hash;
     ensure!(
-        indexed_hash == state.hash,
+        source.fresh_header(state.indexed.into()).await?.hash == state.hash,
         "Indexed fork changed before confirmation"
     );
     Ok(Confirmation {

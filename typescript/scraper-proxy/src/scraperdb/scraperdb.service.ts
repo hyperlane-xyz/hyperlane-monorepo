@@ -1,18 +1,18 @@
 import { assert } from '@hyperlane-xyz/utils';
 
-import { normalizeAddress, parseId } from '../live/protocol.js';
+import {
+  MAX_CONFIRMATIONS,
+  normalizeAddress,
+  parseId,
+  signedUint32,
+} from '../live/protocol.js';
 import {
   buildProvisionalMessageAffectedQuery,
   PROJECTED_MESSAGE_QUERY,
   PROVISIONAL_MESSAGE_QUERY,
 } from '../live/provisional-message.js';
-import {
-  buildByPk,
-  buildCount,
-  buildSelect,
-  type CountArgs,
-  type SelectArgs,
-} from './sql.js';
+import { isHistoryLookup } from './history-policy.js';
+import { buildByPk, buildCount, buildSelect, type SelectArgs } from './sql.js';
 import type { TableName } from './tables.js';
 import type { ScraperDbDatabase, ScraperDbRow } from './database.js';
 
@@ -21,7 +21,7 @@ type AggregateResult = {
   nodes: ScraperDbRow[];
 };
 
-export interface MessageSelectArgs extends SelectArgs {
+export interface MessageSelectArgs extends Omit<SelectArgs, 'offset'> {
   confirmations?: number | null;
 }
 
@@ -46,10 +46,16 @@ const BRANCH_COLUMNS = Array.from({ length: 32 }, (_, i) => `branch_${i}`).join(
 );
 
 // Bound unauthenticated custom-frontier scans; larger history uses canonical queries.
-const MAX_CONFIRMATIONS = 1_000;
 const MAX_AFFECTED_EVENTS = 10_000;
 
 const MAX_STATEMENT_PLAN_COST = 100_000;
+// Exact-identifier lookups are index bound, so their estimate is small and
+// independent of the bound values. They skip EXPLAIN (planning one costs more
+// than running it) and are charged an upper bound instead, so skipping never
+// frees budget for other statements. A provisional lookup also joins every
+// frontier domain and is charged one more unit per domain (at least 2x the
+// planner's slope). history-lookup.postgres.test pins both bounds.
+export const LOOKUP_PLAN_COST = 1_000;
 
 // Each GraphQL operation gets its own service. Concurrent aliases share this budget.
 export class ScraperDbService {
@@ -60,19 +66,11 @@ export class ScraperDbService {
   private async historyQuery(
     sql: string,
     values: unknown[],
+    charge?: number,
   ): Promise<ScraperDbRow[]> {
-    // Estimate the actual projection, bound values, joins, sorting and LIMIT.
-    // EXPLAIN without ANALYZE does not execute the history query.
-    const [row] = await this.db.query(`EXPLAIN (FORMAT JSON) ${sql}`, values);
-    const document = row?.['QUERY PLAN'];
-    const cost: unknown = Array.isArray(document)
-      ? document[0]?.Plan?.['Total Cost']
-      : undefined;
+    const cost = charge ?? (await this.estimate(sql, values));
     assert(
-      typeof cost === 'number' &&
-        Number.isFinite(cost) &&
-        cost >= 0 &&
-        cost <= MAX_STATEMENT_PLAN_COST,
+      cost <= MAX_STATEMENT_PLAN_COST,
       'History query exceeds the database planning budget',
     );
     assert(
@@ -83,11 +81,26 @@ export class ScraperDbService {
     return this.db.query(sql, values);
   }
 
+  // Estimate the actual projection, bound values, joins, sorting and LIMIT.
+  // EXPLAIN without ANALYZE does not execute the history query.
+  private async estimate(sql: string, values: unknown[]): Promise<number> {
+    const [row] = await this.db.query(`EXPLAIN (FORMAT JSON) ${sql}`, values);
+    const document = row?.['QUERY PLAN'];
+    const cost: unknown = Array.isArray(document)
+      ? document[0]?.Plan?.['Total Cost']
+      : undefined;
+    assert(
+      typeof cost === 'number' && Number.isFinite(cost) && cost >= 0,
+      'History query exceeds the database planning budget',
+    );
+    return cost;
+  }
+
   async select(table: TableName, args: SelectArgs): Promise<ScraperDbRow[]> {
     const query = buildSelect(table, args);
     return table === 'domain'
       ? this.db.query(query.sql, query.values)
-      : this.historyQuery(query.sql, query.values);
+      : this.historyQuery(query.sql, query.values, lookupCharge(table, args));
   }
 
   async merkleTreeInsertions(args: MerkleTreePageArgs) {
@@ -160,7 +173,6 @@ export class ScraperDbService {
       confirmations <= MAX_CONFIRMATIONS,
       `confirmations exceeds maximum of ${MAX_CONFIRMATIONS}`,
     );
-    assert(!selectArgs.offset, 'offset is unsupported with confirmations');
     assert(
       !selectArgs.cursor?.length,
       'cursor is unsupported with confirmations; paginate canonical history separately',
@@ -177,7 +189,7 @@ export class ScraperDbService {
           LIMIT ${MAX_AFFECTED_EVENTS + 1}
       ) SELECT array_agg(domain) AS domains, array_agg(height::text) AS heights,
         CASE WHEN (SELECT count(*) FROM affected)>${MAX_AFFECTED_EVENTS}
-          THEN NULL ELSE ARRAY(SELECT msg_id FROM affected) END AS message_ids
+          THEN NULL ELSE ARRAY(SELECT DISTINCT msg_id FROM affected) END AS message_ids
         FROM custom_frontier`,
       ids === undefined ? [confirmations] : [confirmations, ids],
     );
@@ -186,12 +198,14 @@ export class ScraperDbService {
       snapshot.message_ids !== null,
       `Confirmation snapshot exceeds ${MAX_AFFECTED_EVENTS} affected events; query canonical history or narrow msg_id`,
     );
+    // array_agg over an empty scraper_head is NULL.
+    const domains = snapshot.domains ?? [];
     assert(
-      Array.isArray(snapshot.message_ids),
+      Array.isArray(snapshot.message_ids) && Array.isArray(domains),
       'Invalid confirmation snapshot',
     );
     // Branches retain every column used by outer filters, ordering, or DISTINCT.
-    const branchArgs = { ...selectArgs, columns: undefined, offset: undefined };
+    const branchArgs = { ...selectArgs, columns: undefined };
     const canonicalQuery = buildSelect('message_view', branchArgs, {
       relation: 'canonical_message_view',
       values: [snapshot.message_ids, snapshot.domains, snapshot.heights],
@@ -227,6 +241,11 @@ export class ScraperDbService {
         (${canonicalQuery.sql}) UNION ALL (${projectedQuery.sql})
       ) ${query.sql}`,
       query.values,
+      // The projection covers the snapshot's message ids; the canonical branch
+      // is bound by the lookup.
+      snapshot.message_ids.length <= 1
+        ? lookupCharge('message_view', selectArgs, domains.length)
+        : undefined,
     );
   }
 
@@ -248,20 +267,36 @@ export class ScraperDbService {
     const select = columns && buildSelect(table, { ...args, columns });
     return {
       aggregate: { args, table },
-      nodes: select ? await this.historyQuery(select.sql, select.values) : [],
+      nodes: select
+        ? await this.historyQuery(
+            select.sql,
+            select.values,
+            lookupCharge(table, args),
+          )
+        : [],
     };
   }
 
-  async count(
-    table: TableName,
-    selectArgs: SelectArgs,
-    countArgs: CountArgs,
-  ): Promise<number> {
-    const query = buildCount(table, selectArgs, countArgs);
-    const [row] = await this.historyQuery(query.sql, query.values);
+  async count(table: TableName, selectArgs: SelectArgs): Promise<number> {
+    const query = buildCount(table, selectArgs);
+    const [row] = await this.historyQuery(
+      query.sql,
+      query.values,
+      lookupCharge(table, selectArgs),
+    );
     assert(typeof row?.count === 'number', 'Invalid database count result');
     return row.count;
   }
+}
+
+function lookupCharge(
+  table: TableName,
+  args: SelectArgs,
+  frontierDomains = 0,
+): number | undefined {
+  return table === 'message_view' && isHistoryLookup(args.where)
+    ? LOOKUP_PLAN_COST + frontierDomains
+    : undefined;
 }
 
 function uint32(value: unknown): number {
@@ -271,10 +306,6 @@ function uint32(value: unknown): number {
     'value must fit in an unsigned 32-bit integer',
   );
   return Number(parsed);
-}
-
-function signedUint32(value: number): number {
-  return value > MAX_INT32 ? value - (MAX_UINT32 + 1) : value;
 }
 
 function merkleTreeScope(args: MerkleTreeArgs): [number, string] {

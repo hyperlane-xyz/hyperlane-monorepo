@@ -216,10 +216,6 @@ mock! {
     impl Entrypoint for DispatcherEntrypoint {
         async fn send_payload(&self, payload: &FullPayload) -> Result<(), LanderError>;
         async fn payload_status(&self, payload_uuid: PayloadUuid) -> Result<PayloadStatus, LanderError>;
-        async fn estimate_gas_limit(
-            &self,
-            payload: &FullPayload,
-        ) -> Result<Option<U256>, LanderError>;
     }
 }
 

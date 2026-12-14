@@ -1,7 +1,6 @@
 #![allow(clippy::enum_variant_names)]
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,8 +8,8 @@ use ethers::providers::Middleware;
 use tracing::instrument;
 
 use hyperlane_core::{
-    CcipReadIsm, ChainResult, ContractLocator, HyperlaneAbi, HyperlaneChain, HyperlaneContract,
-    HyperlaneDomain, HyperlaneProvider, H256,
+    CcipReadIsm, ChainResult, ContractLocator, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
+    HyperlaneProvider, H256,
 };
 
 pub use crate::interfaces::i_ccip_read_ism::{
@@ -24,6 +23,10 @@ pub struct CcipReadIsmBuilder {}
 impl BuildableWithProvider for CcipReadIsmBuilder {
     type Output = Box<dyn CcipReadIsm>;
     const NEEDS_SIGNER: bool = false;
+
+    fn shares_fallback_client(&self) -> bool {
+        true
+    }
 
     async fn build_with_provider<M: Middleware + 'static>(
         &self,
@@ -97,15 +100,5 @@ where
             .call()
             .await?;
         Ok(())
-    }
-}
-
-pub struct EthereumCcipReadIsmAbi;
-
-impl HyperlaneAbi for EthereumCcipReadIsmAbi {
-    const SELECTOR_SIZE_BYTES: usize = 4;
-
-    fn fn_map() -> HashMap<Vec<u8>, &'static str> {
-        crate::extract_fn_map(&ICCIPREADISM_ABI)
     }
 }

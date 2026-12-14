@@ -1,10 +1,13 @@
 import { expect } from 'chai';
-import { describe, it } from 'mocha';
+import { beforeEach, describe, it } from 'mocha';
 
+import { generateKeyPairSigner } from '@solana/kit';
+
+import { ProtocolType } from '@hyperlane-xyz/provider-sdk';
 import { IsmType } from '@hyperlane-xyz/provider-sdk/ism';
 
-import type { SvmSigner } from '../clients/signer.js';
-import { createRpc } from '../rpc.js';
+import { SvmSigner } from '../clients/signer.js';
+import { type SolanaRpcClient, createRpc } from '../rpc.js';
 
 import { SvmIsmArtifactManager } from './ism-artifact-manager.js';
 import {
@@ -16,10 +19,22 @@ import { SvmTestIsmReader, SvmTestIsmWriter } from './test-ism.js';
 const ROUTING_ERROR = 'routingMessageIdMultisigIsm requires known domain ids';
 
 describe('SvmIsmArtifactManager', () => {
-  const rpc = createRpc('http://127.0.0.1:8899');
-  // CAST: test double; the ISM readers and writers built here only store the
-  // signer and never call it.
-  const signer = {} as unknown as SvmSigner;
+  let rpc: SolanaRpcClient;
+  let signer: SvmSigner;
+
+  beforeEach(async () => {
+    rpc = createRpc('http://127.0.0.1:8899');
+    signer = await SvmSigner.connectWithSigner(
+      {
+        name: 'solanamainnet',
+        protocol: ProtocolType.Sealevel,
+        domainId: 1399811149,
+        chainId: '1399811149',
+        rpcUrls: [{ http: 'http://127.0.0.1:8899' }],
+      },
+      await generateKeyPairSigner(),
+    );
+  });
 
   it('creates a test ISM reader and writer without known domain ids', () => {
     const manager = new SvmIsmArtifactManager(rpc);

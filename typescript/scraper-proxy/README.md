@@ -38,10 +38,11 @@ relayers write to their databases; downstream services read through the proxy.
                        ┌──────────────────────────┐
                        │ scraper-proxy :8383      │
                        │                          │
-                       │ /graphql   historical    │
-                       │ /agents    protocol WS   │
-                       │ /messages  message WS    │
-                       │ /metrics   Prometheus    │
+                       │ /graphql    historical   │
+                       │ /agents     protocol WS  │
+                       │ /messages   message WS   │
+                       │ /validators Merkle WS    │
+                       │ /metrics    Prometheus   │
                        └──────┬───────────┬───────┘
                               │           │
                 ┌─────────────▼──┐   ┌────▼──────────────┐
@@ -126,9 +127,14 @@ ordering. Identifier lookups support nonce ordering and counts. History
 offsets and distinct queries are disabled. Pages contain at most 500 rows.
 PostgreSQL estimates each history statement before execution. The maximum is
 100,000 estimated cost units per
-statement and 250,000 across the operation. The database statement timeout
-also applies. At most 25 GraphQL database statements may remain active or
-queued, including work whose HTTP client disconnected.
+statement and 250,000 across the operation. Lookups that require an exact
+`id`, `msg_id`, `origin_tx_hash` or `destination_tx_hash` (`_eq`) are index
+bound: they skip the estimate and count as 1,000. A provisional lookup still
+estimates its confirmation snapshot; its result query counts as 1,000 plus one
+per indexed chain when the snapshot holds at most one message, and is estimated
+otherwise. The database statement timeout also applies. At most
+25 GraphQL database statements may remain active or queued, including work
+whose HTTP client disconnected.
 
 For a combined live list:
 
@@ -237,7 +243,6 @@ query MessageDiagnostics {
         verification
         verified
         threshold
-        routed_module
         modules
         signatures {
           collected
@@ -265,9 +270,9 @@ is indefinite.
 
 `message_diagnostics` returns the latest full snapshot and newest cumulative
 update per relayer in `activities`. Apply those activities to render the current
-ISM tree and lifecycle. The `relayers` field remains a compatibility reduction
-for older diagnostic event rows. Raw paginated history remains available when a
-consumer needs the exact timeline.
+ISM tree and lifecycle. `relayers` is the reduction of those snapshots; a
+relayer with only legacy per-event rows reports phase `unknown` and no modules.
+Raw paginated history remains available when a consumer needs the exact timeline.
 
 In raw history, prepare start appears as `activity.state.checks.prepare = "started"`.
 A successful gas preflight sets `activity.state.checks.gas_preflight = "succeeded"`.
@@ -328,13 +333,17 @@ refresh the shared message data. Relayer diagnostics use their own database.
 The range stores heights and IDs. Full rows are read only for IDs that at least
 one browser needs, in batches of 64 with at most two fact queries in flight.
 Block-only subscriptions skip message reads. Explorer outbound queues share
-a 32 MiB limit across sockets.
-When this budget fills, the largest queued subscriber is disconnected first.
+a 32 MiB limit across sockets. When this budget fills, the subscriber holding
+the most queued bytes not shared with other sockets is disconnected first. If
+no other subscriber holds more unshared bytes than the one enqueueing, the
+subscriber with the largest total backlog goes instead, even if every frame it
+holds is shared. Both comparisons count the incoming batch as part of the
+enqueueing socket's bytes.
 Queued scans recheck subscriber interest before issuing database work.
 
 Range reads run on at most four domains concurrently. The source retains at
-most 50,000 changes and 64 MiB of serialized message facts, with at most 256
-delivery candidates per message. Gas payments keep the 8 oldest and 8 newest
+most 50,000 changes and 64 MiB of serialized message facts. Each message has at
+most one delivery. Gas payments keep the 8 oldest and 8 newest
 block heights per paying domain exact and fold the rest into one bucket at its
 newest height, which a subscriber sees once that height is within its
 frontier. During a payment flood, a subscriber with 8 or more confirmations can
@@ -488,9 +497,9 @@ bounded FIFOs. The final subscriber disconnecting releases its range.
 Heartbeat limits also apply.
 
 The agent source admits at most 2,048 ranges and four concurrent scans. The
-validator source admits at most 512 ranges and two concurrent scans. Their
-combined retained and loading data are bounded to 50,000
-rows and 64 MiB of serialized event data. A single range load accepts at most
+validator source admits at most 512 ranges and two concurrent scans. Retained
+and loading data are bounded to 10,000 rows and 32 MiB of serialized event data
+for agents, and 10,000 rows and 8 MiB for validators. A single range load accepts at most
 5,000 rows / 4 MiB. Oversized joining ranges fail only the deeper subscribers;
 cache pressure sheds retaining policies within the affected route. Failed policies have a 30-second
 retry cooldown. Clients retain their existing RPC recovery on disconnect.
@@ -519,7 +528,7 @@ Validator metrics use the `hyperlane_scraper_proxy_` prefix:
 | `websocket_validator_subscriptions`                                                         | Active subscriptions by `domain` and `policy="canonical"` or `"custom"`                        |
 | `websocket_validator_reserved_connections`                                                  | Connections counted against the cap, including closing sockets and disconnected pending setups |
 | `websocket_validator_pending_setups`, `websocket_validator_setup_limit`                     | Unfinished DB setups and the global setup cap                                                  |
-| `websocket_validator_shared_readers`                                                        | Active custom validator ranges, one per domain across policies                                 |
+| `websocket_validator_source_ranges`                                                         | Active custom validator ranges, one per domain across policies                                 |
 | `websocket_queued_bytes`, `websocket_queued_messages`                                       | Queue backlog by `route` (`agent`, `validators`, `messages`)                                   |
 | `websocket_validator_client_ips`                                                            | Public IP budgets currently reserved                                                           |
 | `websocket_validator_max_connections_per_ip`, `websocket_validator_connection_limit_per_ip` | Largest public IP reservation count and its limit                                              |
@@ -539,13 +548,11 @@ private. Cloudflared must connect to a loopback origin.
 Rate-limit upgrades/reconnects and handle subnet-level abuse at Cloudflare;
 the proxy does not group IPv6 subnets. Distributed clients and distinct
 confirmation policies can still occupy public capacity and consume shared DB
-resources. The remotely managed tunnel must allow the exact `/validators` path;
-adding the endpoint does not modify the deployed tunnel configuration.
+resources. The remotely managed tunnel must allow the exact `/validators` path.
 
 Mainnet/testnet validator contexts use `wss://explorer-api.hyperlane.xyz/validators`,
 on the same public host as `/messages` and `/graphql`. The Rust binary accepts only
 a query-free `ws://` or `wss://` URL ending in `/validators`.
-No new cluster or database migration is required.
 
 ## Agent WebSocket: `/agents`
 
@@ -606,8 +613,8 @@ Send one subscription containing each desired event type at most once. Omit
 Every event subscription starts live, including after reconnect. Replay options
 such as `cursors`, `streamCursorVersion`, `afterSequence`, `afterStreamCursor`,
 `afterId`, and `allowReplay` are rejected, even when empty. No historical database
-scan or `caught_up` message is issued. Gas payment events retain their row ID and
-log metadata, without replay cursors or legacy cursor boundaries.
+scan or `caught_up` message is issued. Gas payment events carry their row ID and
+log metadata.
 
 ### Live-start boundary
 
@@ -691,6 +698,14 @@ permission to switch to WebSocket authority.
    invalidate the affected handoff and recover through RPC before trusting a new
    boundary. This marker does not replace independent validator root, block-hash,
    or confirmation checks.
+
+Confirmation rewinds can resend rows: if the scraper rewinds confirmation and
+then confirms the same blocks again, rows in that overlap can be sent again.
+Drop an event only when its contents match the one already applied at that
+sequence or row ID. After a rollback, a replacement can reuse a sequence with
+different contents: treat that as a conflict and recover through RPC. Resends
+are not a delivery guarantee; events missed while disconnected still need the
+RPC recovery above.
 
 The boundary means RPC must cover through `height`, while the registered stream
 covers subsequent events above it under that stream's confirmation policy. It is
@@ -846,11 +861,11 @@ Required and optional database settings:
 | `DIAGNOSTICS_DATABASE_URL`  | Optional SELECT-only relayer diagnostics database   |
 
 Startup validates the `scraper_head` table and its read privileges before
-accepting traffic. Gas replay cursor tables and triggers are no longer required. The
-diagnostics pool opens lazily; diagnostics downtime does not block startup.
+accepting traffic. The diagnostics pool opens lazily; diagnostics downtime does
+not block startup.
 
-See [config.ts](src/config.ts) for connection, request, buffering, and
-rate limits.
+[config.ts](src/config.ts) lists the environment settings. Request, buffering,
+and rate limits are constants in their owning modules.
 
 The `hyperlane-node-services` image includes this service. The dedicated
 `scraper-proxy` Helm release syncs database URLs through ExternalSecrets.
@@ -914,5 +929,5 @@ Implementation entry points:
 | GraphQL schema and SQL projection   | [scraperdb-schema.graphql](src/graphql/scraperdb-schema.graphql), [scraperdb.service.ts](src/scraperdb/scraperdb.service.ts) |
 | WebSocket server                    | [event-websocket.ts](src/live/event-websocket.ts)                                                                            |
 | Wire validation                     | [protocol.ts](src/live/protocol.ts)                                                                                          |
-| Custom confirmations and rollbacks  | [confirmation-stream.ts](src/live/confirmation-stream.ts)                                                                    |
+| Custom confirmations and rollbacks  | [event-source.ts](src/live/event-source.ts), [message-source.ts](src/live/message-source.ts)                                 |
 | Diagnostics reduction and streaming | [diagnostics](src/diagnostics)                                                                                               |

@@ -63,27 +63,31 @@ impl HeliusPriorityFeeOracle {
 #[async_trait]
 impl PriorityFeeOracle for HeliusPriorityFeeOracle {
     async fn get_priority_fee(&self, transaction: &SealevelTxType) -> ChainResult<u64> {
-        // Serialize based on transaction type
-        let tx_bytes = match transaction {
-            SealevelTxType::Legacy(tx) => {
-                bincode::serialize(tx).map_err(ChainCommunicationError::from_other)?
+        let mut params = serde_json::json!({"options": self.get_priority_fee_estimate_options()});
+        match transaction {
+            // The account-key API prices the same locks without requiring Helius to decode v1.
+            SealevelTxType::V1(tx) => {
+                let keys: Vec<_> = tx
+                    .message
+                    .static_account_keys()
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        tx.message.is_maybe_writable_with_reserved_addresses(
+                            *index,
+                            None::<&std::collections::HashSet<solana_sdk::pubkey::Pubkey>>,
+                        )
+                    })
+                    .map(|(_, key)| key.to_string())
+                    .collect();
+                params["accountKeys"] = serde_json::json!(keys);
             }
-            SealevelTxType::Versioned(tx) => {
-                bincode::serialize(tx).map_err(ChainCommunicationError::from_other)?
+            _ => {
+                params["transaction"] = bs58::encode(transaction.wire_bytes()?).into_string().into()
             }
-        };
-        let base58_tx = bs58::encode(tx_bytes).into_string();
-
+        }
         let request_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": "1",
-            "method": "getPriorityFeeEstimate",
-            "params": [
-                {
-                    "transaction": base58_tx,
-                    "options": self.get_priority_fee_estimate_options(),
-                }
-            ],
+            "jsonrpc": "2.0", "id": "1", "method": "getPriorityFeeEstimate", "params": [params],
         });
 
         let response = self

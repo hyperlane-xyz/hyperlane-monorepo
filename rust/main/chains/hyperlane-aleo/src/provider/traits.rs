@@ -86,19 +86,9 @@ impl<T: HttpClient> Deref for RpcClient<T> {
 }
 
 impl<Client: HttpClient> RpcClient<Client> {
-    /// Gets the latest block
-    pub async fn get_latest_block(&self) -> ChainResult<Block<CurrentNetwork>> {
-        self.request("block/latest", None).await
-    }
-
     /// Gets the latest block height
     pub async fn get_latest_height(&self) -> ChainResult<u32> {
         self.request("block/height/latest", None).await
-    }
-
-    /// Gets the latest block hash
-    pub async fn get_latest_hash(&self) -> ChainResult<String> {
-        self.request("block/hash/latest", None).await
     }
 
     /// Finds the block hash containing a transaction
@@ -118,15 +108,6 @@ impl<Client: HttpClient> RpcClient<Client> {
     /// Gets a block by hash
     pub async fn get_block_by_hash<N: Network>(&self, hash: &str) -> ChainResult<Block<N>> {
         self.request(&format!("block/{hash}"), None).await
-    }
-
-    /// Gets all transactions in a block
-    pub async fn get_block_transactions(
-        &self,
-        height_or_hash: &str,
-    ) -> ChainResult<Vec<Transaction<CurrentNetwork>>> {
-        self.request(&format!("block/{height_or_hash}/transactions"), None)
-            .await
     }
 
     /// Gets a program by ID
@@ -152,12 +133,6 @@ impl<Client: HttpClient> RpcClient<Client> {
         edition: u16,
     ) -> ChainResult<Program<N>> {
         self.request(&format!("program/{program_id}/{edition}"), None)
-            .await
-    }
-
-    /// Gets all mappings for a program
-    pub async fn get_program_mappings(&self, program_id: &str) -> ChainResult<Vec<String>> {
-        self.request(&format!("program/{program_id}/mappings"), None)
             .await
     }
 

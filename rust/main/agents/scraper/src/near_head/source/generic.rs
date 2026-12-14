@@ -324,6 +324,29 @@ impl Source for GenericSource {
         Ok(self.header_at(height).await?)
     }
 
+    async fn pruned_checkpoint(
+        &self,
+        height: u64,
+    ) -> Result<Option<hyperlane_core::FinalizedEventState>> {
+        if !self.sequence_mode {
+            return Ok(None);
+        }
+        let proof = self
+            .provider
+            .finalized_state_after_pruning(
+                height,
+                self.contracts.mailbox,
+                self.contracts.hook,
+                self.contracts.paymaster,
+            )
+            .await?;
+        if let Some(state) = &proof {
+            let tip = u32::try_from(state.block.number)?;
+            *self.streams.write().await = Some(state.counts.map(|count| (Some(count), tip)));
+        }
+        Ok(proof)
+    }
+
     async fn fresh_header(&self, selector: BlockSelector) -> Result<Header> {
         let height = self.selected_height(selector).await?;
         Ok(self.fresh_header_at(height).await?)

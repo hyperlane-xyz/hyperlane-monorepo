@@ -43,13 +43,13 @@ interface MainnetDockerTags extends BaseDockerTags {
 
 export const mainnetDockerTags: MainnetDockerTags = {
   // rust agents
-  relayer: '35afedd-20261124-185322',
-  relayerRC: '35afedd-20261124-185322',
-  relayerFastPath: '35afedd-20261124-185322',
-  validator: 'cdeacee-20261120-123426',
-  validatorRC: 'cdeacee-20261120-123426',
-  validatorFastPath: 'cdeacee-20261120-123426',
-  scraper: 'eb9fb6a-20261126-092318',
+  relayer: '9dac66d-20261210-143120',
+  relayerRC: '9dac66d-20261210-143120',
+  relayerFastPath: '9dac66d-20261210-143120',
+  validator: 'e3a8e29-20261207-111422',
+  validatorRC: 'e3a8e29-20261207-111422',
+  validatorFastPath: 'e3a8e29-20261207-111422',
+  scraper: '6cd8dc7-20261210-000657',
   // monorepo services
   checkWarpDeploy: 'main',
   validatorMonitor: '957cb09-20261021-152517',
@@ -57,20 +57,20 @@ export const mainnetDockerTags: MainnetDockerTags = {
   keyFunder: 'fa8c137-20261120-114705',
   warpMonitor: '957cb09-20261021-152528',
   rebalancer: '957cb09-20261021-152528',
-  scraperProxy: '340f0f9-20261126-095428',
+  scraperProxy: '8e917e2-20261210-181434',
   feeQuoting: '12d899d-20260325-184337',
 };
 
 export const testnetDockerTags: BaseDockerTags = {
   // rust agents
-  relayer: '35afedd-20261124-185322',
-  relayerRC: '35afedd-20261124-185322',
-  relayerFastPath: '35afedd-20261124-185322',
-  validator: '4ce76cb-20261117-083347',
-  validatorRC: '63fa540-20261110-120849',
-  validatorFastPath: '4ce76cb-20261117-083347',
-  scraper: 'eb9fb6a-20261126-092318',
+  relayer: '9dac66d-20261210-143120',
+  relayerRC: '9dac66d-20261210-143120',
+  relayerFastPath: '9dac66d-20261210-143120',
+  validator: 'e3a8e29-20261207-111422',
+  validatorRC: 'e3a8e29-20261207-111422',
+  validatorFastPath: 'e3a8e29-20261207-111422',
+  scraper: '6cd8dc7-20261210-000657',
   // standalone services
   keyFunder: '957cb09-20261021-152528',
-  scraperProxy: '340f0f9-20261126-095428',
+  scraperProxy: '8e917e2-20261210-181434',
 };

@@ -358,6 +358,8 @@ export async function getUnusedSuffix(
   length: number,
   maxAttempts = 20,
 ): Promise<string> {
+  if (skipSuffixes) return '';
+
   for (let i = 0; i < maxAttempts; i++) {
     const suffix = generateSuffix(length);
     const programId = getProgramIdFromSuffix(prefix, programName, suffix);

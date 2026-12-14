@@ -50,7 +50,6 @@ mod tests {
             addresses: CoreContractAddresses::default(),
             connection,
             metrics_conf: PrometheusMiddlewareConf {
-                contracts: HashMap::new(),
                 chain: None,
                 rpc_role: Default::default(),
             },
@@ -112,6 +111,7 @@ mod tests {
                 consider_null_transaction_receipt: false,
                 fallback_hedge: None,
                 mev_submission: None,
+                shared_fallback_client: Default::default(),
             }),
         );
 

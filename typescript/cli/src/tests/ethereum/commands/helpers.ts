@@ -23,10 +23,14 @@ import {
 } from '@hyperlane-xyz/core';
 import { type TestChainMetadata } from '@hyperlane-xyz/provider-sdk/chain';
 import {
+  type DeployedAevoXERC20Token,
   type MultiProvider,
   type WarpCoreConfig,
   WarpCoreConfigSchema,
   type WarpRouteDeployConfig,
+  deployAevoXERC20Token,
+  increaseTime,
+  mine,
 } from '@hyperlane-xyz/sdk';
 import {
   type Address,
@@ -34,6 +38,7 @@ import {
   assert,
   ensure0x,
   inCIMode,
+  isNullish,
 } from '@hyperlane-xyz/utils';
 
 import { TronWallet } from '@hyperlane-xyz/tron-sdk';
@@ -332,6 +337,24 @@ export async function deployXERC20LockboxToken(
   ]);
 }
 
+export async function deployAevoXERC20TokenOnChain(
+  privateKey: string,
+  chain: string,
+): Promise<DeployedAevoXERC20Token> {
+  const { multiProvider } = await getContext({
+    registryUris: [REGISTRY_PATH],
+    key: privateKey,
+  });
+
+  const provider = new ethers.providers.JsonRpcProvider(
+    multiProvider.getChainMetadata(chain).rpcUrls[0].http,
+  );
+
+  return deployAevoXERC20Token({
+    deployer: new ethers.Wallet(privateKey, provider),
+  });
+}
+
 export async function deployTestOffchainLookupISM(
   privateKey: string,
   chain: string,
@@ -404,6 +427,7 @@ export function hyperlaneStatus({
   relay,
   key,
   quick,
+  registry = REGISTRY_PATH,
 }: {
   origin: string;
   messageId?: string;
@@ -411,9 +435,10 @@ export function hyperlaneStatus({
   relay?: boolean;
   key?: string;
   quick?: boolean;
+  registry?: string;
 }) {
   return $`${localTestRunCmdPrefix()} hyperlane status \
-        --registry ${REGISTRY_PATH} \
+        --registry ${registry} \
         --origin ${origin} \
         ${messageId ? ['--id', messageId] : []} \
         ${dispatchTx ? ['--dispatchTx', dispatchTx] : []} \
@@ -518,8 +543,13 @@ export async function startCcipServer({
   );
 }
 
-export function createSnapshot(rpcUrl: string) {
-  return snapshotBaseCall<string>(rpcUrl, 'evm_snapshot', []);
+export async function createSnapshot(rpcUrl: string): Promise<string> {
+  const snapshotId = await snapshotBaseCall<string>(rpcUrl, 'evm_snapshot', []);
+  assert(
+    typeof snapshotId === 'string' && snapshotId.length > 0,
+    'evm_snapshot returned no snapshot id',
+  );
+  return snapshotId;
 }
 
 export async function restoreSnapshot(
@@ -530,6 +560,19 @@ export async function restoreSnapshot(
     snapshotId,
   ]);
   assert(result, 'Failed to restore snapshot');
+}
+
+/**
+ * Advances the node clock by `seconds` and mines a block so the next
+ * transaction observes the new timestamp.
+ */
+export async function increaseEvmTime(
+  rpcUrl: string,
+  seconds: number,
+): Promise<void> {
+  const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
+  await increaseTime(provider, seconds);
+  await mine(provider);
 }
 
 async function snapshotBaseCall<T>(
@@ -549,7 +592,8 @@ async function snapshotBaseCall<T>(
       params,
     }),
   });
-  const { result } = await response.json();
+  const { result, error } = await response.json();
+  assert(isNullish(error), `${method} failed: ${error?.message}`);
   return result;
 }
 
@@ -559,17 +603,19 @@ export async function hyperlaneSubmit({
   signerConfigPath,
   receiptsPath,
   hypKey,
+  registry = REGISTRY_PATH,
 }: {
   transactionsPath: string;
   strategyPath?: string;
   signerConfigPath?: string;
   receiptsPath?: string;
   hypKey?: string;
+  registry?: string;
 }) {
   return $`${
     hypKey ? ['HYP_KEY=' + hypKey] : []
   } ${localTestRunCmdPrefix()} hyperlane submit \
-        --registry ${REGISTRY_PATH} \
+        --registry ${registry} \
         --transactions ${transactionsPath} \
         ${
           signerConfigPath

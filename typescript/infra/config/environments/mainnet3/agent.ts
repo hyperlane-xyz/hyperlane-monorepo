@@ -112,7 +112,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
@@ -179,7 +179,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
@@ -246,7 +246,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: true,
+    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
@@ -512,6 +512,11 @@ const gasPaymentEnforcement: GasPaymentEnforcement[] = [
     matchingList: [
       { originDomain: getDomainId('starknet') },
       { originDomain: getDomainId('paradex') },
+      // Sponsor both directions of the USDC/collect warp route.
+      ...chainMapMatchingList({
+        base: '0x00cf8144b03dEf4f97b6b143b06510d945E66C15',
+        collect: '0xcd849e612Aaa138f03698C3Edb42a34117BFF631',
+      }),
     ],
   },
   {

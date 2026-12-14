@@ -3,7 +3,12 @@ import { Address, Domain, Numberish } from '@hyperlane-xyz/utils';
 
 import { EthJsonRpcBlockParameterTag } from '../../metadata/chainMetadataTypes.js';
 import type { PredicateAttestation } from '../../predicate/PredicateApiClient.js';
-import { TokenMetadata } from '../types.js';
+import {
+  TokenMetadata,
+  XERC20AevoCapType,
+  XERC20AevoLimitConfig,
+  XERC20Type,
+} from '../types.js';
 
 export interface TransferParams {
   weiAmountOrId: Numberish;
@@ -66,6 +71,39 @@ export interface RateLimitMidPoint {
 export interface xERC20Limits {
   mint: bigint;
   burn: bigint;
+}
+
+/**
+ * What an Aevo token holds for a minter, as it keeps it, which is not how
+ * AevoXERC20Limits states it: the token keeps a cap of zero for a minter it
+ * does not bound, and keeps the cap of a minter whose authority is revoked.
+ */
+export interface AevoMintAuthority {
+  authorized: boolean;
+  cap: bigint;
+}
+
+/**
+ * The only place where what an Aevo token holds is mapped to the limits this
+ * SDK reports: a minter that is not authorized is reported without a cap,
+ * whatever cap the token keeps for it, and an authorized one whose cap is zero
+ * is not bound.
+ */
+export function toAevoLimits(
+  authority: AevoMintAuthority,
+): XERC20AevoLimitConfig {
+  if (!authority.authorized) {
+    return { type: XERC20Type.Aevo, authorized: false };
+  }
+
+  return {
+    type: XERC20Type.Aevo,
+    authorized: true,
+    cap:
+      authority.cap === 0n
+        ? { type: XERC20AevoCapType.Unlimited }
+        : { type: XERC20AevoCapType.Raw, value: authority.cap.toString() },
+  };
 }
 
 export interface ITokenAdapter<Tx> {

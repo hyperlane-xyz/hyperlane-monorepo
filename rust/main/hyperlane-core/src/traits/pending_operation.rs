@@ -1,6 +1,5 @@
 use std::{
     cmp::Ordering,
-    env,
     fmt::{Debug, Display},
     future::Future,
     io::Write,
@@ -14,7 +13,6 @@ use async_trait::async_trait;
 use num::CheckedDiv;
 use prometheus::IntGauge;
 use serde::{Deserialize, Serialize};
-use sha3::{digest::Update, Digest, Keccak256};
 use strum::Display;
 use tracing::warn;
 
@@ -445,14 +443,9 @@ impl PartialEq for QueueOperation {
 
 impl Eq for QueueOperation {}
 
-#[allow(clippy::unnecessary_map_or)] // can't use `.is_ok_and` because it still unstables in `sbf`
 impl Ord for QueueOperation {
     fn cmp(&self, other: &Self) -> Ordering {
         use Ordering::*;
-
-        fn salted_hash(id: &H256, salt: &[u8]) -> H256 {
-            H256::from_slice(Keccak256::new().chain(id).chain(salt).finalize().as_slice())
-        }
 
         match (self.next_attempt_after(), other.next_attempt_after()) {
             (Some(a), Some(b)) => a.cmp(&b),
@@ -460,23 +453,12 @@ impl Ord for QueueOperation {
             (None, Some(_)) => Less,
             (Some(_), None) => Greater,
             (None, None) => {
-                let mixing =
-                    env::var("HYPERLANE_RELAYER_MIXING_ENABLED").map_or(false, |v| v == "true");
-                if !mixing {
-                    if self.origin_domain_id() == other.origin_domain_id() {
-                        // Should execute in order of nonce for the same origin
-                        self.priority().cmp(&other.priority())
-                    } else {
-                        // There is no priority between these messages, so arbitrarily use the id
-                        self.id().cmp(&other.id())
-                    }
+                if self.origin_domain_id() == other.origin_domain_id() {
+                    // Should execute in order of nonce for the same origin
+                    self.priority().cmp(&other.priority())
                 } else {
-                    let salt = env::var("HYPERLANE_RELAYER_MIXING_SALT")
-                        .map_or(0, |v| v.parse::<u32>().unwrap_or(0))
-                        .to_vec();
-                    let self_hash = salted_hash(&self.id(), &salt);
-                    let other_hash = salted_hash(&other.id(), &salt);
-                    self_hash.cmp(&other_hash)
+                    // There is no priority between these messages, so arbitrarily use the id
+                    self.id().cmp(&other.id())
                 }
             }
         }

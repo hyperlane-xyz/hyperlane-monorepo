@@ -48,6 +48,9 @@ export class SvmValidatorAnnounceArtifactManager implements IRawValidatorAnnounc
     RawValidatorAnnounceArtifactConfigs[T],
     DeployedValidatorAnnounceAddress
   > {
+    // Writers read through the signer's RPC so tx contents derive from
+    // the endpoint that submits them, never a failover endpoint that may lag.
+    const rpc = signer.getRpc();
     return new SvmValidatorAnnounceWriter(
       {
         program: {
@@ -55,7 +58,7 @@ export class SvmValidatorAnnounceArtifactManager implements IRawValidatorAnnounc
         },
         domainId: this.domainId,
       },
-      this.rpc,
+      rpc,
       signer,
     );
   }

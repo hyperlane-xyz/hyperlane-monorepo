@@ -80,7 +80,7 @@ export const keyFunderConfig: KeyFunderConfig<
     [Contexts.ReleaseCandidate]: [Role.Relayer],
     [Contexts.FastPath]: [Role.Relayer],
   },
-  chainsToSkip: ['mocachain'],
+  chainsToSkip: ['lazai', 'mocachain'],
   erc20GasTokens: {
     tempo: {
       address: '0x20c0000000000000000000000000000000000000',
