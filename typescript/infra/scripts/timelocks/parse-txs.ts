@@ -10,7 +10,7 @@ import {
 } from '@hyperlane-xyz/utils';
 
 import { getGovernanceTimelocks } from '../../config/environments/mainnet3/governance/utils.js';
-import { withGovernanceType } from '../../src/governance.js';
+import { withTimelockPurpose } from '../../src/governance.js';
 import {
   GovernTransaction,
   GovernTransactionReader,
@@ -25,11 +25,11 @@ const environment = 'mainnet3';
 
 async function main() {
   configureRootLogger(LogFormat.Pretty, LogLevel.Info);
-  const { chains, governanceType } = await withGovernanceType(
+  const { chains, governanceType, purpose } = await withTimelockPurpose(
     withChains(yargs(process.argv.slice(2))),
   ).argv;
 
-  const timelocks = getGovernanceTimelocks(governanceType);
+  const timelocks = getGovernanceTimelocks(governanceType, purpose);
   const timelockChains = Object.keys(timelocks);
 
   const chainsToCheck = chains || timelockChains;
@@ -61,6 +61,7 @@ async function main() {
 
   logTable(pendingTxs, [
     'chain',
+    'timelockAddress',
     'id',
     'predecessorId',
     'salt',

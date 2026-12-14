@@ -9,7 +9,7 @@ import {
 
 import { Contexts } from '../../config/contexts.js';
 import { getGovernanceTimelocks } from '../../config/environments/mainnet3/governance/utils.js';
-import { withGovernanceType } from '../../src/governance.js';
+import { withTimelockPurpose } from '../../src/governance.js';
 import { Role } from '../../src/roles.js';
 import { deleteTimelockTx } from '../../src/utils/timelock.js';
 import { withChain } from '../agent-utils.js';
@@ -18,11 +18,11 @@ import { getEnvironmentConfig } from '../core-utils.js';
 async function main() {
   configureRootLogger(LogFormat.Pretty, LogLevel.Info);
 
-  const { chain, tx, governanceType } = await withGovernanceType(
+  const { chain, tx, governanceType, purpose } = await withTimelockPurpose(
     withChain(
       yargs(process.argv.slice(2)).option('tx', {
         type: 'string',
-        description: 'Transaction hash to delete',
+        description: 'Timelock operation ID to cancel',
         demandOption: true,
       }),
     ),
@@ -46,7 +46,7 @@ async function main() {
     [chain],
   );
 
-  const timelocks = getGovernanceTimelocks(governanceType);
+  const timelocks = getGovernanceTimelocks(governanceType, purpose);
 
   const currentChainTimelock = timelocks[chain];
   if (!currentChainTimelock) {
@@ -54,14 +54,7 @@ async function main() {
     process.exit(1);
   }
 
-  try {
-    await deleteTimelockTx(chain, currentChainTimelock, tx, multiProvider);
-  } catch (error) {
-    rootLogger.error(
-      `Error deleting timelock operation "${tx}" on "${chain}":`,
-      error,
-    );
-  }
+  await deleteTimelockTx(chain, currentChainTimelock, tx, multiProvider);
 }
 
 main()

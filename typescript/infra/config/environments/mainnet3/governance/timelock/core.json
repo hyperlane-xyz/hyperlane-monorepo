@@ -1,0 +1,12 @@
+[
+  {
+    "chain": "arbitrum",
+    "address": "0xAC98b0cD1B64EA4fe133C6D2EDaf842cE5cF4b01",
+    "purpose": "coreUpgrade",
+    "governanceType": "abacusWorks",
+    "originChain": "arbitrum",
+    "proposers": ["0x03fD5BE9DF85F0017dC7F4DC3068dDF64fffF25e"],
+    "minimumDelay": 604800,
+    "openExecutor": false
+  }
+]

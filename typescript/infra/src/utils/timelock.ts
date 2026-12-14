@@ -322,10 +322,9 @@ export async function deleteTimelockTx(
   const isPendingOperation =
     await timelockInstance.isOperationPending(operationId);
   if (!isPendingOperation) {
-    rootLogger.error(
+    throw new Error(
       `Timelock operation with id ${operationId} on chain ${chain} does not exist or is not pending`,
     );
-    return;
   }
 
   const signerAddress = await multiProvider.getSignerAddress(chain);
@@ -334,10 +333,9 @@ export async function deleteTimelockTx(
     signerAddress,
   );
   if (!canCancel) {
-    rootLogger.error(
+    throw new Error(
       `Current signer "${signerAddress}" does not have permission to cancel transaction on timelock "${timelockAddress}" on chain "${chain}"`,
     );
-    return;
   }
 
   const cancelTx = await timelockInstance.cancel(operationId);
