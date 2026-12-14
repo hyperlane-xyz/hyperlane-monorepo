@@ -22,6 +22,7 @@ import {
 } from '../../src/utils/timelock.js';
 import { isEthereumProtocolChain } from '../../src/utils/utils.js';
 import { getArgs as getEnvArgs, withChains } from '../agent-utils.js';
+import { coreSetupOption, runCoreSetup } from './core-setup.js';
 import { getEnvironmentConfig } from '../core-utils.js';
 
 const supportedGovernanceTypes = [
@@ -31,6 +32,7 @@ const supportedGovernanceTypes = [
 
 function getArgs() {
   return withGovernanceType(withChains(getEnvArgs()))
+    .option('coreSetup', coreSetupOption)
     .option('ownerChain', {
       type: 'string',
       description: 'Origin chain where the governing owner lives',
@@ -54,6 +56,7 @@ function getArgs() {
 async function main() {
   configureRootLogger(LogFormat.Pretty, LogLevel.Info);
 
+  const args = await getArgs();
   const {
     environment,
     ownerChain,
@@ -61,7 +64,7 @@ async function main() {
     deploy,
     owner: ownerOverride,
     governanceType,
-  } = await getArgs();
+  } = args;
 
   if (!supportedGovernanceTypes.includes(governanceType)) {
     throw new Error(
@@ -71,6 +74,9 @@ async function main() {
 
   const config = getEnvironmentConfig(environment);
   const multiProvider = await config.getMultiProvider();
+  if (args.coreSetup !== undefined) {
+    return runCoreSetup(args.coreSetup, 'controllers', multiProvider, args);
+  }
 
   // Get the safe owner for the given governance type
   const governanceSafes = getGovernanceSafes(governanceType);
