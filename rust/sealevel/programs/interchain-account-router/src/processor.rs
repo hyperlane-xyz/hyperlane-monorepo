@@ -2,7 +2,7 @@
 
 use access_control::AccessControl;
 use account_utils::{create_pda_account, verify_account_uninitialized, SizedData};
-use borsh::BorshDeserialize;
+use borsh::{BorshDeserialize, BorshSerialize};
 use hyperlane_core::H256;
 use hyperlane_sealevel_mailbox::{
     instruction::{Instruction as MailboxInstruction, OutboxDispatch},
@@ -18,7 +18,7 @@ use solana_program::{
     entrypoint::ProgramResult,
     instruction::{AccountMeta, Instruction},
     msg,
-    program::{invoke_signed, set_return_data},
+    program::{invoke_signed, set_return_data, MAX_RETURN_DATA},
     program_error::ProgramError,
     pubkey::Pubkey,
     rent::Rent,
@@ -58,13 +58,19 @@ pub fn process_instruction(
                 Ok(())
             }
             MessageRecipientInstruction::InterchainSecurityModuleAccountMetas => {
-                return_metas(vec![])
+                simulation_result(Vec::<SerializableAccountMeta>::new())
             }
             MessageRecipientInstruction::Handle(handle) => {
                 handle_message(program_id, accounts, handle)
             }
             MessageRecipientInstruction::HandleAccountMetas(handle) => {
-                return_metas(handle_account_metas(program_id, &handle)?)
+                let metas = handle_account_metas(program_id, &handle)?;
+                simulation_result(
+                    metas
+                        .into_iter()
+                        .map(SerializableAccountMeta::from)
+                        .collect::<Vec<_>>(),
+                )
             }
         };
     }
@@ -193,31 +199,42 @@ fn query_router(
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let config = RouterConfig::load(program_id, config_info)?;
-    let data = match instruction {
-        RouterInstruction::GetOwner => borsh::to_vec(&SimulationReturnData::new(config.owner))?,
-        RouterInstruction::Routers(domain) => {
-            borsh::to_vec(&SimulationReturnData::new(config.router(domain)))?
-        }
-        RouterInstruction::Isms(domain) => {
-            borsh::to_vec(&SimulationReturnData::new(config.ism(domain)))?
-        }
+    match instruction {
+        RouterInstruction::GetOwner => simulation_result(config.owner),
+        RouterInstruction::Routers(domain) => simulation_result(config.router(domain)),
+        RouterInstruction::Isms(domain) => simulation_result(config.ism(domain)),
         RouterInstruction::Domains => {
-            let mut domains: Vec<_> = config.routers.keys().copied().collect();
-            domains.sort_unstable();
-            borsh::to_vec(&SimulationReturnData::new(domains))?
+            simulation_result(config.routers.keys().copied().collect::<Vec<_>>())
         }
-        _ => return Err(ProgramError::InvalidInstructionData),
-    };
+        _ => Err(ProgramError::InvalidInstructionData),
+    }
+}
+
+fn simulation_result<T: BorshSerialize + BorshDeserialize>(value: T) -> ProgramResult {
+    let data = borsh::to_vec(&SimulationReturnData::new(value))?;
+    if data.len() > MAX_RETURN_DATA {
+        return Err(ProgramError::AccountDataTooSmall);
+    }
     set_return_data(&data);
     Ok(())
 }
 
-fn incoming_message(data: &[u8]) -> Result<InterchainAccountMessage, ProgramError> {
-    let message = InterchainAccountMessage::decode(data)?;
-    if message.ism != H256::zero() {
+fn incoming_message(
+    program_id: &Pubkey,
+    handle: &HandleInstruction,
+) -> Result<(InterchainAccountMessage, (Pubkey, u8)), ProgramError> {
+    let body = InterchainAccountMessage::decode(&handle.message)?;
+    if body.ism != H256::zero() {
         return Err(ProgramError::InvalidInstructionData);
     }
-    Ok(message)
+    let authority = interchain_account_address(
+        program_id,
+        handle.origin,
+        &body.owner,
+        &handle.sender,
+        &body.salt,
+    );
+    Ok((body, authority))
 }
 
 fn native_instruction(call: Call, ica: &Pubkey) -> Result<Instruction, ProgramError> {
@@ -249,15 +266,7 @@ pub fn handle_account_metas(
     program_id: &Pubkey,
     handle: &HandleInstruction,
 ) -> Result<Vec<AccountMeta>, ProgramError> {
-    let body = incoming_message(&handle.message)?;
-    let (ica, _) = interchain_account_address(
-        program_id,
-        handle.origin,
-        &body.owner,
-        &handle.sender,
-        &body.ism,
-        &body.salt,
-    );
+    let (body, (ica, _)) = incoming_message(program_id, handle)?;
     let mut metas = vec![
         AccountMeta::new_readonly(config_address(program_id).0, false),
         AccountMeta::new_readonly(ica, false),
@@ -281,12 +290,6 @@ pub fn handle_account_metas(
     Ok(metas)
 }
 
-fn return_metas(metas: Vec<AccountMeta>) -> ProgramResult {
-    let metas: Vec<SerializableAccountMeta> = metas.into_iter().map(Into::into).collect();
-    set_return_data(&borsh::to_vec(&SimulationReturnData::new(metas))?);
-    Ok(())
-}
-
 /// Authenticates the mailbox and executes the batch atomically during delivery.
 /// Calls back into the active mailbox are unsupported: Solana rejects indirect
 /// reentrancy, including outbound dispatch through this router or a warp route.
@@ -307,26 +310,12 @@ fn handle_message(
     if !process_authority.is_signer {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    let body = incoming_message(&handle.message)?;
-    let (ica, bump) = interchain_account_address(
-        program_id,
-        handle.origin,
-        &body.owner,
-        &handle.sender,
-        &body.ism,
-        &body.salt,
-    );
+    let (body, (ica, bump)) = incoming_message(program_id, &handle)?;
     if authority.key != &ica {
         return Err(ProgramError::InvalidArgument);
     }
-    let seeds = interchain_account_seeds!(
-        handle.origin,
-        body.owner,
-        handle.sender,
-        body.ism,
-        body.salt,
-        bump
-    );
+    let seeds =
+        interchain_account_seeds!(handle.origin, body.owner, handle.sender, body.salt, bump);
     for call in body.calls {
         let instruction = native_instruction(call, &ica)?;
         // The runtime resolves accounts by pubkey and applies the instruction's

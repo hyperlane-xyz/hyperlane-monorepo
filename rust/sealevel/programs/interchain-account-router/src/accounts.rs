@@ -1,12 +1,11 @@
 //! Router configuration and deterministic interchain account authorities.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use access_control::AccessControl;
 use account_utils::{AccountData, SizedData};
 use borsh::{BorshDeserialize, BorshSerialize};
 use hyperlane_core::H256;
-use hyperlane_sealevel_connection_client::router::{HyperlaneRouter, RemoteRouterConfig};
 use solana_program::{account_info::AccountInfo, msg, program_error::ProgramError, pubkey::Pubkey};
 
 /// Router configuration PDA seed.
@@ -17,13 +16,13 @@ pub const ICA_SEED: &[u8] = b"ica";
 /// Canonical ICA seeds, optionally including a signing bump.
 #[macro_export]
 macro_rules! interchain_account_seeds {
-    ($origin:expr, $owner:expr, $router:expr, $ism:expr, $salt:expr $(, $bump:expr)?) => {
+    ($origin:expr, $owner:expr, $router:expr, $salt:expr $(, $bump:expr)?) => {
         &[
             $crate::accounts::ICA_SEED,
             &$origin.to_be_bytes(),
             $owner.as_bytes(),
             $router.as_bytes(),
-            $ism.as_bytes(),
+            &[0; 32], // Incoming ICA messages use the mailbox default ISM.
             $salt.as_bytes(),
             $(&[$bump],)?
         ]
@@ -38,9 +37,9 @@ pub struct RouterConfig {
     /// Administrator for remote enrollment; initialized to the upgrade authority.
     pub owner: Option<Pubkey>,
     /// Enrolled destination routers, including explicitly enrolled zero addresses.
-    pub routers: HashMap<u32, H256>,
+    pub routers: BTreeMap<u32, H256>,
     /// Destination ISMs. Unenrolling a router does not clear this mapping, as on EVM.
-    pub isms: HashMap<u32, H256>,
+    pub isms: BTreeMap<u32, H256>,
 }
 
 /// Initialized configuration account.
@@ -48,19 +47,15 @@ pub type RouterConfigAccount = AccountData<RouterConfig>;
 
 impl SizedData for RouterConfig {
     fn size(&self) -> usize {
-        32 + 1
-            + self.owner.map_or(0, |_| 32)
-            + 4
-            + 36 * self.routers.len()
-            + 4
-            + 36 * self.isms.len()
+        // Mailbox, optional owner, then two length-prefixed (domain, address) maps.
+        32 + 1 + self.owner.map_or(0, |_| 32) + 2 * 4 + 36 * (self.routers.len() + self.isms.len())
     }
 }
 
 impl RouterConfig {
     /// Returns the enrolled router, or zero when absent, like EVM `routers(domain)`.
     pub fn router(&self, domain: u32) -> H256 {
-        self.routers.router(domain).copied().unwrap_or_default()
+        self.routers.get(&domain).copied().unwrap_or_default()
     }
 
     /// Returns the outgoing ISM, or zero for the destination mailbox default.
@@ -74,28 +69,25 @@ impl RouterConfig {
             msg!("Router and ISM defaults are immutable once set");
             return Err(ProgramError::InvalidArgument);
         }
-        // Reuse the Hyp token primitive after ICA's immutable-defaults check;
-        // the shared infallible setter cannot enforce that guard itself.
-        self.routers.enroll_remote_router(RemoteRouterConfig {
-            domain,
-            router: Some(router),
-        });
+        self.routers.insert(domain, router);
         if ism != H256::zero() {
             self.isms.insert(domain, ism);
         }
-        msg!("Enrolled domain {} ISM {:?}", domain, ism);
+        msg!(
+            "Enrolled domain {} router {:?} ISM {:?}",
+            domain,
+            router,
+            ism
+        );
         Ok(())
     }
 
     /// Removes an existing router only; retains its ISM, matching EVM.
     pub fn unenroll(&mut self, domain: u32) -> Result<(), ProgramError> {
-        if self.routers.router(domain).is_none() {
+        if self.routers.remove(&domain).is_none() {
             return Err(ProgramError::InvalidArgument);
         }
-        self.routers.enroll_remote_router(RemoteRouterConfig {
-            domain,
-            router: None,
-        });
+        msg!("Unenrolled domain {}", domain);
         Ok(())
     }
 
@@ -144,17 +136,16 @@ pub fn config_address(program_id: &Pubkey) -> (Pubkey, u8) {
 }
 
 /// Derives an ICA authority using the same identity fields as EVM ICAs.
-/// No account allocation is needed to sign CPIs with this PDA.
+/// The ISM seed is fixed to zero, selecting the destination mailbox default.
 pub fn interchain_account_address(
     program_id: &Pubkey,
     origin: u32,
     owner: &H256,
     router: &H256,
-    ism: &H256,
     salt: &H256,
 ) -> (Pubkey, u8) {
     Pubkey::find_program_address(
-        interchain_account_seeds!(origin, owner, router, ism, salt),
+        interchain_account_seeds!(origin, owner, router, salt),
         program_id,
     )
 }
@@ -171,8 +162,8 @@ mod tests {
         let config = RouterConfigAccount::from(RouterConfig {
             mailbox,
             owner: Some(Pubkey::new_unique()),
-            routers: HashMap::from([(1, H256::repeat_byte(2))]),
-            isms: HashMap::from([(1, H256::repeat_byte(3))]),
+            routers: BTreeMap::from([(1, H256::repeat_byte(2))]),
+            isms: BTreeMap::from([(1, H256::repeat_byte(3))]),
         });
         let mut data = vec![0; config.size()];
         config.store_in_slice(&mut data).unwrap();

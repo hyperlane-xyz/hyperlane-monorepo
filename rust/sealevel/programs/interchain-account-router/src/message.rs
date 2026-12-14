@@ -1,10 +1,10 @@
 //! The Solidity InterchainAccountMessage CALLS wire format.
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use ethabi::{ParamType, Token};
+use ethabi::{ethereum_types::U256 as AbiUint, ParamType, Token};
 use hyperlane_core::{H256, U256};
 use serializable_account_meta::SerializableAccountMeta;
-use solana_program::program_error::ProgramError;
+use solana_program::program_error::{ProgramError, ProgramError::InvalidInstructionData};
 
 /// Equivalent to Solidity `CallLib.Call`.
 #[derive(BorshDeserialize, BorshSerialize, Debug, Clone, PartialEq, Eq)]
@@ -41,32 +41,33 @@ pub struct InterchainAccountMessage {
 
 impl InterchainAccountMessage {
     /// Encodes a CALLS message understood by the standard EVM ICA router.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut body = vec![0];
-        body.extend_from_slice(self.owner.as_bytes());
-        body.extend_from_slice(self.ism.as_bytes());
-        body.extend_from_slice(self.salt.as_bytes());
+    pub fn encode(self) -> Vec<u8> {
         let calls = self
             .calls
-            .iter()
+            .into_iter()
             .map(|call| {
-                let mut value = [0; 32];
-                call.value.to_big_endian(&mut value);
                 Token::Tuple(vec![
                     Token::FixedBytes(call.to.as_bytes().to_vec()),
-                    Token::Uint(ethabi::Uint::from_big_endian(&value)),
-                    Token::Bytes(call.data.clone()),
+                    Token::Uint(AbiUint(call.value.0)),
+                    Token::Bytes(call.data),
                 ])
             })
             .collect();
-        body.extend_from_slice(&ethabi::encode(&[Token::Array(calls)]));
-        body
+        let payload = ethabi::encode(&[Token::Array(calls)]);
+        [
+            &[0],
+            self.owner.as_bytes(),
+            self.ism.as_bytes(),
+            self.salt.as_bytes(),
+            &payload,
+        ]
+        .concat()
     }
 
     /// Decodes EVM CALLS messages. Commitment/reveal messages are not supported.
     pub fn decode(body: &[u8]) -> Result<Self, ProgramError> {
         if body.len() < 97 || body[0] != 0 {
-            return Err(ProgramError::InvalidInstructionData);
+            return Err(InvalidInstructionData);
         }
         let call_type = ParamType::Tuple(vec![
             ParamType::FixedBytes(32),
@@ -74,36 +75,22 @@ impl InterchainAccountMessage {
             ParamType::Bytes,
         ]);
         let mut tokens = ethabi::decode(&[ParamType::Array(Box::new(call_type))], &body[97..])
-            .map_err(|_| ProgramError::InvalidInstructionData)?;
-        let calls = tokens
-            .pop()
-            .and_then(Token::into_array)
-            .ok_or(ProgramError::InvalidInstructionData)?
+            .map_err(|_| InvalidInstructionData)?;
+        let Some(Token::Array(calls)) = tokens.pop() else {
+            return Err(InvalidInstructionData);
+        };
+        let calls = calls
             .into_iter()
             .map(|token| {
-                let mut fields = token
-                    .into_tuple()
-                    .ok_or(ProgramError::InvalidInstructionData)?;
-                let data = fields
-                    .pop()
-                    .and_then(Token::into_bytes)
-                    .ok_or(ProgramError::InvalidInstructionData)?;
-                let value = fields
-                    .pop()
-                    .and_then(Token::into_uint)
-                    .ok_or(ProgramError::InvalidInstructionData)?;
-                let to = fields
-                    .pop()
-                    .and_then(Token::into_fixed_bytes)
-                    .ok_or(ProgramError::InvalidInstructionData)?;
-                let to: [u8; 32] = to
-                    .try_into()
-                    .map_err(|_| ProgramError::InvalidInstructionData)?;
-                let mut value_bytes = [0; 32];
-                value.to_big_endian(&mut value_bytes);
+                let fields = token.into_tuple().ok_or(InvalidInstructionData)?;
+                let Ok([Token::FixedBytes(to), Token::Uint(value), Token::Bytes(data)]) =
+                    <[Token; 3]>::try_from(fields)
+                else {
+                    return Err(InvalidInstructionData);
+                };
                 Ok(Call {
-                    to: to.into(),
-                    value: U256::from_big_endian(&value_bytes),
+                    to: H256::from_slice(&to),
+                    value: U256(value.0),
                     data,
                 })
             })
