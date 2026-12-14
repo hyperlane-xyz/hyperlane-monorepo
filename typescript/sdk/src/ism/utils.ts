@@ -836,7 +836,10 @@ export function collectValidators(
     if (Object.keys(config.domains).includes(origin)) {
       validators = [...config.domains[origin].validators];
     }
-  } else if (config.type === IsmType.ROUTING) {
+  } else if (
+    config.type === IsmType.ROUTING ||
+    config.type === IsmType.INCREMENTAL_ROUTING
+  ) {
     if (Object.keys(config.domains).includes(origin)) {
       const domainValidators = collectValidators(
         origin,
