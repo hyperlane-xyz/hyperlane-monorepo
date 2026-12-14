@@ -5,6 +5,7 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
+import {EnumerableDomainSet} from "../libs/EnumerableDomainSet.sol";
 import {Message} from "../libs/Message.sol";
 import {IPostDispatchHook} from "../interfaces/hooks/IPostDispatchHook.sol";
 import {InterchainGasPaymaster} from "./igp/InterchainGasPaymaster.sol";
@@ -14,7 +15,11 @@ import {StandardHookMetadata} from "./libs/StandardHookMetadata.sol";
 /// @notice Quotes and collects the fee for attaching metadata.msgValue to Mailbox.process.
 /// @dev Compose with the delivery hook via StaticAggregationHook. This should be the
 /// only hook on the dispatch path that charges for transferring msgValue.
-contract NativeDropHook is AbstractPostDispatchHook, Ownable {
+contract NativeDropHook is
+    AbstractPostDispatchHook,
+    Ownable,
+    EnumerableDomainSet
+{
     using Message for bytes;
     using StandardHookMetadata for bytes;
 
@@ -52,6 +57,11 @@ contract NativeDropHook is AbstractPostDispatchHook, Ownable {
         uint128 cap
     ) external onlyOwner {
         nativeDropCap[destination] = cap;
+        if (cap == 0) {
+            _removeDomain(destination);
+        } else {
+            _addDomain(destination);
+        }
         emit NativeDropCapSet(destination, cap);
     }
 

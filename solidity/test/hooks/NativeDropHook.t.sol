@@ -80,6 +80,18 @@ contract NativeDropHookTest is NativeDropHookTestBase {
         hook.setNativeDropCap(DESTINATION, 10);
     }
 
+    function test_domainsReflectEnabledCaps() public {
+        hook.setNativeDropCap(DESTINATION, 20);
+        uint32[] memory domains = hook.domains();
+        assertEq(domains.length, 1);
+        assertEq(domains[0], DESTINATION);
+        assertEq(hook.nativeDropCap(DESTINATION), 20);
+
+        hook.setNativeDropCap(DESTINATION, 0);
+        assertEq(hook.domains().length, 0);
+        assertEq(hook.nativeDropCap(DESTINATION), 0);
+    }
+
     function test_aggregationQuotesAndPaysEachHook() public {
         bytes memory metadata = Metadata.formatWithFeeToken(
             1,
