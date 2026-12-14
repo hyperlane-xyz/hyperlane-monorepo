@@ -59,10 +59,22 @@ impl NonceManager {
         Ok(manager)
     }
 
+    #[cfg(test)]
     pub(crate) async fn calculate_next_nonce(
         &self,
         tx: &Transaction,
     ) -> eyre::Result<U256, LanderError> {
+        self.calculate_next_nonce_with_assignment(tx)
+            .await
+            .map(|(nonce, _)| nonce)
+    }
+
+    /// Returns the nonce to use for the transaction, and whether this call
+    /// newly assigned it to the transaction.
+    pub(crate) async fn calculate_next_nonce_with_assignment(
+        &self,
+        tx: &Transaction,
+    ) -> eyre::Result<(U256, bool), LanderError> {
         let tx_uuid = tx.uuid.clone();
         let precursor = tx.precursor();
 
@@ -90,7 +102,7 @@ impl NonceManager {
         debug!(tx_uuid = tx.uuid.to_string(), ?nonce_action, "nonce action");
 
         match nonce_action {
-            NonceAction::Assign { nonce } => Ok(nonce),
+            NonceAction::Assign { nonce } => Ok((nonce, false)),
             NonceAction::AssignNext { old_nonce } => {
                 let next_nonce = self
                     .state
@@ -103,9 +115,15 @@ impl NonceManager {
                             e
                         )
                     })?;
-                Ok(next_nonce)
+                Ok((next_nonce, true))
             }
         }
+    }
+
+    /// Releases the nonce tracked for the transaction, so another transaction
+    /// can use it. Only for a nonce that was never signed for the transaction.
+    pub(crate) async fn release_nonce(&self, tx_uuid: &TransactionUuid) -> Result<(), LanderError> {
+        Ok(self.state.release_nonce(tx_uuid).await?)
     }
 
     async fn address(chain_conf: &ChainConf) -> eyre::Result<Address> {

@@ -528,7 +528,7 @@ export function getWarpFeeSubmitter(
   };
 }
 
-type FileSubmitterMetadata = {
+export type FileSubmitterMetadata = {
   type: 'file';
   chain: string;
   filepath: string;

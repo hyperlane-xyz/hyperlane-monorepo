@@ -3,7 +3,6 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import mercurius, { type MercuriusOptions } from 'mercurius';
 
 import type { DiagnosticsService } from '../diagnostics/service.js';
-import { config } from '../config.js';
 import {
   graphqlActiveRequestLimit,
   graphqlActiveRequests,
@@ -22,7 +21,8 @@ import {
 import { schema } from './schema.js';
 import { ScraperDbService } from './scraperdb.service.js';
 import {
-  MAX_GRAPHQL_TOKENS,
+  documentSizeError,
+  GRAPHQL_PARSE_OPTIONS,
   scraperProxyValidationRule,
 } from './validation.js';
 
@@ -33,6 +33,8 @@ type RequestState = {
 };
 const logger = rootLogger.child({ module: 'GraphQL' });
 export const MAX_REQUEST_BYTES = 100 * 1_024;
+export const MAX_ACTIVE_REQUESTS = 25;
+export const MAX_ACTIVE_UPLOADS = 50;
 
 export type ScraperProxyAppOptions = {
   diagnostics?: DiagnosticsService;
@@ -44,20 +46,7 @@ export async function registerGraphqlRoute(
   db: ScraperDbDatabase,
   options: ScraperProxyAppOptions = {},
 ): Promise<void> {
-  let stats = newStats();
-  graphqlActiveRequestLimit.set(config.GRAPHQL_MAX_ACTIVE_REQUESTS);
-  const statsTimer = setInterval(() => {
-    const current = stats;
-    stats = newStats();
-    logger.info(
-      `graphql stats requests=${current.requests} rejected=${current.rejected} errors=${current.errors} status4xx=${current.status4xx} status5xx=${current.status5xx} avgMs=${current.requests ? Math.round(current.totalMs / current.requests) : 0} maxMs=${current.maxMs}`,
-    );
-  }, 60_000).unref();
-
-  app.addHook('onClose', async () => {
-    clearInterval(statsTimer);
-  });
-
+  graphqlActiveRequestLimit.set(MAX_ACTIVE_REQUESTS);
   let activeRequests = 0;
   let activeUploads = 0;
   const uploadReleases = new WeakMap<FastifyRequest, () => void>();
@@ -68,7 +57,7 @@ export async function registerGraphqlRoute(
   // of execution slots; each admitted upload retains at most MAX_REQUEST_BYTES.
   app.addHook('onRequest', async (request, reply) => {
     if (request.method === 'GET') return;
-    if (activeUploads >= config.GRAPHQL_MAX_ACTIVE_UPLOADS) {
+    if (activeUploads >= MAX_ACTIVE_UPLOADS) {
       reply.code(503).header('retry-after', '1').header('connection', 'close');
       reply.raw.once('finish', () => request.raw.destroy());
       return reply.send('GraphQL upload capacity exceeded');
@@ -101,7 +90,7 @@ export async function registerGraphqlRoute(
 
   app.addHook('preHandler', async (request, reply) => {
     const started = Date.now();
-    if (activeRequests >= config.GRAPHQL_MAX_ACTIVE_REQUESTS) {
+    if (activeRequests >= MAX_ACTIVE_REQUESTS) {
       reply.code(503).header('retry-after', '1');
       recordRequest(started, 503, true);
       return reply.send('GraphQL request capacity exceeded');
@@ -182,7 +171,6 @@ export async function registerGraphqlRoute(
       const errors = formatted.response.errors;
       if (state && errors?.length) {
         state.failed = true;
-        stats.errors += errors.length;
         graphqlErrors.inc(errors.length);
         for (const error of errors) {
           logger.warn(
@@ -210,7 +198,7 @@ export async function registerGraphqlRoute(
             minCount: 3,
           }
         : options.jit,
-    graphql: { parseOptions: { maxTokens: MAX_GRAPHQL_TOKENS } },
+    graphql: { parseOptions: GRAPHQL_PARSE_OPTIONS },
     path: '/graphql',
     context: () => ({ scraperDb: new ScraperDbService(db) }),
     resolvers: buildResolvers(options.diagnostics),
@@ -220,6 +208,11 @@ export async function registerGraphqlRoute(
   });
 
   app.graphql.addHook('preValidation', async (_schema, document) => {
+    // Runs before Mercurius validates or caches, so an oversized document
+    // neither pays the quadratic graphql-js rules nor stays in its error cache.
+    const sizeError = documentSizeError(document);
+    if (sizeError)
+      throw new mercurius.ErrorWithProps(sizeError, undefined, 400);
     // Mercurius caches this AST after validation; compatibility needs no separate
     // parse/print pass or query-text cache.
     Object.assign(document, stripUnusedVariables(document));
@@ -236,12 +229,6 @@ export async function registerGraphqlRoute(
       outcome: rejected ? 'capacity_rejected' : requestOutcome(status),
     });
     graphqlRequestDuration.observe(duration / 1_000);
-    stats.requests++;
-    stats.totalMs += duration;
-    stats.maxMs = Math.max(stats.maxMs, duration);
-    if (rejected) stats.rejected++;
-    if (status >= 400 && status < 500) stats.status4xx++;
-    if (status >= 500) stats.status5xx++;
     logger.debug(`${request} ${status} ${duration}ms`);
   }
 }
@@ -255,16 +242,4 @@ function requestOutcome(status: number): string {
   if (status >= 500) return 'server_error';
   if (status >= 400) return 'client_error';
   return 'success';
-}
-
-function newStats() {
-  return {
-    errors: 0,
-    maxMs: 0,
-    rejected: 0,
-    requests: 0,
-    status4xx: 0,
-    status5xx: 0,
-    totalMs: 0,
-  };
 }

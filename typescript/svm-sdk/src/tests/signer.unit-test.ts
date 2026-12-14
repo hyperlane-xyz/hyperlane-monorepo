@@ -9,6 +9,7 @@ import {
   address,
   blockhash,
   decompileTransactionMessage,
+  generateKeyPairSigner,
   getBase58Encoder,
   getBase64Encoder,
   getTransactionDecoder,
@@ -161,6 +162,15 @@ function makePreflightBlockhashError(): SolanaError {
 
 describe('SvmSigner', () => {
   afterEach(() => sinon.restore());
+
+  it('getProvider returns the signer itself', async () => {
+    const signer = await SvmSigner.connectWithSigner(
+      TEST_CHAIN_METADATA,
+      await generateKeyPairSigner(),
+    );
+
+    expect(signer.getProvider()).to.equal(signer);
+  });
 
   it('rejects a sending-only transaction signer', async () => {
     const sendingOnlySigner: TransactionSendingSigner = {

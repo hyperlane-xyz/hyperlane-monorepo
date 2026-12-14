@@ -84,6 +84,14 @@ class StarknetSignerTestHarness extends StarknetSigner {
   }
 }
 
+describe('StarknetSigner getProvider', () => {
+  it('returns the signer itself', () => {
+    const signer = new StarknetSignerTestHarness();
+
+    expect(signer.getProvider()).to.equal(signer);
+  });
+});
+
 describe('StarknetSigner remoteTransfer', () => {
   it('batches native token approval before transfer', async () => {
     const signer = new StarknetSignerTestHarness();

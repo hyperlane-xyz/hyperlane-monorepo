@@ -5,6 +5,8 @@ const UNSIGNED_INTEGER_REGEX = /^\d+$/;
 const DOMAIN_LIST_REGEX = /^\d+(,\d+)*$/;
 const HASH_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
 export const MAX_CONFIRMATIONS = 1_000;
+// Domains times confirmations, counting zero as one block.
+const MAX_CONFIRMATION_BLOCKS = 10_000;
 const MAX_EXPLORER_DOMAINS = 512;
 
 export const EVENT_TYPES = [
@@ -40,7 +42,7 @@ export type EventNotification = {
   eventType: EventType;
   id: bigint;
 };
-export type ExplorerNotification = { messageId: string };
+type ExplorerNotification = { messageId: string };
 export type HeadNotification = {
   confirmedHeight: bigint;
   domain: number;
@@ -143,7 +145,10 @@ export function parseClientMessage(raw: string): ClientMessage {
     throw new SubscriptionCapacityError(
       `custom domains must contain at most ${MAX_EXPLORER_DOMAINS} IDs`,
     );
-  if ([...costs.values()].reduce((sum, cost) => sum + cost, 0) > 10_000)
+  if (
+    [...costs.values()].reduce((sum, cost) => sum + cost, 0) >
+    MAX_CONFIRMATION_BLOCKS
+  )
     throw new SubscriptionCapacityError(
       'Confirmation subscription exceeds the domain-block budget',
     );
@@ -359,7 +364,7 @@ function parseStream(value: unknown): StreamRequest | BlockStreamRequest {
   };
 }
 
-export function parseConfirmations(
+function parseConfirmations(
   value: unknown,
   domains?: Set<number>,
 ): number | undefined {
@@ -389,8 +394,10 @@ export function parseExplorerConfirmations(
     throw new Error(`domains must contain at most ${MAX_EXPLORER_DOMAINS} IDs`);
   const confirmations = parseConfirmations(Number(count), domains);
   if (confirmations === undefined) throw new Error('Missing confirmations');
-  if (domains.size * Math.max(1, confirmations) > 10_000)
-    throw new Error('Subscription exceeds 10000 domain confirmation blocks');
+  if (domains.size * Math.max(1, confirmations) > MAX_CONFIRMATION_BLOCKS)
+    throw new Error(
+      `Subscription exceeds ${MAX_CONFIRMATION_BLOCKS} domain confirmation blocks`,
+    );
   return { confirmations, domains };
 }
 
@@ -492,8 +499,13 @@ export function isEventType(value: unknown): value is EventType {
   return EVENT_TYPES.some((eventType) => eventType === value);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Scraper tables store uint32 domains and leaf indices in signed int4 columns. */
+export function signedUint32(value: number): number {
+  return value > 0x7fff_ffff ? value - 0x1_0000_0000 : value;
 }
 
 function parseNotification(

@@ -11,7 +11,6 @@ use solana_commitment_config::CommitmentConfig;
 use solana_sdk::hash::Hash;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
-use solana_sdk::transaction::{Transaction, VersionedTransaction};
 use solana_sdk::{account::Account, clock::Slot};
 use solana_transaction_status::{
     EncodedConfirmedTransactionWithStatusMeta, TransactionConfirmationStatus, TransactionStatus,
@@ -145,16 +144,10 @@ pub trait SubmitSealevelRpc: Send + Sync {
         signatures: &[Signature],
     ) -> Vec<ChainResult<Option<TransactionStatus>>>;
 
-    /// Simulates Sealevel legacy transaction
-    async fn simulate_transaction(
+    /// Simulates the exact wire format used for submission.
+    async fn simulate_sealevel_tx(
         &self,
-        transaction: &Transaction,
-    ) -> ChainResult<RpcSimulateTransactionResult>;
-
-    /// Simulates Sealevel versioned transaction
-    async fn simulate_versioned_transaction(
-        &self,
-        transaction: &VersionedTransaction,
+        tx: &SealevelTxType,
     ) -> ChainResult<RpcSimulateTransactionResult>;
 }
 
@@ -207,33 +200,11 @@ impl SubmitSealevelRpc for SealevelFallbackRpcClient {
         SealevelFallbackRpcClient::get_signature_statuses_with_history(self, signatures).await
     }
 
-    /// simulate a legacy transaction
-    async fn simulate_transaction(
+    async fn simulate_sealevel_tx(
         &self,
-        transaction: &Transaction,
+        tx: &SealevelTxType,
     ) -> ChainResult<RpcSimulateTransactionResult> {
-        self.fallback_provider
-            .call(move |client| {
-                let transaction = transaction.clone();
-                let future = async move { client.simulate_transaction(&transaction).await };
-                Box::pin(future)
-            })
-            .await
-    }
-
-    /// simulate a versioned transaction
-    async fn simulate_versioned_transaction(
-        &self,
-        transaction: &VersionedTransaction,
-    ) -> ChainResult<RpcSimulateTransactionResult> {
-        self.fallback_provider
-            .call(move |client| {
-                let transaction = transaction.clone();
-                let future =
-                    async move { client.simulate_versioned_transaction(&transaction).await };
-                Box::pin(future)
-            })
-            .await
+        Self::simulate_sealevel_tx(self, tx).await
     }
 }
 
@@ -494,53 +465,18 @@ impl SealevelFallbackRpcClient {
             .await
     }
 
-    /// send legacy transaction
-    pub async fn send_transaction(
-        &self,
-        transaction: &Transaction,
-        skip_preflight: bool,
-    ) -> ChainResult<Signature> {
-        self.fallback_provider
-            .call(move |client| {
-                let transaction = transaction.clone();
-                let future =
-                    async move { client.send_transaction(&transaction, skip_preflight).await };
-                Box::pin(future)
-            })
-            .await
-    }
-
-    /// send versioned transaction
-    pub async fn send_versioned_transaction(
-        &self,
-        transaction: &VersionedTransaction,
-        skip_preflight: bool,
-    ) -> ChainResult<Signature> {
-        self.fallback_provider
-            .call(move |client| {
-                let transaction = transaction.clone();
-                let future = async move {
-                    client
-                        .send_versioned_transaction(&transaction, skip_preflight)
-                        .await
-                };
-                Box::pin(future)
-            })
-            .await
-    }
-
     /// Send a transaction (dispatches based on type).
     pub async fn send_sealevel_tx(
         &self,
         tx: &SealevelTxType,
         skip_preflight: bool,
     ) -> ChainResult<Signature> {
-        match tx {
-            SealevelTxType::Legacy(t) => self.send_transaction(t, skip_preflight).await,
-            SealevelTxType::Versioned(t) => {
-                self.send_versioned_transaction(t, skip_preflight).await
-            }
-        }
+        self.fallback_provider
+            .call(move |client| {
+                let tx = tx.clone();
+                Box::pin(async move { client.send_sealevel_tx(&tx, skip_preflight).await })
+            })
+            .await
     }
 
     /// Simulate a transaction (dispatches based on type).
@@ -548,10 +484,12 @@ impl SealevelFallbackRpcClient {
         &self,
         tx: &SealevelTxType,
     ) -> ChainResult<RpcSimulateTransactionResult> {
-        match tx {
-            SealevelTxType::Legacy(t) => self.simulate_transaction(t).await,
-            SealevelTxType::Versioned(t) => self.simulate_versioned_transaction(t).await,
-        }
+        self.fallback_provider
+            .call(move |client| {
+                let tx = tx.clone();
+                Box::pin(async move { client.simulate_sealevel_tx(&tx).await })
+            })
+            .await
     }
 
     /// Returns up to `limit` transaction signatures that reference `address`.

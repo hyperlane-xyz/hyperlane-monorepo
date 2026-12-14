@@ -11,7 +11,9 @@ use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbConn};
 use tracing::instrument;
 pub use txn::*;
 
-#[allow(clippy::all)]
+// Regenerating entities rewrites `generated/`, so lint allows live here.
+// Some tables, such as merkle_tree_insertion, are only accessed through SQL.
+#[allow(clippy::all, dead_code)]
 mod generated;
 
 // These modules implement additional functionality for the ScraperDb

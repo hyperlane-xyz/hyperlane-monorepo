@@ -31,6 +31,10 @@ export class TronSigner
     super(rpcUrls, chainMetadata, privateKey);
   }
 
+  getProvider(): AltVM.IProvider<TronTransaction> {
+    return this;
+  }
+
   getSignerAddress(): string {
     return this.tronweb.defaultAddress.base58 || '';
   }

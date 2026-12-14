@@ -61,7 +61,6 @@ hyperlane-core = { path = "../../hyperlane-core", features = ["test-utils"] }
 hyperlane-ethereum = { path = "../../chains/hyperlane-ethereum", features = ["test-utils"] }
 
 [features]
-default = ["color-eyre", "oneline-errors"]
+default = ["oneline-errors"]
 oneline-errors = ["hyperlane-base/oneline-errors"]
-color-eyre = ["hyperlane-base/color-eyre"]
 aleo = ["hyperlane-base/aleo"]

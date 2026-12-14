@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use solana_client::{
     client_error::ClientError,
@@ -451,6 +452,29 @@ impl SealevelRpcClient {
         skip_preflight: bool,
     ) -> ChainResult<Signature> {
         match tx {
+            SealevelTxType::V1(_) => {
+                let wire = STANDARD.encode(tx.wire_bytes()?);
+                let config = RpcSendTransactionConfig {
+                    skip_preflight,
+                    encoding: Some(UiTransactionEncoding::Base64),
+                    preflight_commitment: Some(CommitmentConfig::default().commitment),
+                    ..Default::default()
+                };
+                let signature: String = self
+                    .client
+                    .send(RpcRequest::SendTransaction, json!([wire, config]))
+                    .await
+                    .map_err(ChainCommunicationError::from_other)?;
+                let signature = signature
+                    .parse::<Signature>()
+                    .map_err(ChainCommunicationError::from_other)?;
+                if Some(&signature) != tx.signature() {
+                    return Err(ChainCommunicationError::from_other_str(
+                        "RPC returned a different transaction signature",
+                    ));
+                }
+                Ok(signature)
+            }
             SealevelTxType::Legacy(t) => self.send_transaction(t, skip_preflight).await,
             SealevelTxType::Versioned(t) => {
                 self.send_versioned_transaction(t, skip_preflight).await
@@ -464,6 +488,21 @@ impl SealevelRpcClient {
         tx: &SealevelTxType,
     ) -> ChainResult<RpcSimulateTransactionResult> {
         match tx {
+            SealevelTxType::V1(_) => {
+                let wire = STANDARD.encode(tx.wire_bytes()?);
+                let config = RpcSimulateTransactionConfig {
+                    encoding: Some(UiTransactionEncoding::Base64),
+                    commitment: Some(CommitmentConfig::default()),
+                    replace_recent_blockhash: true,
+                    ..Default::default()
+                };
+                let response: Response<RpcSimulateTransactionResult> = self
+                    .client
+                    .send(RpcRequest::SimulateTransaction, json!([wire, config]))
+                    .await
+                    .map_err(ChainCommunicationError::from_other)?;
+                Ok(response.value)
+            }
             SealevelTxType::Legacy(t) => self.simulate_transaction(t).await,
             SealevelTxType::Versioned(t) => self.simulate_versioned_transaction(t).await,
         }

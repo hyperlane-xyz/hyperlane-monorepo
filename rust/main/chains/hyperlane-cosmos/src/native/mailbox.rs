@@ -1,5 +1,3 @@
-use std::ops::Mul;
-
 use cosmrs::Any;
 use hex::ToHex;
 use hyperlane_cosmos_rs::hyperlane::core::v1::MsgProcessMessage;
@@ -174,7 +172,7 @@ impl Mailbox for CosmosNativeMailbox {
     async fn process_calldata(
         &self,
         _message: &HyperlaneMessage,
-        metadata: &Metadata,
+        _metadata: &Metadata,
     ) -> ChainResult<Vec<u8>> {
         todo!() // we dont need this for now
     }

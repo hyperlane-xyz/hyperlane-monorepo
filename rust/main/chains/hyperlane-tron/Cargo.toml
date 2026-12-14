@@ -38,7 +38,7 @@ time.workspace = true
 bs58.workspace = true
 tron-rs = { version = "0.1.0" }
 
-ethers-prometheus = { path = "../../ethers-prometheus", features = ["serde"] }
+ethers-prometheus = { path = "../../ethers-prometheus" }
 hyperlane-core = { path = "../../hyperlane-core", features = ["async"] }
 hyperlane-ethereum = { path = "../hyperlane-ethereum" }
 hyperlane-metric = { path = "../../hyperlane-metric" }

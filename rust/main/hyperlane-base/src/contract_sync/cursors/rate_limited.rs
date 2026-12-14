@@ -28,7 +28,6 @@ pub(crate) struct SyncState {
     start_block: u32,
     /// The next block that should be indexed.
     next_block: u32,
-    direction: SyncDirection,
 }
 
 impl SyncState {
@@ -42,39 +41,14 @@ impl SyncState {
     }
 
     fn block_range(&self, tip: u32) -> RangeInclusive<u32> {
-        let (from, to) = match self.direction {
-            SyncDirection::Forward => {
-                let from = self.next_block;
-                let mut to = from.saturating_add(self.chunk_size);
-                to = u32::min(to, tip);
-                (from, to)
-            }
-            SyncDirection::Backward => {
-                let to = self.next_block;
-                let from = to.saturating_sub(self.chunk_size);
-                (from, to)
-            }
-        };
+        let from = self.next_block;
+        let to = u32::min(from.saturating_add(self.chunk_size), tip);
         from..=to
     }
 
     fn update_range(&mut self, range: RangeInclusive<u32>) {
-        match self.direction {
-            SyncDirection::Forward => {
-                self.next_block = range.end().saturating_add(1);
-            }
-            SyncDirection::Backward => {
-                self.next_block = range.start().saturating_sub(1);
-            }
-        }
+        self.next_block = range.end().saturating_add(1);
     }
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-pub enum SyncDirection {
-    Forward,
-    Backward,
 }
 
 /// Tool for handling the logic of what the next block range that should be
@@ -138,13 +112,8 @@ impl<T: Indexable + Sync + Send + Debug + 'static> RateLimitedContractSyncCursor
             last_tip_update: Instant::now(),
             caught_up: false,
             eta_calculator: SyncerEtaCalculator::new(index_start_height, tip, ETA_TIME_WINDOW),
-            sync_state: SyncState::new(
-                chunk_size,
-                index_start_height,
-                index_start_height,
-                // The rate limited cursor currently only syncs in the forward direction.
-                SyncDirection::Forward,
-            ),
+            // The rate limited cursor only syncs forward.
+            sync_state: SyncState::new(chunk_size, index_start_height, index_start_height),
             metrics,
             domain: domain.to_owned(),
             idle_sleep_duration,

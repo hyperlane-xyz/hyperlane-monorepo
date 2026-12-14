@@ -57,6 +57,10 @@ class CapacityError extends Error {
   }
 }
 
+// Yield to the event loop after this much fanout work.
+export const FANOUT_BYTES_PER_TURN = 256 * 1024;
+export const FANOUT_MESSAGES_PER_TURN = 64;
+
 /** One retained range per domain/event type. Connections own release cursors,
  * never readers. Each route owns an isolated instance of this implementation. */
 export class EventSource {
@@ -447,7 +451,10 @@ export class EventSource {
       for (const pass of cursors) {
         const { cursor } = pass;
         // Skipped rows also consume fanout work. Recheck ancestry after yielding.
-        if (++sent >= 64 || sentBytes >= 256 * 1024) {
+        if (
+          ++sent >= FANOUT_MESSAGES_PER_TURN ||
+          sentBytes >= FANOUT_BYTES_PER_TURN
+        ) {
           sent = 0;
           sentBytes = 0;
           await nextTurn();
