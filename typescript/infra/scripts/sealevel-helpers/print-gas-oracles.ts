@@ -128,6 +128,7 @@ function getChainConnections(
       ['solanamainnet', 'fluent'],
       ['solanamainnet', 'nesachain'],
       ['solanamainnet', 'elysium'],
+      ['solanamainnet', 'robinhood'],
       // For Starknet / Paradex
       ['solanamainnet', 'starknet'],
       ['solanamainnet', 'paradex'],
