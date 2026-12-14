@@ -28,10 +28,12 @@ contract NativeDropHook is AbstractPostDispatchHook, Ownable {
     /// @notice Payment in origin native units for attaching amount to process on the destination.
     /// @dev Anyone may sponsor a dispatched message, including in a later transaction.
     /// Relayers match the payment to the dispatched message ID and the amount the app accepts.
+    /// @param cap Destination cap in native units when this request was funded.
     event NativeDropRequested(
         bytes32 indexed messageId,
         uint32 indexed destination,
         uint256 amount,
+        uint128 cap,
         uint256 payment
     );
 
@@ -84,7 +86,13 @@ contract NativeDropHook is AbstractPostDispatchHook, Ownable {
         require(msg.value >= fee, "NativeDropHook: insufficient payment");
 
         if (amount != 0) {
-            emit NativeDropRequested(message.id(), destination, amount, fee);
+            emit NativeDropRequested(
+                message.id(),
+                destination,
+                amount,
+                nativeDropCap[destination],
+                fee
+            );
         }
 
         _refund(metadata, message, msg.value - fee);

@@ -29,6 +29,7 @@ abstract contract NativeDropHookTestBase is Test {
         bytes32 id,
         uint32 destination,
         uint256 amount,
+        uint128 cap,
         uint256 fee
     ) internal {
         Vm.Log[] memory logs = vm.getRecordedLogs();
@@ -41,7 +42,7 @@ abstract contract NativeDropHookTestBase is Test {
                 ++drops;
                 assertEq(logs[i].topics[1], id);
                 assertEq(logs[i].topics[2], bytes32(uint256(destination)));
-                assertEq(logs[i].data, abi.encode(amount, fee));
+                assertEq(logs[i].data, abi.encode(amount, cap, fee));
             }
         }
         assertEq(drops, 1);
@@ -115,12 +116,17 @@ contract NativeDropHookTest is NativeDropHookTestBase {
             metadata,
             aggregation
         );
-        _assertSingleDrop(hook, id, DESTINATION, 1, dropFee);
+        _assertSingleDrop(hook, id, DESTINATION, 1, 10, dropFee);
         assertTrue(delivery.messageDispatched(id));
         assertEq(address(required).balance, 3);
         assertEq(address(hook).balance, dropFee);
         hook.claim();
         assertEq(beneficiary.balance, dropFee);
+
+        hook.setNativeDropCap(DESTINATION, 20);
+        vm.recordLogs();
+        hook.postDispatch{value: dropFee}(metadata, message);
+        _assertSingleDrop(hook, id, DESTINATION, 1, 20, dropFee);
     }
 
     function test_zeroDropTracksMailboxDefaultWithoutAConfiguredPrice() public {
@@ -224,7 +230,7 @@ contract NativeDropHookForkTest is NativeDropHookTestBase {
             dropMetadata,
             aggregation
         );
-        _assertSingleDrop(hook, id, 1, amount, total - deliveryFee);
+        _assertSingleDrop(hook, id, 1, amount, amount, total - deliveryFee);
         assertEq(id, mailbox.latestDispatchedId());
         assertEq(address(hook).balance, total - deliveryFee);
         assertGt(address(igp).balance, beforeIgp);
