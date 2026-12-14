@@ -182,6 +182,7 @@ jobs:
           base_sha: ${{ steps.determine-sha.outputs.base_sha }}
           head_sha: ${{ steps.determine-sha.outputs.current_sha }}
           path_pattern: 'rust/main/app-contexts/'
+          disable_renames: 'true'
 
       - name: Check if workflow files changed
         id: check-github
