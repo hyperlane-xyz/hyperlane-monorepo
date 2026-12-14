@@ -445,6 +445,7 @@ export {
   isStaticDeploymentSupported,
   isStaticIsm,
   moduleCanCertainlyVerify,
+  moduleMatchesConfig,
   type OffchainLookupRequest,
   offchainLookupRequestHash,
   offchainLookupRequestMessageHash,

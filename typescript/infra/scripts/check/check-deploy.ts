@@ -1,6 +1,7 @@
 import { assert, objMap } from '@hyperlane-xyz/utils';
 import { writeJson } from '@hyperlane-xyz/utils/fs';
 
+import { runCoreIsms } from '../core-ism.js';
 import {
   getCheckDeployArgs,
   getGovernor,
@@ -19,9 +20,16 @@ async function main() {
     icaRouterVersion,
     transactionsFile,
     coreShadow,
+    coreSetup,
   } = await getCheckDeployArgs().argv;
   assert(module, 'Module is required');
 
+  if (coreSetup !== undefined)
+    return runCoreIsms(
+      { environment, module, chains, fork, coreSetup, coreShadow },
+      'check',
+      transactionsFile,
+    );
   const governor = await getGovernor(
     module,
     context,

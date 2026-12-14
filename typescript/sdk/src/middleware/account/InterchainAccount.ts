@@ -573,7 +573,7 @@ export class InterchainAccount extends RouterApp<InterchainAccountFactories> {
     const localRouter = config.localRouter
       ? InterchainAccountRouter__factory.connect(
           bytes32ToAddress(config.localRouter),
-          this.multiProvider.getSigner(chain),
+          this.multiProvider.getSignerOrProvider(chain),
         )
       : this.router(this.contractsMap[chain]);
     const originDomain = this.multiProvider.getDomainId(chain);

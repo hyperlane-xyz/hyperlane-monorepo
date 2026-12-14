@@ -72,6 +72,15 @@ export const coreSetupSchema = z
     awIca: address.optional(),
     coreConfig: address.optional(),
     coreUpgrade: address.optional(),
+    staged: z
+      .object({
+        active: address,
+        router: address.optional(),
+        replacement: address.optional(),
+        additions: z.record(ZChainName, address),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 export type CoreSetup = z.infer<typeof coreSetupSchema>;
@@ -80,7 +89,7 @@ export const coreSetupOption = {
   type: 'string',
   requiresArg: true,
   description:
-    'Single-destination mainnet3 core setup JSON. Check both identities or update the file with --deploy.',
+    'Single-destination mainnet3 core setup JSON for v3 accounts, timelocks and ISM governance.',
 } as const;
 
 // Acquire before reading so concurrent deploys cannot overwrite checkpoints.
@@ -196,7 +205,7 @@ export async function provisionCore(
   const contracts = factory.getContracts(chain);
   const deployIsm = async (config: IsmConfig) =>
     (await factory.deploy({ destination: chain, mailbox, config })).address;
-  type Field = Exclude<keyof CoreSetup, 'chain' | 'recoveryKey'>;
+  type Field = Exclude<keyof CoreSetup, 'chain' | 'recoveryKey' | 'staged'>;
   async function resolve(field: Field, create: () => Promise<string>) {
     let value = setup[field];
     if (!value) {
