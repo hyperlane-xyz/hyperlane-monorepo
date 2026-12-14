@@ -120,7 +120,8 @@ From `solidity`, run `forge test --match-test test_basicCallsWithSealevelV3`.
 The Solidity and Rust tests share two mailbox message vectors. Each origin
 dispatches a basic call and each destination checks its effect.
 
-Tests cover inline warp ownership transfer, atomic rollback and retry,
+Tests cover warp ISM, router, gas, IGP, fee, and multi-route ownership changes
+through mailbox delivery; rent funding and ownership revocation; atomic rollback and retry,
 initialization authorization, account privileges, mailbox replay protection,
 rejection of mailbox callbacks, independent outbound dispatch, and an
 independently generated ethers ABI fixture.

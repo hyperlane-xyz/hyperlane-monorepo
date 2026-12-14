@@ -27,10 +27,13 @@ serializable-account-meta = { path = "../../libraries/serializable-account-meta"
 hex.workspace = true
 solana-program-test.workspace = true
 solana-sdk.workspace = true
-hyperlane-test-utils = { path = "../../libraries/test-utils" }
+hyperlane-sealevel-connection-client = { path = "../../libraries/hyperlane-sealevel-connection-client" }
+hyperlane-sealevel-fee = { path = "../hyperlane-sealevel-fee", features = ["no-entrypoint"] }
+hyperlane-sealevel-igp = { path = "../hyperlane-sealevel-igp", features = ["no-entrypoint"] }
 hyperlane-sealevel-test-ism = { path = "../ism/test-ism", features = ["test-client"] }
-hyperlane-sealevel-token-native = { path = "../hyperlane-sealevel-token-native", features = ["no-entrypoint"] }
 hyperlane-sealevel-token-lib = { path = "../../libraries/hyperlane-sealevel-token" }
+hyperlane-sealevel-token-native = { path = "../hyperlane-sealevel-token-native", features = ["no-entrypoint"] }
+hyperlane-test-utils = { path = "../../libraries/test-utils" }
 
 [lib]
 crate-type = ["cdylib", "lib"]

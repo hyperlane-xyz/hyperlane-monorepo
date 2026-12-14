@@ -69,16 +69,19 @@ impl RouterConfig {
             msg!("Router and ISM defaults are immutable once set");
             return Err(ProgramError::InvalidArgument);
         }
+
         self.routers.insert(domain, router);
         if ism != H256::zero() {
             self.isms.insert(domain, ism);
         }
+
         msg!(
             "Enrolled domain {} router {:?} ISM {:?}",
             domain,
             router,
             ism
         );
+
         Ok(())
     }
 
@@ -87,6 +90,7 @@ impl RouterConfig {
         if self.routers.remove(&domain).is_none() {
             return Err(ProgramError::InvalidArgument);
         }
+
         msg!("Unenrolled domain {}", domain);
         Ok(())
     }
@@ -104,6 +108,7 @@ impl RouterConfig {
         account: &AccountInfo,
     ) -> Result<Pubkey, ProgramError> {
         Self::verify_account(program_id, account)?;
+
         // RouterConfig begins with mailbox. AccountData checks the initialization
         // flag and deserializes only this first field, preserving the stored layout.
         AccountData::<Pubkey>::fetch_data(&mut &account.try_borrow_data()?[..])?
@@ -115,6 +120,7 @@ impl RouterConfig {
         if account.key != &config_address(program_id).0 || account.owner != program_id {
             return Err(ProgramError::InvalidArgument);
         }
+
         Ok(())
     }
 }

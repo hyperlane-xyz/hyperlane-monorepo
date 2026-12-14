@@ -1,4 +1,5 @@
 //! Basic EVM-compatible interchain accounts for Sealevel.
+
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 

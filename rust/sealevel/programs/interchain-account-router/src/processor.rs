@@ -51,6 +51,7 @@ pub fn process_instruction(
     if package_versioned::is_get_program_version(data) {
         return package_versioned::process_get_program_version::<InterchainAccountRouterProgram>();
     }
+
     if let Ok(instruction) = MessageRecipientInstruction::decode(data) {
         return match instruction {
             MessageRecipientInstruction::InterchainSecurityModule => {
@@ -74,6 +75,7 @@ pub fn process_instruction(
             }
         };
     }
+
     match RouterInstruction::try_from_slice(data)
         .map_err(|_| ProgramError::InvalidInstructionData)?
     {
@@ -97,18 +99,22 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let [system, payer, config, program_data, authority, mailbox] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+
     let (key, bump) = config_address(program_id);
     if system.key != &system_program::ID || config.key != &key || !mailbox.executable {
         return Err(ProgramError::InvalidArgument);
     }
+
     if !payer.is_signer || !authority.is_signer {
         return Err(ProgramError::MissingRequiredSignature);
     }
+
     if program_data.key != &get_program_data_address(program_id)
         || program_data.owner != &solana_sdk_ids::bpf_loader_upgradeable::ID
     {
         return Err(ProgramError::InvalidAccountData);
     }
+
     let state = bincode::deserialize(&program_data.try_borrow_data()?)
         .map_err(|_| ProgramError::InvalidAccountData)?;
     match state {
@@ -118,12 +124,15 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         } if expected == *authority.key => {}
         _ => return Err(ProgramError::MissingRequiredSignature),
     }
+
     verify_account_uninitialized(config)?;
+
     let state = RouterConfigAccount::from(RouterConfig {
         mailbox: *mailbox.key,
         owner: Some(*authority.key),
         ..RouterConfig::default()
     });
+
     create_pda_account(
         payer,
         &Rent::get()?,
@@ -133,8 +142,10 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         config,
         &[CONFIG_SEED, &[bump]],
     )?;
+
     state.store(config, false)?;
     msg!("Initialized ICA router with mailbox {}", mailbox.key);
+
     Ok(())
 }
 
@@ -147,9 +158,11 @@ fn update_router(
     let [system, config_info, owner] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+
     if system.key != &system_program::ID {
         return Err(ProgramError::IncorrectProgramId);
     }
+
     let mut config = RouterConfig::load(program_id, config_info)?;
     if let RouterInstruction::TransferOwnership(new_owner) = instruction {
         config.transfer_ownership(owner, new_owner)?;
@@ -181,6 +194,7 @@ fn update_router(
             _ => return Err(ProgramError::InvalidInstructionData),
         }
     }
+
     RouterConfigAccount::from(config).store_with_rent_exempt_realloc(
         config_info,
         &Rent::get()?,
@@ -198,6 +212,7 @@ fn query_router(
     let [config_info] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+
     let config = RouterConfig::load(program_id, config_info)?;
     match instruction {
         RouterInstruction::GetOwner => simulation_result(config.owner),
@@ -215,6 +230,7 @@ fn simulation_result<T: BorshSerialize + BorshDeserialize>(value: T) -> ProgramR
     if data.len() > MAX_RETURN_DATA {
         return Err(ProgramError::AccountDataTooSmall);
     }
+
     set_return_data(&data);
     Ok(())
 }
@@ -227,6 +243,7 @@ fn incoming_message(
     if body.ism != H256::zero() {
         return Err(ProgramError::InvalidInstructionData);
     }
+
     let authority = interchain_account_address(
         program_id,
         handle.origin,
@@ -241,8 +258,10 @@ fn native_instruction(call: Call, ica: &Pubkey) -> Result<Instruction, ProgramEr
     if !call.value.is_zero() {
         return Err(ProgramError::InvalidInstructionData);
     }
+
     let data = SealevelCallData::try_from_slice(&call.data)
         .map_err(|_| ProgramError::InvalidInstructionData)?;
+
     // Never lend the relayer's or mailbox's signature to remote code. Even an
     // account signed elsewhere in the transaction must not become an ICA signer.
     if data
@@ -252,6 +271,7 @@ fn native_instruction(call: Call, ica: &Pubkey) -> Result<Instruction, ProgramEr
     {
         return Err(ProgramError::MissingRequiredSignature);
     }
+
     Ok(Instruction {
         program_id: Pubkey::new_from_array(call.to.0),
         accounts: data.accounts.into_iter().map(Into::into).collect(),
@@ -301,27 +321,33 @@ fn handle_message(
     let [process_authority, config, authority, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+
     let mailbox = RouterConfig::load_mailbox(program_id, config)?;
     let (expected, _) =
         Pubkey::find_program_address(mailbox_process_authority_pda_seeds!(program_id), &mailbox);
     if process_authority.key != &expected {
         return Err(ProgramError::InvalidArgument);
     }
+
     if !process_authority.is_signer {
         return Err(ProgramError::MissingRequiredSignature);
     }
+
     let (body, (ica, bump)) = incoming_message(program_id, &handle)?;
     if authority.key != &ica {
         return Err(ProgramError::InvalidArgument);
     }
+
     let seeds =
         interchain_account_seeds!(handle.origin, body.owner, handle.sender, body.salt, bump);
+
     for call in body.calls {
         let instruction = native_instruction(call, &ica)?;
         // The runtime resolves accounts by pubkey and applies the instruction's
         // authenticated order and privileges, regardless of this slice's order.
         invoke_signed(&instruction, accounts, &[seeds])?;
     }
+
     msg!("Executed ICA calls for {}", ica);
     Ok(())
 }
@@ -357,26 +383,32 @@ fn dispatch(
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+
     if call.router == H256::zero() {
         return Err(ProgramError::InvalidArgument);
     }
+
     if !owner.is_signer || !payer.is_signer {
         return Err(ProgramError::MissingRequiredSignature);
     }
+
     if mailbox.key != &configured_mailbox || !mailbox.executable {
         return Err(ProgramError::IncorrectProgramId);
     }
+
     let (authority, bump) =
         Pubkey::find_program_address(mailbox_message_dispatch_authority_pda_seeds!(), program_id);
     if dispatch_authority.key != &authority {
         return Err(ProgramError::InvalidArgument);
     }
+
     let message = InterchainAccountMessage {
         owner: owner.key.to_bytes().into(),
         ism: call.ism,
         salt: call.salt,
         calls: call.calls,
     };
+
     let data = MailboxInstruction::OutboxDispatch(OutboxDispatch {
         sender: *program_id,
         destination_domain: call.destination,
@@ -384,6 +416,7 @@ fn dispatch(
         message_body: message.encode(),
     })
     .into_instruction_data()?;
+
     let metas = vec![
         AccountMeta::new(*outbox.key, false),
         AccountMeta::new_readonly(*dispatch_authority.key, true),
@@ -393,6 +426,7 @@ fn dispatch(
         AccountMeta::new_readonly(*unique.key, true),
         AccountMeta::new(*dispatched.key, false),
     ];
+
     // Forward the caller's unique signer. The mailbox verifies its signature
     // and message-storage PDA, matching Hyp token dispatch.
     invoke_signed(
@@ -404,6 +438,7 @@ fn dispatch(
         &accounts[3..],
         &[mailbox_message_dispatch_authority_pda_seeds!(bump)],
     )?;
+
     // Preserve the mailbox's message-ID return data.
     msg!(
         "Dispatched ICA calls to {} for {}",
