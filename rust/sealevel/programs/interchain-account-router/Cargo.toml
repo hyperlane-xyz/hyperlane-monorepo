@@ -18,7 +18,6 @@ solana-sdk-ids.workspace = true
 account-utils = { path = "../../libraries/account-utils" }
 access-control = { path = "../../libraries/access-control" }
 hyperlane-core = { path = "../../../main/hyperlane-core" }
-hyperlane-sealevel-connection-client = { path = "../../libraries/hyperlane-sealevel-connection-client" }
 hyperlane-sealevel-mailbox = { path = "../mailbox", features = ["no-entrypoint"] }
 hyperlane-sealevel-message-recipient-interface = { path = "../../libraries/message-recipient-interface" }
 package-versioned = { path = "../../libraries/package-versioned" }

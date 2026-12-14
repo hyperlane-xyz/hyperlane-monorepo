@@ -30,13 +30,14 @@ use hyperlane_sealevel_token_lib::{
 };
 use hyperlane_sealevel_token_native::plugin::NativePlugin;
 use hyperlane_test_utils::{
-    assert_transaction_error, get_process_account_metas, get_recipient_ism, initialize_mailbox,
-    mailbox_id, process_instruction, simulate_instruction, MailboxAccounts,
+    assert_lamports, assert_transaction_error, get_process_account_metas, get_recipient_ism,
+    initialize_mailbox, mailbox_id, process_instruction, simulate_instruction, MailboxAccounts,
 };
 use serializable_account_meta::SimulationReturnData;
 use solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoaderState};
 use solana_program::{
     instruction::{AccountMeta, Instruction, InstructionError},
+    program_error::ProgramError,
     pubkey::Pubkey,
     rent::Rent,
 };
@@ -80,15 +81,7 @@ fn handle(message: &HyperlaneMessage) -> HandleInstruction {
 
 fn ica() -> Pubkey {
     let body = body(vec![]);
-    interchain_account_address(
-        &ROUTER,
-        ORIGIN,
-        &body.owner,
-        &[22; 32].into(),
-        &body.ism,
-        &body.salt,
-    )
-    .0
+    interchain_account_address(&ROUTER, ORIGIN, &body.owner, &[22; 32].into(), &body.salt).0
 }
 
 fn native_call(instruction: Instruction) -> Call {
@@ -100,6 +93,68 @@ fn native_call(instruction: Instruction) -> Call {
             data: instruction.data,
         })
         .unwrap(),
+    }
+}
+
+async fn submit_signed(
+    context: &mut ProgramTestContext,
+    instruction: Instruction,
+    extra_signers: &[&Keypair],
+) -> Result<(), BanksClientError> {
+    let mut signers = vec![&context.payer];
+    signers.extend_from_slice(extra_signers);
+    process_instruction(
+        &mut context.banks_client,
+        instruction,
+        &context.payer,
+        &signers,
+    )
+    .await
+    .map(|_| ())
+}
+
+fn assert_instruction_error(result: Result<(), BanksClientError>, error: InstructionError) {
+    assert_transaction_error(result, TransactionError::InstructionError(0, error));
+}
+
+fn processed_message(message: &HyperlaneMessage) -> Pubkey {
+    Pubkey::find_program_address(
+        mailbox_processed_message_pda_seeds!(message.id()),
+        &mailbox_id(),
+    )
+    .0
+}
+
+fn inbox_process(message: &HyperlaneMessage) -> Vec<u8> {
+    MailboxInstruction::InboxProcess(InboxProcess {
+        metadata: vec![],
+        message: message.to_vec(),
+    })
+    .into_instruction_data()
+    .unwrap()
+}
+
+fn program_data(authority: Option<Pubkey>) -> UpgradeableLoaderState {
+    UpgradeableLoaderState::ProgramData {
+        slot: 0,
+        upgrade_authority_address: authority,
+    }
+}
+
+fn rent_exempt_account(owner: Pubkey, data: Vec<u8>) -> Account {
+    Account {
+        lamports: Rent::default().minimum_balance(data.len()),
+        data,
+        owner,
+        ..Account::default()
+    }
+}
+
+fn remote(domain: u32, router: u8, ism: u8) -> RemoteRouterAndIsm {
+    RemoteRouterAndIsm {
+        domain,
+        router: H256::repeat_byte(router),
+        ism: H256::repeat_byte(ism),
     }
 }
 
@@ -151,28 +206,13 @@ impl TestContext {
         });
         let mut data = vec![0; token_state.size()];
         token_state.store_in_slice(&mut data).unwrap();
-        test.add_account(
-            token,
-            Account {
-                lamports: Rent::default().minimum_balance(data.len()),
-                data,
-                owner: WARP,
-                ..Account::default()
-            },
-        );
-        let data = bincode::serialize(&UpgradeableLoaderState::ProgramData {
-            slot: 0,
-            upgrade_authority_address: Some(upgrade_authority.pubkey()),
-        })
-        .unwrap();
+        test.add_account(token, rent_exempt_account(WARP, data));
         test.add_account(
             get_program_data_address(&ROUTER),
-            Account {
-                lamports: Rent::default().minimum_balance(data.len()),
-                data,
-                owner: solana_sdk_ids::bpf_loader_upgradeable::ID,
-                ..Account::default()
-            },
+            rent_exempt_account(
+                solana_sdk_ids::bpf_loader_upgradeable::ID,
+                bincode::serialize(&program_data(Some(upgrade_authority.pubkey()))).unwrap(),
+            ),
         );
         test.add_account(
             upgrade_authority.pubkey(),
@@ -203,21 +243,18 @@ impl TestContext {
         }
     }
 
+    fn init(&self, mailbox: Pubkey, authority: Pubkey) -> Instruction {
+        init_instruction(ROUTER, mailbox, self.context.payer.pubkey(), authority).unwrap()
+    }
+
     async fn initialize(&mut self) -> Result<(), BanksClientError> {
-        process_instruction(
-            &mut self.context.banks_client,
-            init_instruction(
-                ROUTER,
-                mailbox_id(),
-                self.context.payer.pubkey(),
-                self.upgrade_authority.pubkey(),
-            )
-            .unwrap(),
-            &self.context.payer,
-            &[&self.context.payer, &self.upgrade_authority],
-        )
-        .await
-        .map(|_| ())
+        let instruction = self.init(mailbox_id(), self.upgrade_authority.pubkey());
+        self.submit_as_authority(instruction).await
+    }
+
+    async fn deliver(&mut self, message: &HyperlaneMessage) -> Result<(), BanksClientError> {
+        let instruction = self.delivery_instruction(message).await;
+        self.submit(instruction).await
     }
 
     async fn delivery_instruction(&mut self, message: &HyperlaneMessage) -> Instruction {
@@ -233,46 +270,76 @@ impl TestContext {
         Instruction {
             program_id: mailbox_id(),
             accounts,
-            data: MailboxInstruction::InboxProcess(InboxProcess {
-                metadata: vec![],
-                message: message.to_vec(),
-            })
-            .into_instruction_data()
-            .unwrap(),
+            data: inbox_process(message),
         }
     }
 
     async fn submit(&mut self, instruction: Instruction) -> Result<(), BanksClientError> {
-        process_instruction(
-            &mut self.context.banks_client,
-            instruction,
-            &self.context.payer,
-            &[&self.context.payer],
-        )
-        .await
-        .map(|_| ())
+        submit_signed(&mut self.context, instruction, &[]).await
+    }
+
+    async fn submit_as_authority(
+        &mut self,
+        instruction: Instruction,
+    ) -> Result<(), BanksClientError> {
+        submit_signed(&mut self.context, instruction, &[&self.upgrade_authority]).await
     }
 
     async fn configure(&mut self, instruction: RouterInstruction) -> Result<(), BanksClientError> {
-        process_instruction(
-            &mut self.context.banks_client,
+        let instruction =
             router_config_instruction(ROUTER, self.upgrade_authority.pubkey(), instruction)
-                .unwrap(),
+                .unwrap();
+        self.submit_as_authority(instruction).await
+    }
+
+    async fn account(&mut self, key: Pubkey) -> Option<Account> {
+        self.context.banks_client.get_account(key).await.unwrap()
+    }
+
+    async fn dispatched_message(&mut self, unique: &Keypair) -> HyperlaneMessage {
+        let key = Pubkey::find_program_address(
+            mailbox_dispatched_message_pda_seeds!(&unique.pubkey()),
+            &mailbox_id(),
+        )
+        .0;
+        let account = self.account(key).await.unwrap();
+        let data = DispatchedMessageAccount::fetch(&mut account.data.as_slice())
+            .unwrap()
+            .into_inner();
+        HyperlaneMessage::read_from(&mut data.encoded_message.as_slice()).unwrap()
+    }
+
+    async fn recipient_ism(&mut self) -> Pubkey {
+        get_recipient_ism(
+            &mut self.context.banks_client,
             &self.context.payer,
-            &[&self.context.payer, &self.upgrade_authority],
+            &self.mailbox,
+            ROUTER,
         )
         .await
-        .map(|_| ())
+        .unwrap()
+    }
+
+    fn ism_client(&self) -> TestIsmTestClient {
+        TestIsmTestClient::new(
+            self.context.banks_client.clone(),
+            self.context.payer.insecure_clone(),
+        )
+    }
+
+    fn fund(&mut self, address: Pubkey, lamports: u64) {
+        self.context.set_account(
+            &address,
+            &Account {
+                lamports,
+                ..Account::default()
+            }
+            .into(),
+        );
     }
 
     async fn router_config(&mut self) -> RouterConfig {
-        let account = self
-            .context
-            .banks_client
-            .get_account(config_address(&ROUTER).0)
-            .await
-            .unwrap()
-            .unwrap();
+        let account = self.account(config_address(&ROUTER).0).await.unwrap();
         *RouterConfigAccount::fetch(&mut account.data.as_slice())
             .unwrap()
             .into_inner()
@@ -298,151 +365,88 @@ impl TestContext {
     }
 
     async fn token_state(&mut self) -> HyperlaneToken<NativePlugin> {
-        let account = self
-            .context
-            .banks_client
-            .get_account(self.token)
-            .await
-            .unwrap()
-            .unwrap();
+        let account = self.account(self.token).await.unwrap();
         *HyperlaneTokenAccount::<NativePlugin>::fetch(&mut account.data.as_slice())
             .unwrap()
             .into_inner()
     }
 
     async fn delivered(&mut self, message: &HyperlaneMessage) -> bool {
-        let key = Pubkey::find_program_address(
-            mailbox_processed_message_pda_seeds!(message.id()),
-            &mailbox_id(),
-        )
-        .0;
-        self.context
-            .banks_client
-            .get_account(key)
-            .await
-            .unwrap()
-            .is_some()
+        self.account(processed_message(message)).await.is_some()
     }
 }
 
 #[tokio::test]
 async fn requires_upgrade_authority_to_initialize() {
     let mut test = TestContext::uninitialized().await;
-    let unauthorized = init_instruction(
-        ROUTER,
-        WARP,
-        test.context.payer.pubkey(),
-        test.context.payer.pubkey(),
-    )
-    .unwrap();
-    assert!(test.submit(unauthorized).await.is_err());
-    assert!(test
-        .context
-        .banks_client
-        .get_account(config_address(&ROUTER).0)
-        .await
-        .unwrap()
-        .is_none());
+    let payer = test.context.payer.pubkey();
+    let mut forged = test.init(WARP, payer);
+    assert_instruction_error(
+        test.submit(forged.clone()).await,
+        InstructionError::MissingRequiredSignature,
+    );
+    assert!(test.account(config_address(&ROUTER).0).await.is_none());
 
     // A forged account with a matching authority cannot replace canonical ProgramData.
-    let mut forged = init_instruction(
-        ROUTER,
-        WARP,
-        test.context.payer.pubkey(),
-        test.context.payer.pubkey(),
-    )
-    .unwrap();
     let fake = Pubkey::new_unique();
     test.context.set_account(
         &fake,
-        &Account {
-            lamports: 1_000_000,
-            owner: solana_sdk_ids::bpf_loader_upgradeable::ID,
-            data: bincode::serialize(&UpgradeableLoaderState::ProgramData {
-                slot: 0,
-                upgrade_authority_address: Some(test.context.payer.pubkey()),
-            })
-            .unwrap(),
-            ..Account::default()
-        }
+        &rent_exempt_account(
+            solana_sdk_ids::bpf_loader_upgradeable::ID,
+            bincode::serialize(&program_data(Some(payer))).unwrap(),
+        )
         .into(),
     );
     forged.accounts[3].pubkey = fake;
-    assert!(test.submit(forged).await.is_err());
-    let mut unsigned = init_instruction(
-        ROUTER,
-        mailbox_id(),
-        test.context.payer.pubkey(),
-        test.upgrade_authority.pubkey(),
-    )
-    .unwrap();
-    unsigned.accounts[4].is_signer = false;
-    assert!(test.submit(unsigned).await.is_err());
-    test.initialize().await.unwrap();
-    let config = test
-        .context
-        .banks_client
-        .get_account(config_address(&ROUTER).0)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        RouterConfigAccount::fetch(&mut config.data.as_slice())
-            .unwrap()
-            .into_inner()
-            .mailbox,
-        mailbox_id()
+    assert_instruction_error(
+        test.submit(forged).await,
+        InstructionError::InvalidAccountData,
     );
-    let overwrite = init_instruction(
-        ROUTER,
-        WARP,
-        test.context.payer.pubkey(),
-        test.upgrade_authority.pubkey(),
-    )
-    .unwrap();
-    assert!(process_instruction(
-        &mut test.context.banks_client,
-        overwrite,
-        &test.context.payer,
-        &[&test.context.payer, &test.upgrade_authority]
-    )
-    .await
-    .is_err());
+    let mut unsigned = test.init(mailbox_id(), test.upgrade_authority.pubkey());
+    unsigned.accounts[4].is_signer = false;
+    assert_instruction_error(
+        test.submit(unsigned).await,
+        InstructionError::MissingRequiredSignature,
+    );
+    test.initialize().await.unwrap();
+    assert_eq!(test.router_config().await.mailbox, mailbox_id());
+    let overwrite = test.init(WARP, test.upgrade_authority.pubkey());
+    assert_instruction_error(
+        test.submit_as_authority(overwrite).await,
+        InstructionError::AccountAlreadyInitialized,
+    );
 }
 
 #[tokio::test]
 async fn rejects_wrong_programdata_owner_type_and_revoked_authority() {
-    for case in 0..3 {
-        let mut test = TestContext::uninitialized().await;
-        let authority = Some(test.upgrade_authority.pubkey());
-        let state = match case {
-            1 => UpgradeableLoaderState::Buffer {
+    let mut test = TestContext::uninitialized().await;
+    let authority = Some(test.upgrade_authority.pubkey());
+    let loader = solana_sdk_ids::bpf_loader_upgradeable::ID;
+    for (slot, (owner, state, error)) in (10..).zip([
+        (
+            Pubkey::new_unique(),
+            program_data(authority),
+            InstructionError::InvalidAccountData,
+        ),
+        (
+            loader,
+            UpgradeableLoaderState::Buffer {
                 authority_address: authority,
             },
-            2 => UpgradeableLoaderState::ProgramData {
-                slot: 0,
-                upgrade_authority_address: None,
-            },
-            _ => UpgradeableLoaderState::ProgramData {
-                slot: 0,
-                upgrade_authority_address: authority,
-            },
-        };
+            InstructionError::MissingRequiredSignature,
+        ),
+        (
+            loader,
+            program_data(None),
+            InstructionError::MissingRequiredSignature,
+        ),
+    ]) {
+        test.context.warp_to_slot(slot).unwrap();
         test.context.set_account(
             &get_program_data_address(&ROUTER),
-            &Account {
-                lamports: 1_000_000,
-                data: bincode::serialize(&state).unwrap(),
-                owner: if case == 0 {
-                    Pubkey::new_unique()
-                } else {
-                    solana_sdk_ids::bpf_loader_upgradeable::ID
-                },
-                ..Account::default()
-            }
-            .into(),
+            &rent_exempt_account(owner, bincode::serialize(&state).unwrap()).into(),
         );
-        assert!(test.initialize().await.is_err());
+        assert_instruction_error(test.initialize().await, error);
     }
 }
 
@@ -475,16 +479,10 @@ async fn handle_executes_warp_calls_and_mailbox_prevents_replay() {
     );
     assert_eq!(state.owner, Some(new_owner));
     assert!(test.delivered(&message).await);
-    let replay = test.delivery_instruction(&message).await;
-    assert!(matches!(
-        test.submit(replay).await,
-        Err(BanksClientError::TransactionError(
-            TransactionError::InstructionError(
-                0,
-                InstructionError::Custom(code)
-            )
-        )) if code == MailboxError::MessageAlreadyProcessed as u32
-    ));
+    assert_instruction_error(
+        test.deliver(&message).await,
+        InstructionError::Custom(MailboxError::MessageAlreadyProcessed as u32),
+    );
 }
 
 #[tokio::test]
@@ -498,8 +496,7 @@ async fn executes_calls_in_order_and_rolls_back_a_failed_batch() {
         set_interchain_security_module_instruction(WARP, ica(), Some(new_ism)).unwrap(),
     );
     let revoked = message(body(vec![transfer.clone(), set_ism.clone()]));
-    let delivery = test.delivery_instruction(&revoked).await;
-    assert!(test.submit(delivery).await.is_err());
+    assert!(test.deliver(&revoked).await.is_err());
     let state = test.token_state().await;
     assert_eq!(state.owner, Some(ica()));
     assert_eq!(
@@ -509,8 +506,7 @@ async fn executes_calls_in_order_and_rolls_back_a_failed_batch() {
     assert!(!test.delivered(&revoked).await);
 
     let ordered = message(body(vec![set_ism, transfer]));
-    let delivery = test.delivery_instruction(&ordered).await;
-    test.submit(delivery).await.unwrap();
+    test.deliver(&ordered).await.unwrap();
     let state = test.token_state().await;
     assert_eq!(state.interchain_security_module, Some(new_ism));
     assert_eq!(state.owner, Some(new_owner));
@@ -535,14 +531,7 @@ async fn uses_mailbox_default_ism_and_rejects_nonzero_incoming_ism() {
     .unwrap();
     assert_eq!(selected, Some(None));
     assert_eq!(
-        get_recipient_ism(
-            &mut test.context.banks_client,
-            &test.context.payer,
-            &test.mailbox,
-            ROUTER,
-        )
-        .await
-        .unwrap(),
+        test.recipient_ism().await,
         hyperlane_sealevel_test_ism::id()
     );
 
@@ -550,76 +539,36 @@ async fn uses_mailbox_default_ism_and_rejects_nonzero_incoming_ism() {
     custom.ism = Pubkey::new_unique().to_bytes().into();
     let rejected = message(custom);
     assert!(handle_account_metas(&ROUTER, &handle(&rejected)).is_err());
-    let zero = message(body(vec![]));
-    let mut delivery = test.delivery_instruction(&zero).await;
-    let old_processed = Pubkey::find_program_address(
-        mailbox_processed_message_pda_seeds!(zero.id()),
-        &mailbox_id(),
-    )
-    .0;
-    let new_processed = Pubkey::find_program_address(
-        mailbox_processed_message_pda_seeds!(rejected.id()),
-        &mailbox_id(),
-    )
-    .0;
-    let rejected_body = InterchainAccountMessage::decode(&rejected.body).unwrap();
-    let rejected_ica = interchain_account_address(
-        &ROUTER,
-        rejected.origin,
-        &rejected_body.owner,
-        &rejected.sender,
-        &rejected_body.ism,
-        &rejected_body.salt,
-    )
-    .0;
-    for meta in &mut delivery.accounts {
-        if meta.pubkey == old_processed {
-            meta.pubkey = new_processed;
-        } else if meta.pubkey == ica() {
-            meta.pubkey = rejected_ica;
-        }
-    }
-    delivery.data = MailboxInstruction::InboxProcess(InboxProcess {
-        metadata: vec![],
-        message: rejected.to_vec(),
-    })
-    .into_instruction_data()
-    .unwrap();
-    assert!(matches!(
+    let accepted = message(body(vec![]));
+    let mut delivery = test.delivery_instruction(&accepted).await;
+    // Keep valid delivery metas and substitute the rejected payload and its replay PDA.
+    delivery.accounts[4].pubkey = processed_message(&rejected);
+    delivery.data = inbox_process(&rejected);
+    assert_instruction_error(
         test.submit(delivery).await,
-        Err(BanksClientError::TransactionError(
-            TransactionError::InstructionError(0, InstructionError::InvalidInstructionData)
-        ))
-    ));
+        InstructionError::InvalidInstructionData,
+    );
     assert!(!test.delivered(&rejected).await);
 
-    let accepted = message(body(vec![]));
     let delivery = test.delivery_instruction(&accepted).await;
-    let mut ism = TestIsmTestClient::new(
-        test.context.banks_client.clone(),
-        test.context.payer.insecure_clone(),
-    );
+    let mut ism = test.ism_client();
     ism.set_accept(false).await.unwrap();
     assert!(test.submit(delivery).await.is_err());
     assert!(!test.delivered(&accepted).await);
     ism.set_accept(true).await.unwrap();
-    let old_blockhash = test
+    let previous = test
         .context
         .banks_client
         .get_latest_blockhash()
         .await
         .unwrap();
-    test.context.warp_to_slot(100).unwrap();
-    assert_ne!(
-        old_blockhash,
-        test.context
-            .banks_client
-            .get_latest_blockhash()
-            .await
-            .unwrap()
-    );
-    let delivery = test.delivery_instruction(&accepted).await;
-    test.submit(delivery).await.unwrap();
+    // ProgramTest waits for a new blockhash, so this retry gets a distinct signature.
+    test.context
+        .banks_client
+        .get_new_latest_blockhash(&previous)
+        .await
+        .unwrap();
+    test.deliver(&accepted).await.unwrap();
     assert!(test.delivered(&accepted).await);
 
     let next_default = Pubkey::new_unique();
@@ -636,17 +585,7 @@ async fn uses_mailbox_default_ism_and_rejects_nonzero_incoming_ism() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        get_recipient_ism(
-            &mut test.context.banks_client,
-            &test.context.payer,
-            &test.mailbox,
-            ROUTER,
-        )
-        .await
-        .unwrap(),
-        next_default
-    );
+    assert_eq!(test.recipient_ism().await, next_default);
 }
 
 #[tokio::test]
@@ -658,7 +597,14 @@ async fn requires_mailbox_authentication_and_ism_acceptance() {
     let authority =
         Pubkey::find_program_address(mailbox_process_authority_pda_seeds!(&ROUTER), &mailbox_id())
             .0;
-    for (key, signer) in [(test.context.payer.pubkey(), true), (authority, false)] {
+    for (key, signer, error) in [
+        (
+            test.context.payer.pubkey(),
+            true,
+            InstructionError::InvalidArgument,
+        ),
+        (authority, false, InstructionError::MissingRequiredSignature),
+    ] {
         let mut accounts = vec![AccountMeta::new_readonly(key, signer)];
         accounts.extend(handle_account_metas(&ROUTER, &handle(&message)).unwrap());
         let direct = Instruction {
@@ -668,13 +614,10 @@ async fn requires_mailbox_authentication_and_ism_acceptance() {
                 .encode()
                 .unwrap(),
         };
-        assert!(test.submit(direct).await.is_err());
+        assert_instruction_error(test.submit(direct).await, error);
     }
     let delivery = test.delivery_instruction(&message).await;
-    let mut ism = TestIsmTestClient::new(
-        test.context.banks_client.clone(),
-        test.context.payer.insecure_clone(),
-    );
+    let mut ism = test.ism_client();
     ism.set_accept(false).await.unwrap();
     assert!(test.submit(delivery).await.is_err());
     assert_eq!(test.token_state().await.owner, Some(ica()));
@@ -691,9 +634,9 @@ async fn handle_rejects_a_substituted_ica_authority() {
             meta.pubkey = test.context.payer.pubkey();
         }
     }
-    assert_transaction_error(
+    assert_instruction_error(
         test.submit(delivery).await,
-        TransactionError::InstructionError(0, InstructionError::InvalidArgument),
+        InstructionError::InvalidArgument,
     );
     assert!(!test.delivered(&message).await);
 }
@@ -716,41 +659,79 @@ async fn rejects_zero_destination_router() {
         },
     )
     .unwrap();
-    assert!(test.submit(instruction).await.is_err());
+    assert_instruction_error(
+        test.submit(instruction).await,
+        InstructionError::InvalidArgument,
+    );
+}
+
+fn v3_message(vector: &str) -> HyperlaneMessage {
+    let bytes = hex::decode(vector.trim().strip_prefix("0x").unwrap()).unwrap();
+    HyperlaneMessage::read_from(&mut bytes.as_slice()).unwrap()
 }
 
 #[tokio::test]
-async fn retries_failed_delivery_after_funding_the_ica() {
+async fn retries_evm_v3_transfer_after_funding_the_ica() {
     let mut test = TestContext::new().await;
-    let recipient = Pubkey::new_unique();
-    let message = message(body(vec![native_call(
-        solana_system_interface::instruction::transfer(&ica(), &recipient, 1_000_000),
-    )]));
-    let delivery = test.delivery_instruction(&message).await;
-    assert!(test.submit(delivery).await.is_err());
+    let message = v3_message(include_str!(
+        "../../../../../vectors/ica-v3-evm-to-sealevel.hex"
+    ));
+    let owner = H256::from_low_u64_be(0xabcd);
+    let (authority, _) =
+        interchain_account_address(&ROUTER, ORIGIN, &owner, &message.sender, &H256::zero());
+    assert!(test.deliver(&message).await.is_err());
     assert!(!test.delivered(&message).await);
-    test.context.set_account(
-        &ica(),
-        &Account {
-            lamports: 100_000_000,
-            ..Account::default()
-        }
-        .into(),
-    );
+    test.fund(authority, 100_000_000);
     // Retry the same message with a fresh transaction signature.
     test.context.warp_to_slot(100).unwrap();
-    let retry = test.delivery_instruction(&message).await;
-    test.submit(retry).await.unwrap();
+    test.deliver(&message).await.unwrap();
     assert!(test.delivered(&message).await);
+    assert_lamports(
+        &mut test.context.banks_client,
+        &Pubkey::new_from_array([7; 32]),
+        1_000_000,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn basic_call_remote_matches_evm_v3_delivery() {
+    let mut test = TestContext::new().await;
+    let expected = v3_message(include_str!(
+        "../../../../../vectors/ica-v3-sealevel-to-evm.hex"
+    ));
+    test.configure(RouterInstruction::EnrollRemoteRouter(
+        ORIGIN,
+        expected.recipient,
+    ))
+    .await
+    .unwrap();
+    let owner = Keypair::new_from_array([3; 32]);
+    let unique = Keypair::new();
+    let mut calldata = vec![0xdb, 0x80, 0x81, 0x3f]; // set(bytes32)
+    calldata.extend_from_slice(H256::from_low_u64_be(0x42).as_bytes());
+    let instruction = call_remote_instruction(
+        ROUTER,
+        mailbox_id(),
+        owner.pubkey(),
+        test.context.payer.pubkey(),
+        unique.pubkey(),
+        CallRemote {
+            destination: ORIGIN,
+            calls: vec![Call {
+                to: H256::from_low_u64_be(0xcafe),
+                value: U256::zero(),
+                data: calldata,
+            }],
+        },
+    )
+    .unwrap();
+    submit_signed(&mut test.context, instruction, &[&owner, &unique])
+        .await
+        .unwrap();
     assert_eq!(
-        test.context
-            .banks_client
-            .get_account(recipient)
-            .await
-            .unwrap()
-            .unwrap()
-            .lamports,
-        1_000_000
+        test.dispatched_message(&unique).await.to_vec(),
+        expected.to_vec()
     );
 }
 
@@ -784,224 +765,138 @@ async fn does_not_inherit_the_relayer_signature() {
     // not request its signature. Passing all AccountInfos must not lend it one.
     transfer.accounts[0].is_signer = false;
     let message = message(body(vec![native_call(transfer)]));
-    let delivery = test.delivery_instruction(&message).await;
-    assert!(test.submit(delivery).await.is_err());
+    assert!(test.deliver(&message).await.is_err());
     assert!(!test.delivered(&message).await);
-    assert!(test
-        .context
-        .banks_client
-        .get_account(recipient)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(test.account(recipient).await.is_none());
 }
 
 #[tokio::test]
 async fn enrollment_matches_evm_immutability_and_unenrollment() {
+    use RouterInstruction::*;
+
     let mut test = TestContext::new().await;
     assert_eq!(
-        test.query::<Option<Pubkey>>(RouterInstruction::GetOwner)
-            .await,
+        test.query::<Option<Pubkey>>(GetOwner).await,
         Some(test.upgrade_authority.pubkey())
     );
-    assert_eq!(
-        test.query::<H256>(RouterInstruction::Routers(1)).await,
-        H256::zero()
-    );
-    assert_eq!(
-        test.query::<H256>(RouterInstruction::Isms(1)).await,
-        H256::zero()
-    );
-    let remote = RemoteRouterAndIsm {
-        domain: 1,
-        router: [31; 32].into(),
-        ism: [32; 32].into(),
-    };
-    test.configure(RouterInstruction::EnrollRemoteRouterAndIsm(remote.clone()))
+    assert_eq!(test.query::<H256>(Routers(1)).await, H256::zero());
+    assert_eq!(test.query::<H256>(Isms(1)).await, H256::zero());
+    let existing = remote(1, 31, 32);
+    test.configure(EnrollRemoteRouterAndIsm(existing.clone()))
         .await
         .unwrap();
-    assert_eq!(
-        test.query::<H256>(RouterInstruction::Routers(1)).await,
-        remote.router
-    );
-    assert_eq!(
-        test.query::<H256>(RouterInstruction::Isms(1)).await,
-        remote.ism
-    );
+    assert_eq!(test.query::<H256>(Routers(1)).await, existing.router);
+    assert_eq!(test.query::<H256>(Isms(1)).await, existing.ism);
     assert!(test
-        .configure(RouterInstruction::EnrollRemoteRouter(1, H256::zero()))
+        .configure(EnrollRemoteRouter(1, H256::zero()))
         .await
         .is_err());
     // Change the blockhash so this replay is executed, not deduplicated.
     test.context.warp_to_slot(10).unwrap();
     assert!(test
-        .configure(RouterInstruction::EnrollRemoteRouterAndIsm(remote.clone()))
+        .configure(EnrollRemoteRouterAndIsm(existing.clone()))
         .await
         .is_err());
-    test.configure(RouterInstruction::EnrollRemoteRouters(vec![
+    test.configure(EnrollRemoteRouters(vec![
         (3, [33; 32].into()),
         (2, [34; 32].into()),
     ]))
     .await
     .unwrap();
-    test.configure(RouterInstruction::EnrollRemoteRouterAndIsms(vec![
-        RemoteRouterAndIsm {
-            domain: 4,
-            router: [35; 32].into(),
-            ism: H256::zero(),
-        },
-        RemoteRouterAndIsm {
-            domain: 5,
-            router: [36; 32].into(),
-            ism: [37; 32].into(),
-        },
+    test.configure(EnrollRemoteRouterAndIsms(vec![
+        remote(4, 35, 0),
+        remote(5, 36, 37),
     ]))
     .await
     .unwrap();
-    assert_eq!(
-        test.query::<Vec<u32>>(RouterInstruction::Domains).await,
-        vec![1, 2, 3, 4, 5]
-    );
-    assert!(!test.router_config().await.isms.contains_key(&2));
-    assert!(!test.router_config().await.isms.contains_key(&4));
-    let config = test
-        .context
-        .banks_client
-        .get_account(config_address(&ROUTER).0)
-        .await
-        .unwrap()
-        .unwrap();
+    assert_eq!(test.query::<Vec<u32>>(Domains).await, vec![1, 2, 3, 4, 5]);
+    let state = test.router_config().await;
+    assert!(!state.isms.contains_key(&2));
+    assert!(!state.isms.contains_key(&4));
+    let config = test.account(config_address(&ROUTER).0).await.unwrap();
     assert!(Rent::default().is_exempt(config.lamports, config.data.len()));
-    assert!(config.data.len() >= RouterConfigAccount::from(test.router_config().await).size());
+    assert!(config.data.len() >= RouterConfigAccount::from(state).size());
 
     // Duplicate domains and late failures roll back the entire batch.
-    assert!(test
-        .configure(RouterInstruction::EnrollRemoteRouterAndIsms(vec![
-            RemoteRouterAndIsm {
-                domain: 6,
-                router: [38; 32].into(),
-                ism: H256::zero()
-            },
-            remote.clone(),
-        ]))
-        .await
-        .is_err());
-    assert!(test
-        .configure(RouterInstruction::EnrollRemoteRouters(vec![
-            (6, [38; 32].into()),
-            (6, [39; 32].into())
-        ]))
-        .await
-        .is_err());
-    assert!(test
-        .configure(RouterInstruction::UnenrollRemoteRouters(vec![2, 99]))
-        .await
-        .is_err());
+    for instruction in [
+        EnrollRemoteRouterAndIsms(vec![remote(6, 38, 0), existing.clone()]),
+        EnrollRemoteRouters(vec![(6, [38; 32].into()), (6, [39; 32].into())]),
+        UnenrollRemoteRouters(vec![2, 99]),
+    ] {
+        assert_instruction_error(
+            test.configure(instruction).await,
+            InstructionError::InvalidArgument,
+        );
+    }
     assert_eq!(
-        test.context
-            .banks_client
-            .get_account(config_address(&ROUTER).0)
-            .await
-            .unwrap()
-            .unwrap(),
+        test.account(config_address(&ROUTER).0).await.unwrap(),
         config
     );
 
-    test.configure(RouterInstruction::UnenrollRemoteRouters(vec![2, 3]))
+    test.configure(UnenrollRemoteRouters(vec![2, 3]))
         .await
         .unwrap();
-    assert!(!test.router_config().await.isms.contains_key(&2));
-    assert!(!test.router_config().await.isms.contains_key(&3));
-    test.configure(RouterInstruction::EnrollRemoteRouter(2, [40; 32].into()))
+    let state = test.router_config().await;
+    assert!(!state.isms.contains_key(&2));
+    assert!(!state.isms.contains_key(&3));
+    test.configure(EnrollRemoteRouter(2, [40; 32].into()))
         .await
         .unwrap();
-    test.configure(RouterInstruction::UnenrollRemoteRouter(1))
-        .await
-        .unwrap();
-    assert_eq!(test.router_config().await.isms.get(&1), Some(&remote.ism));
-    assert_eq!(
-        test.query::<H256>(RouterInstruction::Routers(1)).await,
-        H256::zero()
-    );
-    assert_eq!(
-        test.query::<H256>(RouterInstruction::Isms(1)).await,
-        remote.ism
-    );
+    test.configure(UnenrollRemoteRouter(1)).await.unwrap();
+    assert_eq!(test.router_config().await.isms.get(&1), Some(&existing.ism));
+    assert_eq!(test.query::<H256>(Routers(1)).await, H256::zero());
+    assert_eq!(test.query::<H256>(Isms(1)).await, existing.ism);
     assert!(test
-        .configure(RouterInstruction::EnrollRemoteRouterAndIsm(
-            RemoteRouterAndIsm {
-                router: [41; 32].into(),
-                ..remote
-            }
-        ))
+        .configure(EnrollRemoteRouterAndIsm(RemoteRouterAndIsm {
+            router: [41; 32].into(),
+            ..existing
+        }))
         .await
         .is_err());
-    assert!(test
-        .configure(RouterInstruction::UnenrollRemoteRouter(99))
-        .await
-        .is_err());
-    assert_eq!(
-        test.query::<Vec<u32>>(RouterInstruction::Domains).await,
-        vec![2, 4, 5]
-    );
+    assert!(test.configure(UnenrollRemoteRouter(99)).await.is_err());
+    assert_eq!(test.query::<Vec<u32>>(Domains).await, vec![2, 4, 5]);
 
     // EVM's guard compares values, not presence: an all-zero pair remains replaceable.
-    test.configure(RouterInstruction::EnrollRemoteRouterAndIsms(vec![
-        RemoteRouterAndIsm {
-            domain: 7,
-            router: H256::zero(),
-            ism: H256::zero(),
-        },
-        RemoteRouterAndIsm {
-            domain: 7,
-            router: [42; 32].into(),
-            ism: H256::zero(),
-        },
+    test.configure(EnrollRemoteRouterAndIsms(vec![
+        remote(7, 0, 0),
+        remote(7, 42, 0),
     ]))
     .await
     .unwrap();
-    assert_eq!(
-        test.query::<H256>(RouterInstruction::Routers(7)).await,
-        [42; 32].into()
-    );
+    assert_eq!(test.query::<H256>(Routers(7)).await, [42; 32].into());
 }
 
 #[tokio::test]
 async fn configuration_requires_owner_signature_and_supports_ownership_transfer() {
+    use RouterInstruction::*;
+
     let mut test = TestContext::new().await;
     let enrolled_domain = 3;
     let enrolled_router = H256::repeat_byte(3);
-    test.configure(RouterInstruction::EnrollRemoteRouter(
-        enrolled_domain,
-        enrolled_router,
-    ))
-    .await
-    .unwrap();
+    test.configure(EnrollRemoteRouter(enrolled_domain, enrolled_router))
+        .await
+        .unwrap();
     for instruction in [
-        RouterInstruction::EnrollRemoteRouter(1, [1; 32].into()),
-        RouterInstruction::EnrollRemoteRouters(vec![]),
-        RouterInstruction::EnrollRemoteRouterAndIsm(RemoteRouterAndIsm {
-            domain: 2,
-            router: [2; 32].into(),
-            ism: [3; 32].into(),
-        }),
-        RouterInstruction::EnrollRemoteRouterAndIsms(vec![]),
-        RouterInstruction::UnenrollRemoteRouter(enrolled_domain),
-        RouterInstruction::UnenrollRemoteRouters(vec![]),
-        RouterInstruction::TransferOwnership(None),
+        EnrollRemoteRouter(1, [1; 32].into()),
+        EnrollRemoteRouters(vec![]),
+        EnrollRemoteRouterAndIsm(remote(2, 2, 3)),
+        EnrollRemoteRouterAndIsms(vec![]),
+        UnenrollRemoteRouter(enrolled_domain),
+        UnenrollRemoteRouters(vec![enrolled_domain]),
+        TransferOwnership(None),
     ] {
         let mut unsigned =
             router_config_instruction(ROUTER, test.upgrade_authority.pubkey(), instruction)
                 .unwrap();
         unsigned.accounts[2].is_signer = false;
-        assert_transaction_error(
+        assert_instruction_error(
             test.submit(unsigned.clone()).await,
-            TransactionError::InstructionError(0, InstructionError::MissingRequiredSignature),
+            InstructionError::MissingRequiredSignature,
         );
         unsigned.accounts[2] = AccountMeta::new(test.context.payer.pubkey(), true);
-        assert_transaction_error(
+        assert_instruction_error(
             test.submit(unsigned).await,
-            TransactionError::InstructionError(0, InstructionError::InvalidArgument),
+            InstructionError::InvalidArgument,
         );
     }
     let config = test.router_config().await;
@@ -1010,63 +905,37 @@ async fn configuration_requires_owner_signature_and_supports_ownership_transfer(
     let mut wrong_config = router_config_instruction(
         ROUTER,
         test.upgrade_authority.pubkey(),
-        RouterInstruction::EnrollRemoteRouter(1, [1; 32].into()),
+        EnrollRemoteRouter(1, [1; 32].into()),
     )
     .unwrap();
     wrong_config.accounts[1].pubkey = test.token;
-    assert!(process_instruction(
-        &mut test.context.banks_client,
-        wrong_config,
-        &test.context.payer,
-        &[&test.context.payer, &test.upgrade_authority]
-    )
-    .await
-    .is_err());
+    assert_instruction_error(
+        test.submit_as_authority(wrong_config).await,
+        InstructionError::InvalidArgument,
+    );
 
     let new_owner = test.context.payer.pubkey();
-    test.configure(RouterInstruction::TransferOwnership(Some(new_owner)))
+    test.configure(TransferOwnership(Some(new_owner)))
         .await
         .unwrap();
     assert_eq!(
-        test.query::<Option<Pubkey>>(RouterInstruction::GetOwner)
-            .await,
+        test.query::<Option<Pubkey>>(GetOwner).await,
         Some(new_owner)
     );
     assert!(test
-        .configure(RouterInstruction::EnrollRemoteRouter(1, [1; 32].into()))
+        .configure(EnrollRemoteRouter(1, [1; 32].into()))
         .await
         .is_err());
-    let enroll = router_config_instruction(
-        ROUTER,
-        new_owner,
-        RouterInstruction::EnrollRemoteRouter(1, [2; 32].into()),
-    )
-    .unwrap();
+    let enroll =
+        router_config_instruction(ROUTER, new_owner, EnrollRemoteRouter(1, [2; 32].into()))
+            .unwrap();
     test.submit(enroll).await.unwrap();
-    test.submit(
-        router_config_instruction(
-            ROUTER,
-            new_owner,
-            RouterInstruction::TransferOwnership(None),
-        )
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        test.query::<Option<Pubkey>>(RouterInstruction::GetOwner)
-            .await,
-        None
-    );
+    test.submit(router_config_instruction(ROUTER, new_owner, TransferOwnership(None)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(test.query::<Option<Pubkey>>(GetOwner).await, None);
     assert!(test
-        .submit(
-            router_config_instruction(
-                ROUTER,
-                new_owner,
-                RouterInstruction::UnenrollRemoteRouter(1)
-            )
-            .unwrap()
-        )
+        .submit(router_config_instruction(ROUTER, new_owner, UnenrollRemoteRouter(1)).unwrap())
         .await
         .is_err());
 }
@@ -1077,13 +946,9 @@ async fn dispatch_and_delivery_with_many_enrolled_domains() {
     // Regression: loading both maps twice exhausted the default SBF heap at 64
     // domains, even with empty calls. Enroll individually within the CU budget.
     for domain in 1..=64 {
-        test.configure(RouterInstruction::EnrollRemoteRouterAndIsm(
-            RemoteRouterAndIsm {
-                domain,
-                router: H256::repeat_byte(61),
-                ism: H256::repeat_byte(62),
-            },
-        ))
+        test.configure(RouterInstruction::EnrollRemoteRouterAndIsm(remote(
+            domain, 61, 62,
+        )))
         .await
         .unwrap();
     }
@@ -1100,21 +965,15 @@ async fn dispatch_and_delivery_with_many_enrolled_domains() {
         },
     )
     .unwrap();
-    process_instruction(
-        &mut test.context.banks_client,
-        instruction,
-        &test.context.payer,
-        &[&test.context.payer, &unique],
-    )
-    .await
-    .unwrap();
+    submit_signed(&mut test.context, instruction, &[&unique])
+        .await
+        .unwrap();
 
     // Incoming verification and execution need only the mailbox, not the maps.
     let new_owner = Pubkey::new_unique();
     let call = transfer_ownership_instruction(WARP, ica(), Some(new_owner)).unwrap();
     let incoming = message(body(vec![native_call(call)]));
-    let delivery = test.delivery_instruction(&incoming).await;
-    test.submit(delivery).await.unwrap();
+    test.deliver(&incoming).await.unwrap();
     assert!(test.delivered(&incoming).await);
     assert_eq!(test.token_state().await.owner, Some(new_owner));
 }
@@ -1129,21 +988,9 @@ async fn call_remote_uses_enrolled_defaults_and_overrides_remain_explicit() {
         data: vec![1, 2, 3],
     }];
     test.configure(RouterInstruction::EnrollRemoteRouterAndIsms(vec![
-        RemoteRouterAndIsm {
-            domain: ORIGIN,
-            router: [61; 32].into(),
-            ism: [62; 32].into(),
-        },
-        RemoteRouterAndIsm {
-            domain: 2,
-            router: [63; 32].into(),
-            ism: H256::zero(),
-        },
-        RemoteRouterAndIsm {
-            domain: 3,
-            router: H256::zero(),
-            ism: H256::zero(),
-        },
+        remote(ORIGIN, 61, 62),
+        remote(2, 63, 0),
+        remote(3, 0, 0),
     ]))
     .await
     .unwrap();
@@ -1184,27 +1031,10 @@ async fn call_remote_uses_enrolled_defaults_and_overrides_remain_explicit() {
             )
             .unwrap()
         };
-        let dispatched_key = instruction.accounts[9].pubkey;
-        process_instruction(
-            &mut test.context.banks_client,
-            instruction,
-            &test.context.payer,
-            &[&test.context.payer, &caller, &unique],
-        )
-        .await
-        .unwrap();
-        let account = test
-            .context
-            .banks_client
-            .get_account(dispatched_key)
+        submit_signed(&mut test.context, instruction, &[&caller, &unique])
             .await
-            .unwrap()
             .unwrap();
-        let dispatched = DispatchedMessageAccount::fetch(&mut account.data.as_slice())
-            .unwrap()
-            .into_inner();
-        let message =
-            HyperlaneMessage::read_from(&mut dispatched.encoded_message.as_slice()).unwrap();
+        let message = test.dispatched_message(&unique).await;
         assert_eq!(message.sender, ROUTER.to_bytes().into());
         assert_eq!(message.destination, destination);
         assert_eq!(message.recipient, expected_router);
@@ -1240,26 +1070,16 @@ async fn call_remote_uses_enrolled_defaults_and_overrides_remain_explicit() {
         )
         .unwrap();
         let dispatched = instruction.accounts[9].pubkey;
-        assert!(process_instruction(
-            &mut test.context.banks_client,
-            instruction,
-            &test.context.payer,
-            &[&test.context.payer, &caller, &unique]
-        )
-        .await
-        .is_err());
-        assert!(test
-            .context
-            .banks_client
-            .get_account(dispatched)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            submit_signed(&mut test.context, instruction, &[&caller, &unique])
+                .await
+                .is_err()
+        );
+        assert!(test.account(dispatched).await.is_none());
     }
     // Outgoing enrollment never becomes an incoming allowlist or incoming ISM override.
     let incoming = message(body(vec![]));
-    let delivery = test.delivery_instruction(&incoming).await;
-    test.submit(delivery).await.unwrap();
+    test.deliver(&incoming).await.unwrap();
     assert!(test.delivered(&incoming).await);
 }
 
@@ -1293,58 +1113,24 @@ async fn dispatches_evm_calls_with_authenticated_owner() {
         },
     )
     .unwrap();
-    for missing_signer in [1, 8] {
+    for (missing_signer, signer) in [(1, &unique_message), (8, &owner)] {
         let mut unsigned = instruction.clone();
         unsigned.accounts[missing_signer].is_signer = false;
-        let signers = if missing_signer == 1 {
-            vec![&test.context.payer, &unique_message]
-        } else {
-            vec![&test.context.payer, &owner]
-        };
-        assert!(process_instruction(
-            &mut test.context.banks_client,
-            unsigned,
-            &test.context.payer,
-            &signers,
-        )
-        .await
-        .is_err());
+        assert!(submit_signed(&mut test.context, unsigned, &[signer])
+            .await
+            .is_err());
     }
     let mut wrong_storage = instruction.clone();
     wrong_storage.accounts[9].pubkey = Pubkey::new_unique();
-    assert!(process_instruction(
-        &mut test.context.banks_client,
-        wrong_storage,
-        &test.context.payer,
-        &[&test.context.payer, &owner, &unique_message],
-    )
-    .await
-    .is_err());
-    process_instruction(
-        &mut test.context.banks_client,
-        instruction,
-        &test.context.payer,
-        &[&test.context.payer, &owner, &unique_message],
-    )
-    .await
-    .unwrap();
-    let unique = unique_message.pubkey();
-    let dispatched = Pubkey::find_program_address(
-        mailbox_dispatched_message_pda_seeds!(&unique),
-        &mailbox_id(),
-    )
-    .0;
-    let account = test
-        .context
-        .banks_client
-        .get_account(dispatched)
+    assert!(
+        submit_signed(&mut test.context, wrong_storage, &[&owner, &unique_message])
+            .await
+            .is_err()
+    );
+    submit_signed(&mut test.context, instruction, &[&owner, &unique_message])
         .await
-        .unwrap()
         .unwrap();
-    let dispatched = DispatchedMessageAccount::fetch(&mut account.data.as_slice())
-        .unwrap()
-        .into_inner();
-    let message = HyperlaneMessage::read_from(&mut dispatched.encoded_message.as_slice()).unwrap();
+    let message = test.dispatched_message(&unique_message).await;
     assert_eq!(message.sender, ROUTER.to_bytes().into());
     assert_eq!(message.destination, ORIGIN);
     assert_eq!(message.recipient, [22; 32].into());
@@ -1374,30 +1160,13 @@ async fn rejects_reused_unique_message_signer_even_with_a_different_salt() {
         .unwrap();
         // A different salt makes the replay a distinct transaction, while
         // retaining the same unique signer and dispatched-message account.
-        let dispatched_key = instruction.accounts[9].pubkey;
         assert_eq!(
-            process_instruction(
-                &mut test.context.banks_client,
-                instruction,
-                &test.context.payer,
-                &[&test.context.payer, unique],
-            )
-            .await
-            .is_ok(),
+            submit_signed(&mut test.context, instruction, &[unique])
+                .await
+                .is_ok(),
             succeeds
         );
-        let account = test
-            .context
-            .banks_client
-            .get_account(dispatched_key)
-            .await
-            .unwrap()
-            .unwrap();
-        let dispatched = DispatchedMessageAccount::fetch(&mut account.data.as_slice())
-            .unwrap()
-            .into_inner();
-        let message =
-            HyperlaneMessage::read_from(&mut dispatched.encoded_message.as_slice()).unwrap();
+        let message = test.dispatched_message(unique).await;
         // The failed send must not overwrite the original dispatched message.
         assert_eq!(
             InterchainAccountMessage::decode(&message.body)
@@ -1411,14 +1180,7 @@ async fn rejects_reused_unique_message_signer_even_with_a_different_salt() {
 #[tokio::test]
 async fn mailbox_callbacks_fail_and_roll_back_the_batch() {
     let mut test = TestContext::new().await;
-    test.context.set_account(
-        &ica(),
-        &Account {
-            lamports: 100_000_000,
-            ..Account::default()
-        }
-        .into(),
-    );
+    test.fund(ica(), 100_000_000);
     let direct_callback = Instruction {
         program_id: mailbox_id(),
         accounts: vec![AccountMeta::new_readonly(test.mailbox.outbox, false)],
@@ -1448,8 +1210,7 @@ async fn mailbox_callbacks_fail_and_roll_back_the_batch() {
             ),
             native_call(callback),
         ]));
-        let delivery = test.delivery_instruction(&message).await;
-        let error = test.submit(delivery).await.unwrap_err();
+        let error = test.deliver(&message).await.unwrap_err();
         // ProgramTest's native CPI shim panics when converting the runtime's
         // reentrancy error, surfacing it as ProgramFailedToComplete.
         assert!(
@@ -1478,14 +1239,7 @@ async fn rejects_value_and_foreign_signers() {
     let mut valued_call = call;
     valued_call.value = 1.into();
     let foreign_signer_key = Pubkey::new_unique();
-    test.context.set_account(
-        &foreign_signer_key,
-        &Account {
-            lamports: 1_000_000,
-            ..Account::default()
-        }
-        .into(),
-    );
+    test.fund(foreign_signer_key, 1_000_000);
     let foreign_signer =
         native_call(transfer_ownership_instruction(WARP, foreign_signer_key, None).unwrap());
     for (body, expected_error, extra_account) in [
@@ -1509,28 +1263,9 @@ async fn rejects_value_and_foreign_signers() {
                 .accounts
                 .push(AccountMeta::new_readonly(account, false));
         }
-        delivery.accounts[4].pubkey = Pubkey::find_program_address(
-            mailbox_processed_message_pda_seeds!(message.id()),
-            &mailbox_id(),
-        )
-        .0;
-        delivery.data = MailboxInstruction::InboxProcess(InboxProcess {
-            metadata: vec![],
-            message: message.to_vec(),
-        })
-        .into_instruction_data()
-        .unwrap();
-        let error = test.submit(delivery).await.unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                BanksClientError::TransactionError(TransactionError::InstructionError(
-                    0,
-                    actual_error
-                )) if actual_error == &expected_error
-            ),
-            "unexpected delivery failure: {error:?}"
-        );
+        delivery.accounts[4].pubkey = processed_message(&message);
+        delivery.data = inbox_process(&message);
+        assert_instruction_error(test.submit(delivery).await, expected_error);
         assert!(!test.delivered(&message).await);
     }
     assert_eq!(test.token_state().await.owner, Some(ica()));
@@ -1539,36 +1274,51 @@ async fn rejects_value_and_foreign_signers() {
 #[test]
 fn derives_separate_authorities_for_all_identity_fields() {
     let identity = body(vec![]);
-    let sender: H256 = [22; 32].into();
-    for (origin, owner, router, ism, salt) in [
-        (
-            ORIGIN + 1,
-            identity.owner,
-            sender,
-            identity.ism,
-            identity.salt,
-        ),
-        (ORIGIN, [12; 32].into(), sender, identity.ism, identity.salt),
-        (
-            ORIGIN,
-            identity.owner,
-            [23; 32].into(),
-            identity.ism,
-            identity.salt,
-        ),
-        (
-            ORIGIN,
-            identity.owner,
-            sender,
-            [1; 32].into(),
-            identity.salt,
-        ),
-        (ORIGIN, identity.owner, sender, identity.ism, [1; 32].into()),
+    let owner = identity.owner;
+    let sender = H256::repeat_byte(22);
+    let salt = identity.salt;
+    let expected = Pubkey::find_program_address(
+        &[
+            b"ica",
+            &ORIGIN.to_be_bytes(),
+            owner.as_bytes(),
+            sender.as_bytes(),
+            &[0; 32],
+            salt.as_bytes(),
+        ],
+        &ROUTER,
+    );
+    assert_eq!(
+        interchain_account_address(&ROUTER, ORIGIN, &owner, &sender, &salt),
+        expected
+    );
+    for (origin, owner, sender, salt) in [
+        (ORIGIN + 1, owner, sender, salt),
+        (ORIGIN, H256::repeat_byte(12), sender, salt),
+        (ORIGIN, owner, H256::repeat_byte(23), salt),
+        (ORIGIN, owner, sender, H256::repeat_byte(1)),
     ] {
         assert_ne!(
-            interchain_account_address(&ROUTER, origin, &owner, &router, &ism, &salt).0,
+            interchain_account_address(&ROUTER, origin, &owner, &sender, &salt).0,
             ica()
         );
     }
     assert_ne!(config_address(&ROUTER).0, ica());
+}
+
+#[test]
+fn rejects_handle_account_metas_exceeding_return_data_limit() {
+    // Config, ICA, target program, and 27 CPI accounts need 1,025 bytes of return data.
+    let call = native_call(Instruction {
+        program_id: WARP,
+        accounts: (0..27)
+            .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
+            .collect(),
+        data: vec![],
+    });
+    let query = MessageRecipientInstruction::HandleAccountMetas(handle(&message(body(vec![call]))));
+    assert_eq!(
+        router_processor(&ROUTER, &[], &query.encode().unwrap()),
+        Err(ProgramError::AccountDataTooSmall)
+    );
 }
