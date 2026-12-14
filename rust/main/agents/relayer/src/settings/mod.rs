@@ -707,6 +707,48 @@ mod test {
         )
     }
 
+    #[tokio::test]
+    async fn bundled_moonpay_app_contexts() -> eyre::Result<()> {
+        use crate::msg::metadata::AppContextClassifier;
+        use hyperlane_base::settings::parser::recase_json_value;
+        use hyperlane_core::HyperlaneMessage;
+
+        let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app-contexts/mainnet_config.json");
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(bundle)?)?;
+        raw["relayChains"] = json!("base");
+        raw["chains"] = json!({ "base": chain_config("base", 8453) });
+        let settings = parse_settings(recase_json_value(raw, convert_case::Case::Flat))
+            .expect("bundled mainnet app contexts must load");
+        let classifier = AppContextClassifier::new(settings.metric_app_contexts);
+
+        let robinhood_usdg = "0x0179d2f23E86ac42Cc83d0E3BfE73e835f75e3E9";
+        let arbitrum_usdc = "0xeBC079D41C41a0ef7e54aa7Af867df9a621C9bE0";
+        let arbitrum_usdt = "0x75a9297db5F0349fd1d6f4030953Fe17175e06d4";
+        let base_usdc = "0x253821543C24623ecD3ceBCEd704359AF16CF38f";
+        let base_usdt = "0x7abBb4ea8a5895127500CF0C15830C9Eb9f61F96";
+        for (origin, sender, recipient, expected) in [
+            (4663, robinhood_usdg, base_usdc, "CROSS/moonpay"),
+            (4663, robinhood_usdg, base_usdt, "CROSS/moonpay"),
+            (42161, arbitrum_usdc, base_usdc, "USDC/moonpay"),
+            (42161, arbitrum_usdt, base_usdt, "USDT/moonpay"),
+        ] {
+            let message = HyperlaneMessage {
+                origin,
+                sender: sender.parse::<H160>()?.into(),
+                destination: 8453,
+                recipient: recipient.parse::<H160>()?.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                classifier.get_app_context(&message).await?.as_deref(),
+                Some(expected),
+                "wrong app context for {origin}/{sender} to Base/{recipient}"
+            );
+        }
+        Ok(())
+    }
+
     fn assert_fee_token_error(error: ConfigParsingError) {
         let error = error.to_string();
         assert!(
