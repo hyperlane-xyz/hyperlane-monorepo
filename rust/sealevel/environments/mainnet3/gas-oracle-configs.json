@@ -248,6 +248,14 @@
       },
       "overhead": 600000
     },
+    "robinhood": {
+      "oracleConfig": {
+        "tokenExchangeRate": "344849985979998130666",
+        "gasPrice": "250425648",
+        "tokenDecimals": 18
+      },
+      "overhead": 166460
+    },
     "solaxy": {
       "oracleConfig": {
         "tokenExchangeRate": "6336991048224",
