@@ -1,5 +1,6 @@
 {
   "ethereum": 0.02,
+  "arc": 12,
   "arbitrum": 0.02,
   "base": 0.02,
   "polygon": 40,
