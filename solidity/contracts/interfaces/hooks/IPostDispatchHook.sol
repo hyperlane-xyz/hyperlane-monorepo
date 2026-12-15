@@ -34,8 +34,7 @@ interface IPostDispatchHook {
         TIMELOCK_ROUTING,
         PREDICATE_ROUTER_WRAPPER,
         WORMHOLE,
-        LAYER_ZERO,
-        NATIVE_DROP
+        LAYER_ZERO
     }
 
     /**

@@ -16,7 +16,7 @@ library Message {
     uint256 private constant SENDER_OFFSET = 9;
     uint256 private constant DESTINATION_OFFSET = 41;
     uint256 private constant RECIPIENT_OFFSET = 45;
-    uint256 private constant BODY_OFFSET = 77;
+    uint256 internal constant BODY_OFFSET = 77;
 
     /**
      * @notice Returns formatted (packed) Hyperlane message with provided fields
