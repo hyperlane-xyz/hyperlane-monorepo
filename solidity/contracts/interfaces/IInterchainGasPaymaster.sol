@@ -24,19 +24,19 @@ interface IInterchainGasPaymaster {
     );
 
     /**
-     * @notice Emitted on the origin when a destination native payout is funded.
-     * @dev Each log funds one payout. A message can have multiple funded payouts.
+     * @notice Funds native value for Mailbox.process on the destination.
+     * @dev The recipient application receives the value in handle and decides how to use it.
      * @param messageId The ID of the associated message.
-     * @param destinationDomain The domain where the relayer pays the recipient.
-     * @param recipient The address receiving the payout.
-     * @param amount The payout in destination native token units.
-     * @param payment The origin native fee collected for the payout and its gas.
+     * @param destinationDomain The domain where the relayer calls process.
+     * @param amount The requested value in destination native units.
+     * @param cap The destination cap when this payment was collected.
+     * @param payment The origin native fee for the value and forwarding gas.
      */
     event NativeDropRequested(
         bytes32 indexed messageId,
         uint32 indexed destinationDomain,
-        address indexed recipient,
-        uint128 amount,
+        uint256 amount,
+        uint128 cap,
         uint256 payment
     );
 

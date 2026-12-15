@@ -9,6 +9,7 @@ import {InterchainGasPaymaster} from "../../contracts/hooks/igp/InterchainGasPay
 import {StorageGasOracle} from "../../contracts/hooks/igp/StorageGasOracle.sol";
 import {IInterchainGasPaymaster} from "../../contracts/interfaces/IInterchainGasPaymaster.sol";
 import {IMailbox} from "../../contracts/interfaces/IMailbox.sol";
+import {TestIsm} from "../../contracts/test/TestIsm.sol";
 import {TestMailbox} from "../../contracts/test/TestMailbox.sol";
 
 contract NativeDropTest is Test {
@@ -19,7 +20,6 @@ contract NativeDropTest is Test {
     InterchainGasPaymaster igp;
     StorageGasOracle oracle;
     bytes message;
-    bytes header;
     bytes drop;
 
     function setUp() public {
@@ -43,8 +43,7 @@ contract NativeDropTest is Test {
             bytes32(uint256(1)),
             "hello"
         );
-        header = Metadata.formatWithFeeToken(0, handleGas, wallet, address(0));
-        drop = Metadata.formatWithNativeDrop(0, handleGas, wallet, wallet, 1);
+        drop = Metadata.format(1, handleGas, wallet);
     }
 
     function test_nativeDropCap() public {
@@ -58,7 +57,7 @@ contract NativeDropTest is Test {
 
         igp.setNativeDropCap(domain, 1);
         uint256 fee = igp.quoteDispatch(drop, message);
-        bytes memory aboveCap = abi.encodePacked(header, wallet, uint128(2));
+        bytes memory aboveCap = Metadata.format(2, handleGas, wallet);
         vm.expectRevert("IGP: native drop exceeds cap");
         igp.quoteDispatch(aboveCap, message);
         vm.expectRevert("IGP: native drop exceeds cap");
@@ -70,12 +69,11 @@ contract NativeDropTest is Test {
     }
 
     function test_fundedDropsForSameMessage() public {
-        igp.setNativeDropCap(domain, 1);
+        igp.setNativeDropCap(domain, 10);
         uint256 deliveryFee = handleGas / 4;
         uint256 dropFee = igp.NATIVE_DROP_GAS() / 4 + 1; // One destination wei rounds up to one origin wei.
         uint256 fee = deliveryFee + dropFee;
         bytes32 id = keccak256(message);
-        assertEq(drop, abi.encodePacked(header, wallet, uint128(1)));
         assertEq(igp.quoteDispatch(drop, message), fee);
 
         for (uint256 i = 1; i <= 2; ++i) {
@@ -92,8 +90,8 @@ contract NativeDropTest is Test {
             emit IInterchainGasPaymaster.NativeDropRequested(
                 id,
                 domain,
-                wallet,
                 1,
+                10,
                 dropFee
             );
             vm.prank(sponsor);
@@ -103,7 +101,12 @@ contract NativeDropTest is Test {
         assertEq(wallet.balance, 20);
     }
 
-    function test_headerWithoutDropOnlyPaysForDelivery() public {
+    function test_zeroMsgValueIgnoresCustomMetadata() public {
+        bytes memory header = abi.encodePacked(
+            Metadata.formatWithFeeToken(0, handleGas, wallet, address(0)),
+            wallet,
+            uint128(1)
+        );
         uint256 fee = igp.quoteDispatch(header, message);
         assertEq(fee, handleGas / 4);
         vm.recordLogs();
@@ -131,34 +134,67 @@ contract NativeDropTest is Test {
         igp.postDispatch{value: 1 ether}(drop, truncated);
     }
 
-    function test_invalidDropMetadata() public {
-        vm.expectRevert("IGP: truncated native drop");
-        igp.quoteDispatch(
-            abi.encodePacked(header, wallet, bytes15(0)),
-            message
-        );
-        vm.expectRevert("IGP: invalid native drop");
-        igp.quoteDispatch(
-            abi.encodePacked(header, address(0), uint128(1)),
-            message
-        );
-        vm.expectRevert("IGP: invalid native drop");
-        igp.quoteDispatch(
-            abi.encodePacked(header, wallet, uint128(0)),
-            message
-        );
-
-        bytes memory tokenHeader = Metadata.formatWithFeeToken(
-            0,
+    function test_dropRequiresNativePayment() public {
+        igp.setNativeDropCap(domain, 1);
+        bytes memory metadata = Metadata.formatWithFeeToken(
+            1,
             handleGas,
             wallet,
             address(1)
         );
         vm.expectRevert("IGP: native drop requires native payment");
-        igp.quoteDispatch(
-            abi.encodePacked(tokenHeader, wallet, uint128(1)),
-            message
+        igp.quoteDispatch(metadata, message);
+        vm.expectRevert("IGP: native drop requires native payment");
+        igp.postDispatch(metadata, message);
+    }
+
+    function test_dropRejectsMsgValueAboveUint128() public {
+        igp.setNativeDropCap(domain, type(uint128).max);
+        bytes memory metadata = Metadata.overrideMsgValue(1 << 128);
+        vm.expectRevert("IGP: native drop exceeds cap");
+        igp.quoteDispatch(metadata, message);
+        vm.expectRevert("IGP: native drop exceeds cap");
+        igp.postDispatch{value: 1 ether}(metadata, message);
+    }
+
+    function test_processForwardsFundedValueToApplication() public {
+        TestMailbox destination = new TestMailbox(domain);
+        destination.setDefaultIsm(address(new TestIsm()));
+        bytes memory outbound = new TestMailbox(1).buildOutboundMessage(
+            domain,
+            bytes32(uint256(uint160(address(this)))),
+            abi.encode(wallet, uint256(1))
         );
+        igp.setNativeDropCap(domain, 10);
+        uint256 fee = igp.quoteDispatch(drop, outbound);
+        vm.recordLogs();
+        igp.postDispatch{value: fee}(drop, outbound);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(
+            logs[1].topics[0],
+            IInterchainGasPaymaster.NativeDropRequested.selector
+        );
+        assertEq(logs[1].topics[1], keccak256(outbound));
+        (uint256 amount, , ) = abi.decode(
+            logs[1].data,
+            (uint256, uint128, uint256)
+        );
+
+        vm.expectRevert("Insufficient drop");
+        destination.process("", outbound);
+        destination.process{value: amount}("", outbound);
+        assertEq(wallet.balance, 1);
+    }
+
+    // Example application. The authenticated message specifies the recipient and minimum.
+    function handle(uint32, bytes32, bytes calldata body) external payable {
+        (address recipient, uint256 minimum) = abi.decode(
+            body,
+            (address, uint256)
+        );
+        require(msg.value >= minimum, "Insufficient drop");
+        (bool success, ) = payable(recipient).call{value: msg.value}("");
+        require(success);
     }
 
     function test_dropRequiresNonzeroOraclePrice() public {
@@ -202,13 +238,7 @@ contract NativeDropForkTest is Test {
         uint128 amount = 0.0001 ether;
         vm.prank(igp.owner());
         igp.setNativeDropCap(1, amount);
-        bytes memory metadata = Metadata.formatWithNativeDrop(
-            0,
-            100_000,
-            address(this),
-            address(0xBEEF),
-            amount
-        );
+        bytes memory metadata = Metadata.format(amount, 100_000, address(this));
         uint256 fee = mailbox.quoteDispatch(1, app, "hello", metadata);
         (uint128 rate, uint128 gasPrice) = igp.getExchangeRateAndGasPrice(1);
         uint256 destinationCost = amount + igp.NATIVE_DROP_GAS() * gasPrice;
@@ -256,14 +286,13 @@ contract NativeDropForkTest is Test {
                 IInterchainGasPaymaster.NativeDropRequested.selector
             ) {
                 ++count;
-                assertEq(entry.topics.length, 4);
+                assertEq(entry.topics.length, 3);
                 assertEq(entry.topics[1], id);
                 assertEq(entry.topics[2], bytes32(uint256(1)));
                 assertEq(
-                    entry.topics[3],
-                    bytes32(uint256(uint160(address(0xBEEF))))
+                    entry.data,
+                    abi.encode(uint256(amount), amount, payment)
                 );
-                assertEq(entry.data, abi.encode(amount, payment));
             }
         }
         assertEq(count, 1, "expected one native drop request");

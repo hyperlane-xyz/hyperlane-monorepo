@@ -2,4 +2,4 @@
 '@hyperlane-xyz/core': minor
 ---
 
-Added native-drop requests to the EVM IGP so applications can fund a destination payout alongside message delivery.
+Added support for funding destination call value through the EVM IGP using the existing hook metadata `msgValue` field.

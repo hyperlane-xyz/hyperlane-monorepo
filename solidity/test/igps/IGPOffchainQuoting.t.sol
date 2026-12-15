@@ -200,12 +200,10 @@ contract IGPOffchainQuotingTest is Test {
             address(this).addressToBytes32(),
             ""
         );
-        bytes memory metadata = StandardHookMetadata.formatWithNativeDrop(
-            0,
+        bytes memory metadata = StandardHookMetadata.format(
+            amount,
             GAS_LIMIT,
-            address(this),
-            address(this),
-            amount
+            address(this)
         );
         uint256 delivery = GAS_LIMIT + GAS_OVERHEAD;
         uint256 drop = amount + igp.NATIVE_DROP_GAS() * 100;
