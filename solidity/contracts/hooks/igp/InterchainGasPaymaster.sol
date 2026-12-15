@@ -82,7 +82,7 @@ contract InterchainGasPaymaster is
     mapping(uint32 destinationDomain => uint256 gasOverhead)
         public destinationGasOverhead;
 
-    /// @notice Maximum amount per funded drop, in destination native units. Zero disables drops.
+    /// @notice Maximum amount per funded drop, in destination native units. Zero makes the IGP ignore msgValue.
     mapping(uint32 destinationDomain => uint128 cap) public nativeDropCap;
 
     // ============ Events ============
@@ -569,7 +569,7 @@ contract InterchainGasPaymaster is
             _dropPayment
         );
 
-        if (_amount != 0) {
+        if (_dropPayment != 0) {
             emit NativeDropRequested(
                 _id,
                 _destinationDomain,
@@ -622,6 +622,12 @@ contract InterchainGasPaymaster is
             return (0, 0);
         }
 
+        uint32 _destinationDomain = _message.destination();
+        cap = nativeDropCap[_destinationDomain];
+        if (cap == 0) {
+            return (0, 0);
+        }
+
         require(
             _feeToken == NATIVE_TOKEN,
             "IGP: native drop requires native payment"
@@ -630,8 +636,6 @@ contract InterchainGasPaymaster is
             _message.length >= Message.BODY_OFFSET,
             "IGP: truncated message"
         );
-        uint32 _destinationDomain = _message.destination();
-        cap = nativeDropCap[_destinationDomain];
         require(_amount <= cap, "IGP: native drop exceeds cap");
 
         // A delivery discount must never subsidize a transfer of native tokens.

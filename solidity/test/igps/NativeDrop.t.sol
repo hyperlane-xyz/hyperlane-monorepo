@@ -52,11 +52,11 @@ contract NativeDropTest is Test {
         igp.setNativeDropCap(domain, 1);
 
         igp.setNativeDropCap(domain + 1, type(uint128).max);
-        vm.expectRevert("IGP: native drop exceeds cap");
-        igp.quoteDispatch(drop, message);
+        _assertDeliveryOnly(drop);
 
         igp.setNativeDropCap(domain, 1);
-        uint256 fee = igp.quoteDispatch(drop, message);
+        assertGt(igp.quoteDispatch(drop, message), handleGas / 4);
+
         bytes memory aboveCap = Metadata.format(2, handleGas, wallet);
         vm.expectRevert("IGP: native drop exceeds cap");
         igp.quoteDispatch(aboveCap, message);
@@ -64,8 +64,7 @@ contract NativeDropTest is Test {
         igp.postDispatch{value: 1 ether}(aboveCap, message);
 
         igp.setNativeDropCap(domain, 0);
-        vm.expectRevert("IGP: native drop exceeds cap");
-        igp.postDispatch{value: fee}(drop, message);
+        _assertDeliveryOnly(drop);
     }
 
     function test_fundedDropsForSameMessage() public {
@@ -102,15 +101,21 @@ contract NativeDropTest is Test {
     }
 
     function test_zeroMsgValueIgnoresCustomMetadata() public {
+        igp.setNativeDropCap(domain, 1);
         bytes memory header = abi.encodePacked(
             Metadata.formatWithFeeToken(0, handleGas, wallet, address(0)),
             wallet,
             uint128(1)
         );
-        uint256 fee = igp.quoteDispatch(header, message);
+        _assertDeliveryOnly(header);
+    }
+
+    function _assertDeliveryOnly(bytes memory metadata) internal {
+        uint256 fee = igp.quoteDispatch(metadata, message);
         assertEq(fee, handleGas / 4);
+
         vm.recordLogs();
-        igp.postDispatch{value: fee}(header, message);
+        igp.postDispatch{value: fee}(metadata, message);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(logs.length, 1);
         assertEq(
