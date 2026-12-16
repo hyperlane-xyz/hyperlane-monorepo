@@ -81,7 +81,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
 > = {
   // Generally, we run all production validators in the Hyperlane context.
   [Role.Validator]: {
-    abstract: true,
+    abstract: false, // disabled 2026-12-16: deprecated
     aevo: true,
     aleo: true,
     apechain: true,
@@ -120,7 +120,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     metal: true,
     metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
-    mocachain: true,
+    mocachain: false, // disabled 2026-12-16: deprecated
     mode: true,
     monad: true,
     nesachain: true,
@@ -134,7 +134,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     solanamainnet: true,
     solaxy: true,
     soneium: true,
-    sonic: true,
+    sonic: false, // disabled 2026-12-16: deprecated
     sonicsvm: true,
     stable: true,
     starknet: true,
@@ -148,7 +148,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     zerogravity: true,
   },
   [Role.Relayer]: {
-    abstract: true,
+    abstract: false, // disabled 2026-12-16: deprecated
     aevo: true,
     aleo: true,
     apechain: true,
@@ -187,7 +187,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     metal: true,
     metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
-    mocachain: true,
+    mocachain: false, // disabled 2026-12-16: deprecated
     mode: true,
     monad: true,
     nesachain: true,
@@ -201,7 +201,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     solanamainnet: true,
     solaxy: true,
     soneium: true,
-    sonic: true,
+    sonic: false, // disabled 2026-12-16: deprecated
     sonicsvm: true,
     stable: true,
     starknet: true,
@@ -215,7 +215,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     zerogravity: true,
   },
   [Role.Scraper]: {
-    abstract: true,
+    abstract: false, // disabled 2026-12-16: deprecated
     aevo: true,
     aleo: true,
     apechain: true,
@@ -254,7 +254,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     metal: true,
     metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
-    mocachain: true,
+    mocachain: false, // disabled 2026-12-16: deprecated
     mode: true,
     monad: true,
     nesachain: true,
@@ -268,7 +268,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     solanamainnet: true,
     solaxy: true,
     soneium: true,
-    sonic: true,
+    sonic: false, // disabled 2026-12-16: deprecated
     sonicsvm: true,
     stable: true,
     starknet: true,
