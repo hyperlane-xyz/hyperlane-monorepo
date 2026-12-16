@@ -1,0 +1,27 @@
+warpRouteId: USDC/mantra
+strategy:
+  rebalanceStrategy: weighted
+  chains:
+    arbitrum:
+      weighted:
+        weight: 33
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x4c19c653a8419A475d9B6735511cB81C15b8d9b2'
+
+    base:
+      weighted:
+        weight: 33
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x33e94B6D2ae697c16a750dB7c3d9443622C4405a'
+
+    ethereum:
+      weighted:
+        weight: 34
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x8c8D831E1e879604b4B304a2c951B8AEe3aB3a23'
