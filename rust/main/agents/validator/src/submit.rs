@@ -47,7 +47,7 @@ impl VerifiedStart {
     }
 }
 
-const IDLE_CHECKPOINT_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
+const IDLE_CHECKPOINT_AUDIT_INTERVAL: Duration = Duration::from_secs(300);
 
 // A confirmed insertion can arrive before the RPC quorum sees its block.
 const CHECKPOINT_LAG_RETRY_INTERVAL: Duration = Duration::from_millis(500);
