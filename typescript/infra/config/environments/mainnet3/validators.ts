@@ -61,16 +61,6 @@ export const validatorChainConfig = (
 ): ValidatorBaseChainConfigMap => {
   const validatorsConfig = validatorBaseConfigsFn(environment, context);
   const configs: ValidatorBaseChainConfigMap = {
-    abstract: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('abstract'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'abstract',
-      ),
-    },
     aevo: {
       interval: DEFAULT_VALIDATOR_INTERVAL,
       reorgPeriod: getReorgPeriod('aevo'),
@@ -381,16 +371,6 @@ export const validatorChainConfig = (
         'kyve',
       ),
     },
-    lazai: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('lazai'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'lazai',
-      ),
-    },
     linea: {
       interval: 5,
       reorgPeriod: getReorgPeriod('linea'),
@@ -444,17 +424,6 @@ export const validatorChainConfig = (
         'metal',
       ),
     },
-    metis: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('metis'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [''],
-        },
-        'metis',
-      ),
-    },
     mitosis: {
       interval: 5,
       reorgPeriod: getReorgPeriod('mitosis'),
@@ -463,16 +432,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'mitosis',
-      ),
-    },
-    mocachain: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('mocachain'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'mocachain',
       ),
     },
     mode: {
@@ -608,16 +567,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'soneium',
-      ),
-    },
-    sonic: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('sonic'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'sonic',
       ),
     },
     sonicsvm: {

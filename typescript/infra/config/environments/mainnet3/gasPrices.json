@@ -1,8 +1,4 @@
 {
-  "abstract": {
-    "amount": "0.04525",
-    "decimals": 9
-  },
   "aevo": {
     "amount": "0.00100025",
     "decimals": 9
@@ -123,10 +119,6 @@
     "amount": "3",
     "decimals": 1
   },
-  "lazai": {
-    "amount": "1",
-    "decimals": 9
-  },
   "linea": {
     "amount": "0.098465617",
     "decimals": 9
@@ -147,16 +139,8 @@
     "amount": "0.001000252",
     "decimals": 9
   },
-  "metis": {
-    "amount": "6.360456245",
-    "decimals": 9
-  },
   "mitosis": {
     "amount": "20.624797455",
-    "decimals": 9
-  },
-  "mocachain": {
-    "amount": "1.125",
     "decimals": 9
   },
   "mode": {
@@ -209,10 +193,6 @@
   },
   "soneium": {
     "amount": "0.001999792",
-    "decimals": 9
-  },
-  "sonic": {
-    "amount": "55.0",
     "decimals": 9
   },
   "sonicsvm": {

@@ -21,6 +21,7 @@ import {
   addressToBytes32,
   assert,
   objMap,
+  pick,
 } from '@hyperlane-xyz/utils';
 
 import {
@@ -69,6 +70,10 @@ import {
   fastPathReorgPeriodOverrides,
   validatorChainConfig,
 } from './validators.js';
+import {
+  CCTP_V2_CHAINS,
+  CCTP_V2_STANDARD_PRODUCTION_CHAINS,
+} from './warp/configGetters/getCCTPConfig.js';
 import { WarpRouteIds } from './warp/warpIds.js';
 
 // The chains here must be consistent with the environment's supportedChainNames, which is
@@ -81,7 +86,6 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
 > = {
   // Generally, we run all production validators in the Hyperlane context.
   [Role.Validator]: {
-    abstract: true,
     aevo: true,
     aleo: true,
     apechain: true,
@@ -112,15 +116,12 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
     mantra: true,
     metal: true,
-    metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
-    mocachain: true,
     mode: true,
     monad: true,
     nesachain: true,
@@ -134,7 +135,6 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     solanamainnet: true,
     solaxy: true,
     soneium: true,
-    sonic: true,
     sonicsvm: true,
     stable: true,
     starknet: true,
@@ -148,7 +148,6 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     zerogravity: true,
   },
   [Role.Relayer]: {
-    abstract: true,
     aevo: true,
     aleo: true,
     apechain: true,
@@ -179,15 +178,12 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
     mantra: true,
     metal: true,
-    metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
-    mocachain: true,
     mode: true,
     monad: true,
     nesachain: true,
@@ -201,7 +197,6 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     solanamainnet: true,
     solaxy: true,
     soneium: true,
-    sonic: true,
     sonicsvm: true,
     stable: true,
     starknet: true,
@@ -215,7 +210,6 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     zerogravity: true,
   },
   [Role.Scraper]: {
-    abstract: true,
     aevo: true,
     aleo: true,
     apechain: true,
@@ -246,15 +240,12 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     kiichain: true,
     krown: true,
     kyve: true,
-    lazai: false, // disabled 2026-12-01: unpaid, wind-down per ENG-4540
     linea: true,
     lukso: true,
     mantle: true,
     mantra: true,
     metal: true,
-    metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
-    mocachain: true,
     mode: true,
     monad: true,
     nesachain: true,
@@ -268,7 +259,6 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     solanamainnet: true,
     solaxy: true,
     soneium: true,
-    sonic: true,
     sonicsvm: true,
     stable: true,
     starknet: true,
@@ -591,7 +581,15 @@ const metadexStagingTopology: MetadexVoterAdapterTopology = {
 // - all warp routes defined in WarpRouteIds, using addresses from the registry
 // - misc important applications not defined in the registry, e.g. merkly
 const metricAppContextsGetter = (): MetricAppContext[] => {
+  // Registry routes can still include retired legs during offboarding.
+  const cctpChains: Partial<Record<WarpRouteIds, readonly string[]>> = {
+    [WarpRouteIds.MainnetCCTPV2Fast]: CCTP_V2_CHAINS,
+    [WarpRouteIds.MainnetCCTPV2Standard]: CCTP_V2_STANDARD_PRODUCTION_CHAINS,
+    [WarpRouteIds.MainnetCCTPV2FastStaging]: CCTP_V2_CHAINS,
+    [WarpRouteIds.MainnetCCTPV2StandardStaging]: CCTP_V2_CHAINS,
+  };
   const warpContexts = Object.values(WarpRouteIds).map((warpRouteId) => {
+    const routeChains = cctpChains[warpRouteId];
     let warpMatchingList = undefined;
 
     // oUSDT has some remote routers but that don't have any limits set yet.
@@ -603,6 +601,12 @@ const metricAppContextsGetter = (): MetricAppContext[] => {
       delete ousdtAddresses['ink'];
       delete ousdtAddresses['worldchain'];
       warpMatchingList = matchingList(ousdtAddresses);
+    } else if (routeChains) {
+      const addresses = getWarpAddresses(warpRouteId);
+      const chains = Object.keys(addresses).filter((chain) =>
+        routeChains.includes(chain),
+      );
+      warpMatchingList = matchingList(pick(addresses, chains));
     } else {
       warpMatchingList = warpRouteMatchingList(warpRouteId);
     }

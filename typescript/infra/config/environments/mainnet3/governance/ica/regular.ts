@@ -33,12 +33,10 @@ export const regularIcas: ChainMap<Address> = {
   lukso: '0x5045dE416efC1738046E26Bf30dfEf9CB60C8de7',
   mantle: '0x556C39820DBBB3Cd6f4c164CD91F755f89Ac8c62',
   metal: '0x1547282562E9b32561C7bdD41cAfB5ce89Ff08dA',
-  metis: '0xD998C3Ee6b8EE592C7d0bcf8e5b43F4Dc314C07F',
   mode: '0x917445680fbd406747abFa78F381efd63F4aF599',
   polygon: '0x20e52e3BeDf7BD305Ca816Dc54a0835D3bDeD820',
   sei: '0x8a3A8A4C9f188bbD45E75271Dc590077fc96EDc7',
   soneium: '0x6af23EB68a6223a4af9F056E10D93ef4d960Da05',
-  sonic: '0x39e4A8F7AA0826b1Bf94551A00eB2142AC7D5Bb5',
   subtensor: '0x4C8D6Ae76a04108E20d1Cc114041c632aC040ABC',
   tac: '0xb801C2712f92E2d29e1120862e0f9C93d80CbBcA',
   taiko: '0x2ca9CC72285EE7D6c7344623F2Bfffcc8894005c',
@@ -71,7 +69,6 @@ export const regularIcas: ChainMap<Address> = {
   // Dec 4, 2025
   // ----------------------------------------------------------
   stable: '0x669385086e9Bb39aa29653eaACB0F169066c89C5',
-  lazai: '0xDFEa2EB38AA77EE41D50794aFaA34463EEabD4BB',
   megaeth: '0x8D628b83A2F915fab39f7F09e0cF7A3ea8F9bF42',
 
   // Jan 2, 2026
@@ -90,7 +87,6 @@ export const regularIcas: ChainMap<Address> = {
 
   // Apr 2, 2026
   // ----------------------------------------------------------
-  mocachain: '0x50c0D2A50A9d4143c856D9323228F2C7fa63906f',
   fluent: '0x50c0D2A50A9d4143c856D9323228F2C7fa63906f',
   kiichain: '0x50c0D2A50A9d4143c856D9323228F2C7fa63906f',
 

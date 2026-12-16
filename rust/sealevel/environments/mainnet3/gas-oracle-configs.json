@@ -1,13 +1,5 @@
 {
   "solanamainnet": {
-    "abstract": {
-      "oracleConfig": {
-        "tokenExchangeRate": "352047357782269708345",
-        "gasPrice": "142488426",
-        "tokenDecimals": 18
-      },
-      "overhead": 333774
-    },
     "aleo": {
       "oracleConfig": {
         "tokenExchangeRate": "248373953219",
