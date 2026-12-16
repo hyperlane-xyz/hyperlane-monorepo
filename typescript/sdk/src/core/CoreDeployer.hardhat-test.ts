@@ -1,9 +1,15 @@
 import { SignerWithAddress } from '@nomiclabs/hardhat-ethers/signers.js';
 import '@nomiclabs/hardhat-waffle';
-import { assert, expect } from 'chai';
+import chai, { assert, expect } from 'chai';
+import chaiAsPromised from 'chai-as-promised';
 import hre from 'hardhat';
 import sinon from 'sinon';
 
+import {
+  Mailbox__factory,
+  ProxyAdmin,
+  ProxyAdmin__factory,
+} from '@hyperlane-xyz/core';
 import { Address, objMap, promiseObjAll } from '@hyperlane-xyz/utils';
 
 import { TestChainName, testChains } from '../consts/testChains.js';
@@ -17,6 +23,7 @@ import {
   IsmType,
 } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
+import { contractDouble } from '../test/contractDouble.js';
 import { testCoreConfig } from '../test/testUtils.js';
 import { ChainMap } from '../types.js';
 
@@ -27,6 +34,8 @@ import { HyperlaneCoreChecker } from './HyperlaneCoreChecker.js';
 import { HyperlaneCoreDeployer } from './HyperlaneCoreDeployer.js';
 import { CoreFactories } from './contracts.js';
 import { CoreConfig } from './types.js';
+
+chai.use(chaiAsPromised);
 
 describe('core', async () => {
   let multiProvider: MultiProvider;
@@ -251,6 +260,56 @@ describe('core', async () => {
           expect(requiredHookOnchain).to.deep.equal(requiredHookTest);
         }),
       );
+    });
+
+    it('throws when the ProxyAdmin of a proxied Mailbox cannot be read', async () => {
+      const chainName = TestChainName.test1;
+      const connectStub = sinon.stub(ProxyAdmin__factory, 'connect').returns(
+        contractDouble<ProxyAdmin>({
+          owner: () =>
+            Promise.reject(new Error('ProxyAdmin owner read failed')),
+        }),
+      );
+
+      try {
+        await expect(
+          deriveCoreConfig(
+            chainName,
+            contracts[chainName].mailbox.address,
+            icaRouterAddressMap[chainName],
+          ),
+        ).to.be.rejectedWith('ProxyAdmin owner read failed');
+        expect(connectStub.calledOnce).to.be.true;
+      } finally {
+        connectStub.restore();
+      }
+    });
+
+    it('does not read a ProxyAdmin for an unproxied Mailbox', async () => {
+      const chainName = TestChainName.test1;
+      const proxiedMailbox = contracts[chainName].mailbox;
+      const mailbox = await new Mailbox__factory(signer).deploy(
+        multiProvider.getDomainId(chainName),
+      );
+      await mailbox.initialize(
+        signer.address,
+        await proxiedMailbox.defaultIsm(),
+        await proxiedMailbox.defaultHook(),
+        await proxiedMailbox.requiredHook(),
+      );
+      const connectSpy = sinon.spy(ProxyAdmin__factory, 'connect');
+
+      try {
+        const coreConfigOnChain = await deriveCoreConfig(
+          chainName,
+          mailbox.address,
+          icaRouterAddressMap[chainName],
+        );
+        expect(coreConfigOnChain.proxyAdmin).to.equal(undefined);
+        expect(connectSpy.called).to.be.false;
+      } finally {
+        connectSpy.restore();
+      }
     });
   });
 

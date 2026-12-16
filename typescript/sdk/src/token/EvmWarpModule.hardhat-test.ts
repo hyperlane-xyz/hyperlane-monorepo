@@ -25,6 +25,7 @@ import {
   MockEverclearAdapter,
   MockEverclearAdapter__factory,
   MovableCollateralRouter__factory,
+  Ownable__factory,
   RoutingFee,
   RoutingFee__factory,
   StaticAggregationIsm__factory,
@@ -1415,6 +1416,54 @@ describe('EvmWarpModule', async () => {
       // No op if the same owner
       const txs = await evmERC20WarpModule.update(updatedWarpCoreConfig);
       expect(txs.length).to.equal(0);
+    });
+
+    it('does not emit ProxyAdmin txs when the warp route is unproxied', async () => {
+      const config: HypTokenRouterConfig = {
+        type: TokenType.native,
+        mailbox: baseConfig.mailbox,
+        owner: signer.address,
+        interchainSecurityModule: ismAddress,
+      };
+      const router = await new HypNative__factory(signer).deploy(
+        1,
+        1,
+        baseConfig.mailbox,
+      );
+      await router.initialize(
+        ethers.constants.AddressZero,
+        ismAddress,
+        signer.address,
+      );
+
+      const evmWarpModule = new EvmWarpModule(multiProvider, {
+        chain,
+        config,
+        addresses: {
+          deployedTokenRoute: router.address,
+          ...ismFactoryAddresses,
+        },
+      });
+      expect((await evmWarpModule.read()).proxyAdmin).to.equal(undefined);
+
+      const newOwner = randomAddress();
+      const txs = await evmWarpModule.update({
+        type: TokenType.native,
+        mailbox: baseConfig.mailbox,
+        owner: newOwner,
+        ownerOverrides: { proxyAdmin: randomAddress() },
+        interchainSecurityModule: ismAddress,
+      });
+
+      expect(txs.map((tx) => tx.to)).to.deep.equal([router.address]);
+      expect(txs[0].data).to.equal(
+        Ownable__factory.createInterface().encodeFunctionData(
+          'transferOwnership',
+          [newOwner],
+        ),
+      );
+      await sendTxs(txs);
+      expect(eqAddress(await router.owner(), newOwner)).to.be.true;
     });
 
     it('should reuse a configured ProxyAdmin timelock', async () => {
