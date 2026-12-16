@@ -7,6 +7,7 @@ pub mod warp_route_composite_ism;
 use std::{
     fs,
     path::Path,
+    process::Command,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -244,6 +245,17 @@ fn run_locally() {
         .run()
         .join();
     state.push_agent(scraper_env.spawn("SCR", None));
+
+    // The scraper anchors itself only on a chain with no finalized messages, so the first message
+    // must wait until it has written the scraper_head row of each of the three domains.
+    poll_until("the scraper to anchor", Duration::from_secs(60), || {
+        Command::new("docker")
+            .args(["exec", "scraper-testnet-postgres"])
+            .args(["psql", "-U", "postgres", "-tAc"])
+            .arg("SELECT count(*) FROM scraper_head")
+            .output()
+            .is_ok_and(|rows| rows.stdout.trim_ascii() == b"3")
+    });
 
     // Send messages BEFORE agents start (test backward indexing cursor)
     // Half to sealeveltest2 (will use versioned tx with ALT)
