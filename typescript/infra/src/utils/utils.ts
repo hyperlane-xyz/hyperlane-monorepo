@@ -310,6 +310,15 @@ export function isEthereumProtocolChain(chainName: ChainName) {
   return isEVMLike(metadata.protocol);
 }
 
+export function isCosmosProtocolChain(chainName: ChainName): boolean {
+  const metadata = getChain(chainName);
+  if (!metadata) throw new Error(`Unknown chain ${chainName}`);
+  return (
+    metadata.protocol === ProtocolType.Cosmos ||
+    metadata.protocol === ProtocolType.CosmosNative
+  );
+}
+
 export function getInfraPath() {
   return join(dirname(fileURLToPath(import.meta.url)), '../../');
 }

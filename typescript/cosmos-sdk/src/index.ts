@@ -44,6 +44,7 @@ export {
   type CosmosHookQueryClient,
 } from './hook/hook-query.js';
 export {
+  getClaimIgpTx,
   getCreateMerkleTreeHookTx,
   getCreateIgpTx,
   getSetIgpOwnerTx,
