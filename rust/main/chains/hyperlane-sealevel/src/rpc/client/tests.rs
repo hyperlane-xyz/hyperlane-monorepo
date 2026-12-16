@@ -19,6 +19,17 @@ use crate::log_meta_composer::{
 };
 use crate::utils::{decode_h512, decode_pubkey};
 
+#[test]
+fn debug_preserves_commitment_and_endpoint_identity_without_credentials() {
+    let client = SealevelRpcClient::new("http://localhost/private-path?key=private-query".into())
+        .with_max_supported_transaction_version(1);
+    let debug = format!("{client:?}");
+    assert!(!debug.contains("private-"));
+    assert!(debug.contains("localhost:80"));
+    assert!(debug.contains("commitment: CommitmentConfig { commitment: Processed }"));
+    assert!(debug.contains("max_supported_transaction_version: 1"));
+}
+
 // Assert the actual serialized requests, not just the config helper.
 struct ReadSender {
     request: RpcRequest,
@@ -54,6 +65,110 @@ fn read_client(request: RpcRequest, params: Value, response: Value) -> SealevelR
     )))
 }
 
+#[tokio::test]
+async fn pruned_checkpoint_requires_a_retention_floor_above_the_checkpoint() {
+    // A lagging node can report a low retention floor and return BlockNotAvailable.
+    for first in [90, 100] {
+        let client = read_client(
+            RpcRequest::GetFirstAvailableBlock,
+            Value::Null,
+            json!(first),
+        );
+        let state = client
+            .finalized_state_after_pruning(100, 1, [1; 32], [2; 32])
+            .await
+            .expect("reachable RPC");
+        assert!(state.is_none());
+    }
+}
+
+#[tokio::test]
+async fn pruned_checkpoint_binds_finalized_accounts_to_their_block() {
+    use account_utils::discriminator::DiscriminatorPrefixed;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use hyperlane_core::H256;
+    use hyperlane_sealevel_igp::accounts::ProgramData;
+    use hyperlane_sealevel_mailbox::accounts::{Inbox, Outbox};
+    use solana_sdk::pubkey::Pubkey;
+
+    fn account(owner: Pubkey, data: impl borsh::BorshSerialize) -> Value {
+        let bytes = borsh::to_vec(&(true, data)).expect("serialize initialized account");
+        json!({"owner": owner.to_string(), "data": [STANDARD.encode(bytes), "base64"],
+            "lamports": 1, "executable": false, "rentEpoch": 0})
+    }
+
+    let mailbox = Pubkey::new_unique();
+    let igp = Pubkey::new_unique();
+    let paymaster = Pubkey::new_unique();
+    let hash = Pubkey::new_unique();
+    let mut outbox = Outbox {
+        local_domain: 1,
+        ..Default::default()
+    };
+    outbox.tree.ingest(H256::repeat_byte(7));
+    let inbox = Inbox {
+        local_domain: 1,
+        processed_count: 2,
+        ..Default::default()
+    };
+    let data = DiscriminatorPrefixed::from(ProgramData {
+        payment_count: 3,
+        ..Default::default()
+    });
+    let paymaster_account = account(igp, ());
+    let mocks = HashMap::from([
+        (RpcRequest::GetFirstAvailableBlock, json!(101)),
+        (
+            RpcRequest::GetAccountInfo,
+            json!({"context": {"slot": 105}, "value": paymaster_account}),
+        ),
+        (
+            RpcRequest::GetMultipleAccounts,
+            json!({"context": {"slot": 110}, "value": [
+                account(mailbox, outbox), account(mailbox, inbox), account(igp, data), paymaster_account
+            ]}),
+        ),
+        (
+            RpcRequest::GetBlock,
+            json!({"blockhash": hash.to_string(),
+            "previousBlockhash": Pubkey::default().to_string(), "parentSlot": 109,
+            "blockTime": 500, "blockHeight": 80}),
+        ),
+    ]);
+    let state = mock_client(mocks.clone())
+        .finalized_state_after_pruning(100, 1, mailbox.to_bytes(), paymaster.to_bytes())
+        .await
+        .expect("reachable RPC")
+        .expect("matching domain and finalized bank");
+    assert_eq!(state.block.number, 110);
+    assert_eq!(state.block.hash, H256::from(hash.to_bytes()));
+    assert_eq!(state.counts, [1, 2, 3, 1]);
+    assert_eq!(state.tree.count(), 1);
+    let error = mock_client(mocks.clone())
+        .finalized_state_after_pruning(100, 2, mailbox.to_bytes(), paymaster.to_bytes())
+        .await
+        .expect_err("wrong domain");
+    assert!(error.to_string().contains("Mailbox domain does not match"));
+
+    let mut uninitialized = mocks;
+    let accounts = uninitialized
+        .get_mut(&RpcRequest::GetMultipleAccounts)
+        .unwrap();
+    accounts["value"][2]["data"][0] = json!(STANDARD.encode([0]));
+    let error = mock_client(uninitialized)
+        .finalized_state_after_pruning(100, 1, mailbox.to_bytes(), paymaster.to_bytes())
+        .await
+        .expect_err("uninitialized IGP data cannot prove zero payments");
+    assert!(error.to_string().contains("Uninitialized"));
+}
+
+fn mock_client(mocks: HashMap<RpcRequest, Value>) -> SealevelRpcClient {
+    SealevelRpcClient::from_rpc_client(Arc::new(RpcClient::new_mock_with_mocks(
+        "succeeds".to_owned(),
+        mocks,
+    )))
+}
+
 fn signature_status_client(api_version: serde_json::Value) -> SealevelRpcClient {
     let response = serde_json::json!({
         "context": {
@@ -63,10 +178,7 @@ fn signature_status_client(api_version: serde_json::Value) -> SealevelRpcClient 
         "value": [null],
     });
     let mocks = HashMap::from([(RpcRequest::GetSignatureStatuses, response)]);
-    SealevelRpcClient::from_rpc_client(Arc::new(RpcClient::new_mock_with_mocks(
-        "succeeds".to_owned(),
-        mocks,
-    )))
+    mock_client(mocks)
 }
 
 //#[tokio::test]

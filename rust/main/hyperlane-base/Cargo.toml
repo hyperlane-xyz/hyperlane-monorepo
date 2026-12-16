@@ -8,13 +8,13 @@ publish.workspace = true
 version.workspace = true
 
 [dependencies]
+redact.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 aws-config.workspace = true
 aws-sdk-s3.workspace = true
 bs58.workspace = true
 bytes.workspace = true
-color-eyre = { workspace = true, optional = true }
 config.workspace = true
 console-subscriber.workspace = true
 convert_case.workspace = true
@@ -24,7 +24,6 @@ derive_builder.workspace = true
 ed25519-dalek.workspace = true
 ethers.workspace = true
 eyre.workspace = true
-fuels.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 itertools.workspace = true
@@ -34,6 +33,7 @@ mockall.workspace = true
 parking_lot.workspace = true
 paste.workspace = true
 prometheus.workspace = true
+rand.workspace = true
 rocksdb.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -52,13 +52,16 @@ tracing.workspace = true
 url.workspace = true
 warp.workspace = true
 ya-gcp.workspace = true
+hyper.workspace = true
+hyper-rustls = { version = "0.24.2", features = ["http2"] }
+yup-oauth2 = "8.3.1"
 moka = { workspace = true, features = ["future"] }
 chrono = { workspace = true, features = ["serde"] }
 
 backtrace = { workspace = true, optional = true }
 backtrace-oneline = { path = "../utils/backtrace-oneline", optional = true }
 
-ethers-prometheus = { path = "../ethers-prometheus", features = ["serde"] }
+ethers-prometheus = { path = "../ethers-prometheus" }
 hyperlane-core = { path = "../hyperlane-core", features = ["agent", "float", "matching-list"] }
 hyperlane-metric = { path = "../hyperlane-metric" }
 hyperlane-operation-verifier = { path = "../applications/hyperlane-operation-verifier" }
@@ -66,7 +69,6 @@ hyperlane-test = { path = "../hyperlane-test" }
 
 hyperlane-aleo = { path = "../chains/hyperlane-aleo", optional = true }
 hyperlane-ethereum = { path = "../chains/hyperlane-ethereum" }
-hyperlane-fuel = { path = "../chains/hyperlane-fuel" }
 hyperlane-cosmos = { path = "../chains/hyperlane-cosmos" }
 hyperlane-starknet = { path = "../chains/hyperlane-starknet" }
 hyperlane-sealevel = { path = "../chains/hyperlane-sealevel" }
@@ -81,12 +83,11 @@ google-cloud-kms-v1.workspace = true
 
 [dev-dependencies]
 aws-smithy-http-client = { version = "1", default-features = false, features = ["hyper-014"] }
-color-eyre.workspace = true
-hyper = "0.14"
 reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test.workspace = true
+tracing-log = "0.2"
 walkdir.workspace = true
 
 [build-dependencies]
@@ -94,7 +95,7 @@ anyhow = { workspace = true }
 vergen = { version = "8.3.2", features = ["build", "git", "gitcl"] }
 
 [features]
-default = ["oneline-errors", "color-eyre"]
+default = ["oneline-errors"]
 oneline-eyre = ["backtrace-oneline", "backtrace"]
 oneline-errors = ["oneline-eyre"]
 test-utils = ["dep:tempfile"]

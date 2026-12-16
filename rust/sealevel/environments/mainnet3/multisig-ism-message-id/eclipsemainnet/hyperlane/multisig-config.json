@@ -1,14 +1,33 @@
 {
-  "abstract": {
+  "aevo": {
+    "type": "messageIdMultisigIsm",
+    "threshold": 3,
+    "validators": [
+      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
+      "0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee",
+      "0x71645a74b8a9dc8ee98ada9cef64c55423a663e0",
+      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
+    ]
+  },
+  "collect": {
     "type": "messageIdMultisigIsm",
     "threshold": 2,
     "validators": [
       "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
+      "0x774ac679b8ccd9781213432ba19e8226301732f6",
+      "0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee"
+    ]
+  },
+  "elysium": {
+    "type": "messageIdMultisigIsm",
+    "threshold": 2,
+    "validators": [
+      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
+      "0x49ed767e8e971cf77413e3114f8de0b3c34205f9",
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
-  "adichain": {
+  "tempo": {
     "type": "messageIdMultisigIsm",
     "threshold": 2,
     "validators": [
@@ -48,10 +67,12 @@
   },
   "arc": {
     "type": "messageIdMultisigIsm",
-    "threshold": 2,
+    "threshold": 3,
     "validators": [
       "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
+      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
+      "0xad5f240f0187d16281f407ed8f019569a5ae6c48",
+      "0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee"
     ]
   },
   "avalanche": {
@@ -75,36 +96,6 @@
       "0x34a14934d7c18a21440b59dfe9bf132ce601457d"
     ]
   },
-  "berachain": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 3,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xae09cb3febc4cad59ef5a56c1df741df4eb1f4b6",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
-  "blast": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
-      "0x54bb0036f777202371429e062fe6aee0d59442f9"
-    ]
-  },
-  "bob": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 3,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
-      "0x53d2738453c222e49c556d937bcef3f80f1c2eec",
-      "0xb574b2b5822a8cb9ca071e7d43865694f23b0bde"
-    ]
-  },
   "bsc": {
     "type": "messageIdMultisigIsm",
     "threshold": 4,
@@ -115,14 +106,6 @@
       "0x24c1506142b2c859aee36474e59ace09784f71e8",
       "0xc67789546a7a983bf06453425231ab71c119153f",
       "0x2d74f6edfd08261c927ddb6cb37af57ab89f0eff"
-    ]
-  },
-  "carrchain": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
   "celestia": {
@@ -291,14 +274,6 @@
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
-  "lazai": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
   "linea": {
     "type": "messageIdMultisigIsm",
     "threshold": 4,
@@ -309,18 +284,6 @@
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc",
       "0x0c760f4bcb508db9144b0579e26f5ff8d94daf4d",
       "0x6fbceb2680c8181acf3d1b5f0189e3beaa985338"
-    ]
-  },
-  "lisk": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 4,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x0d4c1394a255568ec0ecd11795b28d1bda183ca4",
-      "0x3DA4ee2801Ec6CC5faD73DBb94B10A203ADb3d9e",
-      "0xf0da628f3fb71652d48260bad4691054045832ce",
-      "0xead4141b6ea149901ce4f4b556953f66d04b1d0c",
-      "0x5450447aee7b544c462c9352bef7cad049b0c2dc"
     ]
   },
   "lukso": {
@@ -344,22 +307,6 @@
       "0x332b3710e56b843027d4c6da7bca219ece7099b0"
     ]
   },
-  "mantra": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
-  "megaeth": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
   "metal": {
     "type": "messageIdMultisigIsm",
     "threshold": 3,
@@ -371,18 +318,6 @@
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc"
     ]
   },
-  "metis": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 4,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
-      "0x5450447aee7b544c462c9352bef7cad049b0c2dc",
-      "0xad1df94ae078631bfea1623520125e93a6085555",
-      "0x4272e7b93e127da5bc7cee617febf47bcad20def"
-    ]
-  },
   "mitosis": {
     "type": "messageIdMultisigIsm",
     "threshold": 3,
@@ -392,14 +327,6 @@
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc",
       "0x401f25ff73769ed85bdb449a4347a4fd2678acfe",
       "0x340058f071e8376c2ecff219e1e6620deea8a3c7"
-    ]
-  },
-  "mocachain": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
   "mode": {
@@ -421,23 +348,7 @@
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
-  "nesa": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
   "nesachain": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
-  "nexus": {
     "type": "messageIdMultisigIsm",
     "threshold": 2,
     "validators": [
@@ -501,19 +412,12 @@
   },
   "robinhood": {
     "type": "messageIdMultisigIsm",
-    "threshold": 2,
+    "threshold": 3,
     "validators": [
       "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
-  "sei": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
+      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
+      "0xc9ec22da8648563a42882dfe3dcfc004e2d1e842",
+      "0xa2adc5fb1ecdbb65a4ffdc92a6fb6210a5181eee"
     ]
   },
   "solanamainnet": {
@@ -534,14 +438,6 @@
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
-  "somnia": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
   "soneium": {
     "type": "messageIdMultisigIsm",
     "threshold": 3,
@@ -551,18 +447,6 @@
       "0x6c5f6ab7a369222e6691218ad981fe08a5def094",
       "0x0d4c1394a255568ec0ecd11795b28d1bda183ca4",
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc"
-    ]
-  },
-  "sonic": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 4,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
-      "0x5450447aee7b544c462c9352bef7cad049b0c2dc",
-      "0x7f0e75c5151d0938eaa9ab8a30f9ddbd74c4ebef",
-      "0x4e3d1c926843dcc8ff47061bbd7143a2755899f3"
     ]
   },
   "sonicsvm": {
@@ -600,32 +484,6 @@
       "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc"
-    ]
-  },
-  "tac": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
-  "taiko": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 3,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
-      "0x2F007c82672F2Bb97227D4e3F80Ac481bfB40A2a"
-    ]
-  },
-  "tea": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
   "tron": {
@@ -687,15 +545,6 @@
       "0x25c5fc524ac7ef5e7868644fbe68793e5eb179ea",
       "0x782ac2b5244b69779bd7214a2d60212fb35c3ae7",
       "0xd3e6a4e61b5d902a63df6dac9db5585d9f319b09"
-    ]
-  },
-  "zksync": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   }
 }

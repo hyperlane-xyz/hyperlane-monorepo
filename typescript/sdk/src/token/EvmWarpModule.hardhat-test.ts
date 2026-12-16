@@ -19,18 +19,18 @@ import {
   HypERC20__factory,
   HypERC4626Collateral__factory,
   HypNative__factory,
-  HypXERC20__factory,
-  LinearFee__factory,
   Mailbox,
   MailboxClient__factory,
   Mailbox__factory,
   MockEverclearAdapter,
   MockEverclearAdapter__factory,
   MovableCollateralRouter__factory,
+  RoutingFee,
+  RoutingFee__factory,
   StaticAggregationIsm__factory,
   TokenBridgeCctpV2__factory,
   TokenRouter__factory,
-  XERC20Test,
+  XERC20LockboxTest__factory,
   XERC20Test__factory,
 } from '@hyperlane-xyz/core';
 import {
@@ -70,12 +70,15 @@ import { HyperlaneIsmFactory } from '../ism/HyperlaneIsmFactory.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
 import { RemoteRouters } from '../router/types.js';
+import { contractDouble } from '../test/contractDouble.js';
 import { randomAddress } from '../test/testUtils.js';
 import { ChainMap } from '../types.js';
 import { collectHybridIsmNodes, normalizeConfig } from '../utils/ism.js';
 
+import { EvmTokenFeeDeployer } from '../fee/EvmTokenFeeDeployer.js';
 import { EvmTokenFeeModule } from '../fee/EvmTokenFeeModule.js';
 import { DEFAULT_ROUTER_KEY } from '../fee/types.js';
+import { convertToBps } from '../fee/utils.js';
 import {
   EvmWarpModule,
   MAX_LEGACY_BRIDGE_APPROVAL_VERSION,
@@ -1522,6 +1525,48 @@ describe('EvmWarpModule', async () => {
       expect(eqAddress(updatedConfig.feeHook, feeHookAddress)).to.be.true;
     });
 
+    it('rejects retaining a feeHook on unsupported token types before planning side effects', async () => {
+      const module = await EvmWarpModule.create({
+        chain,
+        config: {
+          ...baseConfig,
+          type: TokenType.collateral,
+          token: token.address,
+        },
+        multiProvider,
+        proxyFactoryFactories: ismFactoryAddresses,
+      });
+      const readConfig = await module.read();
+
+      for (const type of [
+        TokenType.collateralFiat,
+        TokenType.collateralVault,
+        TokenType.collateralVaultRebase,
+        TokenType.XERC20,
+        TokenType.XERC20Lockbox,
+      ]) {
+        const actualConfig = {
+          ...readConfig,
+          type,
+          token: token.address,
+          feeHook: randomAddress(),
+        } satisfies DerivedTokenRouterConfig;
+        const expectedConfig: HypTokenRouterConfig = {
+          ...baseConfig,
+          type,
+          token: token.address,
+        };
+        const readStub = sinon.stub(module, 'read').resolves(actualConfig);
+        const nonceBefore = await signer.getTransactionCount();
+
+        await expect(module.update(expectedConfig)).to.be.rejectedWith(
+          `Fee hooks are not supported for token type ${type} on ${chain}`,
+        );
+        expect(await signer.getTransactionCount()).to.equal(nonceBefore);
+        readStub.restore();
+      }
+    });
+
     for (const tokenType of movableCollateralTypes) {
       it(`should add a new rebalancer on the deployed token if it is of type "${tokenType}"`, async () => {
         const initialRebalancer = randomAddress();
@@ -2780,6 +2825,163 @@ describe('EvmWarpModule', async () => {
       expect(origImpl).to.not.eq(newImpl);
     });
 
+    it('rejects xERC upgrades that retain a token fee before planning side effects', async () => {
+      const module = await EvmWarpModule.create({
+        chain,
+        config: {
+          ...baseConfig,
+          type: TokenType.collateral,
+          token: token.address,
+        },
+        multiProvider,
+        proxyFactoryFactories: ismFactoryAddresses,
+      });
+      const readConfig = await module.read();
+
+      for (const type of [TokenType.XERC20, TokenType.XERC20Lockbox]) {
+        const feeAddress = randomAddress();
+        const actualConfig = {
+          ...readConfig,
+          type,
+          token: token.address,
+          contractVersion: '6.0.0',
+          tokenFee: {
+            type: TokenFeeType.LinearFee,
+            address: feeAddress,
+            token: token.address,
+            owner: signer.address,
+            bps: 100,
+            maxFee: 1n,
+            halfAmount: 50n,
+          },
+        } satisfies DerivedTokenRouterConfig;
+        const expectedConfig: HypTokenRouterConfig = {
+          ...baseConfig,
+          type,
+          token: token.address,
+          contractVersion: CONTRACTS_PACKAGE_VERSION,
+          tokenFee: {
+            type: TokenFeeType.LinearFee,
+            bps: 100,
+          },
+        };
+        const readStub = sinon.stub(module, 'read').resolves(actualConfig);
+        const nonceBefore = await signer.getTransactionCount();
+
+        await expect(module.update(expectedConfig)).to.be.rejectedWith(
+          `Token fee must be removed when upgrading token type ${type} on ${chain}`,
+        );
+        expect(await signer.getTransactionCount()).to.equal(nonceBefore);
+        readStub.restore();
+      }
+    });
+
+    describe('xERC20 token fee attachment', () => {
+      // The default test4 metadata configures an Etherscan explorer, which the
+      // xERC20 reader would call to derive extra-lockbox configs on every read.
+      // The metadata object is shared across test MultiProviders, so clone it.
+      let xerc20MultiProvider: MultiProvider;
+      before(() => {
+        xerc20MultiProvider = MultiProvider.createTestMultiProvider({ signer });
+        const metadata = structuredClone(
+          xerc20MultiProvider.getChainMetadata(chain),
+        );
+        metadata.blockExplorers = [];
+        xerc20MultiProvider.metadata[chain] = metadata;
+      });
+
+      interface Case {
+        type: typeof TokenType.XERC20 | typeof TokenType.XERC20Lockbox;
+        deployToken: () => Promise<Address>;
+      }
+
+      const cases: Case[] = [
+        {
+          type: TokenType.XERC20,
+          deployToken: async () =>
+            (
+              await new XERC20Test__factory(signer).deploy(
+                TOKEN_NAME,
+                TOKEN_NAME,
+                TOKEN_SUPPLY,
+                TOKEN_DECIMALS,
+              )
+            ).address,
+        },
+        {
+          type: TokenType.XERC20Lockbox,
+          deployToken: async () =>
+            (
+              await new XERC20LockboxTest__factory(signer).deploy(
+                TOKEN_NAME,
+                TOKEN_NAME,
+                TOKEN_SUPPLY,
+                TOKEN_DECIMALS,
+              )
+            ).address,
+        },
+      ];
+
+      for (const c of cases) {
+        it(`rejects adding a token fee to a ${c.type} route without an existing fee`, async () => {
+          const tokenAddress = await c.deployToken();
+          const module = await EvmWarpModule.create({
+            chain,
+            config: {
+              type: c.type,
+              token: tokenAddress,
+              mailbox: baseConfig.mailbox,
+              owner: baseConfig.owner,
+            },
+            multiProvider: xerc20MultiProvider,
+            proxyFactoryFactories: ismFactoryAddresses,
+          });
+          const actualConfig = await module.read();
+          const tokenFee: HypTokenRouterConfig['tokenFee'] = {
+            type: TokenFeeType.LinearFee,
+            maxFee: 1_000_000_000n,
+            halfAmount: 500_000_000n,
+          };
+          const expectedConfigs: HypTokenRouterConfig[] = [
+            {
+              type: c.type,
+              token: tokenAddress,
+              mailbox: baseConfig.mailbox,
+              owner: baseConfig.owner,
+              tokenFee,
+            },
+            {
+              type: c.type,
+              token: tokenAddress,
+              mailbox: baseConfig.mailbox,
+              owner: baseConfig.owner,
+              contractVersion: CONTRACTS_PACKAGE_VERSION,
+              tokenFee,
+            },
+          ];
+          const expectedError = `Token fees are not supported for token type ${c.type} on ${chain}`;
+          const nonceBefore = await signer.getTransactionCount();
+
+          for (const expectedConfig of expectedConfigs) {
+            await expect(module.update(expectedConfig)).to.be.rejectedWith(
+              expectedError,
+            );
+            await expect(
+              module.createTokenFeeUpdateTxs(actualConfig, expectedConfig),
+            ).to.be.rejectedWith(expectedError);
+          }
+
+          expect(await signer.getTransactionCount()).to.equal(nonceBefore);
+          const router = TokenRouter__factory.connect(
+            module.serialize().deployedTokenRoute,
+            signer,
+          );
+          expect(isZeroishAddress(await router.feeRecipient())).to.be.true;
+          expect((await module.read()).tokenFee).to.be.undefined;
+        });
+      }
+    });
+
     it('Should not upgrade if the contract version is lower than the actual version', async () => {
       const domain = 3;
       const config: HypTokenRouterConfig = {
@@ -3005,241 +3207,6 @@ describe('EvmWarpModule', async () => {
       }
     });
 
-    describe('xERC20 token fee', () => {
-      const SET_FEE_RECIPIENT_SELECTOR = '0xe74b981b';
-
-      // The default test4 metadata configures an Etherscan explorer, which the
-      // xERC20 reader would call to derive extra-lockbox configs on every
-      // read(). Strip it on a scoped MultiProvider so lockbox derivation
-      // early-returns []; XERC20Test has no extra lockboxes anyway.
-      let xerc20MultiProvider: MultiProvider;
-      before(() => {
-        xerc20MultiProvider = MultiProvider.createTestMultiProvider({ signer });
-        xerc20MultiProvider.metadata[chain] = {
-          ...xerc20MultiProvider.getChainMetadata(chain),
-          blockExplorers: [],
-        };
-      });
-
-      // Deploys a fresh xERC20 warp route so each test starts with no fee.
-      // XERC20Test grants unlimited mint/burn limits to any bridge, so no
-      // limit-granting is required to exercise the fee-setting path.
-      async function deployXERC20Route(): Promise<{
-        warpModule: EvmWarpModule;
-        xerc20: XERC20Test;
-      }> {
-        const xerc20 = await new XERC20Test__factory(signer).deploy(
-          TOKEN_NAME,
-          TOKEN_NAME,
-          TOKEN_SUPPLY,
-          TOKEN_DECIMALS,
-        );
-        const config: HypTokenRouterConfig = {
-          ...baseConfig,
-          type: TokenType.XERC20,
-          token: xerc20.address,
-        };
-        const warpModule = await EvmWarpModule.create({
-          chain,
-          config,
-          multiProvider: xerc20MultiProvider,
-          proxyFactoryFactories: ismFactoryAddresses,
-        });
-        return { warpModule, xerc20 };
-      }
-
-      // LinearFee = min(maxFee, (amount * maxFee) / (2 * halfAmount)).
-      function expectedLinearFee(
-        maxFee: bigint,
-        halfAmount: bigint,
-        amount: bigint,
-      ): bigint {
-        const uncapped = (amount * maxFee) / (2n * halfAmount);
-        return uncapped > maxFee ? maxFee : uncapped;
-      }
-
-      // Reads the deployed LinearFee contract wired to the router and asserts
-      // its on-chain params. Critically verifies fee.token() == router.token(),
-      // the exact invariant the router enforces at transfer time
-      // ("FungibleTokenRouter: fee must match token").
-      async function assertOnchainLinearFee(
-        warpModule: EvmWarpModule,
-        expected: { maxFee: bigint; halfAmount: bigint },
-      ): Promise<void> {
-        const { deployedTokenRoute } = warpModule.serialize();
-        const router = HypXERC20__factory.connect(deployedTokenRoute, signer);
-        const feeRecipient = await router.feeRecipient();
-        expect(eqAddress(feeRecipient, ethers.constants.AddressZero)).to.be
-          .false;
-
-        const fee = LinearFee__factory.connect(feeRecipient, signer);
-        expect(eqAddress(await fee.token(), await router.token())).to.be.true;
-        expect((await fee.maxFee()).toBigInt()).to.equal(expected.maxFee);
-        expect((await fee.halfAmount()).toBigInt()).to.equal(
-          expected.halfAmount,
-        );
-      }
-
-      it('charges the resolved token when quoting a fee-bearing transfer', async () => {
-        const { warpModule } = await deployXERC20Route();
-        const maxFee = 1_000_000_000n;
-        const halfAmount = 500_000_000n;
-
-        const actualConfig = await warpModule.read();
-        const feeConfig = HypTokenRouterConfigSchema.parse({
-          ...actualConfig,
-          tokenFee: {
-            type: TokenFeeType.LinearFee,
-            maxFee: maxFee.toString(),
-            halfAmount: halfAmount.toString(),
-          },
-        });
-        await sendTxs(await warpModule.update(feeConfig));
-
-        await assertOnchainLinearFee(warpModule, { maxFee, halfAmount });
-
-        const { deployedTokenRoute } = warpModule.serialize();
-        const router = HypXERC20__factory.connect(deployedTokenRoute, signer);
-        const fee = LinearFee__factory.connect(
-          await router.feeRecipient(),
-          signer,
-        );
-
-        // Quote a transfer through the deployed fee contract: fee token must be
-        // the router token and the amount must match the LinearFee formula.
-        const amount = halfAmount; // fee = maxFee / 2
-        const quotes = await fee.quoteTransferRemote(
-          1,
-          addressToBytes32(signer.address),
-          amount,
-        );
-        expect(quotes.length).to.equal(1);
-        expect(eqAddress(quotes[0].token, await router.token())).to.be.true;
-        const expected = expectedLinearFee(maxFee, halfAmount, amount);
-        expect(quotes[0].amount.toBigInt()).to.equal(expected);
-        expect(expected > 0n, 'expected a non-zero fee').to.be.true;
-      });
-
-      it('should set a LinearFee on an xERC20 route via warp apply', async () => {
-        const { warpModule } = await deployXERC20Route();
-
-        const actualConfig = await warpModule.read();
-        expect(actualConfig.tokenFee).to.be.undefined;
-
-        const expectedConfig = HypTokenRouterConfigSchema.parse({
-          ...actualConfig,
-          tokenFee: {
-            type: TokenFeeType.LinearFee,
-            maxFee: 1000000000,
-            halfAmount: 500000000,
-          },
-        });
-
-        const txs = await warpModule.update(expectedConfig);
-        const setFeeRecipientTxs = txs.filter((tx) =>
-          tx.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
-        );
-        expect(setFeeRecipientTxs.length).to.equal(1);
-        await sendTxs(txs);
-
-        const updatedConfig = await warpModule.read();
-        expect(updatedConfig.tokenFee?.type).to.equal(TokenFeeType.LinearFee);
-      });
-
-      it('should update the fee on an xERC20 route', async () => {
-        const { warpModule } = await deployXERC20Route();
-
-        const actualConfig = await warpModule.read();
-        const firstFeeConfig = HypTokenRouterConfigSchema.parse({
-          ...actualConfig,
-          tokenFee: {
-            type: TokenFeeType.LinearFee,
-            maxFee: 1000000000,
-            halfAmount: 500000000,
-          },
-        });
-        await sendTxs(await warpModule.update(firstFeeConfig));
-
-        const afterFirst = await warpModule.read();
-        assert(
-          afterFirst.tokenFee?.type === TokenFeeType.LinearFee,
-          'LinearFee',
-        );
-
-        const secondFeeConfig = HypTokenRouterConfigSchema.parse({
-          ...afterFirst,
-          tokenFee: {
-            type: TokenFeeType.LinearFee,
-            maxFee: 2000000000,
-            halfAmount: 1000000000,
-          },
-        });
-
-        const txs = await warpModule.update(secondFeeConfig);
-        // Immutable fee contract is redeployed on change, so the router must be
-        // repointed at the new fee contract via setFeeRecipient.
-        const setFeeRecipientTxs = txs.filter((tx) =>
-          tx.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
-        );
-        expect(setFeeRecipientTxs.length).to.equal(1);
-        await sendTxs(txs);
-
-        const finalConfig = await warpModule.read();
-        expect(finalConfig.tokenFee?.type).to.equal(TokenFeeType.LinearFee);
-        // Assert the updated amounts and token are live on-chain, not just the
-        // fee type. Confirms the new fee contract was wired with the new params.
-        await assertOnchainLinearFee(warpModule, {
-          maxFee: 2_000_000_000n,
-          halfAmount: 1_000_000_000n,
-        });
-      });
-
-      it('should set and update OffchainQuotedLinearFee on an xERC20 route', async () => {
-        const { warpModule } = await deployXERC20Route();
-        const signerAddress = await xerc20MultiProvider.getSignerAddress(chain);
-
-        const actualConfig = await warpModule.read();
-        const expectedConfig = HypTokenRouterConfigSchema.parse({
-          ...actualConfig,
-          tokenFee: {
-            type: TokenFeeType.OffchainQuotedLinearFee,
-            maxFee: 1000000000,
-            halfAmount: 500000000,
-            quoteSigners: [signerAddress],
-          },
-        });
-        await sendTxs(await warpModule.update(expectedConfig));
-
-        const updatedConfig = await warpModule.read();
-        expect(updatedConfig.tokenFee?.type).to.equal(
-          TokenFeeType.OffchainQuotedLinearFee,
-        );
-
-        const [, otherSigner] = await hre.ethers.getSigners();
-        const updatedFeeConfig = HypTokenRouterConfigSchema.parse({
-          ...updatedConfig,
-          tokenFee: {
-            type: TokenFeeType.OffchainQuotedLinearFee,
-            maxFee: 1000000000,
-            halfAmount: 500000000,
-            quoteSigners: [signerAddress, otherSigner.address],
-          },
-        });
-        const signerUpdateTxs = await warpModule.update(updatedFeeConfig);
-        // Only add the new signer; fee contract address is unchanged so no
-        // setFeeRecipient tx.
-        expect(signerUpdateTxs.length).to.equal(1);
-        await sendTxs(signerUpdateTxs);
-
-        const finalConfig = await warpModule.read();
-        assert(
-          finalConfig.tokenFee?.type === TokenFeeType.OffchainQuotedLinearFee,
-          'OffchainQuotedLinearFee',
-        );
-        expect(finalConfig.tokenFee.quoteSigners).to.have.lengthOf(2);
-      });
-    });
-
     it('clears orphan CCR fee pointer without explicit tokenReaderParams (CLI path)', async () => {
       // Simulates the production CLI path: EvmWarpModule.update() → createTokenFeeUpdateTxs()
       // called without explicit tokenReaderParams. The fix derives crossCollateralRouters hints
@@ -3345,6 +3312,157 @@ describe('EvmWarpModule', async () => {
         staleRouterKey.toLowerCase(),
       ]);
       expect(decoded[2]).to.deep.equal([hre.ethers.constants.AddressZero]);
+    });
+
+    it('clears a removed RoutingFee destination on a legacy contract without domains() (CLI path)', async () => {
+      // Legacy (pre-11.0.0) RoutingFee contracts lack the domains() selector, so
+      // the fee-module reread cannot enumerate on-chain destinations and falls back
+      // to hints. Without forwarding the already-observed destinations, the CLI path
+      // (createTokenFeeUpdateTxs called without tokenReaderParams) only hints the
+      // target destination and never clears an orphan one. This exercises the
+      // observed-destination union that fixes that.
+      const MAX_FEE = 1_000_000_000n;
+      const HALF_AMOUNT = 500_000_000n;
+      const BPS = convertToBps(MAX_FEE, HALF_AMOUNT);
+      const subFeeInput = {
+        type: TokenFeeType.LinearFee,
+        owner: signer.address,
+        token: token.address,
+        maxFee: MAX_FEE,
+        halfAmount: HALF_AMOUNT,
+        bps: BPS,
+      };
+
+      // 1. Deploy a real RoutingFee wired to two destinations: test2 (kept) and
+      //    test3 (removed from the target).
+      const feeDeployer = new EvmTokenFeeDeployer(multiProvider, chain);
+      const deployedFee = await feeDeployer.deploy({
+        [chain]: {
+          type: TokenFeeType.RoutingFee,
+          owner: signer.address,
+          token: token.address,
+          feeContracts: {
+            [TestChainName.test2]: subFeeInput,
+            [TestChainName.test3]: subFeeInput,
+          },
+        },
+      });
+      const routingFeeAddress =
+        deployedFee[chain][TokenFeeType.RoutingFee].address;
+
+      // 2. Build a real collateral module (valid DerivedTokenRouterConfig base).
+      const module = await EvmWarpModule.create({
+        chain,
+        config: {
+          ...baseConfig,
+          type: TokenType.collateral,
+          token: token.address,
+        },
+        multiProvider,
+        proxyFactoryFactories: ismFactoryAddresses,
+      });
+      const readConfig = await module.read();
+
+      // 3. actualConfig: the warp read observed both destinations (via router
+      //    enrollment) before the fee key removal. Sub-fee addresses are unused
+      //    by the helper (keys drive the forwarded hints), so they can be stubbed.
+      const derivedSubFee = {
+        type: TokenFeeType.LinearFee,
+        address: randomAddress(),
+        token: token.address,
+        owner: signer.address,
+        bps: BPS,
+        maxFee: MAX_FEE,
+        halfAmount: HALF_AMOUNT,
+      };
+      const actualConfig = {
+        ...readConfig,
+        tokenFee: {
+          type: TokenFeeType.RoutingFee,
+          address: routingFeeAddress,
+          token: token.address,
+          owner: signer.address,
+          feeContracts: {
+            [TestChainName.test2]: derivedSubFee,
+            [TestChainName.test3]: derivedSubFee,
+          },
+        },
+      } satisfies DerivedTokenRouterConfig;
+
+      // 4. expectedConfig: test3 dropped; only test2 remains.
+      const expectedConfig: HypTokenRouterConfig = {
+        ...baseConfig,
+        type: TokenType.collateral,
+        token: token.address,
+        tokenFee: {
+          type: TokenFeeType.RoutingFee,
+          owner: signer.address,
+          feeContracts: {
+            [TestChainName.test2]: subFeeInput,
+          },
+        },
+      };
+
+      // 5. Force the legacy path: domains() reverts with a missing-selector
+      //    CALL_EXCEPTION while token/owner/feeContracts still delegate to the
+      //    real contract. The typed double keeps every member checked against
+      //    RoutingFee.
+      const realRoutingFee = RoutingFee__factory.connect(
+        routingFeeAddress,
+        multiProvider.getProvider(chain),
+      );
+      const connectStub = sinon.stub(RoutingFee__factory, 'connect').returns(
+        contractDouble<RoutingFee>({
+          token: () => realRoutingFee.token(),
+          owner: () => realRoutingFee.owner(),
+          feeContracts: (destination) =>
+            realRoutingFee.feeContracts(destination),
+          domains: () =>
+            Promise.reject(
+              Object.assign(new Error('Missing selector'), {
+                code: 'CALL_EXCEPTION',
+                data: '0x',
+              }),
+            ),
+        }),
+      );
+
+      try {
+        // 6. Call createTokenFeeUpdateTxs WITHOUT explicit tokenReaderParams.
+        const txs = await module.createTokenFeeUpdateTxs(
+          actualConfig,
+          expectedConfig,
+        );
+
+        const clearTx = txs.find((tx) =>
+          tx.annotation?.includes(
+            `Clearing removed RoutingFee destination ${TestChainName.test3}`,
+          ),
+        );
+        expect(clearTx, 'expected orphan clearing tx for test3').to.not.be
+          .undefined;
+
+        assert(clearTx?.data, 'expected clearing tx to carry calldata');
+        const decoded =
+          RoutingFee__factory.createInterface().decodeFunctionData(
+            'setFeeContract(uint32,address)',
+            clearTx.data,
+          );
+        expect(Number(decoded[0])).to.equal(
+          multiProvider.getDomainId(TestChainName.test3),
+        );
+        expect(decoded[1]).to.equal(hre.ethers.constants.AddressZero);
+
+        // The retained destination must not be cleared.
+        const test2ClearTx = txs.find((tx) =>
+          tx.annotation?.includes(
+            `Clearing removed RoutingFee destination ${TestChainName.test2}`,
+          ),
+        );
+        expect(test2ClearTx, 'test2 must be retained').to.be.undefined;
+      } finally {
+        connectStub.restore();
+      }
     });
   });
 

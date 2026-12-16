@@ -69,6 +69,7 @@ export enum IsmType {
   CCIP = 'ccipIsm',
   OFFCHAIN_LOOKUP = 'offchainLookupIsm',
   COMPOSITE = 'compositeIsm',
+  ROUTING_MESSAGE_ID_MULTISIG = 'routingMessageIdMultisigIsm',
 }
 
 export enum HookType {
@@ -211,6 +212,12 @@ export interface IProvider<T = any> {
 }
 
 export interface ISigner<T, R> extends IProvider<T> {
+  /**
+   * Returns a provider that reads through the same connection this signer
+   * submits transactions through.
+   */
+  getProvider(): IProvider<T>;
+
   getSignerAddress(): string;
 
   supportsTransactionBatching(): boolean;

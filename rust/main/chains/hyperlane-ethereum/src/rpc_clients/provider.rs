@@ -7,14 +7,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use derive_new::new;
+use ethers::middleware::signer::SignerMiddlewareError;
 use ethers::prelude::Middleware;
+use ethers::providers::{HttpClientError, Provider, ProviderError};
 use ethers::types::{
     Block, Bytes, Transaction, TransactionReceipt, H160, H256 as EthersH256, U64 as EthersU64,
 };
-use ethers_contract::{builders::ContractCall, Multicall, MulticallResult};
+use ethers_contract::{builders::ContractCall, ContractError, Multicall, MulticallResult};
 use ethers_core::abi::{Address, Function};
 use ethers_core::types::transaction::eip2718::TypedTransaction;
 use ethers_core::types::{BlockId, BlockNumber, FeeHistory, U256 as EthersU256};
+use ethers_prometheus::json_rpc_client::PrometheusJsonRpcClient;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::instrument;
@@ -26,9 +29,10 @@ use hyperlane_core::{
 };
 
 use crate::contracts::multicall::BatchCache;
+use crate::rpc_clients::{RetryingProviderError, StatusAwareHttp};
 use crate::{
     get_finalized_block_number, multicall, BuildableWithProvider, ConnectionConf,
-    EthereumReorgPeriod,
+    EthereumReorgPeriod, Signers,
 };
 
 // From
@@ -153,6 +157,92 @@ fn caused_by_missing_signature_v(error: &(dyn StdError + 'static)) -> bool {
     false
 }
 
+/// Revert reason from Mailbox.process when the message has already been delivered.
+pub const MAILBOX_ALREADY_DELIVERED: &str = "Mailbox: already delivered";
+
+/// Message prefix geth-style nodes use when a call reverts.
+const EXECUTION_REVERTED: &str = "execution reverted";
+
+/// Returns the revert reason when a JSON-RPC error reports an execution revert.
+///
+/// A reverted call is reported with code 3 or -32000 and either `Error(string)`
+/// revert data or a message that is `execution reverted`, optionally followed by
+/// `: <reason>`. Decoded revert data wins over the message. Other -32000 errors,
+/// such as `nonce too low`, and messages that only contain the phrase are not
+/// reverts.
+fn execution_revert_reason(
+    code: i64,
+    message: &str,
+    data: Option<&serde_json::Value>,
+) -> Option<String> {
+    if !matches!(code, 3 | -32000) {
+        return None;
+    }
+
+    let decoded = data
+        .and_then(|data| serde_json::from_value::<Bytes>(data.clone()).ok())
+        .and_then(|data| crate::decode_revert_reason(&data));
+    if decoded.is_some() {
+        return decoded;
+    }
+
+    match message.strip_prefix(EXECUTION_REVERTED)? {
+        "" => Some(message.to_owned()),
+        rest => rest.strip_prefix(": ").map(str::to_owned),
+    }
+}
+
+/// Returns the HTTP client error carried by a boxed transport error.
+///
+/// The HTTP fallback transport boxes the [`HttpClientError`] itself. The single
+/// HTTP transport boxes the [`RetryingProviderError`] that wraps it. Errors from
+/// other transports, including quorum, are not recognised.
+fn http_client_error<'a>(
+    source: &'a (dyn StdError + Send + Sync + 'static),
+) -> Option<&'a HttpClientError> {
+    source.downcast_ref::<HttpClientError>().or_else(|| {
+        match source
+            .downcast_ref::<RetryingProviderError<PrometheusJsonRpcClient<StatusAwareHttp>>>()
+        {
+            Some(RetryingProviderError::JsonRpcClientError(error)) => Some(error),
+            _ => None,
+        }
+    })
+}
+
+/// Classifies a failed `Mailbox.process` gas estimate.
+///
+/// An execution revert becomes [`ChainCommunicationError::SimulationFailed`]
+/// with the revert reason. The destination contracts produce that reason, so
+/// callers must not treat its text as a node error.
+fn classify_gas_estimate_error<M: Middleware + 'static>(
+    error: ContractError<M>,
+) -> ChainCommunicationError {
+    let provider_error = match &error {
+        ContractError::ProviderError(error) => Some(error),
+        ContractError::MiddlewareError(error) => {
+            let source: &(dyn StdError + 'static) = error;
+            source.downcast_ref::<ProviderError>().or_else(|| {
+                match source.downcast_ref::<SignerMiddlewareError<Provider<M::Provider>, Signers>>()
+                {
+                    Some(SignerMiddlewareError::MiddlewareError(error)) => Some(error),
+                    _ => None,
+                }
+            })
+        }
+        _ => None,
+    };
+    if let Some(ProviderError::JsonRpcClientError(source)) = provider_error {
+        if let Some(HttpClientError::JsonRpcError(rpc)) = http_client_error(source.as_ref()) {
+            if let Some(reason) = execution_revert_reason(rpc.code, &rpc.message, rpc.data.as_ref())
+            {
+                return ChainCommunicationError::SimulationFailed(reason);
+            }
+        }
+    }
+    error.into()
+}
+
 /// Connection to an ethereum provider. Useful for querying information about
 /// the blockchain.
 #[derive(Debug, Clone, new)]
@@ -227,6 +317,12 @@ pub trait EvmProviderForLander: Send + Sync {
     /// Send transaction into blockchain
     async fn send(&self, tx: &TypedTransaction, function: &Function) -> ChainResult<H256>;
 
+    /// Fill and sign a transaction without broadcasting it.
+    async fn sign_transaction(&self, tx: &TypedTransaction) -> ChainResult<Bytes>;
+
+    /// Broadcast already signed bytes, allowing callers to record their hash first.
+    async fn send_raw_transaction(&self, tx: Bytes) -> ChainResult<H256>;
+
     /// Read-only call into blockchain which returns a boolean
     async fn check(&self, tx: &TypedTransaction, function: &Function) -> ChainResult<bool>;
 
@@ -236,6 +332,12 @@ pub trait EvmProviderForLander: Send + Sync {
         address: &Address,
         reorg_period: &EthereumReorgPeriod,
     ) -> ChainResult<U256>;
+
+    /// Get the native balance of an address at the latest block
+    async fn get_balance(&self, address: &Address) -> ChainResult<U256>;
+
+    /// Get the node's legacy gas price, as ethers fills it for an unpriced send
+    async fn get_gas_price(&self) -> ChainResult<U256>;
 
     /// Get the fee history
     async fn fee_history(
@@ -253,6 +355,9 @@ pub trait EvmProviderForLander: Send + Sync {
 
     /// Get default sender
     fn get_signer(&self) -> Option<H160>;
+
+    /// Resolve the EVM chain ID from the ordinary provider.
+    async fn get_chain_id(&self) -> ChainResult<u64>;
 }
 
 #[async_trait]
@@ -294,7 +399,17 @@ where
         function: &Function,
     ) -> ChainResult<U256> {
         let contract_call = self.build_contract_call::<()>(tx.clone(), function.clone());
-        let gas_limit = contract_call.estimate_gas().await?.into();
+        let gas_limit = contract_call
+            .estimate_gas()
+            .await
+            .map_err(|error| {
+                if function.name == "process" {
+                    classify_gas_estimate_error(error)
+                } else {
+                    error.into()
+                }
+            })?
+            .into();
         Ok(gas_limit)
     }
 
@@ -354,6 +469,32 @@ where
         Ok(pending.tx_hash().into())
     }
 
+    async fn sign_transaction(&self, tx: &TypedTransaction) -> ChainResult<Bytes> {
+        let signer = self.get_signer().ok_or_else(|| {
+            ChainCommunicationError::CustomError("No signer found in provider".into())
+        })?;
+        let mut tx = tx.clone();
+        self.provider
+            .fill_transaction(&mut tx, None)
+            .await
+            .map_err(ChainCommunicationError::from_other)?;
+        let signature = self
+            .provider
+            .sign_transaction(&tx, signer)
+            .await
+            .map_err(ChainCommunicationError::from_other)?;
+        Ok(tx.rlp_signed(&signature))
+    }
+
+    async fn send_raw_transaction(&self, tx: Bytes) -> ChainResult<H256> {
+        let pending = self
+            .provider
+            .send_raw_transaction(tx)
+            .await
+            .map_err(ChainCommunicationError::from_other)?;
+        Ok(pending.tx_hash().into())
+    }
+
     async fn check(&self, tx: &TypedTransaction, function: &Function) -> ChainResult<bool> {
         let contract_call = self.build_contract_call::<bool>(tx.clone(), function.clone());
         let success = contract_call
@@ -377,6 +518,22 @@ where
                     finalized_block_number.into(),
                 ))),
             )
+            .await
+            .map_err(ChainCommunicationError::from_other)
+            .map(Into::into)
+    }
+
+    async fn get_balance(&self, address: &Address) -> ChainResult<U256> {
+        self.provider
+            .get_balance(*address, None)
+            .await
+            .map_err(ChainCommunicationError::from_other)
+            .map(Into::into)
+    }
+
+    async fn get_gas_price(&self) -> ChainResult<U256> {
+        self.provider
+            .get_gas_price()
             .await
             .map_err(ChainCommunicationError::from_other)
             .map(Into::into)
@@ -408,6 +565,14 @@ where
 
     fn get_signer(&self) -> Option<H160> {
         self.provider.default_sender()
+    }
+
+    async fn get_chain_id(&self) -> ChainResult<u64> {
+        self.provider
+            .get_chainid()
+            .await
+            .map(|id| id.as_u64())
+            .map_err(ChainCommunicationError::from_other)
     }
 }
 
@@ -531,6 +696,11 @@ where
             .map_err(ChainCommunicationError::from_other)?
             .map(|r| -> Result<_, HyperlaneProviderError> {
                 Ok(TxnReceiptInfo {
+                    block_hash: Some(
+                        r.block_hash
+                            .ok_or(HyperlaneProviderError::NoReceiptBlockHash)?
+                            .into(),
+                    ),
                     gas_used: r.gas_used.ok_or(HyperlaneProviderError::NoGasUsed)?.into(),
                     cumulative_gas_used: r.cumulative_gas_used.into(),
                     effective_gas_price: r.effective_gas_price.map(Into::into),
@@ -592,12 +762,20 @@ where
 }
 
 /// Builder for hyperlane providers.
-pub struct LanderProviderBuilder {}
+#[derive(Default)]
+pub struct LanderProviderBuilder {
+    /// Chain ID resolved by the ordinary provider; avoids contacting private relays at startup.
+    pub chain_id: Option<u64>,
+}
 
 #[async_trait]
 impl BuildableWithProvider for LanderProviderBuilder {
     type Output = Arc<dyn EvmProviderForLander>;
     const NEEDS_SIGNER: bool = true;
+
+    fn signer_chain_id(&self) -> Option<u64> {
+        self.chain_id
+    }
 
     // the submitter does not use the ethers submission middleware.
     // it uses its own logic for setting transaction parameters
@@ -668,12 +846,61 @@ where
 #[cfg(test)]
 mod tests {
     use ethers::providers::{MockProvider, Provider, ProviderError};
+    use ethers::signers::{LocalWallet, Signer};
+    use ethers::types::TransactionRequest;
     use hyperlane_core::KnownHyperlaneDomain;
 
     use super::*;
 
     const ABSTRACT_PRIORITY_OPERATION: &str =
         include_str!("fixtures/abstract_priority_operation.json");
+
+    #[tokio::test]
+    async fn lander_uses_resolved_chain_id_without_contacting_private_rpc() {
+        let mock = MockProvider::new();
+        let wallet = ethers::core::k256::SecretKey::from_be_bytes(&[1_u8; 32])
+            .map(LocalWallet::from)
+            .unwrap();
+        let domain = HyperlaneDomain::Known(KnownHyperlaneDomain::Ethereum);
+        let locator = ContractLocator {
+            domain: &domain,
+            address: H256::zero(),
+        };
+        // No mock response exists at construction: an eth_chainId query fails.
+        let provider = LanderProviderBuilder { chain_id: Some(1) }
+            .build(
+                mock.clone(),
+                &ConnectionConf::default(),
+                &locator,
+                Some(crate::Signers::Local(wallet.clone().with_chain_id(999_u64))),
+            )
+            .await
+            .unwrap();
+        let function = ethers::abi::AbiParser::default()
+            .parse_function("ping()")
+            .unwrap();
+        let tx: TypedTransaction = TransactionRequest::new()
+            .to(H160::zero())
+            .gas(21_000_u64)
+            .gas_price(1_u64)
+            .nonce(0_u64)
+            .data(function.encode_input(&[]).unwrap())
+            .into();
+        mock.push(EthersH256::zero()).unwrap();
+        let signed = provider.sign_transaction(&tx).await.unwrap();
+        let mut expected = tx;
+        expected.set_from(wallet.address());
+        expected.set_chain_id(1_u64);
+        let signature = wallet
+            .with_chain_id(1_u64)
+            .sign_transaction(&expected)
+            .await
+            .unwrap();
+        assert_eq!(signed, expected.rlp_signed(&signature));
+        provider.send_raw_transaction(signed.clone()).await.unwrap();
+        mock.assert_request("eth_sendRawTransaction", [signed])
+            .unwrap();
+    }
 
     #[test]
     fn parses_unsigned_abstract_priority_operation_for_txn_info() {
@@ -750,7 +977,9 @@ mod tests {
             &hex::decode("189f97ad488ed5ea0c5c7eaff458b01c06bd3bb40f4a0132a0405744317f44d0")
                 .expect("fixture hash should be valid hex"),
         ));
+        let block_hash = EthersH256::repeat_byte(0x11);
         let receipt = TransactionReceipt {
+            block_hash: Some(block_hash),
             gas_used: Some(EthersU256::from(0x23b8d_u64)),
             cumulative_gas_used: EthersU256::zero(),
             effective_gas_price: Some(EthersU256::from(0x2b275d0_u64)),
@@ -774,9 +1003,34 @@ mod tests {
 
         assert_eq!(info.hash, requested_hash);
         assert_eq!(
+            info.receipt.as_ref().expect("receipt").block_hash,
+            Some(block_hash.into())
+        );
+        assert_eq!(
             info.receipt.expect("receipt should be present").gas_used,
             U256::from(0x23b8d_u64)
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_mined_receipt_without_block_hash() {
+        let mock = Arc::new(MockProvider::new());
+        let provider = EthereumProvider::new(
+            Arc::new(Provider::new(mock.clone())),
+            HyperlaneDomain::Known(KnownHyperlaneDomain::Ethereum),
+        );
+        mock.push(TransactionReceipt {
+            gas_used: Some(EthersU256::one()),
+            ..Default::default()
+        })
+        .expect("receipt response");
+        mock.push(Transaction::default())
+            .expect("transaction response");
+        let error = provider
+            .get_txn_by_hash(&H512::zero())
+            .await
+            .expect_err("missing receipt identity");
+        assert!(error.to_string().contains("receipt block hash"), "{error}");
     }
 
     #[tokio::test]
@@ -826,5 +1080,253 @@ mod tests {
         assert!(mock_provider
             .assert_request("eth_getTransactionByHash", params)
             .is_err());
+    }
+
+    fn error_string_data(reason: &str) -> serde_json::Value {
+        let mut encoded = ethers::utils::id("Error(string)").to_vec();
+        encoded.extend(ethers::abi::encode(&[ethers::abi::Token::String(
+            reason.into(),
+        )]));
+        serde_json::to_value(Bytes::from(encoded)).expect("serialize revert data")
+    }
+
+    /// JSON-RPC errors for `eth_estimateGas`, with the reason the classifier must
+    /// report. `None` means the error is not an execution revert.
+    fn estimate_errors() -> Vec<(serde_json::Value, Option<&'static str>)> {
+        vec![
+            (
+                serde_json::json!({"code": 3, "message": "execution reverted: already known"}),
+                Some("already known"),
+            ),
+            (
+                serde_json::json!({
+                    "code": -32000,
+                    "message": "execution reverted",
+                    "data": error_string_data("already known"),
+                }),
+                Some("already known"),
+            ),
+            (
+                serde_json::json!({"code": -32000, "message": "already known"}),
+                None,
+            ),
+        ]
+    }
+
+    fn process_call() -> (TypedTransaction, Function) {
+        let function = ethers::abi::AbiParser::default()
+            .parse_function("process(bytes,bytes)")
+            .unwrap();
+        let data = function
+            .encode_input(&[
+                ethers::abi::Token::Bytes(vec![]),
+                ethers::abi::Token::Bytes(vec![]),
+            ])
+            .unwrap();
+        let tx = TransactionRequest::new()
+            .to(H160::repeat_byte(1))
+            .data(data)
+            .into();
+        (tx, function)
+    }
+
+    fn assert_classified(result: ChainResult<U256>, expected: Option<&str>) {
+        let error = result.expect_err("estimate must fail");
+        match (&error, expected) {
+            (ChainCommunicationError::SimulationFailed(reason), Some(expected)) => {
+                assert_eq!(reason, expected)
+            }
+            (ChainCommunicationError::SimulationFailed(_), None) => {
+                panic!("node error classified as a revert: {error:?}")
+            }
+            (_, Some(_)) => panic!("revert not recognised: {error:?}"),
+            (_, None) => {}
+        }
+    }
+
+    /// Serves every HTTP request with the same JSON-RPC error until aborted.
+    async fn json_rpc_error_server(
+        error: serde_json::Value,
+    ) -> (reqwest::Url, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        )
+        .parse()
+        .expect("test URL");
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": error}).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.expect("accept request");
+                let mut socket = BufReader::new(socket);
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    if socket.read_line(&mut line).await.expect("request header") == 0 {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse::<usize>().expect("length");
+                        }
+                    }
+                }
+                let mut request = vec![0; content_length];
+                socket.read_exact(&mut request).await.expect("request body");
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("send response");
+            }
+        });
+        (url, server)
+    }
+
+    /// With a single RPC URL, Lander's provider boxes a `RetryingProviderError`
+    /// around the HTTP client error. Built the way `LanderProviderBuilder` builds
+    /// it for `RpcConnectionConf::Http`.
+    #[tokio::test]
+    async fn classifies_estimate_reverts_through_retrying_provider() {
+        let wallet = ethers::core::k256::SecretKey::from_be_bytes(&[1_u8; 32])
+            .map(LocalWallet::from)
+            .unwrap();
+        let domain = HyperlaneDomain::Known(KnownHyperlaneDomain::Ethereum);
+        let locator = ContractLocator {
+            domain: &domain,
+            address: H256::zero(),
+        };
+        for (error, expected) in estimate_errors() {
+            let (url, server) = json_rpc_error_server(error.clone()).await;
+            let client = crate::rpc_clients::RetryingProvider::new(
+                PrometheusJsonRpcClient::new(
+                    StatusAwareHttp::new(url, reqwest::Client::new()),
+                    hyperlane_metric::prometheus_metric::PrometheusClientMetricsBuilder::default()
+                        .build()
+                        .unwrap(),
+                    Default::default(),
+                ),
+                None,
+                None,
+            );
+            let provider = LanderProviderBuilder { chain_id: Some(1) }
+                .build(
+                    client,
+                    &ConnectionConf::default(),
+                    &locator,
+                    Some(crate::Signers::Local(wallet.clone())),
+                )
+                .await
+                .unwrap();
+            let (tx, function) = process_call();
+            assert_classified(provider.estimate_gas_limit(&tx, &function).await, expected);
+            server.abort();
+        }
+    }
+
+    /// The fallback provider boxes the HTTP client error itself.
+    #[tokio::test]
+    async fn classifies_estimate_reverts_through_fallback_provider() {
+        use crate::rpc_clients::fallback::mock::EthereumProviderMock;
+        use hyperlane_core::rpc_clients::FallbackProviderBuilder;
+
+        for (error, expected) in estimate_errors() {
+            let mock = EthereumProviderMock::new(None);
+            mock.responses
+                .estimate_gas_error
+                .lock()
+                .unwrap()
+                .push_back(error.clone());
+            let fallback = FallbackProviderBuilder::default()
+                .add_providers(vec![mock])
+                .build();
+            let provider = EthereumProvider::new(
+                Arc::new(Provider::new(
+                    crate::rpc_clients::EthereumFallbackProvider::new(fallback, false),
+                )),
+                HyperlaneDomain::Known(KnownHyperlaneDomain::Ethereum),
+            );
+            let (tx, function) = process_call();
+            assert_classified(provider.estimate_gas_limit(&tx, &function).await, expected);
+        }
+    }
+
+    #[test]
+    fn execution_revert_reason_recognises_reverts_only() {
+        let error_string = |reason: &str| {
+            let mut encoded = ethers::utils::id("Error(string)").to_vec();
+            encoded.extend(ethers::abi::encode(&[ethers::abi::Token::String(
+                reason.into(),
+            )]));
+            serde_json::to_value(Bytes::from(encoded)).expect("serialize revert data")
+        };
+        let rpc = |code: i64, message: &'static str, data: Option<serde_json::Value>| {
+            (code, message, data)
+        };
+
+        for ((code, message, data), expected) in [
+            // Reason in the message.
+            (
+                rpc(3, "execution reverted: already known", None),
+                Some("already known"),
+            ),
+            // Decoded revert data wins over the message.
+            (
+                rpc(
+                    -32000,
+                    "execution reverted",
+                    Some(error_string("prefix already known suffix")),
+                ),
+                Some("prefix already known suffix"),
+            ),
+            (
+                rpc(
+                    3,
+                    "execution reverted: from message",
+                    Some(error_string("from data")),
+                ),
+                Some("from data"),
+            ),
+            // Custom error or panic data that is not Error(string).
+            (
+                rpc(
+                    3,
+                    "execution reverted",
+                    Some(serde_json::json!("0x12345678")),
+                ),
+                Some("execution reverted"),
+            ),
+            // Node errors, not reverts.
+            (rpc(-32000, "nonce too low", None), None),
+            (rpc(-32000, "already known", None), None),
+            (
+                rpc(
+                    -32000,
+                    "SERVER_BUSY: execution reverted: already known",
+                    None,
+                ),
+                None,
+            ),
+            (rpc(-32000, "execution reverted_by_proxy", None), None),
+            (rpc(-32603, "execution reverted: already known", None), None),
+        ] {
+            assert_eq!(
+                execution_revert_reason(code, message, data.as_ref()).as_deref(),
+                expected,
+                "{code} {message} {data:?}"
+            );
+        }
     }
 }

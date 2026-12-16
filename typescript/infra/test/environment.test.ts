@@ -86,10 +86,9 @@ describe('Environment', () => {
           const routingIsmDomains = routingIsm.domains;
 
           // Check that domains includes all chains except the local one
-          // forma and eden are excluded as they have special connectivity
+          // Eden has special connectivity and is excluded.
           const expectedChains = supportedChainNames
             .filter((c) => c !== chain)
-            .filter((c) => c !== 'forma')
             .filter((c) => c !== 'eden');
 
           // Verify no unexpected chains in domains
@@ -97,7 +96,6 @@ describe('Environment', () => {
             expectedChains.length,
           );
           expect(Object.keys(routingIsmDomains)).to.not.include(chain);
-          expect(Object.keys(routingIsmDomains)).to.not.include('forma');
           expect(Object.keys(routingIsmDomains)).to.not.include('eden');
 
           // Verify each expected chain has an entry in the domains
@@ -126,33 +124,8 @@ describe('Environment', () => {
       'coti',
       'electroneum',
       'krown',
-      'metis',
       'pulsechain',
-      'sei',
-      'sonic',
-      'taiko',
       'viction',
     ]);
-  });
-
-  it('preserves both MerkleTreeHooks in the Metis hook topology', () => {
-    const defaultHook = environments.mainnet3.core.metis.defaultHook;
-    assert(
-      typeof defaultHook !== 'string' &&
-        defaultHook.type === HookType.FALLBACK_ROUTING,
-      'Expected a recovered Metis fallback routing hook',
-    );
-    expect(defaultHook.fallback).to.equal(
-      '0x5F954cA945671e48466680eA815727948Ca340ef',
-    );
-    const aggregationHook = Object.values(defaultHook.domains)[0];
-    assert(
-      typeof aggregationHook !== 'string' &&
-        aggregationHook.type === HookType.AGGREGATION,
-      'Expected a recovered Metis aggregation hook',
-    );
-    expect(aggregationHook.hooks).to.include(
-      '0xF5da68b2577EF5C0A0D98aA2a58483a68C2f232a',
-    );
   });
 });

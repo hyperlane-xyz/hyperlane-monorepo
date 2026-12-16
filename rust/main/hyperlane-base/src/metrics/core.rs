@@ -13,14 +13,12 @@ use prometheus::{
 };
 use tokio::sync::RwLock;
 
-use ethers_prometheus::middleware::MiddlewareMetrics;
 use hyperlane_core::{HyperlaneDomain, H160};
 use hyperlane_metric::prometheus_metric::PrometheusClientMetrics;
 
 use crate::cache::MeteredCacheMetrics;
 use crate::metrics::{
     cache::create_cache_metrics, json_rpc_client::create_json_rpc_client_metrics,
-    provider::create_provider_metrics,
 };
 
 /// Macro to prefix a string with the namespace.
@@ -50,6 +48,8 @@ pub struct CoreMetrics {
     merkle_tree_ingest_message_ids_count: IntCounterVec,
 
     submitter_queue_length: IntGaugeVec,
+    pending_message_active: IntGaugeVec,
+    pending_message_oldest_timestamp_seconds: IntGaugeVec,
 
     operations_processed_count: IntCounterVec,
     messages_processed_count: IntCounterVec,
@@ -71,6 +71,7 @@ pub struct CoreMetrics {
 
     // ism building metrics
     ism_build_count: IntCounterVec,
+    validator_latest_index_refresh_skipped: IntCounterVec,
 
     /// Chain initialization metrics
     chain_init_latency: IntGaugeVec,
@@ -79,9 +80,6 @@ pub struct CoreMetrics {
     /// quorum provider.
     client_metrics: OnceLock<PrometheusClientMetrics>,
     cache_metrics: OnceLock<MeteredCacheMetrics>,
-
-    /// Set of provider-specific metrics. These only need to get created once.
-    provider_metrics: OnceLock<MiddlewareMetrics>,
 
     /// Metrics that are used to observe validator sets.
     pub validator_metrics: ValidatorObservabilityMetricManager,
@@ -215,6 +213,26 @@ impl CoreMetrics {
                 const_labels_ref
             ),
             &["remote", "queue_name", "operation_status", "app_context"],
+            registry
+        )?;
+
+        let pending_message_active = register_int_gauge_vec_with_registry!(
+            opts!(
+                namespaced!("pending_message_active"),
+                "Messages currently pending delivery in this relayer process",
+                const_labels_ref
+            ),
+            &["app_context", "origin", "remote"],
+            registry
+        )?;
+
+        let pending_message_oldest_timestamp_seconds = register_int_gauge_vec_with_registry!(
+            opts!(
+                namespaced!("pending_message_oldest_timestamp_seconds"),
+                "Unix timestamp when the oldest active message was first observed by this relayer process",
+                const_labels_ref
+            ),
+            &["app_context", "origin", "remote"],
             registry
         )?;
 
@@ -358,6 +376,16 @@ impl CoreMetrics {
             registry
         )?;
 
+        let validator_latest_index_refresh_skipped = register_int_counter_vec_with_registry!(
+            opts!(
+                namespaced!("validator_latest_index_refresh_skipped"),
+                "Validator latest-index telemetry refreshes that did not complete",
+                const_labels_ref
+            ),
+            &["origin", "reason"],
+            registry
+        )?;
+
         let chain_init_latency = register_int_gauge_vec_with_registry!(
             opts!(
                 namespaced!("chain_init_latency"),
@@ -386,6 +414,8 @@ impl CoreMetrics {
             merkle_tree_ingest_message_ids_count,
 
             submitter_queue_length,
+            pending_message_active,
+            pending_message_oldest_timestamp_seconds,
 
             operations_processed_count,
             messages_processed_count,
@@ -405,11 +435,11 @@ impl CoreMetrics {
             metadata_wait_oldest_timestamp_seconds,
 
             ism_build_count,
+            validator_latest_index_refresh_skipped,
 
             chain_init_latency,
 
             client_metrics: OnceLock::new(),
-            provider_metrics: OnceLock::new(),
             cache_metrics: OnceLock::new(),
 
             validator_metrics: ValidatorObservabilityMetricManager::new(
@@ -421,15 +451,6 @@ impl CoreMetrics {
     /// Get the prometheus registry for this core metrics instance.
     pub fn registry(&self) -> Registry {
         self.registry.clone()
-    }
-
-    /// Create the provider metrics attached to this core metrics instance.
-    pub fn provider_metrics(&self) -> MiddlewareMetrics {
-        self.provider_metrics
-            .get_or_init(|| {
-                create_provider_metrics(self).expect("Failed to create provider metrics!")
-            })
-            .clone()
     }
 
     /// Create the json rpc provider metrics attached to this core metrics
@@ -642,6 +663,21 @@ impl CoreMetrics {
         self.submitter_queue_length.clone()
     }
 
+    /// Number of messages currently pending delivery.
+    ///
+    /// Labels: `app_context`, `origin`, `remote`.
+    pub fn pending_message_active(&self) -> IntGaugeVec {
+        self.pending_message_active.clone()
+    }
+
+    /// Unix timestamp when the oldest active message was first observed by
+    /// this relayer process. Zero means no messages are active.
+    ///
+    /// Labels: `app_context`, `origin`, `remote`.
+    pub fn pending_message_oldest_timestamp_seconds(&self) -> IntGaugeVec {
+        self.pending_message_oldest_timestamp_seconds.clone()
+    }
+
     /// The number of operations successfully submitted by this process during
     /// its lifetime.
     ///
@@ -774,6 +810,16 @@ impl CoreMetrics {
     /// - `status`: success or failure
     pub fn ism_build_count(&self) -> IntCounterVec {
         self.ism_build_count.clone()
+    }
+
+    /// Validator latest-index telemetry refreshes that were skipped or did not
+    /// complete, so `observed_validator_latest_index` may be stale.
+    ///
+    /// Labels:
+    /// - `origin`: Chain whose validators were being refreshed.
+    /// - `reason`: `capacity`, `timeout` or `error`.
+    pub fn validator_latest_index_refresh_skipped(&self) -> IntCounterVec {
+        self.validator_latest_index_refresh_skipped.clone()
     }
 
     /// The latency of chain initialization in milliseconds.

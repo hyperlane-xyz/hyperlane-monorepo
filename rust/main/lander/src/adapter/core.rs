@@ -39,12 +39,6 @@ pub struct TxBuildingResult {
 /// The `AdaptsChain` trait is implemented by adapters for different VMs, stacks and chains, allowing the `PayloadDispatcher` to interact with them in a generic way.
 #[async_trait]
 pub trait AdaptsChain: Send + Sync {
-    /// Simulates Payload and returns its gas limit. Called in the Building Stage (PayloadDispatcher)
-    async fn estimate_gas_limit(
-        &self,
-        payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError>;
-
     /// Performs batching if available. Internally estimates gas limit for batch as well. Called in the Building Stage (PayloadDispatcher)
     async fn build_transactions(&self, payloads: &[FullPayload]) -> Vec<TxBuildingResult>;
 
@@ -55,6 +49,8 @@ pub trait AdaptsChain: Send + Sync {
 
     /// Estimates a Transaction's gas limit. Called in the Inclusion Stage (PayloadDispatcher)
     /// Skips estimation if the Transaction has already been estimated
+    /// May rebuild the Transaction without some of its payloads; the Inclusion Stage
+    /// marks the payloads no longer in the Transaction as dropped
     async fn estimate_tx(&self, tx: &mut Transaction) -> Result<(), LanderError>;
 
     /// Sets / escalates gas price, sets nonce / blockhash and broadcasts the Transaction. Even if broadcasting fails, the Transaction struct remains mutated with the new estimates. Called in the Inclusion Stage (PayloadDispatcher)
@@ -115,6 +111,12 @@ pub trait AdaptsChain: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Returns true only if the payload's success criteria prove it was already delivered on chain.
+    /// Used to reconcile stale transactions recovered from the database. Defaults to false.
+    async fn payload_delivered(&self, _payload: &PayloadDetails) -> Result<bool, LanderError> {
+        Ok(false)
+    }
+
     /// Returns the estimated block time of the chain. Used for polling pending transactions. Called in the Inclusion and Finality Stages of the PayloadDispatcher
     fn estimated_block_time(&self) -> &Duration;
 
@@ -131,18 +133,6 @@ pub trait AdaptsChain: Send + Sync {
     /// NOP as a default implementation.
     async fn post_finalized(&self) -> Result<(), LanderError> {
         Ok(())
-    }
-
-    // methods below are excluded from the MVP
-
-    /// Checks if a nonce gap exists in transactions submitted by the PayloadDispatcher via this adapter
-    async fn nonce_gap_exists(&self) -> bool {
-        todo!()
-    }
-
-    /// Replaces calldata in this tx with a transfer-to-self, to use its payload(s) for filling a nonce gap
-    async fn replace_tx(&self, _tx: &Transaction) -> Result<(), LanderError> {
-        todo!()
     }
 
     /// Returns the polling interval for checking if transactions need reprocessing.

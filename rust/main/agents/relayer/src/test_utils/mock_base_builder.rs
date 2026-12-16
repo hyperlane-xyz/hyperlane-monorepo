@@ -29,6 +29,7 @@ type RequestList<T> = Arc<Mutex<Vec<T>>>;
 
 #[derive(Debug, Default)]
 pub struct MockBaseMetadataBuilderResponses {
+    pub ccip_read_allowed_domains: Vec<String>,
     pub origin_domain: Option<HyperlaneDomain>,
     pub destination_domain: Option<HyperlaneDomain>,
     pub app_context_classifier: Option<IsmAwareAppContextClassifier>,
@@ -53,6 +54,8 @@ pub struct MockBaseMetadataBuilderResponses {
     // TODO: migrate these to be keyed by address as well
     pub build_multisig_ism: ResponseList<eyre::Result<Box<dyn MultisigIsm>>>,
     pub build_ccip_read_ism: ResponseList<eyre::Result<Box<dyn CcipReadIsm>>>,
+    /// Origin transaction hash returned for every message; none by default.
+    pub origin_tx_hash: Arc<Mutex<Option<H512>>>,
     pub build_checkpoint_syncer:
         ResponseList<Result<MultisigCheckpointSyncer, CheckpointSyncerBuildError>>,
 }
@@ -100,6 +103,7 @@ impl MockBaseMetadataBuilderResponses {
 
 #[derive(Debug, Default)]
 pub struct MockBaseMetadataBuilderRequests {
+    pub activities: RequestList<(H256, crate::message_activity::Activity)>,
     pub update_ism_metrics: RequestList<IsmBuildMetricsParams>,
 }
 
@@ -120,6 +124,21 @@ impl MockBaseMetadataBuilder {
 
 #[async_trait::async_trait]
 impl BuildsBaseMetadata for MockBaseMetadataBuilder {
+    fn report_activity(
+        &self,
+        message: &HyperlaneMessage,
+        activity: crate::message_activity::Activity,
+    ) {
+        self.requests
+            .activities
+            .lock()
+            .expect("activity lock")
+            .push((message.id(), activity));
+    }
+    fn ccip_read_allowed_domains(&self) -> &[String] {
+        &self.responses.ccip_read_allowed_domains
+    }
+
     fn get_signer(&self) -> Option<&Signers> {
         None // Mock implementation returning None
     }
@@ -196,7 +215,7 @@ impl BuildsBaseMetadata for MockBaseMetadataBuilder {
         &self,
         _message_id: H256,
     ) -> eyre::Result<Option<H512>> {
-        Ok(None)
+        Ok(*self.responses.origin_tx_hash.lock().unwrap())
     }
     async fn build_ism(&self, address: H256) -> eyre::Result<Box<dyn InterchainSecurityModule>> {
         self.responses

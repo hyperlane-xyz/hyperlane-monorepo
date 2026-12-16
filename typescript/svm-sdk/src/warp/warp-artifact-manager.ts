@@ -71,6 +71,9 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
     type: T,
     signer: SvmSigner,
   ): ArtifactWriter<RawWarpArtifactConfigs[T], DeployedWarpAddress> {
+    // Writers read through the signer's RPC so tx contents derive from
+    // the endpoint that submits them, never a failover endpoint that may lag.
+    const rpc = signer.getRpc();
     const writers: {
       [K in WarpType]: () => ArtifactWriter<
         RawWarpArtifactConfigs[K],
@@ -84,7 +87,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
             ataPayerFundingAmount: this.ataPayerFundingAmount,
             feeSalt: this.feeSalt,
           },
-          this.rpc,
+          rpc,
           signer,
         ),
       synthetic: () =>
@@ -96,7 +99,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
             ataPayerFundingAmount: this.ataPayerFundingAmount,
             feeSalt: this.feeSalt,
           },
-          this.rpc,
+          rpc,
           signer,
         ),
       collateral: () =>
@@ -108,7 +111,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
             ataPayerFundingAmount: this.ataPayerFundingAmount,
             feeSalt: this.feeSalt,
           },
-          this.rpc,
+          rpc,
           signer,
         ),
       crossCollateral: () =>
@@ -120,7 +123,7 @@ export class SvmWarpArtifactManager implements IRawWarpArtifactManager {
             ataPayerFundingAmount: this.ataPayerFundingAmount,
             feeSalt: this.feeSalt,
           },
-          this.rpc,
+          rpc,
           signer,
         ),
     };

@@ -111,7 +111,6 @@ function getChainConnections(
   if (environment === 'mainnet3') {
     // All the mainnet3 warp route chains
     connectedChains = [
-      ['solanamainnet', 'abstract'],
       ['solanamainnet', 'apechain'],
       ['solanamainnet', 'subtensor'],
       ['solanamainnet', 'pulsechain'],
@@ -123,9 +122,12 @@ function getChainConnections(
       ['solanamainnet', 'eni'],
       ['solanamainnet', 'citrea'],
       ['solanamainnet', 'tron'],
+      ['solanamainnet', 'tempo'],
       ['solanamainnet', 'igra'],
       ['solanamainnet', 'fluent'],
-      ['solanamainnet', 'nesa'],
+      ['solanamainnet', 'nesachain'],
+      ['solanamainnet', 'elysium'],
+      ['solanamainnet', 'robinhood'],
       // For Starknet / Paradex
       ['solanamainnet', 'starknet'],
       ['solanamainnet', 'paradex'],
@@ -139,6 +141,8 @@ function getChainConnections(
       ['eclipsemainnet', 'tron'],
       ['eclipsemainnet', 'bsc'],
       ['eclipsemainnet', 'plasma'],
+      ['eclipsemainnet', 'tempo'],
+      ['eclipsemainnet', 'elysium'],
       // for solaxy routes
       ['solaxy', 'solanamainnet'],
       ['solaxy', 'ethereum'],

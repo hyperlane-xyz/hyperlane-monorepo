@@ -9,18 +9,16 @@ For validators, `chains.<origin>.rpcConsensusType` selects the signing policy:
 | `majority` (default) | `ceil(2N/3)` | Same history verification, higher threshold |
 
 `majority` is a validator setting, not a raw-response consensus option for relayers
-or scrapers. Normal `quorum` and `majority` use the same protocol-independent
-checkpoint verifier as lightweight mode. Lightmode always uses `majority`, even if
-another `rpcConsensusType` is configured. Quorum retains its previous threshold:
+or scrapers. `quorum` and `majority` use the protocol-independent checkpoint verifier. Quorum retains its previous threshold:
 with four endpoints a 2–2 split can authorize the locally matching history; majority
 requires three matching endpoints. With two endpoints, quorum needs one and
 majority needs both. Exact duplicate URLs are counted once.
 
 For normal quorum/majority, indexing and auxiliary RPC calls use fallback transport;
 only the explicit history vote authorizes signatures. Startup reconstructs the tree
-from indexed leaves or a snapshot authenticated by this validator's signed
-checkpoint, never an unverified RPC frontier. RPC indexing, WebSocket freshness
-checks, and idle checkpoint polling remain enabled. If a local batch disagrees,
+from indexed leaves, its own signed snapshot, or the on-chain frontier authenticated
+against the configured RPC threshold. Healthy, caught-up validators wait for insertions, with a
+60-second root audit to detect same-count reorgs. If a local batch disagrees,
 RPC recovery may fetch replacement insertions, but it repairs storage and permits
 signing only through the prefix authenticated by the configured checkpoint vote.
 Recovery ignores endpoint-supplied block metadata, uses the configured indexing
@@ -35,43 +33,25 @@ Mainnet/testnet configs explicitly select `majority` and pin validator images
 containing its parser. The binary and local development validators also default
 to `majority`.
 
-## Lightweight indexing
+## Explorer indexing
 
-Enable `--lightweight` (alias: `--leightweigt`) with `--websocketUrl wss://...`.
-Explicit boolean values and configuration-file fields are also supported.
+A fresh validator reads the Merkle frontier from the first available configured RPC.
+It replays the tip insertion and checks the root against its configured RPC threshold
+before signing. Normal restarts resume from the validator's own authenticated snapshot
+or replay missing publication history. Known mainnet and testnet domains use Explorer
+for insertion backfill and WebSocket for live events.
 
-Lightweight mode supports Ethereum, Sealevel, Cosmos Wasm, Cosmos Native,
-Starknet, Radix, Aleo (with the `aleo` build feature), and Tron. Configure at least
-one public or private state-read endpoint using the chain's existing fields:
+Frontier startup checks that the checkpoint bucket holds no earlier signatures. The
+validator needs `s3:ListBucket` (S3) or `storage.objects.list` (GCS) on its bucket;
+without it, startup replays history from the first insertion. Historical RPC backfill
+queries `chunkSize` blocks at a time, so set it within the provider's log range limit.
 
-| Protocol | Independently checked endpoints |
-| --- | --- |
-| Ethereum, Sealevel, Starknet, Aleo | `rpcUrls` |
-| Cosmos Wasm / Native | `grpcUrls` |
-| Radix | `rpcUrls` (Core API) |
-| Tron | `walletSolidityUrls` |
+- `explorerApiUrl` defaults to `https://explorer-api.hyperlane.xyz/graphql`. Set it explicitly for local or unknown domains.
+- `websocketUrl` defaults to the Explorer host at `/validators`. Setting only a custom WebSocket URL uses RPC for backfill.
+- `allowRpcIndexingFallback` defaults to `true`. Set it to `false` to use Explorer for ordinary insertion indexing and startup insertion reads. A healthy WebSocket waits for missing Explorer pages; historical fill also retries Explorer. Root mismatches and WebSocket session failures can still use RPC insertion logs for recovery. Both settings use RPC for the startup frontier and checkpoint verification.
+- `skipAnnounce: true` is for local tests. It skips the announcement and, with a verified on-chain frontier, starts signing at its tip.
 
-The corresponding `custom...Urls` overrides retain their replacement semantics.
-Every distinct state-read endpoint participates, regardless of `rpcConsensusType`.
-Lightweight mode requires a fixed `ceil(2N/3)` matching endpoints out of the
-configured pool (2 of 3, 3 of 4, 4 of 5). Failed endpoints never reduce this threshold.
-Other protocol endpoints remain available for announcements and metrics; they do
-not cast additional root-check votes. Public RPCs are allowed automatically.
-
-The validator trusts the websocket for ordered insertion history and uses replay
-and live events exclusively for indexing. No RPC indexer or log recovery is built.
-Startup restores a structurally validated snapshot authenticated by the validator's
-own signed checkpoint before starting the websocket, then replays the remaining
-local/websocket insertions. A fresh local DB skips historical replay only when a
-valid authenticated snapshot is restored. Without one, reconstruction starts at
-insertion zero, including when switching
-back to normal mode with a previously skipped prefix. Replay and backfill use the
-same authenticated startup snapshot in both modes. Historical checkpoint uploads
-from every consensus-verified batch run in one background worker, coalescing newer targets
-while uploads retry; snapshots advance only after all covered checkpoints are
-published. Startup does not seed the tree from an RPC frontier or
-call `tree()` / `tree_at_block()`. Some protocols derive checkpoint reads from account
-data that also contains the tree frontier; that data does not initialize our tree.
+## Checkpoint verification and publication
 
 Each verification batch requests the latest checkpoint from every endpoint using
 that protocol's existing confirmation/finality policy. Endpoints may return
@@ -79,12 +59,12 @@ different message indices. The validator compares each checkpoint's root, hook
 address, and domain against its local insertion history at that index.
 
 A matching later root authenticates the entire earlier prefix. The validator signs
-through the highest index supported by at least two thirds of the configured
-endpoints: the required-th highest matching index. For example, matching checkpoints
+through the highest index supported by its configured checkpoint threshold:
+`ceil(2N/3)` for majority, or `ceil(N/2)` for quorum. It uses the required-th
+highest matching index. For example, matching checkpoints
 at indices 100, 102, 103, and 104 authorize signing through 102 (three of four votes).
-Missing a polling window does not lose historical checkpoints: replay reconstructs
-the intermediate roots, which can be signed after a later root authenticates them.
-Historical block-height queries are not required.
+A verified batch root authenticates every insertion in the batch. The validator
+signs each one, including multiple insertions in the same block.
 
 Unavailable, conflicting, or behind-frontier endpoints do not count as matching
 votes. A minority cannot veto a sufficient matching majority. Without enough
@@ -136,28 +116,37 @@ frontiers only at sampled indices, bounded by endpoint count. If a later sample
 requests an uncached intermediate index, replay resumes from the committed tree
 using stored insertions. Roots are calculated only at sampled indices.
 
-In lightweight mode, no idle count/root polling or websocket RPC freshness probes
-run once caught up.
-Pending insertions are retried at the configured interval. Websocket notifications
-cannot bypass this RPC interval, including on errors. Each endpoint receives one
-checkpoint-method read per attempt, shared by a batch of insertions, with a 20-second
-timeout per endpoint, including deferred WebSocket connection setup. Responses
+Validators run the 60-second root audit once the local tree is non-empty.
+The next unsigned insertion in the local DB drives independent RPC verification.
+Both WebSocket and fallback RPC indexing notify the same verifier after persisting
+new insertions. It does not track which indexer is active, and no separate insertion
+counter or polling deadline gates new work. Once caught up, the verifier waits for a
+notification or the 60-second safety audit. A valid RPC quorum that has not advanced
+retries pending insertions after 500 ms, without needing another notification.
+Consecutive stale rounds double that delay up to the configured interval; checkpoint
+progress resets it. The first retry is also capped at the configured interval.
+Failed consensus reads or root verification retain the configured retry interval;
+notifications cannot bypass that delay. RPC indexing fallback keeps its configured
+polling interval. Without a WebSocket configured, the verifier checks the local DB
+at that interval. Single/fallback RPC failures retain the provider retry policy.
+On idle chains, including RPC-only validators and unhealthy WebSocket connections,
+`validator_observed` checkpoint metrics and same-count reorg detection update on the
+60-second audit rather than every configured interval.
+Each endpoint receives one checkpoint-method read per attempt, shared by a batch
+of insertions, with a 20-second timeout per endpoint, including deferred WebSocket connection setup. Responses
 are verified progressively: signing advances as soon as enough roots match local
 history, without waiting for a stalled minority. Unavailable WebSocket endpoints
 retain their voting slots and retry initialization on subsequent reads. Without
 a matching threshold, reads remain bounded by the deadline.
 Wire call counts depend on the protocol adapter. Announcements and metrics retain
 their own RPC calls.
+`hyperlane_validator_checkpoint_reads_total{chain="..."}` counts checkpoint verification
+read attempts, including each consensus endpoint and failed or timed-out reads.
+It counts adapter method calls, not underlying wire requests or RPC indexing calls.
 
-Websocket failures trigger reconnection without indexing fallback. Insufficient
-responses or matching roots block signing until a later successful verification.
-Normal `single`/`fallback` retain classic checkpoint verification and recovery.
-Normal `quorum`/`majority` use the shared verifier and recovery policy described
-above, while preserving RPC indexing fallback and idle polling.
+In Explorer-only mode, `single` and `fallback` use the configured state provider
+as one checkpoint vote. Quorum and majority retain their configured thresholds.
 
-The separate additional RPC pool remains removed. Both modes reject obsolete
-`additionalQuorumRpcUrls` / `customAdditionalQuorumRpcUrls` settings, including empty
-values, instead of silently ignoring them. Move their endpoints into `rpcUrls` or
-`customRpcUrls` and remove the obsolete settings. Custom URL overrides replace the
-registry list, so include every intended endpoint. Normal mode uses its configured
-`rpcConsensusType`; lightweight mode uses the fixed two-thirds checkpoint vote described above.
+The obsolete `additionalQuorumRpcUrls` / `customAdditionalQuorumRpcUrls` settings
+remain rejected. Move those endpoints into the chain's existing state-read fields;
+custom URL overrides replace the registry list.

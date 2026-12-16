@@ -14,6 +14,9 @@ describe('Warp IDs', function () {
       registryUris: [DEFAULT_GITHUB_REGISTRY],
       enableProxy: true,
       logger: rootLogger,
+      // With a token (set in CI), registry reads use GitHub's authenticated
+      // rate limit rather than the shared unauthenticated one.
+      authToken: process.env.GITHUB_TOKEN,
     });
     for (const warpId of Object.values(WarpRouteIds)) {
       // Retry to handle transient network failures (e.g. socket closed)

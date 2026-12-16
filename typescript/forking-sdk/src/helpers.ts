@@ -1,33 +1,9 @@
-import { assert } from '@hyperlane-xyz/utils';
+import { assert, sleepWithSignal } from '@hyperlane-xyz/utils';
 
 const MAX_PORT = 65535;
 
 function toAbortError(reason: unknown): Error {
   return reason instanceof Error ? reason : new Error(String(reason));
-}
-
-/**
- * Resolves after `ms`, or rejects with the signal's abort reason the moment it
- * is aborted (clearing the pending timer so nothing lingers). A pre-aborted
- * signal rejects synchronously.
- */
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(toAbortError(signal.reason));
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout>;
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(toAbortError(signal?.reason));
-    };
-    timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 /**
@@ -79,7 +55,12 @@ export async function waitUntilReady(
     } catch (error: unknown) {
       lastError = error;
       if (i < attempts - 1) {
-        await sleep(baseRetryMs, opts?.signal);
+        try {
+          await sleepWithSignal(baseRetryMs, opts?.signal);
+        } catch (sleepError: unknown) {
+          // sleepWithSignal only rejects on abort, with the raw signal reason.
+          throw toAbortError(sleepError);
+        }
       }
     }
   }

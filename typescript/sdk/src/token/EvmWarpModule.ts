@@ -1,6 +1,6 @@
 // import { expect } from 'chai';
 import { compareVersions } from 'compare-versions';
-import { BigNumberish, constants, providers } from 'ethers';
+import { BigNumberish, constants, providers, utils } from 'ethers';
 
 import {
   CrossCollateralRouter__factory,
@@ -14,6 +14,7 @@ import {
   StaticAggregationHook__factory,
   StaticAggregationHookFactory__factory,
   TimelockController__factory,
+  TokenBridgeCctpBase__factory,
   TokenBridgeCctpV2__factory,
   TokenRouter__factory,
 } from '@hyperlane-xyz/core';
@@ -26,6 +27,7 @@ import {
   ZERO_ADDRESS_HEX_32,
   addressToBytes32,
   assert,
+  concurrentMap,
   deepEquals,
   difference,
   eqAddress,
@@ -44,6 +46,7 @@ import {
 
 import { ExplorerLicenseType } from '../block-explorer/etherscan.js';
 import { CCIPContractCache } from '../ccip/utils.js';
+import { DEFAULT_CONTRACT_READ_CONCURRENCY } from '../consts/concurrency.js';
 import { transferOwnershipTransactions } from '../contracts/contracts.js';
 import { HyperlaneAddresses } from '../contracts/types.js';
 import {
@@ -61,7 +64,10 @@ import {
 import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { EvmTokenFeeModule } from '../fee/EvmTokenFeeModule.js';
 import { TokenFeeReaderParams } from '../fee/EvmTokenFeeReader.js';
-import { mergeCrossCollateralRouters } from '../fee/crossCollateralUtils.js';
+import {
+  getConfiguredRoutingDestinations,
+  mergeCrossCollateralRouters,
+} from '../fee/crossCollateralUtils.js';
 import { TokenFeeType } from '../fee/types.js';
 import { getEvmHookUpdateTransactions } from '../hook/updates.js';
 import {
@@ -96,6 +102,7 @@ import {
   planChainHybrid,
 } from '../deploy/warpHybridPlan.js';
 import { scalesEqual } from '../utils/decimals.js';
+import { isRevertData } from '../utils/contract.js';
 import { IsmConfig, IsmType } from '../ism/types.js';
 import {
   DelayedFlowRemoteIsmsSourceType,
@@ -115,6 +122,7 @@ import {
   EvmWarpRouteReader,
 } from './EvmWarpRouteReader.js';
 import { EvmXERC20Module } from './EvmXERC20Module.js';
+import { CctpDomain } from './cctp.js';
 import { DeployableTokenType, TokenType } from './config.js';
 import {
   resolveAndValidateRebalanceConfig,
@@ -132,6 +140,8 @@ import {
   PredicateWrapperConfig,
   PredicateWrapperConfigSchema,
   VERSION_ERROR_MESSAGE,
+  assertFeeHookSupported,
+  assertTokenFeeUpdateSupported,
   contractVersionMatchesDependency,
   derivedHookAddress,
   derivedIsmAddress,
@@ -487,9 +497,17 @@ export class EvmWarpModule extends HyperlaneModule<
   async updatePhases(
     expectedConfig: HypTokenRouterConfig,
     tokenReaderParams?: Partial<TokenFeeReaderParams>,
+    cctpDomains: CctpDomain[] = [],
   ): Promise<WarpUpdatePhases> {
     HypTokenRouterConfigSchema.parse(expectedConfig);
     const actualConfig = await this.read();
+    // Validate before planning can deploy fee or implementation contracts.
+    assertFeeHookSupported(
+      expectedConfig,
+      this.chainName,
+      actualConfig.feeHook,
+    );
+    assertTokenFeeUpdateSupported(expectedConfig, actualConfig, this.chainName);
     const hybridPlan = this.planHybridUpdate(actualConfig, expectedConfig);
     const actualHasDelayedFlowRouter =
       (typeof actualConfig.hook === 'object' &&
@@ -563,6 +581,20 @@ export class EvmWarpModule extends HyperlaneModule<
       actualConfig,
       expectedConfig,
     );
+    if (
+      upgradeTxs.length === 0 &&
+      isCctpTokenConfig(actualConfig) &&
+      isCctpTokenConfig(expectedConfig) &&
+      expectedConfig.cctpVersion === 'V2'
+    ) {
+      assert(
+        eqAddress(
+          actualConfig.messageTransmitter,
+          expectedConfig.messageTransmitter,
+        ),
+        `Configured CCTP message transmitter ${expectedConfig.messageTransmitter} does not match the deployed router's immutable transmitter ${actualConfig.messageTransmitter}`,
+      );
+    }
 
     // Pure hybrid validation already ran immediately after the read. Resolve
     // (and, when needed, deploy) the shared instance for both config trees.
@@ -650,6 +682,7 @@ export class EvmWarpModule extends HyperlaneModule<
 
       ...this.createUpdateEverclearFeeParamsTxs(actualConfig, expectedConfig),
       ...this.createRemoveEverclearFeeParamsTxs(actualConfig, expectedConfig),
+      ...(await this.createAddCctpDomainsTxs(expectedConfig, cctpDomains)),
       ...this.createSetMaxFeePpmTxs(actualConfig, expectedConfig),
       ...xerc20Txs,
       // Router-owner fee txs (setFeeRecipient) belong in the main batch so they
@@ -690,6 +723,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async updateSplit(
     expectedConfig: HypTokenRouterConfig,
     tokenReaderParams?: Partial<TokenFeeReaderParams>,
+    cctpDomains: CctpDomain[] = [],
   ): Promise<WarpUpdateResult> {
     const {
       upgradeTxs,
@@ -700,7 +734,7 @@ export class EvmWarpModule extends HyperlaneModule<
       feeTxs,
       ownershipTxs,
       removesDelayedFlowRouter,
-    } = await this.updatePhases(expectedConfig, tokenReaderParams);
+    } = await this.updatePhases(expectedConfig, tokenReaderParams, cctpDomains);
     return {
       txs: removesDelayedFlowRouter
         ? [...upgradeTxs, ...instanceTxs, ...ismTxs, ...hookTxs, ...txs]
@@ -714,10 +748,12 @@ export class EvmWarpModule extends HyperlaneModule<
   async update(
     expectedConfig: HypTokenRouterConfig,
     tokenReaderParams?: Partial<TokenFeeReaderParams>,
+    cctpDomains: CctpDomain[] = [],
   ): Promise<AnnotatedEV5Transaction[]> {
     const { txs, feeTxs, ownershipTxs } = await this.updateSplit(
       expectedConfig,
       tokenReaderParams,
+      cctpDomains,
     );
     // feeTxs (fee-contract-owner calls) must come before ownershipTxs so they
     // execute before the router owner changes.
@@ -2144,7 +2180,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async createIsmUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-    opaqueHybridAddress?: Address,
+    opaqueCombinedHookIsmAddress?: Address,
   ): Promise<AnnotatedEV5Transaction[]> {
     const updateTransactions: AnnotatedEV5Transaction[] = [];
     if (!expectedConfig.interchainSecurityModule) {
@@ -2160,7 +2196,7 @@ export class EvmWarpModule extends HyperlaneModule<
     } = await this.deployOrUpdateIsm(
       actualConfig,
       expectedConfig,
-      opaqueHybridAddress,
+      opaqueCombinedHookIsmAddress,
     );
 
     // If an ISM is updated in-place, push the update txs
@@ -2201,7 +2237,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async createHookAndPredicateUpdateTxs(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-    opaqueHybridAddress?: Address,
+    opaqueCombinedHookIsmAddress?: Address,
   ): Promise<AnnotatedEV5Transaction[]> {
     let hookTransactions: AnnotatedEV5Transaction[] = [];
     let newHookAddress: Address | undefined;
@@ -2291,8 +2327,8 @@ export class EvmWarpModule extends HyperlaneModule<
           multiProvider: this.multiProvider,
           proxyAdminAddress,
           rateLimitedSender: this.args.addresses.deployedTokenRoute,
-          opaqueHybridAddresses: opaqueHybridAddress
-            ? [opaqueHybridAddress]
+          opaqueCombinedHookIsmAddresses: opaqueCombinedHookIsmAddress
+            ? [opaqueCombinedHookIsmAddress]
             : undefined,
         },
       );
@@ -2630,6 +2666,12 @@ export class EvmWarpModule extends HyperlaneModule<
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
   ): AnnotatedEV5Transaction[] {
+    // Keep the public helper safe when called outside updatePhases.
+    assertFeeHookSupported(
+      expectedConfig,
+      this.chainName,
+      actualConfig.feeHook,
+    );
     if (isOftTokenConfig(expectedConfig)) return [];
 
     const expectedFeeHook = expectedConfig.feeHook;
@@ -2695,6 +2737,9 @@ export class EvmWarpModule extends HyperlaneModule<
       }
       return [];
     }
+
+    // Keep the public helper safe when called outside updatePhases.
+    assertTokenFeeUpdateSupported(expectedConfig, actualConfig, this.chainName);
 
     const routerAddress = this.args.addresses.deployedTokenRoute;
     const resolvedTokenFee = await resolveTokenFeeAddress(
@@ -2790,8 +2835,37 @@ export class EvmWarpModule extends HyperlaneModule<
           onchainRoutersByDomain,
         ),
       };
+    } else if (
+      currentTokenFee.type === TokenFeeType.RoutingFee &&
+      resolvedTokenFee.type === TokenFeeType.RoutingFee
+    ) {
+      // Forward the already-observed on-chain destinations as read hints. Modern
+      // RoutingFee contracts enumerate their own domains() during the reread, but
+      // legacy pre-11.0.0 contracts lack that selector and fall back to hints
+      // derived from the target config alone (deriveReadParams). Without the
+      // observed keys, an orphan destination dropped from the target is never
+      // reread, so update() returns early and never clears its pointer. Union the
+      // observed, target, and caller destinations so the reread sees every one
+      // (target keys kept to avoid needlessly redeploying an existing sub-fee).
+      const getDomainId = (chainName: ChainName): number =>
+        this.multiProvider.getDomainId(chainName);
+      effectiveTokenReaderParams = {
+        ...tokenReaderParams,
+        routingDestinations: Array.from(
+          new Set<number>([
+            ...(tokenReaderParams?.routingDestinations ?? []),
+            ...getConfiguredRoutingDestinations(
+              currentTokenFee.feeContracts,
+              getDomainId,
+            ),
+            ...getConfiguredRoutingDestinations(
+              resolvedTokenFee.feeContracts,
+              getDomainId,
+            ),
+          ]),
+        ),
+      };
     }
-
     const updateTransactions = await tokenFeeModule.update(
       resolvedTokenFee,
       effectiveTokenReaderParams,
@@ -2841,7 +2915,7 @@ export class EvmWarpModule extends HyperlaneModule<
   async deployOrUpdateIsm(
     actualConfig: DerivedTokenRouterConfig,
     expectedConfig: HypTokenRouterConfig,
-    opaqueHybridAddress?: Address,
+    opaqueCombinedHookIsmAddress?: Address,
   ): Promise<{
     deployedIsm: Address;
     updateTransactions: AnnotatedEV5Transaction[];
@@ -2924,7 +2998,7 @@ export class EvmWarpModule extends HyperlaneModule<
     );
     const updateTransactions = await ismModule.update(
       expectedIsm,
-      opaqueHybridAddress ? [opaqueHybridAddress] : [],
+      opaqueCombinedHookIsmAddress ? [opaqueCombinedHookIsmAddress] : [],
     );
     const { deployedIsm } = ismModule.serialize();
 
@@ -2955,6 +3029,9 @@ export class EvmWarpModule extends HyperlaneModule<
       actualConfig.contractVersion,
       'Actual contract version is undefined',
     );
+
+    // Keep the public upgrade helper safe when called outside updatePhases.
+    assertTokenFeeUpdateSupported(expectedConfig, actualConfig, this.chainName);
 
     // Only upgrade if the user specifies a version
     if (!expectedConfig.contractVersion) {
@@ -3032,6 +3109,94 @@ export class EvmWarpModule extends HyperlaneModule<
     });
 
     return updateTransactions;
+  }
+
+  async createAddCctpDomainsTxs(
+    expectedConfig: HypTokenRouterConfig,
+    domains: CctpDomain[],
+  ): Promise<AnnotatedEV5Transaction[]> {
+    if (
+      !isCctpTokenConfig(expectedConfig) ||
+      expectedConfig.cctpVersion !== 'V2'
+    ) {
+      return [];
+    }
+
+    const remoteDomains = domains.filter(
+      ({ hyperlane }) => hyperlane !== this.domainId,
+    );
+    if (remoteDomains.length === 0) return [];
+
+    const tokenBridge = TokenBridgeCctpBase__factory.connect(
+      this.args.addresses.deployedTokenRoute,
+      this.multiProvider.getProvider(this.chainName),
+    );
+    const missingDomainSelector = tokenBridge.interface.getSighash(
+      'CircleDomainNotConfigured()',
+    );
+    const missingHyperlaneDomainSelector = tokenBridge.interface.getSighash(
+      'HyperlaneDomainNotConfigured()',
+    );
+    const encodeErrorString = (reason: string) =>
+      `0x08c379a0${utils.defaultAbiCoder
+        .encode(['string'], [reason])
+        .slice(2)}`;
+    const missingDomainErrors = [
+      missingDomainSelector,
+      missingHyperlaneDomainSelector,
+      encodeErrorString('Circle domain not configured'),
+      encodeErrorString('Hyperlane domain not configured'),
+    ];
+    const isMissingDomainError = (error: unknown) =>
+      missingDomainErrors.some((data) => isRevertData(error, data));
+    const concurrency =
+      this.multiProvider.tryGetRpcConcurrency(this.chainName) ??
+      DEFAULT_CONTRACT_READ_CONCURRENCY;
+    const needsUpdate = await concurrentMap(
+      concurrency,
+      remoteDomains,
+      async (domain) => {
+        const [circleResult] = await Promise.allSettled([
+          tokenBridge.hyperlaneDomainToCircleDomain(domain.hyperlane),
+        ]);
+        const [hyperlaneResult] = await Promise.allSettled([
+          tokenBridge.circleDomainToHyperlaneDomain(domain.circle),
+        ]);
+        for (const result of [circleResult, hyperlaneResult]) {
+          if (
+            result.status === 'rejected' &&
+            !isMissingDomainError(result.reason)
+          ) {
+            throw result.reason;
+          }
+        }
+        if (
+          circleResult.status === 'rejected' ||
+          hyperlaneResult.status === 'rejected'
+        ) {
+          return true;
+        }
+        return (
+          circleResult.value !== domain.circle ||
+          hyperlaneResult.value !== domain.hyperlane
+        );
+      },
+    );
+    const missingDomains = remoteDomains.filter(
+      (_, index) => needsUpdate[index],
+    );
+    if (missingDomains.length === 0) return [];
+
+    return [
+      {
+        chainId: this.chainId,
+        annotation: `Adding ${missingDomains.length} CCTP domain mapping(s) on ${this.args.chain}`,
+        to: this.args.addresses.deployedTokenRoute,
+        data: tokenBridge.interface.encodeFunctionData('addDomains', [
+          missingDomains,
+        ]),
+      },
+    ];
   }
 
   createSetMaxFeePpmTxs(

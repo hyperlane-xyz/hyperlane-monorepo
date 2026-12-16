@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod mock;
+pub(super) mod mock;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +24,7 @@ use hyperlane_metric::prometheus_metric::{PrometheusClientMetrics, PrometheusCon
 
 use super::rate_limit::{is_rate_limited, RateLimitCooldown};
 use crate::config::FallbackHedgeConfig;
-use crate::rpc_clients::{categorize_client_response, CategorizedResponse};
+use crate::rpc_clients::{categorize_client_response, is_provider_failure, CategorizedResponse};
 
 const METHOD_SEND_RAW_TRANSACTION: &str = "eth_sendRawTransaction";
 const METHOD_GET_TRANSACTION_RECEIPT: &str = "eth_getTransactionReceipt";
@@ -150,6 +150,19 @@ enum HedgedRoundResult {
     Success(Value, bool),
     NonRetryable(ProviderError),
     Retryable(Vec<ProviderError>),
+}
+
+/// Clones share priorities, cooldowns and probe state with the original.
+impl<C, B> Clone for EthereumFallbackProvider<C, B> {
+    fn clone(&self) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            consider_null_transaction_receipt: self.consider_null_transaction_receipt,
+            cooldowns: self.cooldowns.clone(),
+            hedge_config: self.hedge_config,
+            hedge_metrics: self.hedge_metrics.clone(),
+        }
+    }
 }
 
 impl<C, B> Deref for EthereumFallbackProvider<C, B> {
@@ -353,14 +366,21 @@ where
             };
             let response = match attempt.response {
                 AttemptResponse::Rpc(response) => {
-                    if response.is_err() && !self.cooldowns[attempt.priority.index].active() {
+                    if response.as_ref().is_err_and(is_provider_failure)
+                        && !self.cooldowns[attempt.priority.index].active()
+                    {
                         self.handle_failed_provider(&attempt.priority).await;
                     }
-                    categorize_client_response(&attempt.provider_host, method, response)
+                    self.rpc_span(attempt.priority.index).in_scope(|| {
+                        categorize_client_response(&attempt.provider_host, method, response)
+                    })
                 }
                 AttemptResponse::TimedOut => {
                     self.handle_failed_provider(&attempt.priority).await;
                     self.increment_hedge_event(method, "timeout");
+                    self.rpc_span(attempt.priority.index).in_scope(|| {
+                        warn!(method, "RPC request timed out");
+                    });
                     errors.push(ProviderError::CustomError(format!(
                         "Fallback provider request to {} timed out",
                         attempt.provider_host
@@ -536,7 +556,9 @@ where
             // future which visits all providers as they fulfill their requests
             let mut unordered = self.populate_unordered_future(method, &params);
 
-            while let Some((provider_host, resp)) = unordered.next().await {
+            while let Some((index, provider_host, resp)) = unordered.next().await {
+                let rpc_span = self.rpc_span(index);
+                let _rpc = rpc_span.enter();
                 let value = match categorize_client_response(provider_host.as_str(), method, resp) {
                     IsOk(v) => serde_json::from_value(v)?,
                     RetryableErr(e) | RateLimitErr(e) => {
@@ -606,9 +628,13 @@ where
                 if !self.cooldowns[priority.index].active() {
                     let _ = self.handle_stalled_provider(priority, provider).await;
                 }
-                if resp.is_err() && !self.cooldowns[priority.index].active() {
+                if resp.as_ref().is_err_and(is_provider_failure)
+                    && !self.cooldowns[priority.index].active()
+                {
                     self.handle_failed_provider(priority).await;
                 }
+                let rpc_span = self.rpc_span(priority.index);
+                let _rpc = rpc_span.enter();
                 tracing::trace!(
                     fallback_count = idx,
                     provider_index = priority.index,
@@ -670,9 +696,13 @@ where
                 if !self.cooldowns[priority.index].active() {
                     let _ = self.handle_stalled_provider(&priority, provider).await;
                 }
-                if resp.is_err() && !self.cooldowns[priority.index].active() {
+                if resp.as_ref().is_err_and(is_provider_failure)
+                    && !self.cooldowns[priority.index].active()
+                {
                     self.handle_failed_provider(&priority).await;
                 }
+                let rpc_span = self.rpc_span(priority.index);
+                let _rpc = rpc_span.enter();
                 tracing::debug!(
                     fallback_count = idx,
                     provider_index = priority.index,
@@ -741,14 +771,20 @@ where
         &'a self,
         method: &'a str,
         params: &'a Value,
-    ) -> FuturesUnordered<impl Future<Output = (String, Result<Value, HttpClientError>)> + Sized + 'a>
-    {
+    ) -> FuturesUnordered<
+        impl Future<Output = (usize, String, Result<Value, HttpClientError>)> + Sized + 'a,
+    > {
         let unordered = FuturesUnordered::new();
         self.inner
             .providers
             .iter()
             .enumerate()
-            .for_each(|(index, _)| unordered.push(self.provider_request(index, method, params)));
+            .for_each(|(index, _)| {
+                unordered.push(async move {
+                    let (host, response) = self.provider_request(index, method, params).await;
+                    (index, host, response)
+                });
+            });
         unordered
     }
 }

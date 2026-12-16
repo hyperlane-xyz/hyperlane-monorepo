@@ -7,7 +7,7 @@ use eyre::Result;
 
 use hyperlane_base::{
     db::HyperlaneRocksDB,
-    settings::{ChainConf, ChainConnectionConf, RawChainConf},
+    settings::{ChainConf, ChainConnectionConf},
     CoreMetrics,
 };
 use hyperlane_radix::RadixProvider;
@@ -16,8 +16,8 @@ use hyperlane_radix::RadixProvider;
 use crate::adapter::chains::aleo::AleoAdapter;
 use crate::adapter::{
     chains::{
-        cosmos::CosmosAdapter, ethereum::EthereumAdapter, radix::adapter::RadixAdapter,
-        sealevel::SealevelAdapter, tron::adapter::TronAdapter,
+        ethereum::EthereumAdapter, radix::adapter::RadixAdapter, sealevel::SealevelAdapter,
+        tron::adapter::TronAdapter,
     },
     AdaptsChain,
 };
@@ -28,7 +28,6 @@ pub struct AdapterFactory {}
 impl AdapterFactory {
     pub async fn build(
         conf: &ChainConf,
-        raw_conf: &RawChainConf,
         db: Arc<HyperlaneRocksDB>,
         core_metrics: &CoreMetrics,
         dispatcher_metrics: DispatcherMetrics,
@@ -38,24 +37,23 @@ impl AdapterFactory {
                 EthereumAdapter::new(
                     conf.clone(),
                     connection_conf,
-                    raw_conf.clone(),
                     db,
                     core_metrics,
                     dispatcher_metrics,
                 )
                 .await?,
             ),
-            ChainConnectionConf::Fuel(_) => todo!(),
-            ChainConnectionConf::Sealevel(_) => Arc::new(SealevelAdapter::new(
-                conf.clone(),
-                raw_conf.clone(),
-                core_metrics,
-            )?),
-            ChainConnectionConf::Cosmos(_) => {
-                Arc::new(CosmosAdapter::new(conf.clone(), raw_conf.clone()))
+            ChainConnectionConf::Sealevel(_) => {
+                Arc::new(SealevelAdapter::new(conf.clone(), core_metrics)?)
             }
-            ChainConnectionConf::Starknet(_) => todo!(),
-            ChainConnectionConf::CosmosNative(_) => todo!(),
+            ChainConnectionConf::Cosmos(_)
+            | ChainConnectionConf::Starknet(_)
+            | ChainConnectionConf::CosmosNative(_) => {
+                eyre::bail!(
+                    "Lander does not support {}; use the classic submitter",
+                    conf.domain.domain_protocol()
+                )
+            }
             ChainConnectionConf::Radix(connection_conf) => {
                 let adapter = RadixAdapter::from_conf(conf, core_metrics, &connection_conf)?;
                 Arc::new(adapter)

@@ -3,8 +3,8 @@
 use std::{
     error::Error,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, OnceLock},
-    time::Duration,
+    sync::{Arc, LazyLock, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use ethers::{abi::AbiDecode, core::utils::hex::decode as hex_decode};
 // `reqwest::dns::Name` — the 0.12 trait wraps `Name` in a private-field struct.
 use hyper::client::connect::dns::Name;
 use hyperlane_base::cache::FunctionCallCache;
-use moka::future::Cache;
+use moka::{future::Cache, Expiry};
 use regex::Regex;
 use reqwest::{
     dns::{Addrs, Resolve, Resolving},
@@ -26,15 +26,15 @@ use reqwest::{
     Client, Method, Url,
 };
 use serde::{Deserialize, Serialize};
-use sha3::{digest::Update, Digest, Keccak256};
 use tracing::{info, instrument, warn};
 
 use hyperlane_core::{
-    h512_to_bytes, utils::bytes_to_hex, CcipReadIsm, HyperlaneMessage, HyperlaneSigner,
-    HyperlaneSignerExt, Metadata, ModuleType, RawHyperlaneMessage, Signable, H160, H256,
+    h512_to_bytes, offchain_lookup::OffchainLookupRequest, utils::bytes_to_hex, CcipReadIsm,
+    HyperlaneMessage, HyperlaneSigner, Metadata, ModuleType, RawHyperlaneMessage, H160, H256,
 };
 use hyperlane_ethereum::OffchainLookup;
 
+use crate::message_activity::{Activity, OffchainReadGateway, OffchainReadState};
 use crate::msg::metadata::base_builder::IsmBuildMetricsParams;
 
 use super::{
@@ -47,15 +47,124 @@ mod cache_types;
 
 pub const DEFAULT_TIMEOUT: u64 = 30;
 
-/// Authentication signatures are timeless and fully determined by the signer and signing hash.
-/// Keep a bounded process-local cache so CCIP pending retries and concurrent messages do not send
-/// the same digest to KMS repeatedly.
-type CcipSignatureCache = Cache<(H160, H256), String>;
+// Cache compilation without changing the metadata builder's error propagation.
+static OFFCHAIN_LOOKUP_REGEX: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"0x[[:xdigit:]]+"));
+
+/// How long a signed request is reused, counted from when signing started.
+/// Servers reject requests older than their own maximum age (30 s by default
+/// on CCS); reuse stays well inside it.
+const CCIP_SIGNATURE_REUSE: Duration = Duration::from_secs(5);
+
+/// Selector of `CommitmentReadIsmService.getCallsFromRevealMessage(bytes)`,
+/// the CCS reveal lookup and the only lookup the relayer signs.
+const CCS_REVEAL_LOOKUP_SELECTOR: [u8; 4] = [0x2b, 0x4b, 0x00, 0xee];
+
+const MISSING_REVEAL_ORIGIN_TX_HASH: &str =
+    "CCS reveal lookup requires the origin transaction hash";
+
+const REVEAL_NOT_FOR_MESSAGE: &str = "CCS reveal lookup does not carry the message being delivered";
+
+fn is_ccs_reveal_lookup(info: &OffchainLookup) -> bool {
+    info.call_data.starts_with(&CCS_REVEAL_LOOKUP_SELECTOR)
+}
+
+/// Whether the reveal lookup's call data is `getCallsFromRevealMessage(message)`
+/// for the message being delivered, the only reveal CCS serves for it.
+fn reveal_lookup_carries_message(info: &OffchainLookup, message_id: H256) -> bool {
+    let Some(arguments) = info.call_data.get(CCS_REVEAL_LOOKUP_SELECTOR.len()..) else {
+        return false;
+    };
+    match ethers::abi::decode(&[ethers::abi::ParamType::Bytes], arguments).as_deref() {
+        Ok([ethers::abi::Token::Bytes(message)]) => {
+            H256::from(ethers::utils::keccak256(message)) == message_id
+        }
+        _ => false,
+    }
+}
+
+/// Why a reveal POST is neither signed nor sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevealPostRefusal {
+    MissingOriginTxHash,
+    NotForMessage,
+}
+
+impl RevealPostRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::MissingOriginTxHash => MISSING_REVEAL_ORIGIN_TX_HASH,
+            Self::NotForMessage => REVEAL_NOT_FOR_MESSAGE,
+        }
+    }
+}
+
+/// A reveal POST is signed and sent only with the origin transaction hash and
+/// only for the message being delivered: CCS refuses any other.
+fn reveal_post_origin_tx_hash<'a>(
+    info: &OffchainLookup,
+    message_id: H256,
+    origin_tx_hash: Option<&'a [u8]>,
+) -> Result<&'a [u8], RevealPostRefusal> {
+    let origin_tx_hash = origin_tx_hash.ok_or(RevealPostRefusal::MissingOriginTxHash)?;
+    if !reveal_lookup_carries_message(info, message_id) {
+        return Err(RevealPostRefusal::NotForMessage);
+    }
+    Ok(origin_tx_hash)
+}
+
+/// A relayer authentication signature and the time it was issued at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestSignature {
+    signature: String,
+    issued_at: u64,
+    /// What is left of `CCIP_SIGNATURE_REUSE` once signing finished.
+    reusable_for: Duration,
+}
+
+/// How long a signature can still be reused once signing finished at `signed_at`.
+fn signature_reuse_remaining(signing_started: Instant, signed_at: Instant) -> Duration {
+    CCIP_SIGNATURE_REUSE.saturating_sub(signed_at.saturating_duration_since(signing_started))
+}
+
+/// Expires a signature `CCIP_SIGNATURE_REUSE` after signing started, so time
+/// spent signing counts toward the reuse window. The window is measured with
+/// `Instant::now()` around signing, not with the cache's own clock.
+struct SignatureReuseExpiry;
+
+impl Expiry<(H160, H256), RequestSignature> for SignatureReuseExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &(H160, H256),
+        value: &RequestSignature,
+        _created_at: Instant,
+    ) -> Option<Duration> {
+        Some(value.reusable_for)
+    }
+}
+
+/// Keyed by signer and the request's signing hash at `issued_at = 0`. Pending
+/// retries (1 s apart) and concurrent identical lookups reuse one signature for
+/// up to `CCIP_SIGNATURE_REUSE` instead of each calling KMS.
+type CcipSignatureCache = Cache<(H160, H256), RequestSignature>;
 
 static CCIP_SIGNATURE_CACHE: OnceLock<CcipSignatureCache> = OnceLock::new();
 
+fn new_signature_cache() -> CcipSignatureCache {
+    Cache::builder()
+        .max_capacity(10_000)
+        .expire_after(SignatureReuseExpiry)
+        .build()
+}
+
 fn ccip_signature_cache() -> &'static CcipSignatureCache {
-    CCIP_SIGNATURE_CACHE.get_or_init(|| Cache::builder().max_capacity(10_000).build())
+    CCIP_SIGNATURE_CACHE.get_or_init(new_signature_cache)
+}
+
+fn unix_now() -> Result<u64, std::time::SystemTimeError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
 }
 
 /// Process-wide client so requests to CCIP-read servers can reuse pooled connections.
@@ -158,6 +267,33 @@ fn validate_ccip_url(url: &str) -> Result<Url, Box<MetadataBuildError>> {
     Ok(url)
 }
 
+fn allowed_ccip_url(
+    url: &str,
+    allowed_domains: &[String],
+) -> Result<Url, (OffchainReadState, Box<MetadataBuildError>)> {
+    let url = validate_ccip_url(url).map_err(|err| (OffchainReadState::UrlRejected, err))?;
+    let ("https", Some(host)) = (url.scheme(), url.domain()) else {
+        return Err((
+            OffchainReadState::UrlRejected,
+            Box::new(MetadataBuildError::FailedToBuild(
+                "CCIP-read URL must use HTTPS and a DNS hostname".to_owned(),
+            )),
+        ));
+    };
+    if allowed_domains
+        .iter()
+        .any(|domain| domain.eq_ignore_ascii_case(host))
+    {
+        return Ok(url);
+    }
+    Err((
+        OffchainReadState::DomainNotAllowed,
+        Box::new(MetadataBuildError::FailedToBuild(format!(
+            "CCIP-read host {host} is not in ccipReadAllowedDomains"
+        ))),
+    ))
+}
+
 fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => is_public_ipv4(ip),
@@ -216,8 +352,37 @@ const MAX_CCIP_RESPONSE_SIZE: usize = 1024 * 1024;
 struct OffchainLookupRequestBody {
     pub data: String,
     pub sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
     pub origin_tx_hash: Option<String>,
+    /// Signed with `signature`: the message being delivered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Signed with `signature`: unix seconds at signing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<u64>,
+}
+
+impl OffchainLookupRequestBody {
+    /// The signed fields (`message_id`, `issued_at`) are sent only with a signature.
+    fn new_post(
+        sender: String,
+        data: String,
+        signature: Option<RequestSignature>,
+        origin_tx_hash: Option<&[u8]>,
+        message_id: H256,
+    ) -> Self {
+        let signed = signature.is_some();
+        let (signature, issued_at) = signature.map(|s| (s.signature, s.issued_at)).unzip();
+        Self {
+            sender,
+            data,
+            signature,
+            origin_tx_hash: origin_tx_hash.map(bytes_to_hex),
+            message_id: signed.then(|| bytes_to_hex(message_id.as_bytes())),
+            issued_at,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -230,70 +395,71 @@ pub struct CcipReadIsmMetadataBuilder {
     base: MessageMetadataBuilder,
 }
 
-/// An authenticated offchain lookup payload
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize, Debug)]
-pub struct HyperlaneAuthenticatedOffchainLookup {
-    url_template: Vec<u8>,
-    sender: H160,
-    call_data: Vec<u8>,
-}
-
-impl Signable for HyperlaneAuthenticatedOffchainLookup {
-    fn signing_hash(&self) -> H256 {
-        H256::from_slice(
-            Keccak256::new()
-                .chain(b"HYPERLANE_OFFCHAINLOOKUP")
-                .chain(self.sender)
-                .chain(self.call_data.as_slice())
-                .chain(self.url_template.as_slice())
-                .finalize()
-                .as_slice(),
-        )
-    }
-}
-
 impl CcipReadIsmMetadataBuilder {
-    /// Generate a relayer authentication signature (EIP-191) over call_data and sender and the url template
+    /// Generate a relayer authentication signature (EIP-191) over the framed
+    /// request: url template, sender, call data, message id, origin tx hash and
+    /// the time of signing.
     async fn generate_signature_hex<S: HyperlaneSigner>(
         signer: &S,
         info: &OffchainLookup,
         url: &str,
-    ) -> Result<String, MetadataBuildError> {
-        // Derive the hash over call_data and sender
-        let signable = HyperlaneAuthenticatedOffchainLookup {
-            url_template: url.to_owned().into(),
-            call_data: info.call_data.clone().to_vec(),
+        message_id: H256,
+        origin_tx_hash: &[u8],
+    ) -> Result<RequestSignature, MetadataBuildError> {
+        let mut request = OffchainLookupRequest {
+            url: url.as_bytes(),
             sender: info.sender.into(),
+            call_data: info.call_data.as_ref(),
+            message_id,
+            origin_tx_hash,
+            issued_at: 0,
         };
-        let cache_key = (signer.eth_address(), signable.signing_hash());
+        let cache_key = (signer.eth_address(), request.signing_hash());
 
         ccip_signature_cache()
             .try_get_with(cache_key, async {
-                // EIP-191 compliant signature over the signing hash of the
-                // HyperlaneOffchainLookupAttestation.
-                let signed = signer.sign(signable).await.map_err(|e| e.to_string())?;
-                let sig_bytes: [u8; 65] = signed.signature.into();
-                Ok::<_, String>(bytes_to_hex(&sig_bytes))
+                let signing_started = Instant::now();
+                let issued_at = unix_now().map_err(|e| format!("System clock error: {e}"))?;
+                request.issued_at = issued_at;
+
+                request
+                    .sign_offchain_lookup_request(signer)
+                    .await
+                    .map(|signature| RequestSignature {
+                        signature,
+                        issued_at,
+                        reusable_for: signature_reuse_remaining(signing_started, Instant::now()),
+                    })
+                    .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| MetadataBuildError::FailedToBuild(e.to_string()))
     }
 
-    /// GET-style CCIP requests have no request body, so there is nowhere to
-    /// send the relayer authentication signature.
+    /// Only CCS reveal lookups are signed: a POST whose call data is a
+    /// `getCallsFromRevealMessage` call, which CCS serves only together with
+    /// the origin transaction hash and only for the message being delivered.
+    /// Every other lookup is sent unsigned, and GET-style requests have no body
+    /// to carry a signature.
     async fn generate_signature_for_post_request<S: HyperlaneSigner>(
         signer: Option<&S>,
         info: &OffchainLookup,
         url: &str,
-    ) -> Result<Option<String>, MetadataBuildError> {
-        if url.contains("{data}") {
+        message_id: H256,
+        origin_tx_hash: Option<&[u8]>,
+    ) -> Result<Option<RequestSignature>, MetadataBuildError> {
+        if url.contains("{data}") || !is_ccs_reveal_lookup(info) {
             return Ok(None);
         }
+        let origin_tx_hash = reveal_post_origin_tx_hash(info, message_id, origin_tx_hash)
+            .map_err(|refusal| MetadataBuildError::FailedToBuild(refusal.reason().to_owned()))?;
 
         match signer {
-            Some(signer) => Self::generate_signature_hex(signer, info, url)
-                .await
-                .map(Some),
+            Some(signer) => {
+                Self::generate_signature_hex(signer, info, url, message_id, origin_tx_hash)
+                    .await
+                    .map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -307,8 +473,9 @@ impl CcipReadIsmMetadataBuilder {
     async fn call_get_offchain_verify_info(
         &self,
         ism: Box<dyn CcipReadIsm>,
-        message: &HyperlaneMessage,
+        activity: &ReadActivity<'_>,
     ) -> Result<OffchainLookup, MetadataBuildError> {
+        let message = activity.message;
         let ism_domain = ism.domain().name();
         let fn_key = "get_offchain_verify_info";
         // To have the cache key be more succinct, we use the message id
@@ -335,24 +502,29 @@ impl CcipReadIsmMetadataBuilder {
 
                 match response {
                     Ok(_) => {
+                        activity.report(OffchainReadState::LookupReturnedNormally, None);
                         info!(message_id = ?message.id(), "incorrectly configured getOffchainVerifyInfo, expected revert");
                         return Err(MetadataBuildError::CouldNotFetch);
                     }
                     Err(raw_error) => {
-                        let matching_regex = Regex::new(r"0x[[:xdigit:]]+").map_err(|err| {
+                        let matching_regex = OFFCHAIN_LOOKUP_REGEX.as_ref().map_err(|err| {
+                            activity.report(OffchainReadState::LookupFailed, None);
                             let msg = format!("Failed to parse regex: {err}");
                             MetadataBuildError::FailedToBuild(msg)
                         })?;
                         if let Some(matching) = &matching_regex.captures(&raw_error.to_string()) {
                             let hex_val = hex_decode(&matching[0][2..]).map_err(|err| {
+                                activity.report(OffchainReadState::InvalidLookupRevert, None);
                                 let msg = format!("Failed to decode hex from ISM response: {err}");
                                 MetadataBuildError::FailedToBuild(msg)
                             })?;
                             OffchainLookup::decode(hex_val).map_err(|err| {
+                                activity.report(OffchainReadState::InvalidLookupRevert, None);
                                 let msg = format!("Failed to decode offchain lookup struct: {err}");
                                 MetadataBuildError::FailedToBuild(msg)
                             })?
                         } else {
+                            activity.report(OffchainReadState::LookupFailed, None);
                             info!(?raw_error, message_id = ?message.id(), "unable to parse custom error out of revert");
                             return Err(MetadataBuildError::CouldNotFetch);
                         }
@@ -382,14 +554,14 @@ impl CcipReadIsmMetadataBuilder {
 
 #[async_trait]
 impl MetadataBuilder for CcipReadIsmMetadataBuilder {
-    #[instrument(skip(self, message, params))]
+    #[instrument(skip(self, message, _params))]
     async fn build(
         &self,
         ism_address: H256,
         message: &HyperlaneMessage,
-        params: MessageMetadataBuildParams,
+        _params: MessageMetadataBuildParams,
     ) -> Result<Metadata, MetadataBuildError> {
-        let res = metadata_build(self, ism_address, message, params).await;
+        let res = fetch_metadata(self, ism_address, message).await;
 
         // update metrics
         let ism_build_metrics_params = IsmBuildMetricsParams {
@@ -405,24 +577,58 @@ impl MetadataBuilder for CcipReadIsmMetadataBuilder {
     }
 }
 
-async fn metadata_build(
+#[derive(Clone, Copy)]
+struct ReadActivity<'a> {
+    builder: &'a CcipReadIsmMetadataBuilder,
+    message: &'a HyperlaneMessage,
+    ism: H256,
+    endpoint: Option<usize>,
+    gateway: Option<&'a OffchainReadGateway>,
+    attempt: u32,
+}
+
+impl ReadActivity<'_> {
+    fn report(&self, state: OffchainReadState, http_status: Option<u16>) {
+        self.builder.report_activity(
+            self.message,
+            Activity::OffchainRead {
+                ism: self.ism,
+                endpoint: self.endpoint,
+                gateway: self.gateway.cloned(),
+                attempt: self.attempt,
+                state,
+                http_status,
+            },
+        );
+    }
+}
+
+async fn fetch_metadata(
     ism_builder: &CcipReadIsmMetadataBuilder,
     ism_address: H256,
     message: &HyperlaneMessage,
-    _params: MessageMetadataBuildParams,
 ) -> Result<Metadata, MetadataBuildError> {
+    let activity = ReadActivity {
+        builder: ism_builder,
+        message,
+        ism: ism_address,
+        endpoint: None,
+        gateway: None,
+        attempt: 0,
+    };
     let ism = ism_builder
         .base
         .base_builder()
         .build_ccip_read_ism(ism_address)
         .await
         .map_err(|err| {
+            activity.report(OffchainReadState::IsmBuildFailed, None);
             let msg = format!("Failed to build CCIP read ISM: {err}");
             MetadataBuildError::FailedToBuild(msg)
         })?;
 
     let info = ism_builder
-        .call_get_offchain_verify_info(ism, message)
+        .call_get_offchain_verify_info(ism, &activity)
         .await?;
 
     let origin_tx_hash = ism_builder
@@ -430,80 +636,104 @@ async fn metadata_build(
         .base_builder()
         .retrieve_origin_tx_hash_by_message_id(message.id())
         .await
+        .inspect(|hash| {
+            if hash.is_none() {
+                activity.report(OffchainReadState::OriginTransactionMissing, None);
+            }
+        })
         .map_err(|err| {
+            activity.report(OffchainReadState::OriginTransactionLookupFailed, None);
             warn!(error = %err, "Error retrieving origin tx hash for message {:?}", message.id());
         })
         .ok()
         .flatten()
-        .map(|h| bytes_to_hex(&h512_to_bytes(&h)));
+        .map(|h| h512_to_bytes(&h));
+    let origin_tx_hash_hex = origin_tx_hash.as_deref().map(bytes_to_hex);
     tracing::debug!(
         message_id = ?message.id(),
-        origin_tx_hash = ?origin_tx_hash,
+        origin_tx_hash = ?origin_tx_hash_hex,
         found_in_db = origin_tx_hash.is_some(),
         "Origin tx hash lookup result",
     );
 
-    for url in info.urls.iter() {
+    if info.urls.is_empty() {
+        activity.report(OffchainReadState::NoEndpoints, None);
+    }
+    let mut rejected_urls = 0usize;
+    let mut denied_by_allowlist = false;
+    for (endpoint, url) in info.urls.iter().enumerate() {
         // Retry this URL while attestation is pending (transient), up to 10 attempts at 1s intervals.
         // Move to the next URL only on hard failures.
         const MAX_PENDING_RETRIES: u32 = 10;
         let mut pending_attempts = 0u32;
+        let gateway = OffchainReadGateway::from_template(url);
         tracing::info!(?ism_address, url, message_id = ?message.id(), "Fetching CCIP read offchain data");
         loop {
-            match fetch_offchain_data(
-                ism_builder,
-                &info,
-                url,
-                origin_tx_hash.clone(),
-                message.id(),
-            )
-            .await
+            let request_activity = ReadActivity {
+                endpoint: Some(endpoint),
+                gateway: gateway.as_ref(),
+                attempt: pending_attempts.saturating_add(1),
+                ..activity
+            };
+            match fetch_offchain_data(&request_activity, &info, url, origin_tx_hash.as_deref())
+                .await
             {
                 Ok(data) => {
                     tracing::info!(
                         ?ism_address,
                         url,
                         message_id = ?message.id(),
-                        origin_tx_hash = ?origin_tx_hash,
+                        origin_tx_hash = ?origin_tx_hash_hex,
                         attempts = pending_attempts,
                         "Successfully fetched offchain lookup data"
                     );
                     return Ok(data);
                 }
-                Err(FetchOutcome::Pending) if pending_attempts < MAX_PENDING_RETRIES => {
+                Err(FetchOutcome::Pending(_)) if pending_attempts < MAX_PENDING_RETRIES => {
                     pending_attempts = pending_attempts.saturating_add(1);
                     tracing::debug!(
                         ?ism_address,
                         url,
                         message_id = ?message.id(),
-                        origin_tx_hash = ?origin_tx_hash,
+                        origin_tx_hash = ?origin_tx_hash_hex,
                         attempt = pending_attempts,
                         max = MAX_PENDING_RETRIES,
                         "Attestation pending, retrying in 1s"
                     );
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Err(FetchOutcome::Pending) => {
+                Err(FetchOutcome::Pending(status)) => {
+                    request_activity
+                        .report(OffchainReadState::PendingRetriesExhausted, Some(status));
                     tracing::warn!(
                         ?ism_address,
                         url,
                         message_id = ?message.id(),
-                        origin_tx_hash = ?origin_tx_hash,
+                        origin_tx_hash = ?origin_tx_hash_hex,
                         max = MAX_PENDING_RETRIES,
                         "Attestation still pending after max retries"
                     );
                     break;
                 }
                 Err(FetchOutcome::Failed(err)) => {
-                    tracing::warn!(?ism_address, url, message_id = ?message.id(), origin_tx_hash = ?origin_tx_hash, error = ?err, "Failed to fetch offchain data");
+                    tracing::warn!(?ism_address, url, message_id = ?message.id(), origin_tx_hash = ?origin_tx_hash_hex, error = ?err, "Failed to fetch offchain data");
+                    break;
+                }
+                Err(FetchOutcome::UrlRejected(state, err)) => {
+                    rejected_urls = rejected_urls.saturating_add(1);
+                    denied_by_allowlist |= state == OffchainReadState::DomainNotAllowed;
+                    tracing::warn!(?ism_address, message_id = ?message.id(), error = %err, "Rejected CCIP-read endpoint");
                     break;
                 }
             }
         }
     }
 
-    // No metadata endpoints or endpoints down
-    Err(MetadataBuildError::CouldNotFetch)
+    if denied_by_allowlist && rejected_urls == info.urls.len() {
+        Err(MetadataBuildError::CcipReadNotAllowed)
+    } else {
+        Err(MetadataBuildError::CouldNotFetch)
+    }
 }
 
 /// Private result type for [`fetch_offchain_data`].
@@ -511,7 +741,8 @@ async fn metadata_build(
 /// is only ever produced and consumed inside this module — it never escapes to
 /// [`MetadataBuildError`].
 enum FetchOutcome {
-    Pending,
+    Pending(u16),
+    UrlRejected(OffchainReadState, Box<MetadataBuildError>),
     Failed(MetadataBuildError),
 }
 
@@ -598,12 +829,13 @@ fn decode_response_data(data: &str) -> Result<Metadata, Box<MetadataBuildError>>
 
 /// Fetch data from offchain lookup server
 async fn fetch_offchain_data(
-    ism_builder: &CcipReadIsmMetadataBuilder,
+    activity: &ReadActivity<'_>,
     info: &OffchainLookup,
     url: &str,
-    origin_tx_hash: Option<String>,
-    message_id: H256,
+    origin_tx_hash: Option<&[u8]>,
 ) -> Result<Metadata, FetchOutcome> {
+    let message_id = activity.message.id();
+    let ism_builder = activity.builder;
     // Need to explicitly convert the sender H160 the hex because the `ToString` implementation
     // for `H160` truncates the output. (e.g. `0xc66a…7b6f` instead of returning
     // the full address)
@@ -612,59 +844,88 @@ async fn fetch_offchain_data(
     let interpolated_url = url
         .replace("{sender}", &sender_as_bytes)
         .replace("{data}", &data_as_bytes);
+    let allowed_domains = ism_builder.base_builder().ccip_read_allowed_domains();
     let interpolated_url =
-        validate_ccip_url(&interpolated_url).map_err(|e| FetchOutcome::from(*e))?;
-    let client = ccip_http_client().map_err(|e| FetchOutcome::from(*e))?;
+        allowed_ccip_url(&interpolated_url, allowed_domains).map_err(|(state, reason)| {
+            activity.report(state, None);
+            FetchOutcome::UrlRejected(state, reason)
+        })?;
+    let client = ccip_http_client().map_err(|e| {
+        activity.report(OffchainReadState::ClientFailed, None);
+        FetchOutcome::from(*e)
+    })?;
+    // CCS refuses a reveal without the transaction that dispatched it or for
+    // another message, so such a reveal POST is neither signed nor sent.
+    // GET-style lookups are never signed and go ahead. This runs after URL
+    // validation so a host outside the allowlist is still reported as such.
+    if !url.contains("{data}") && is_ccs_reveal_lookup(info) {
+        reveal_post_origin_tx_hash(info, message_id, origin_tx_hash).map_err(|refusal| {
+            // A missing origin transaction hash is already reported for the message.
+            if refusal == RevealPostRefusal::NotForMessage {
+                activity.report(OffchainReadState::RevealNotForMessage, None);
+            }
+            FetchOutcome::Failed(MetadataBuildError::FailedToBuild(
+                refusal.reason().to_owned(),
+            ))
+        })?;
+    }
 
     // Validate the destination before invoking a remote signer.
-    let maybe_signature_hex = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
+    // The message id is the delivered message's, never taken from the lookup's
+    // call data, so a server can check that the lookup describes this message.
+    let maybe_signature = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
         ism_builder.base.base_builder().get_signer(),
         info,
         url,
+        message_id,
+        origin_tx_hash,
     )
-    .await?;
+    .await
+    .inspect_err(|_| {
+        activity.report(OffchainReadState::SigningFailed, None);
+    })?;
 
-    let res = if !url.contains("{data}") {
-        let body = OffchainLookupRequestBody {
-            sender: sender_as_bytes,
-            data: data_as_bytes,
-            signature: maybe_signature_hex,
+    let request = if !url.contains("{data}") {
+        let body = OffchainLookupRequestBody::new_post(
+            sender_as_bytes,
+            data_as_bytes,
+            maybe_signature,
             origin_tx_hash,
-        };
+            message_id,
+        );
         tracing::debug!(
             url = %interpolated_url,
-            ?body,
             ?message_id,
             "Sending POST request to offchain lookup server"
         );
         client
             .request(Method::POST, interpolated_url)
             .header(CONTENT_TYPE, "application/json")
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT))
             .json(&body)
-            .send()
-            .await
-            .map_err(|err| {
-                let msg =
-                    format!("Failed to request offchain lookup server with post method: {err}");
-                MetadataBuildError::FailedToBuild(msg)
-            })?
     } else {
-        client
-            .request(Method::GET, interpolated_url)
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT))
-            .send()
-            .await
-            .map_err(|err| {
-                let msg =
-                    format!("Failed to request offchain lookup server with get method: {err}");
-                MetadataBuildError::FailedToBuild(msg)
-            })?
+        client.request(Method::GET, interpolated_url)
     };
+    let res = request
+        .timeout(Duration::from_secs(DEFAULT_TIMEOUT))
+        .send()
+        .await
+        .map_err(|err| {
+            activity.report(
+                if err.is_timeout() {
+                    OffchainReadState::RequestTimeout
+                } else {
+                    OffchainReadState::RequestFailed
+                },
+                None,
+            );
+            MetadataBuildError::FailedToBuild(format!("Offchain lookup request failed: {err}"))
+        })?;
 
     let status = res.status();
 
-    let response_body = read_response_body(res).await?;
+    let response_body = read_response_body(res).await.inspect_err(|_| {
+        activity.report(OffchainReadState::BodyReadFailed, Some(status.as_u16()));
+    })?;
     tracing::debug!(
         response = response_body,
         status = status.as_u16(),
@@ -672,31 +933,56 @@ async fn fetch_offchain_data(
         "Received response from offchain lookup server"
     );
 
+    decode_offchain_response(activity, status, &response_body).map_err(|outcome| *outcome)
+}
+
+fn decode_offchain_response(
+    activity: &ReadActivity<'_>,
+    status: reqwest::StatusCode,
+    response_body: &str,
+) -> Result<Metadata, Box<FetchOutcome>> {
+    if body_signals_pending(response_body) {
+        // Keep the transition to pending, not every one-second internal retry.
+        if activity.attempt == 1 {
+            activity.report(OffchainReadState::Pending, Some(status.as_u16()));
+        }
+        return Err(Box::new(FetchOutcome::Pending(status.as_u16())));
+    }
+
+    // A 404 without an explicit pending response is a hard failure.
     if status == reqwest::StatusCode::NOT_FOUND {
-        // A bare 404 without a pending body is an infrastructure error (misconfigured
-        // route, wrong URL) — don't burn 30s of retries on it.
-        return if body_signals_pending(&response_body) {
-            Err(FetchOutcome::Pending)
-        } else {
-            Err(FetchOutcome::Failed(MetadataBuildError::FailedToBuild(
-                format!("Offchain lookup server returned 404: {response_body}"),
-            )))
-        };
+        activity.report(OffchainReadState::InvalidResponse, Some(status.as_u16()));
+        return Err(Box::new(FetchOutcome::Failed(
+            MetadataBuildError::FailedToBuild(format!(
+                "Offchain lookup server returned 404: {response_body}"
+            )),
+        )));
     }
 
-    // For non-404 responses, check the body for an explicit "pending" signal.
-    if body_signals_pending(&response_body) {
-        return Err(FetchOutcome::Pending);
-    }
-
-    let json: OffchainResponse = serde_json::from_str(&response_body).map_err(|err| {
+    let json: OffchainResponse = serde_json::from_str(response_body).map_err(|err| {
+        activity.report(OffchainReadState::InvalidResponse, Some(status.as_u16()));
         let error_msg = format!(
             "Failed to parse offchain lookup server json response: ({err}) ({response_body})"
         );
-        MetadataBuildError::FailedToBuild(error_msg)
+        Box::new(FetchOutcome::Failed(MetadataBuildError::FailedToBuild(
+            error_msg,
+        )))
     })?;
 
-    decode_response_data(&json.data).map_err(|e| FetchOutcome::from(*e))
+    decode_response_data(&json.data)
+        .inspect(|metadata| {
+            activity.report(
+                OffchainReadState::Succeeded {
+                    bytes: metadata.len(),
+                    keccak256: ethers::utils::keccak256(metadata.as_ref()).into(),
+                },
+                Some(status.as_u16()),
+            )
+        })
+        .map_err(|e| {
+            activity.report(OffchainReadState::InvalidResponse, Some(status.as_u16()));
+            Box::new(FetchOutcome::from(*e))
+        })
 }
 
 #[cfg(test)]
@@ -715,7 +1001,7 @@ mod test {
     use axum::{extract::ConnectInfo, http::StatusCode, response::Redirect, routing::get, Router};
     use ethers::types::H160 as EthersH160;
     use futures::future::join_all;
-    use hyperlane_core::{HyperlaneSignerError, Signature as HyperlaneSignature, SignedType, U256};
+    use hyperlane_core::{HyperlaneSignerError, Signature as HyperlaneSignature, U256};
     use hyperlane_ethereum::Signers;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -723,6 +1009,20 @@ mod test {
     };
 
     use super::*;
+
+    #[test]
+    fn offchain_lookup_regex_matches_repeated_reverts() {
+        let regex = OFFCHAIN_LOOKUP_REGEX.as_ref().expect("valid static regex");
+        for _ in 0..3 {
+            assert_eq!(
+                regex
+                    .find("execution reverted: 0xAbCd0123")
+                    .map(|m| m.as_str()),
+                Some("0xAbCd0123")
+            );
+            assert!(regex.find("execution reverted without data").is_none());
+        }
+    }
 
     #[derive(Debug)]
     struct CountingSigner {
@@ -882,7 +1182,154 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_generate_signature_hex() {
+    #[ignore = "requires the local HTTPS CCS + PostgreSQL fixture server (CCS_E2E_FIXTURES)"]
+    async fn ccs_e2e_post_authentication() -> eyre::Result<()> {
+        #[derive(Deserialize)]
+        struct Fixtures {
+            base: String,
+            ca: String,
+            sender: String,
+            cases: Vec<Case>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Case {
+            name: String,
+            lookup_data: String,
+            expected_metadata: String,
+            origin_tx_hash: Option<String>,
+            message_id: H256,
+        }
+        let fixtures: Fixtures =
+            serde_json::from_slice(&std::fs::read(std::env::var("CCS_E2E_FIXTURES")?)?)?;
+        let url = format!("{}/getCallsFromRevealMessage", fixtures.base);
+        let client = Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
+                fixtures.ca,
+            )?)?)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        for case in fixtures
+            .cases
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains("evm"))
+        {
+            let origin_tx_hash = hex::decode(
+                case.origin_tx_hash
+                    .as_deref()
+                    .ok_or_else(|| eyre::eyre!("{} fixture has no originTxHash", case.name))?
+                    .trim_start_matches("0x"),
+            )?;
+            for key_byte in [1u8, 2, 3] {
+                let signer = Signers::Local(ethers::signers::LocalWallet::from_str(&hex::encode(
+                    [key_byte; 32],
+                ))?);
+                let info = OffchainLookup {
+                    sender: EthersH160::from_str(&fixtures.sender)?,
+                    call_data: hex::decode(case.lookup_data.trim_start_matches("0x"))?.into(),
+                    urls: vec![url.clone()],
+                    callback_function: [0; 4],
+                    extra_data: vec![].into(),
+                };
+                // The relayer refuses to sign a reveal without the origin transaction hash.
+                assert_eq!(
+                    CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
+                        Some(&signer),
+                        &info,
+                        &url,
+                        case.message_id,
+                        None,
+                    )
+                    .await,
+                    Err(MetadataBuildError::FailedToBuild(
+                        MISSING_REVEAL_ORIGIN_TX_HASH.to_owned()
+                    )),
+                    "{} signer {key_byte}",
+                    case.name
+                );
+                // A body signed over an empty hash and sent without one.
+                let signature_without_hash = CcipReadIsmMetadataBuilder::generate_signature_hex(
+                    &signer,
+                    &info,
+                    &url,
+                    case.message_id,
+                    &[],
+                )
+                .await?;
+                let signature = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
+                    Some(&signer),
+                    &info,
+                    &url,
+                    case.message_id,
+                    Some(&origin_tx_hash),
+                )
+                .await?
+                .ok_or_else(|| eyre::eyre!("{} reveal lookup was not signed", case.name))?;
+                let allowed =
+                    key_byte != 3 && (!case.name.starts_with("restricted") || key_byte == 2);
+
+                // The origin transaction hash is part of the credentials, so
+                // CCS refuses a body without one before checking the signer.
+                let without_hash = OffchainLookupRequestBody::new_post(
+                    fixtures.sender.clone(),
+                    case.lookup_data.clone(),
+                    Some(signature_without_hash),
+                    None,
+                    case.message_id,
+                );
+                let response = client.post(&url).json(&without_hash).send().await?;
+                assert_eq!(
+                    response.status().as_u16(),
+                    401,
+                    "{} signer {key_byte} without origin_tx_hash",
+                    case.name
+                );
+
+                let body = OffchainLookupRequestBody::new_post(
+                    fixtures.sender.clone(),
+                    case.lookup_data.clone(),
+                    Some(signature),
+                    Some(&origin_tx_hash),
+                    case.message_id,
+                );
+                let response = client.post(&url).json(&body).send().await?;
+                assert_eq!(
+                    response.status().as_u16(),
+                    if allowed { 200 } else { 403 },
+                    "{} signer {key_byte}",
+                    case.name
+                );
+                if allowed {
+                    assert_eq!(
+                        response.json::<OffchainResponse>().await?.data,
+                        case.expected_metadata
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    const MESSAGE_ID: H256 = H256::repeat_byte(0x77);
+    const ORIGIN_TX_HASH: [u8; 32] = [0x88; 32];
+
+    async fn sign(
+        signer: &CountingSigner,
+        info: &OffchainLookup,
+        url: &str,
+    ) -> Result<RequestSignature, MetadataBuildError> {
+        CcipReadIsmMetadataBuilder::generate_signature_hex(
+            signer,
+            info,
+            url,
+            MESSAGE_ID,
+            &ORIGIN_TX_HASH,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_generate_signature_hex() -> eyre::Result<()> {
         // default hardhat key
         let signer = Signers::Local(
             ethers::signers::Wallet::from_str(
@@ -895,38 +1342,83 @@ mod test {
             // from TestCcipReadIsm.sol
             call_data: "callDataToReturn".as_bytes().to_vec().into(),
             // from ccipread.hardhat-test.ts
-            sender: EthersH160::from_str("4ee6ecad1c2dae9f525404de8555724e3c35d07b").unwrap(),
+            sender: EthersH160::from_str("4ee6ecad1c2dae9f525404de8555724e3c35d07b")?,
             urls: vec![url.clone()],
             callback_function: [0, 0, 0, 0],
             extra_data: vec![].into(),
         };
 
-        let signature_hex =
-            CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, &url)
-                .await
-                .unwrap();
+        let before = unix_now()?;
+        let signed = CcipReadIsmMetadataBuilder::generate_signature_hex(
+            &signer,
+            &info,
+            &url,
+            MESSAGE_ID,
+            &ORIGIN_TX_HASH,
+        )
+        .await?;
+        assert!((before..=unix_now()?).contains(&signed.issued_at));
 
         // 65 bytes = 130 hex chars + 2 for 0x
-        assert_eq!(signature_hex.len(), 132);
-        // Get the control from the hardhat test
+        assert_eq!(signed.signature.len(), 132);
+        let hash = OffchainLookupRequest {
+            url: url.as_bytes(),
+            sender: info.sender.into(),
+            call_data: info.call_data.as_ref(),
+            message_id: MESSAGE_ID,
+            origin_tx_hash: &ORIGIN_TX_HASH,
+            issued_at: signed.issued_at,
+        }
+        .signing_hash();
+        let signature = ethers::types::Signature::from_str(&signed.signature)?;
+        let recovered = signature.recover(ethers::utils::hash_message(hash.as_bytes()))?;
+        assert_eq!(H160::from(recovered), signer.eth_address());
+        Ok(())
+    }
+
+    #[test]
+    fn post_body_carries_the_signed_fields_only_with_a_signature() {
+        let signature = RequestSignature {
+            signature: "0xsig".to_owned(),
+            issued_at: 1_700_000_000,
+            reusable_for: CCIP_SIGNATURE_REUSE,
+        };
+        let signed = serde_json::to_value(OffchainLookupRequestBody::new_post(
+            "0xsender".to_owned(),
+            "0xdata".to_owned(),
+            Some(signature),
+            Some(&ORIGIN_TX_HASH),
+            MESSAGE_ID,
+        ))
+        .unwrap();
         assert_eq!(
-            signature_hex,
-            "0x62e58f20c0b7ec4f071835eaf7aa2716707375740774188ecc60e7d91b565f7363deeba366b2609aee6b870ac6504a6cf482f00ecc0e9cbe34422bdcf88a4bd11b"
+            signed,
+            serde_json::json!({
+                "sender": "0xsender",
+                "data": "0xdata",
+                "signature": "0xsig",
+                "origin_tx_hash": bytes_to_hex(&ORIGIN_TX_HASH),
+                "message_id": bytes_to_hex(MESSAGE_ID.as_bytes()),
+                "issued_at": 1_700_000_000u64,
+            })
         );
 
-        // Test the signature is valid
-        let signable = HyperlaneAuthenticatedOffchainLookup {
-            url_template: url.into(),
-            sender: info.sender.into(),
-            call_data: info.call_data.clone().to_vec(),
-        };
-        let signed = SignedType {
-            value: signable,
-            signature: ethers::types::Signature::from_str(&signature_hex)
-                .unwrap()
-                .into(),
-        };
-        assert!(signer.verify(&signed).is_ok());
+        let unsigned = serde_json::to_value(OffchainLookupRequestBody::new_post(
+            "0xsender".to_owned(),
+            "0xdata".to_owned(),
+            None,
+            None,
+            MESSAGE_ID,
+        ))
+        .unwrap();
+        assert_eq!(
+            unsigned,
+            serde_json::json!({
+                "sender": "0xsender",
+                "data": "0xdata",
+                "origin_tx_hash": null,
+            })
+        );
     }
 
     #[tokio::test]
@@ -935,19 +1427,16 @@ mod test {
         let url = "https://cache-reuse.example/lookup";
         let info = test_offchain_lookup(b"cache-reuse", 0x11, url);
 
-        let first = CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, url)
-            .await
-            .unwrap();
-        let second = CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, url)
-            .await
-            .unwrap();
+        let first = sign(&signer, &info, url).await.unwrap();
+        let second = sign(&signer, &info, url).await.unwrap();
 
+        // Including its issue time: the reused request is the one that was signed.
         assert_eq!(first, second);
         assert_eq!(signer.calls(), 1);
     }
 
     #[tokio::test]
-    async fn signature_cache_key_includes_signer_and_signing_hash() {
+    async fn signature_cache_key_includes_signer_and_every_signed_field() {
         let signer = CountingSigner::new(0x20);
         let other_signer = CountingSigner::new(0x21);
         let url = "https://cache-key.example/lookup";
@@ -955,27 +1444,30 @@ mod test {
         let other_data = test_offchain_lookup(b"other-data", 0x22, url);
         let other_sender = test_offchain_lookup(b"cache-key", 0x23, url);
 
-        CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, url)
+        sign(&signer, &info, url).await.unwrap();
+        sign(&signer, &other_data, url).await.unwrap();
+        sign(&signer, &other_sender, url).await.unwrap();
+        sign(&signer, &info, "https://other-url.example/lookup")
             .await
             .unwrap();
-        CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &other_data, url)
+        for (message_id, origin_tx_hash) in [
+            (H256::repeat_byte(0x78), &ORIGIN_TX_HASH[..]),
+            (MESSAGE_ID, &[0x89; 32][..]),
+            (MESSAGE_ID, &[0x88; 64][..]),
+        ] {
+            CcipReadIsmMetadataBuilder::generate_signature_hex(
+                &signer,
+                &info,
+                url,
+                message_id,
+                origin_tx_hash,
+            )
             .await
             .unwrap();
-        CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &other_sender, url)
-            .await
-            .unwrap();
-        CcipReadIsmMetadataBuilder::generate_signature_hex(
-            &signer,
-            &info,
-            "https://other-url.example/lookup",
-        )
-        .await
-        .unwrap();
-        CcipReadIsmMetadataBuilder::generate_signature_hex(&other_signer, &info, url)
-            .await
-            .unwrap();
+        }
+        sign(&other_signer, &info, url).await.unwrap();
 
-        assert_eq!(signer.calls(), 4);
+        assert_eq!(signer.calls(), 7);
         assert_eq!(other_signer.calls(), 1);
     }
 
@@ -985,10 +1477,7 @@ mod test {
         let url = "https://cache-concurrent.example/lookup";
         let info = test_offchain_lookup(b"cache-concurrent", 0x31, url);
 
-        let results = join_all(
-            (0..8).map(|_| CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, url)),
-        )
-        .await;
+        let results = join_all((0..8).map(|_| sign(&signer, &info, url))).await;
 
         assert!(results.iter().all(Result::is_ok));
         assert_eq!(signer.calls(), 1);
@@ -1000,41 +1489,591 @@ mod test {
         let url = "https://cache-error.example/lookup";
         let info = test_offchain_lookup(b"cache-error", 0x41, url);
 
-        assert!(
-            CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, url)
-                .await
-                .is_err()
-        );
-        assert!(
-            CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, url)
-                .await
-                .is_ok()
-        );
-        assert!(
-            CcipReadIsmMetadataBuilder::generate_signature_hex(&signer, &info, url)
-                .await
-                .is_ok()
-        );
+        assert!(sign(&signer, &info, url).await.is_err());
+        assert!(sign(&signer, &info, url).await.is_ok());
+        assert!(sign(&signer, &info, url).await.is_ok());
 
         assert_eq!(signer.calls(), 2);
+    }
+
+    const REVEAL_MESSAGE: &[u8] = b"reveal-message";
+
+    fn reveal_message_id() -> H256 {
+        H256::from(ethers::utils::keccak256(REVEAL_MESSAGE))
+    }
+
+    fn reveal_call_data(message: &[u8]) -> Vec<u8> {
+        [
+            &CCS_REVEAL_LOOKUP_SELECTOR[..],
+            &ethers::abi::encode(&[ethers::abi::Token::Bytes(message.to_vec())]),
+        ]
+        .concat()
+    }
+
+    /// A reveal lookup for `REVEAL_MESSAGE`, whose id is `reveal_message_id()`.
+    fn ccs_reveal_lookup(sender_byte: u8, url: &str) -> OffchainLookup {
+        test_offchain_lookup(&reveal_call_data(REVEAL_MESSAGE), sender_byte, url)
+    }
+
+    #[test]
+    fn signature_reuse_counts_the_time_spent_signing() {
+        let signing_started = Instant::now();
+        let after = |secs| signing_started + Duration::from_secs(secs);
+
+        assert_eq!(
+            signature_reuse_remaining(signing_started, signing_started),
+            CCIP_SIGNATURE_REUSE
+        );
+        assert_eq!(
+            signature_reuse_remaining(signing_started, after(4)),
+            Duration::from_secs(1)
+        );
+        // Signing that outlasts the window leaves nothing to reuse.
+        assert_eq!(
+            signature_reuse_remaining(signing_started, after(5)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            signature_reuse_remaining(signing_started, after(20)),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn signature_cache_keeps_a_signature_only_for_its_remaining_window() {
+        let cache = new_signature_cache();
+        let signature = |reusable_for| RequestSignature {
+            signature: "0xsig".to_owned(),
+            issued_at: 1_700_000_000,
+            reusable_for,
+        };
+        let spent = (H160::repeat_byte(0x01), H256::repeat_byte(0x01));
+        let fresh = (H160::repeat_byte(0x02), H256::repeat_byte(0x02));
+
+        cache.insert(spent, signature(Duration::ZERO)).await;
+        cache.insert(fresh, signature(CCIP_SIGNATURE_REUSE)).await;
+
+        assert_eq!(cache.get(&spent).await, None);
+        assert!(cache.get(&fresh).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn reveal_for_another_message_is_not_signed() {
+        let signer = CountingSigner::new(0x80);
+        let url = "https://post.example/lookup";
+
+        for (name, call_data, message_id) in [
+            (
+                "another message",
+                reveal_call_data(REVEAL_MESSAGE),
+                MESSAGE_ID,
+            ),
+            (
+                "malformed arguments",
+                [&CCS_REVEAL_LOOKUP_SELECTOR[..], &[0x99; 64]].concat(),
+                reveal_message_id(),
+            ),
+            (
+                "no arguments",
+                CCS_REVEAL_LOOKUP_SELECTOR.to_vec(),
+                reveal_message_id(),
+            ),
+        ] {
+            let result = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
+                Some(&signer),
+                &test_offchain_lookup(&call_data, 0x81, url),
+                url,
+                message_id,
+                Some(&ORIGIN_TX_HASH),
+            )
+            .await;
+
+            assert_eq!(
+                result,
+                Err(MetadataBuildError::FailedToBuild(
+                    REVEAL_NOT_FOR_MESSAGE.to_owned()
+                )),
+                "{name}"
+            );
+        }
+        assert_eq!(signer.calls(), 0);
+    }
+
+    #[test]
+    fn ccs_reveal_lookup_selector_matches_the_service_interface() {
+        assert_eq!(
+            CCS_REVEAL_LOOKUP_SELECTOR,
+            ethers::utils::id("getCallsFromRevealMessage(bytes)")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_ccs_reveal_lookups_are_signed() {
+        let signer = CountingSigner::new(0x60);
+        let url = "https://post.example/lookup";
+        let other_selector = [&[0x2b, 0x4b, 0x00, 0xef][..], &[0x99; 64]].concat();
+
+        for info in [
+            test_offchain_lookup(&other_selector, 0x61, url),
+            test_offchain_lookup(&CCS_REVEAL_LOOKUP_SELECTOR[..3], 0x61, url),
+            test_offchain_lookup(b"", 0x61, url),
+        ] {
+            let signature = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
+                Some(&signer),
+                &info,
+                url,
+                MESSAGE_ID,
+                Some(&ORIGIN_TX_HASH),
+            )
+            .await
+            .unwrap();
+            assert_eq!(signature, None);
+        }
+        assert_eq!(signer.calls(), 0);
+
+        let signature = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
+            Some(&signer),
+            &ccs_reveal_lookup(0x61, url),
+            url,
+            reveal_message_id(),
+            Some(&ORIGIN_TX_HASH),
+        )
+        .await
+        .unwrap();
+        assert!(signature.is_some());
+        assert_eq!(signer.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn reveal_signature_requires_the_origin_tx_hash() {
+        let signer = CountingSigner::new(0x70);
+        let url = "https://post.example/lookup";
+
+        let result = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
+            Some(&signer),
+            &ccs_reveal_lookup(0x71, url),
+            url,
+            MESSAGE_ID,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            result,
+            Err(MetadataBuildError::FailedToBuild(
+                MISSING_REVEAL_ORIGIN_TX_HASH.to_owned()
+            ))
+        );
+        assert_eq!(signer.calls(), 0);
     }
 
     #[tokio::test]
     async fn get_request_does_not_generate_signature() {
         let signer = CountingSigner::new(0x50);
         let url = "https://get.example/{data}";
-        let info = test_offchain_lookup(b"get", 0x51, url);
+        let info = ccs_reveal_lookup(0x51, url);
 
         let signature = CcipReadIsmMetadataBuilder::generate_signature_for_post_request(
             Some(&signer),
             &info,
             url,
+            MESSAGE_ID,
+            Some(&ORIGIN_TX_HASH),
         )
         .await
         .unwrap();
 
         assert_eq!(signature, None);
         assert_eq!(signer.calls(), 0);
+    }
+
+    /// A CCIP-read ISM whose `getOffchainVerifyInfo` fails with `revert`.
+    #[derive(Debug)]
+    struct RevertingCcipReadIsm {
+        address: H256,
+        domain: hyperlane_core::HyperlaneDomain,
+        revert: String,
+    }
+
+    impl hyperlane_core::HyperlaneChain for RevertingCcipReadIsm {
+        fn domain(&self) -> &hyperlane_core::HyperlaneDomain {
+            &self.domain
+        }
+
+        fn provider(&self) -> Box<dyn hyperlane_core::HyperlaneProvider> {
+            unimplemented!()
+        }
+    }
+
+    impl hyperlane_core::HyperlaneContract for RevertingCcipReadIsm {
+        fn address(&self) -> H256 {
+            self.address
+        }
+    }
+
+    #[async_trait]
+    impl CcipReadIsm for RevertingCcipReadIsm {
+        async fn get_offchain_verify_info(
+            &self,
+            _message: Vec<u8>,
+        ) -> hyperlane_core::ChainResult<()> {
+            Err(hyperlane_core::ChainCommunicationError::from_other_str(
+                &self.revert,
+            ))
+        }
+    }
+
+    /// Builds the error text an ISM implementation produces from a revert payload.
+    type FormatRevert = fn(&str) -> String;
+
+    /// The destinations whose ISMs surface an `OffchainLookup` revert, each with
+    /// the error text its ISM implementation produces from the revert payload.
+    fn ccip_read_destinations() -> Vec<(hyperlane_core::HyperlaneDomain, FormatRevert)> {
+        use hyperlane_core::{
+            HyperlaneDomain, HyperlaneDomainProtocol, HyperlaneDomainTechnicalStack,
+            HyperlaneDomainType, KnownHyperlaneDomain,
+        };
+        vec![
+            (
+                HyperlaneDomain::Known(KnownHyperlaneDomain::Ethereum),
+                |payload| format!("execution reverted: {payload}"),
+            ),
+            (
+                // `TronCcipReadIsm` returns the revert payload as a bare "0x{hex}" error.
+                HyperlaneDomain::Unknown {
+                    domain_id: 728126428,
+                    domain_name: "tron".to_owned(),
+                    domain_type: HyperlaneDomainType::Mainnet,
+                    domain_protocol: HyperlaneDomainProtocol::Tron,
+                    domain_technical_stack: HyperlaneDomainTechnicalStack::Other,
+                },
+                str::to_owned,
+            ),
+        ]
+    }
+
+    /// The only host [`lookup_with_call_data`] allows. It resolves to a loopback
+    /// address, so a request to it fails without leaving the machine.
+    const ALLOWED_LOOKUP_HOST: &str = "localhost";
+    const ALLOWED_LOOKUP_URL: &str = "https://localhost/lookup";
+    const DISALLOWED_LOOKUP_URL: &str = "https://ccs.example/lookup";
+
+    /// Fetches metadata from the ISM at `ism` on `domain`, whose lookup names
+    /// `sender`, `urls` and `call_data`, and returns its error and read states.
+    async fn lookup_with_call_data(
+        domain: hyperlane_core::HyperlaneDomain,
+        format_revert: FormatRevert,
+        ism: H256,
+        sender: EthersH160,
+        urls: Vec<String>,
+        call_data: Vec<u8>,
+        origin_tx_hash: Option<hyperlane_core::H512>,
+    ) -> (MetadataBuildError, Vec<String>) {
+        use crate::test_utils::mock_base_builder::build_mock_base_builder;
+        use ethers::abi::AbiEncode;
+
+        let mut base = build_mock_base_builder(domain.clone(), domain.clone());
+        base.responses.ccip_read_allowed_domains = vec![ALLOWED_LOOKUP_HOST.to_owned()];
+        let base = Arc::new(base);
+        *base.responses.origin_tx_hash.lock().expect("lock") = origin_tx_hash;
+        let lookup = OffchainLookup {
+            sender,
+            urls,
+            call_data: call_data.into(),
+            callback_function: [0; 4],
+            extra_data: Default::default(),
+        };
+        base.responses
+            .build_ccip_read_ism
+            .lock()
+            .expect("lock")
+            .push_back(Ok(Box::new(RevertingCcipReadIsm {
+                address: ism,
+                domain,
+                revert: format_revert(&bytes_to_hex(&lookup.encode())),
+            })));
+        let builder = CcipReadIsmMetadataBuilder::new(MessageMetadataBuilder {
+            node_id: "test-root".to_owned(),
+            base: base.clone(),
+            app_context: None,
+            root_ism: ism,
+            signature_polling: false,
+            signature_poll_retry: None,
+            max_ism_depth: 5,
+            max_ism_count: 10,
+        });
+
+        let error = fetch_metadata(&builder, ism, &HyperlaneMessage::default())
+            .await
+            .expect_err("the lookup is not served");
+
+        let activities = base.requests.activities.lock().expect("lock");
+        let states = activities
+            .iter()
+            .map(|(_, activity)| {
+                serde_json::to_value(activity).expect("serialize")["state"].to_string()
+            })
+            .collect();
+        (error, states)
+    }
+
+    /// An ISM address, widened to 32 bytes, and the same address as a lookup sender.
+    fn queried_ism() -> (H256, EthersH160) {
+        let address: EthersH160 = "4ee6ecad1c2dae9f525404de8555724e3c35d07b"
+            .parse()
+            .expect("address");
+        (H256::from(address), address)
+    }
+
+    #[tokio::test]
+    async fn reveal_post_without_origin_tx_hash_is_not_signed_or_sent() {
+        let (ism, sender) = queried_ism();
+        for (domain, format_revert) in ccip_read_destinations() {
+            let name = domain.name().to_owned();
+            // The mock base builder has no origin transaction hash for the message.
+            let (error, states) = lookup_with_call_data(
+                domain,
+                format_revert,
+                ism,
+                sender,
+                vec![ALLOWED_LOOKUP_URL.to_owned()],
+                [&CCS_REVEAL_LOOKUP_SELECTOR[..], &[0x99; 64]].concat(),
+                None,
+            )
+            .await;
+
+            // Refused after URL validation, before signing and the request.
+            assert_eq!(error, MetadataBuildError::CouldNotFetch, "{name}");
+            assert_eq!(states, vec!["\"origin_transaction_missing\""], "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reveal_post_for_another_message_is_reported_and_not_signed_or_sent() {
+        let (ism, sender) = queried_ism();
+        let (domain, format_revert) = ccip_read_destinations()
+            .into_iter()
+            .next()
+            .expect("an EVM destination");
+        let delivered = RawHyperlaneMessage::from(&HyperlaneMessage::default());
+        let urls = vec![ALLOWED_LOOKUP_URL.to_owned()];
+        let origin_tx_hash = Some(hyperlane_core::H512::repeat_byte(0x88));
+
+        // The lookups are read for `HyperlaneMessage::default()`.
+        let (error, states) = lookup_with_call_data(
+            domain.clone(),
+            format_revert,
+            ism,
+            sender,
+            urls.clone(),
+            reveal_call_data(REVEAL_MESSAGE),
+            origin_tx_hash,
+        )
+        .await;
+        assert_eq!(error, MetadataBuildError::CouldNotFetch);
+        // Refused after URL validation, before signing and the request.
+        assert_eq!(states, vec!["\"reveal_not_for_message\""]);
+
+        let (_, states) = lookup_with_call_data(
+            domain,
+            format_revert,
+            ism,
+            sender,
+            urls,
+            reveal_call_data(&delivered),
+            origin_tx_hash,
+        )
+        .await;
+        // The delivered message's reveal goes on to the request, which fails
+        // because the allowed host resolves to a loopback address.
+        assert_eq!(states, vec!["\"request_failed\""]);
+    }
+
+    #[tokio::test]
+    async fn refused_reveal_post_to_a_disallowed_host_is_not_allowed() {
+        let (ism, sender) = queried_ism();
+        let (domain, format_revert) = ccip_read_destinations()
+            .into_iter()
+            .next()
+            .expect("an EVM destination");
+        let cases = [
+            (
+                None,
+                vec!["\"origin_transaction_missing\"", "\"domain_not_allowed\""],
+            ),
+            (
+                Some(hyperlane_core::H512::repeat_byte(0x88)),
+                vec!["\"domain_not_allowed\""],
+            ),
+        ];
+        for (origin_tx_hash, expected_states) in cases {
+            // The lookups are read for `HyperlaneMessage::default()`.
+            let (error, states) = lookup_with_call_data(
+                domain.clone(),
+                format_revert,
+                ism,
+                sender,
+                vec![DISALLOWED_LOOKUP_URL.to_owned()],
+                reveal_call_data(REVEAL_MESSAGE),
+                origin_tx_hash,
+            )
+            .await;
+
+            // The allowlist rejects the host before the reveal is checked, so
+            // the message is not retried.
+            assert_eq!(error, MetadataBuildError::CcipReadNotAllowed);
+            assert_eq!(states, expected_states);
+        }
+    }
+
+    #[tokio::test]
+    async fn reveal_get_without_origin_tx_hash_is_still_tried() {
+        let (ism, sender) = queried_ism();
+        let (domain, format_revert) = ccip_read_destinations()
+            .into_iter()
+            .next()
+            .expect("an EVM destination");
+        // The mock base builder has no origin transaction hash for the message.
+        let (_, states) = lookup_with_call_data(
+            domain,
+            format_revert,
+            ism,
+            sender,
+            vec![
+                ALLOWED_LOOKUP_URL.to_owned(),
+                "https://127.0.0.1/lookup/{data}".to_owned(),
+            ],
+            [&CCS_REVEAL_LOOKUP_SELECTOR[..], &[0x99; 64]].concat(),
+            None,
+        )
+        .await;
+
+        // The POST is skipped; the unsigned GET goes on to URL validation.
+        assert_eq!(
+            states,
+            vec!["\"origin_transaction_missing\"", "\"url_rejected\""]
+        );
+    }
+
+    #[test]
+    fn activity_distinguishes_pending_and_bad_responses_without_exposing_bodies() {
+        use crate::test_utils::mock_base_builder::MockBaseMetadataBuilder;
+        let base = Arc::new(MockBaseMetadataBuilder::default());
+        let builder = CcipReadIsmMetadataBuilder::new(MessageMetadataBuilder {
+            node_id: "test-root".to_owned(),
+            base: base.clone(),
+            app_context: None,
+            root_ism: H256::repeat_byte(1),
+            signature_polling: false,
+            signature_poll_retry: None,
+            max_ism_depth: 5,
+            max_ism_count: 10,
+        });
+        let message = HyperlaneMessage::default();
+        let gateway = OffchainReadGateway::from_template("https://user:private-password@lookup.example:8443/%7Bsender%7D/{data}?token=private-password#private-password").expect("HTTP gateway template");
+        let activity = ReadActivity {
+            builder: &builder,
+            message: &message,
+            ism: H256::repeat_byte(1),
+            endpoint: Some(0),
+            gateway: Some(&gateway),
+            attempt: 1,
+        };
+        for (status, body, expected) in [
+            (200, r#"{"status":"pending"}"#, "pending"),
+            (404, r#"{"error":"CCTP attestation not found"}"#, "pending"),
+            (
+                404,
+                r#"{"error":"private-password in upstream response"}"#,
+                "invalid_response",
+            ),
+            (
+                401,
+                "private-password in malformed JSON",
+                "invalid_response",
+            ),
+            (200, r#"{"data":"private-password"}"#, "invalid_response"),
+        ] {
+            base.requests
+                .activities
+                .lock()
+                .expect("activity lock")
+                .clear();
+            let result = decode_offchain_response(
+                &activity,
+                reqwest::StatusCode::from_u16(status).expect("status"),
+                body,
+            );
+            if expected == "pending" {
+                assert!(
+                    matches!(result, Err(outcome) if matches!(*outcome, FetchOutcome::Pending(code) if code == status))
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(outcome) if matches!(*outcome, FetchOutcome::Failed(_)))
+                );
+            }
+            let events = base.requests.activities.lock().expect("activity lock");
+            assert_eq!(events.len(), 1);
+            let (id, event) = events.first().expect("event");
+            assert_eq!(*id, message.id());
+            let event = serde_json::to_value(event).expect("serialize");
+            assert_eq!(event["state"], expected);
+            assert_eq!(event["http_status"], status);
+            assert_eq!(event["attempt"], 1);
+            assert_eq!(event["hostname"], "lookup.example");
+            assert_eq!(
+                event["url_template"],
+                "https://lookup.example:8443/%7bsender%7d/{data}"
+            );
+            assert!(!event.to_string().contains("private-password"));
+        }
+        base.requests
+            .activities
+            .lock()
+            .expect("activity lock")
+            .clear();
+        for attempt in 1..=11 {
+            let retry = ReadActivity {
+                attempt,
+                ..activity
+            };
+            assert!(decode_offchain_response(
+                &retry,
+                reqwest::StatusCode::OK,
+                r#"{"status":"pending"}"#
+            )
+            .is_err());
+        }
+        assert_eq!(
+            base.requests
+                .activities
+                .lock()
+                .expect("activity lock")
+                .len(),
+            1
+        );
+        let final_attempt = ReadActivity {
+            attempt: 11,
+            ..activity
+        };
+        assert!(decode_offchain_response(
+            &final_attempt,
+            reqwest::StatusCode::OK,
+            r#"{"data":"0x1234"}"#
+        )
+        .is_ok());
+        let events = base.requests.activities.lock().expect("activity lock");
+        assert_eq!(events.len(), 2);
+        let outcome = serde_json::to_value(&events[1].1).expect("serialize outcome");
+        assert_eq!(outcome["state"], "succeeded");
+        assert_eq!(outcome["attempt"], 11);
+        assert_eq!(outcome["http_status"], 200);
+        assert_eq!(outcome["result"]["bytes"], 2);
+        assert_eq!(
+            outcome["result"]["keccak256"],
+            bytes_to_hex(&ethers::utils::keccak256([0x12, 0x34]))
+        );
     }
 
     #[test]
@@ -1151,6 +2190,33 @@ mod test {
                 .err()
                 .expect("invalid prefixed hex must be rejected without panicking");
             assert!(err.to_string().contains("Failed to decode hex"));
+        }
+    }
+
+    #[test]
+    fn ccip_read_requires_an_exact_allowed_domain() {
+        let allowed = ["Lookup.Example".to_owned(), "8.8.8.8".to_owned()];
+        let url = "https://lookup.example/metadata";
+        assert!(allowed_ccip_url(url, &allowed).is_ok());
+        let (state, error) = allowed_ccip_url(url, &[]).unwrap_err();
+        assert_eq!(state, OffchainReadState::DomainNotAllowed);
+        assert!(matches!(*error, MetadataBuildError::FailedToBuild(reason)
+            if reason == "CCIP-read host lookup.example is not in ccipReadAllowedDomains"));
+        for url in [
+            "https://sub.lookup.example/",
+            "https://lookup.example.other/",
+            "https://other.example/lookup.example",
+        ] {
+            let (state, _) = allowed_ccip_url(url, &allowed).unwrap_err();
+            assert_eq!(state, OffchainReadState::DomainNotAllowed, "{url}");
+        }
+        for url in [
+            "http://lookup.example/metadata",
+            "https://8.8.8.8/",
+            "https://127.0.0.1/",
+        ] {
+            let (state, _) = allowed_ccip_url(url, &allowed).unwrap_err();
+            assert_eq!(state, OffchainReadState::UrlRejected, "{url}");
         }
     }
 

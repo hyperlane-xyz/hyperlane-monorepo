@@ -9,7 +9,7 @@ use hyperlane_core::identifiers::UniqueIdentifier;
 use hyperlane_core::KnownHyperlaneDomain;
 
 use crate::adapter::chains::ethereum::NonceDb;
-use crate::adapter::{AdaptsChain, GasLimit, TxBuildingResult};
+use crate::adapter::{AdaptsChain, TxBuildingResult};
 use crate::dispatcher::{DispatcherMetrics, PayloadDb, TransactionDb};
 use crate::error::LanderError;
 use crate::payload::{FullPayload, PayloadDetails, PayloadStatus};
@@ -21,7 +21,6 @@ mockall::mock! {
 
     #[async_trait]
     impl AdaptsChain for Adapter {
-        async fn estimate_gas_limit(&self, payload: &FullPayload) -> Result<Option<GasLimit>, LanderError>;
         async fn build_transactions(&self, payloads: &[FullPayload]) -> Vec<TxBuildingResult>;
         async fn simulate_tx(&self, tx: &mut Transaction) -> Result<Vec<PayloadDetails>, LanderError>;
         async fn estimate_tx(&self, tx: &mut Transaction) -> Result<(), LanderError>;
@@ -30,11 +29,10 @@ mockall::mock! {
         async fn tx_status(&self, tx: &Transaction) -> Result<TransactionStatus, LanderError>;
         async fn tx_ready_for_resubmission(&self, _tx: &Transaction) -> bool;
         async fn reverted_payloads(&self, tx: &Transaction) -> Result<Vec<PayloadDetails>, LanderError>;
+        async fn payload_delivered(&self, payload: &PayloadDetails) -> Result<bool, LanderError>;
         fn estimated_block_time(&self) -> &std::time::Duration;
         fn max_batch_size(&self) -> u32;
         fn update_vm_specific_metrics(&self, _tx: &Transaction, _metrics: &DispatcherMetrics);
-        async fn nonce_gap_exists(&self) -> bool;
-        async fn replace_tx(&self, _tx: &Transaction) -> Result<(), LanderError>;
         fn reprocess_txs_poll_rate(&self) -> Option<std::time::Duration>;
         async fn get_reprocess_txs(&self) -> Result<Vec<Transaction>, LanderError>;
         async fn post_finalized(&self) -> Result<(), LanderError>;

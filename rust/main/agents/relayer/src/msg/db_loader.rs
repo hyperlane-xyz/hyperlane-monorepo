@@ -8,7 +8,6 @@ use std::{
 
 use async_trait::async_trait;
 use derive_new::new;
-use ethers::utils::hex;
 use eyre::Result;
 use hyperlane_base::{
     broadcast::IndexingNotification,
@@ -19,12 +18,17 @@ use hyperlane_core::{HyperlaneDomain, HyperlaneMessage, QueueOperation, H256};
 use parking_lot::Mutex;
 use prometheus::{HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec};
 use tokio::sync::mpsc::{error::TryRecvError, error::TrySendError, Receiver, Sender};
-use tracing::{debug, instrument, trace};
+use tracing::{debug, info, instrument, trace};
 
 use super::{
-    blacklist::AddressBlacklist, metadata::AppContextClassifier, pending_message::*,
+    blacklist::AddressBlacklist,
+    message_filters::{MessageFilters, Rejection},
+    metadata::AppContextClassifier,
+    pending_message::*,
+    runtime_denylist::RuntimeDenylist,
     QueueOperationBatch,
 };
+use crate::message_activity::FilterReason;
 use crate::{db_loader::DbLoaderExt, settings::matching_list::MatchingList};
 
 const LEGACY_MIGRATION_BATCH_SIZE: usize = 256;
@@ -35,20 +39,22 @@ const DESTINATION_OUTCOME_ALREADY_LOADED: &str = "already_loaded";
 const DESTINATION_OUTCOME_NOT_WHITELISTED: &str = "not_whitelisted";
 const DESTINATION_OUTCOME_MESSAGE_BLACKLISTED: &str = "message_blacklisted";
 const DESTINATION_OUTCOME_ADDRESS_BLACKLISTED: &str = "address_blacklisted";
+const DESTINATION_OUTCOME_RUNTIME_DENYLISTED: &str = "runtime_denylisted";
 const DESTINATION_OUTCOME_MISSING_CONTEXT: &str = "missing_context";
 const DESTINATION_OUTCOME_RETRY_INELIGIBLE: &str = "retry_ineligible";
 const DESTINATION_OUTCOME_QUEUED: &str = "queued";
+const LOGGED_DENIALS_CAPACITY: u64 = 100_000;
+/// A denied message is logged again at most once a day.
+const LOGGED_DENIALS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Finds unprocessed messages from an origin and submits them through a channel
 /// for to the appropriate destination.
 #[allow(clippy::too_many_arguments)]
 pub struct MessageDbLoader {
-    /// A matching list of messages that should be whitelisted.
-    message_whitelist: Arc<MatchingList>,
-    /// A matching list of messages that should be blacklisted.
-    message_blacklist: Arc<MatchingList>,
-    /// Addresses that messages may not interact with.
-    address_blacklist: Arc<AddressBlacklist>,
+    /// Whitelist and blacklists, static and runtime.
+    filters: MessageFilters,
+    /// Denylist version last seen, to rescan skipped messages when it changes.
+    runtime_denylist_version: u64,
     metrics: MessageDbLoaderMetrics,
     /// channel for each destination chain to send operations (i.e. message
     /// submissions) to
@@ -66,6 +72,10 @@ pub struct MessageDbLoader {
     destination_scan_pending: bool,
     max_retries: u32,
     index_notifications: Option<Receiver<IndexingNotification>>,
+    /// Denied messages already logged, for all destinations. Created on the
+    /// first denial, so a loader that never denies anything allocates none.
+    logged_denials: Option<LoggedDenials>,
+    logged_denials_ttl: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +83,23 @@ enum IndexDirection {
     High,
     Low,
     Reconsider,
+}
+
+/// Denied messages already logged. Bounded by size and age: a message can
+/// leave the pending index (e.g. delivered elsewhere) without the loader
+/// seeing it again, so entries can't rely on being removed.
+#[derive(Debug)]
+struct LoggedDenials(moka::future::Cache<H256, FilterReason>);
+
+impl LoggedDenials {
+    fn new(ttl: Duration) -> Self {
+        Self(
+            moka::future::Cache::builder()
+                .max_capacity(LOGGED_DENIALS_CAPACITY)
+                .time_to_live(ttl)
+                .build(),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -85,6 +112,8 @@ struct DestinationIndexIterator {
     reconsider_nonces: BTreeSet<u32>,
     low_range_reopen_pending: bool,
     loaded_messages: Arc<Mutex<HashSet<H256>>>,
+    /// Nonces of denylist-dropped messages, handed back on release.
+    released_for_reconsideration: Arc<Mutex<Vec<u32>>>,
 }
 
 impl DestinationIndexIterator {
@@ -98,6 +127,7 @@ impl DestinationIndexIterator {
             reconsider_nonces: BTreeSet::new(),
             low_range_reopen_pending: false,
             loaded_messages: Default::default(),
+            released_for_reconsideration: Default::default(),
         }
     }
 
@@ -422,9 +452,9 @@ impl Debug for MessageDbLoader {
         write!(
             f,
             "MessageDbLoader {{ message_whitelist: {:?}, message_blacklist: {:?}, address_blacklist: {:?}, migration_iterator: {:?}, destination_iterators: {:?}}}",
-            self.message_whitelist,
-            self.message_blacklist,
-            self.address_blacklist,
+            self.filters.whitelist,
+            self.filters.blacklist,
+            self.filters.address_blacklist,
             self.migration_iterator,
             self.destination_iterators,
         )
@@ -446,6 +476,8 @@ impl DbLoaderExt for MessageDbLoader {
     /// One round of processing, extracted from infinite work loop for
     /// testing purposes.
     async fn tick(&mut self) -> Result<()> {
+        self.check_runtime_denylist_version();
+        self.reconsider_released_messages();
         self.drain_index_notifications()?;
         let migration_was_active = self.migration_iterator.is_some();
         self.migrate_legacy_batch().await?;
@@ -540,9 +572,13 @@ impl MessageDbLoader {
             .map(|destination| DestinationIndexIterator::new(destination, highest_seen_nonce))
             .collect();
         Ok(Self {
-            message_whitelist,
-            message_blacklist,
-            address_blacklist,
+            filters: MessageFilters {
+                whitelist: message_whitelist,
+                blacklist: message_blacklist,
+                address_blacklist,
+                runtime_denylist: Default::default(),
+            },
+            runtime_denylist_version: 0,
             metrics,
             send_channels,
             destination_ctxs,
@@ -555,7 +591,71 @@ impl MessageDbLoader {
             destination_scan_pending: true,
             max_retries,
             index_notifications: None,
+            logged_denials: None,
+            logged_denials_ttl: LOGGED_DENIALS_TTL,
         })
+    }
+
+    /// Log a denied message at info the first time this loader skips it, so
+    /// "why isn't this relayed" is answerable from default logs without
+    /// re-logging on every rescan.
+    /// `detail` is what matched: a runtime rule's reason, or a blacklisted
+    /// address.
+    async fn log_denial_once(
+        &mut self,
+        message: &HyperlaneMessage,
+        list: FilterReason,
+        detail: Option<&str>,
+    ) {
+        let message_id = message.id();
+        let ttl = self.logged_denials_ttl;
+        let logged = &self
+            .logged_denials
+            .get_or_insert_with(|| LoggedDenials::new(ttl))
+            .0;
+        if logged.get(&message_id).await != Some(list) {
+            logged.insert(message_id, list).await;
+            // Admission scans revisit retained history on startup and rescan. Keep
+            // these decisions in logs/metrics, not the message activity database.
+            info!(
+                ?message_id,
+                origin = message.origin,
+                destination = message.destination,
+                nonce = message.nonce,
+                list = ?list,
+                detail,
+                "Message denied, not relaying"
+            );
+        }
+    }
+
+    pub fn set_runtime_denylist(&mut self, runtime_denylist: Arc<RuntimeDenylist>) {
+        self.runtime_denylist_version = runtime_denylist.version();
+        self.filters.runtime_denylist = runtime_denylist;
+    }
+
+    /// Revisit messages dropped by the denylist once their guard is released,
+    /// in case their rule went away meanwhile.
+    fn reconsider_released_messages(&mut self) {
+        for iterator in &mut self.destination_iterators {
+            let released = std::mem::take(&mut *iterator.released_for_reconsideration.lock());
+            if !released.is_empty() {
+                self.destination_scan_pending = true;
+            }
+            for nonce in released {
+                iterator.reconsider(nonce);
+            }
+        }
+    }
+
+    /// Rescan when runtime rules change, so messages skipped under a removed
+    /// rule are loaded again.
+    fn check_runtime_denylist_version(&mut self) {
+        let version = self.filters.runtime_denylist.version();
+        if version != self.runtime_denylist_version {
+            self.runtime_denylist_version = version;
+            self.request_low_range_reopens();
+        }
     }
 
     pub fn set_index_notifications(
@@ -839,7 +939,15 @@ impl MessageDbLoader {
                 .loaded_messages
                 .clone(),
             self.db.clone(),
-        ) else {
+        )
+        .map(|guard| {
+            guard.with_reconsideration(
+                nonce,
+                self.destination_iterators[iterator_index]
+                    .released_for_reconsideration
+                    .clone(),
+            )
+        }) else {
             self.metrics
                 .record_destination_outcome(DESTINATION_OUTCOME_ALREADY_LOADED);
             self.destination_iterators[iterator_index].advance(direction, nonce);
@@ -848,31 +956,43 @@ impl MessageDbLoader {
 
         DirectionalNonceIterator::update_max_nonce_gauge(&message, &self.metrics);
         // Retain disqualified entries so restart or configuration changes reconsider them.
-        if !self.message_whitelist.msg_matches(&message, true) {
-            self.metrics
-                .record_destination_outcome(DESTINATION_OUTCOME_NOT_WHITELISTED);
-            debug!(?message, "Message not whitelisted, skipping");
+        if let Some(rejection) = self.filters.rejection(&message).await {
+            match rejection {
+                Rejection::NotWhitelisted => {
+                    self.metrics
+                        .record_destination_outcome(DESTINATION_OUTCOME_NOT_WHITELISTED);
+                    debug!(?message, "Message not whitelisted, skipping");
+                }
+                Rejection::Blacklisted => {
+                    self.metrics
+                        .record_destination_outcome(DESTINATION_OUTCOME_MESSAGE_BLACKLISTED);
+                    self.log_denial_once(&message, FilterReason::MessageBlacklisted, None)
+                        .await;
+                }
+                Rejection::AddressBlacklisted(address) => {
+                    self.metrics
+                        .record_destination_outcome(DESTINATION_OUTCOME_ADDRESS_BLACKLISTED);
+                    self.log_denial_once(
+                        &message,
+                        FilterReason::AddressBlacklisted,
+                        Some(&address),
+                    )
+                    .await;
+                }
+                Rejection::RuntimeDenylisted(reason)
+                | Rejection::OriginSignerDenylisted(reason) => {
+                    self.metrics
+                        .record_destination_outcome(DESTINATION_OUTCOME_RUNTIME_DENYLISTED);
+                    self.log_denial_once(&message, FilterReason::RuntimeDenylisted, Some(&reason))
+                        .await;
+                }
+            }
             self.destination_iterators[iterator_index].advance(direction, nonce);
             return Ok(true);
         }
-        if self.message_blacklist.msg_matches(&message, false) {
-            self.metrics
-                .record_destination_outcome(DESTINATION_OUTCOME_MESSAGE_BLACKLISTED);
-            debug!(?message, "Message blacklisted, skipping");
-            self.destination_iterators[iterator_index].advance(direction, nonce);
-            return Ok(true);
-        }
-        if let Some(blacklisted_address) = self.address_blacklist.find_blacklisted_address(&message)
-        {
-            self.metrics
-                .record_destination_outcome(DESTINATION_OUTCOME_ADDRESS_BLACKLISTED);
-            debug!(
-                ?message,
-                blacklisted_address = hex::encode(blacklisted_address),
-                "Message involves blacklisted address, skipping"
-            );
-            self.destination_iterators[iterator_index].advance(direction, nonce);
-            return Ok(true);
+        // Passed every list, so log again if it's denied later.
+        if let Some(logged) = &self.logged_denials {
+            logged.0.invalidate(&message.id()).await;
         }
         let Some(destination_msg_ctx) = self.destination_ctxs.get(&destination) else {
             self.metrics

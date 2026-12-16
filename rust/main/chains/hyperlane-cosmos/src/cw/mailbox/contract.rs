@@ -199,7 +199,7 @@ impl Mailbox for CwMailbox {
     async fn process_calldata(
         &self,
         _message: &HyperlaneMessage,
-        metadata: &Metadata,
+        _metadata: &Metadata,
     ) -> ChainResult<Vec<u8>> {
         todo!() // not required
     }

@@ -5,10 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::panic)]
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::HashMap;
-
-use ethers::abi::FunctionExt;
-use ethers::prelude::{abi, Lazy, Middleware};
+use ethers::prelude::Middleware;
 
 pub use self::{config::*, contracts::*, ism::*, rpc_clients::*, signer::*};
 
@@ -35,9 +32,3 @@ mod tx;
 mod contracts;
 #[allow(clippy::unwrap_used)]
 mod interfaces;
-
-fn extract_fn_map(abi: &'static Lazy<abi::Abi>) -> HashMap<Vec<u8>, &'static str> {
-    abi.functions()
-        .map(|f| (f.selector().to_vec(), f.name.as_str()))
-        .collect()
-}

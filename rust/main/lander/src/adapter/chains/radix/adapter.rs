@@ -35,7 +35,7 @@ use crate::adapter::chains::radix::transaction::{Precursor, TransactionFactory};
 use crate::{
     adapter::{
         chains::radix::{conf::create_signer, VisibleComponents},
-        AdaptsChain, GasLimit, RadixTxPrecursor, TxBuildingResult,
+        AdaptsChain, RadixTxPrecursor, TxBuildingResult,
     },
     payload::PayloadDetails,
     transaction::Transaction,
@@ -308,13 +308,6 @@ impl RadixAdapter {
 
 #[async_trait::async_trait]
 impl AdaptsChain for RadixAdapter {
-    async fn estimate_gas_limit(
-        &self,
-        _payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError> {
-        todo!()
-    }
-
     async fn build_transactions(&self, payloads: &[FullPayload]) -> Vec<TxBuildingResult> {
         let mut build_txs = Vec::new();
         for full_payload in payloads {
@@ -493,12 +486,4 @@ impl AdaptsChain for RadixAdapter {
     }
 
     fn update_vm_specific_metrics(&self, _tx: &Transaction, _metrics: &DispatcherMetrics) {}
-
-    async fn nonce_gap_exists(&self) -> bool {
-        false
-    }
-
-    async fn replace_tx(&self, _tx: &Transaction) -> Result<(), LanderError> {
-        Ok(())
-    }
 }

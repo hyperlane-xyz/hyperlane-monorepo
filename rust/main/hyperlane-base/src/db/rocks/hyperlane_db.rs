@@ -16,7 +16,7 @@ use hyperlane_core::{
     HyperlaneBackwardCursorStore, HyperlaneDomain, HyperlaneLogStore, HyperlaneMessage,
     HyperlaneSequenceAwareIndexerStoreReader, HyperlaneWatermarkedLogStore, Indexed,
     InterchainGasExpenditure, InterchainGasPayment, InterchainGasPaymentMeta, LogMeta,
-    MerkleTreeInsertion, PendingOperationStatus, H256, H512,
+    MerkleTreeInsertion, PendingOperationStatus, SequenceCoverage, H256, H512,
 };
 
 use crate::db::{
@@ -26,7 +26,7 @@ use crate::db::{
     HyperlaneDb,
 };
 
-use super::{DbError, TypedDB, DB};
+use super::{DbError, GasPaymentSequenceConflict, TypedDB, DB};
 
 // these keys MUST not be given multiple uses in case multiple agents are
 // started with the same database and domain.
@@ -102,6 +102,16 @@ impl HyperlaneRocksDB {
     /// Get the domain this database is scoped to
     pub fn domain(&self) -> &HyperlaneDomain {
         &self.0
+    }
+
+    /// Advance the existing gas restart block after storing a WebSocket gas event.
+    pub fn advance_observed_gas_height(&self, height: u32) -> DbResult<()> {
+        let previous: Option<u32> =
+            self.retrieve_decodable("", LATEST_INDEXED_GAS_PAYMENT_BLOCK)?;
+        if previous.is_none_or(|previous| height > previous) {
+            self.store_encodable("", LATEST_INDEXED_GAS_PAYMENT_BLOCK, &height)?;
+        }
+        Ok(())
     }
 
     fn retrieve_backward_cursor_progress(
@@ -472,14 +482,15 @@ impl HyperlaneRocksDB {
                     return Ok(false);
                 }
                 (None, None) => {}
-                (Some(_), _) => {
-                    return Err(DbError::Other(format!(
-                        "Gas payment sequence {sequence} conflicts with stored payment"
-                    )));
-                }
-                (None, Some(_)) => {
-                    return Err(DbError::Other(format!(
-                        "Gas payment sequence {sequence} has block metadata without a payment"
+                (stored, stored_block) => {
+                    return Err(DbError::GasPaymentSequenceConflict(Box::new(
+                        GasPaymentSequenceConflict {
+                            sequence,
+                            stored,
+                            stored_block,
+                            incoming: payment,
+                            incoming_block: log_meta.block_number,
+                        },
                     )));
                 }
             }
@@ -705,6 +716,40 @@ mod pending_index_tests {
 
     use super::*;
     use crate::db::rocks::test_utils::run_test_db;
+
+    #[tokio::test]
+    async fn zero_dispatch_tx_id_is_never_stored() {
+        run_test_db(|raw_db| async move {
+            let db = HyperlaneRocksDB::new(&HyperlaneDomain::new_test_domain("origin"), raw_db);
+            let message = message(7, 10);
+            let meta = |transaction_id| LogMeta {
+                address: H256::from_low_u64_be(1),
+                block_number: 1,
+                block_hash: H256::from_low_u64_be(1),
+                transaction_id,
+                transaction_index: 0,
+                log_index: 0.into(),
+            };
+            let stored = || {
+                db.retrieve_dispatched_tx_hash_by_message_id(&message.id())
+                    .unwrap()
+            };
+            for (transaction_id, expected) in [
+                // Zero is never written.
+                (H512::zero(), None),
+                (H512::from_low_u64_be(2), Some(H512::from_low_u64_be(2))),
+                // Re-indexing with Sealevel basic metadata keeps the known ID.
+                (H512::zero(), Some(H512::from_low_u64_be(2))),
+                // A nonzero ID still replaces it.
+                (H512::from_low_u64_be(3), Some(H512::from_low_u64_be(3))),
+            ] {
+                let logs = [(Indexed::new(message.clone()), meta(transaction_id))];
+                db.store_logs(&logs).await.unwrap();
+                assert_eq!(stored(), expected);
+            }
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn highest_message_nonce_ignores_overlapping_message_keys() {
@@ -1035,10 +1080,17 @@ impl HyperlaneLogStore<HyperlaneMessage> for HyperlaneRocksDB {
             if stored_message {
                 stored = stored.saturating_add(1);
             }
-            self.store_dispatched_tx_hash_by_message_id(
-                &message.inner().id(),
-                &meta.transaction_id,
-            )?;
+            // Sealevel's basic log metadata carries a zero transaction ID, which
+            // parity backfill and CCIP-read treat as absent. Never write it, so it cannot
+            // replace a known ID (e.g. backfilled from the scraper); a nonzero ID
+            // still replaces it. Sealevel relayer indexing is finalized, so a kept
+            // ID is never orphaned by a reorg re-index.
+            if meta.transaction_id != H512::zero() {
+                self.store_dispatched_tx_hash_by_message_id(
+                    &message.inner().id(),
+                    &meta.transaction_id,
+                )?;
+            }
         }
         if stored > 0 {
             debug!(messages = stored, "Wrote new messages to database");
@@ -1073,12 +1125,9 @@ impl HyperlaneLogStore<InterchainGasPayment> for HyperlaneRocksDB {
         &self,
         payments: &[(Indexed<InterchainGasPayment>, LogMeta)],
     ) -> Result<u32> {
-        store_and_count_new(
-            self,
-            payments,
-            "gas payments",
-            HyperlaneRocksDB::process_indexed_gas_payment,
-        )
+        store_and_count_new(self, payments, "gas payments", |db, payment, meta| {
+            db.process_indexed_gas_payment(payment, meta)
+        })
         .await
     }
 }
@@ -1117,6 +1166,22 @@ macro_rules! impl_backward_cursor_store {
     ($event:ty, $key:expr) => {
         #[async_trait]
         impl HyperlaneBackwardCursorStore<$event> for HyperlaneRocksDB {
+            async fn retrieve_sequence_coverage(&self) -> Result<Option<SequenceCoverage>> {
+                Ok(self.retrieve_decodable(
+                    "sequence_coverage_v1_",
+                    <$event as crate::cursors::Indexable>::name(),
+                )?)
+            }
+
+            async fn store_sequence_coverage(&self, coverage: SequenceCoverage) -> Result<()> {
+                // The event's RPC cursor is the sole coverage writer.
+                Ok(self.store_encodable(
+                    "sequence_coverage_v1_",
+                    <$event as crate::cursors::Indexable>::name(),
+                    &coverage,
+                )?)
+            }
+
             async fn retrieve_backward_cursors(&self) -> Result<Vec<BackwardCursorProgress>> {
                 self.retrieve_backward_cursor_progress($key)
             }
@@ -1184,7 +1249,7 @@ impl HyperlaneWatermarkedLogStore<InterchainGasPayment> for HyperlaneRocksDB {
     }
 }
 
-// Keep this implementation for type compatibility with the `contract_syncs` sync builder
+// Keep this implementation for type compatibility with the relayer's generic contract sync builder
 #[async_trait]
 impl HyperlaneWatermarkedLogStore<HyperlaneMessage> for HyperlaneRocksDB {
     /// Gets the block number high watermark
@@ -1198,7 +1263,7 @@ impl HyperlaneWatermarkedLogStore<HyperlaneMessage> for HyperlaneRocksDB {
     }
 }
 
-// Keep this implementation for type compatibility with the `contract_syncs` sync builder
+// Keep this implementation for type compatibility with the relayer's generic contract sync builder
 #[async_trait]
 impl HyperlaneWatermarkedLogStore<MerkleTreeInsertion> for HyperlaneRocksDB {
     /// Gets the block number high watermark

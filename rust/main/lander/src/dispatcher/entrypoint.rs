@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use eyre::{eyre, Result};
-use hyperlane_metric::rpc_operation::{with_rpc_operation, RpcOperation};
 use tracing::info;
 
 use crate::{
-    adapter::GasLimit,
     error::LanderError,
     payload::{FullPayload, PayloadStatus, PayloadUuid},
 };
@@ -21,10 +19,6 @@ pub trait Entrypoint {
     async fn send_payload(&self, payloads: &FullPayload) -> Result<(), LanderError>;
     async fn payload_status(&self, payload_uuid: PayloadUuid)
         -> Result<PayloadStatus, LanderError>;
-    async fn estimate_gas_limit(
-        &self,
-        payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError>;
 }
 
 #[derive(Clone)]
@@ -61,25 +55,11 @@ impl Entrypoint for DispatcherEntrypoint {
         &self,
         payload_uuid: PayloadUuid,
     ) -> Result<PayloadStatus, LanderError> {
-        let payload = self
-            .inner
+        self.inner
             .payload_db
-            .retrieve_payload_by_uuid(&payload_uuid)
-            .await?;
-        payload
-            .map(|payload| payload.status)
+            .retrieve_payload_status_by_uuid(&payload_uuid)
+            .await?
             .ok_or(LanderError::PayloadNotFound)
-    }
-
-    async fn estimate_gas_limit(
-        &self,
-        payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError> {
-        with_rpc_operation(
-            RpcOperation::RelayerEstimate,
-            self.inner.adapter.estimate_gas_limit(payload),
-        )
-        .await
     }
 }
 
@@ -293,35 +273,5 @@ pub mod tests {
         test_entrypoint_db_usage(entrypoint, payload_db)
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_estimate_gas_limit() {
-        let db = Arc::new(MockDb::new());
-        let payload_db = db.clone() as Arc<dyn PayloadDb>;
-        let tx_db = db as Arc<dyn TransactionDb>;
-        let mock_gas_limit = GasLimit::from(8750526);
-        let mut mock_adapter = MockAdapter::new();
-        mock_adapter
-            .expect_estimate_gas_limit()
-            .returning(move |_| Ok(Some(mock_gas_limit)));
-        let adapter = Arc::new(mock_adapter) as Arc<dyn AdaptsChain>;
-        let entrypoint_state = DispatcherState::new(
-            payload_db,
-            tx_db,
-            adapter,
-            DispatcherMetrics::dummy_instance(),
-            "test".to_string(),
-        );
-        let entrypoint = Box::new(DispatcherEntrypoint::from_inner(entrypoint_state));
-
-        let payload = FullPayload::default();
-        let gas_limit = entrypoint
-            .estimate_gas_limit(&payload)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(gas_limit, mock_gas_limit);
     }
 }

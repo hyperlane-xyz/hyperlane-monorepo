@@ -1,5 +1,4 @@
 //! Shared endpoint isolation for checkpoint verification and reorg diagnostics.
-use eyre::{eyre, Result};
 use futures_util::future::try_join_all;
 use hyperlane_base::{
     settings::{ChainConf, ChainConnectionConf},
@@ -35,27 +34,22 @@ pub(crate) fn dedupe_rpc_urls(urls: Vec<Url>, source: &'static str) -> Vec<Url> 
 
 /// Select the protocol's actual state-read transport. Splitting Cosmos RPC
 /// URLs or Tron JSON-RPC URLs would leave root reads on a shared fallback pool.
-pub(crate) fn state_read_urls(
-    chain: &ChainConf,
-    rpc_urls: Vec<Url>,
-) -> Result<(&'static str, Vec<Url>)> {
-    Ok(match &chain.connection {
+pub(crate) fn state_read_urls(chain: &ChainConf, rpc_urls: Vec<Url>) -> (&'static str, Vec<Url>) {
+    match &chain.connection {
         ChainConnectionConf::Ethereum(_) => ("rpcUrls", rpc_urls),
-        ChainConnectionConf::Sealevel(conn) => ("rpcUrls", conn.urls.clone()),
-        ChainConnectionConf::Starknet(conn) => ("rpcUrls", conn.urls.clone()),
+        ChainConnectionConf::Sealevel(conn) => ("rpcUrls", conn.urls.expose_secret().clone()),
+        ChainConnectionConf::Starknet(conn) => ("rpcUrls", conn.urls.expose_secret().clone()),
         ChainConnectionConf::Cosmos(conn) | ChainConnectionConf::CosmosNative(conn) => {
-            ("grpcUrls", conn.grpc_urls.clone())
+            ("grpcUrls", conn.grpc_urls.expose_secret().clone())
         }
-        ChainConnectionConf::Tron(conn) => {
-            ("walletSolidityUrls", conn.wallet_solidity_urls.clone())
-        }
-        ChainConnectionConf::Radix(conn) => ("rpcUrls", conn.core.clone()),
+        ChainConnectionConf::Tron(conn) => (
+            "walletSolidityUrls",
+            conn.wallet_solidity_urls.expose_secret().clone(),
+        ),
+        ChainConnectionConf::Radix(conn) => ("rpcUrls", conn.core.expose_secret().clone()),
         #[cfg(feature = "aleo")]
-        ChainConnectionConf::Aleo(conn) => ("rpcUrls", conn.rpcs.clone()),
-        ChainConnectionConf::Fuel(_) => {
-            return Err(eyre!("Fuel does not support validator Merkle tree hooks"))
-        }
-    })
+        ChainConnectionConf::Aleo(conn) => ("rpcUrls", conn.rpcs.expose_secret().clone()),
+    }
 }
 
 pub(crate) fn chain_conf_for_read_url(
@@ -67,23 +61,20 @@ pub(crate) fn chain_conf_for_read_url(
     match &mut chain_conf.connection {
         ChainConnectionConf::Ethereum(conn) => {
             conn.rpc_connection = if matches!(url.scheme(), "ws" | "wss") {
-                RpcConnectionConf::Ws { url }
+                RpcConnectionConf::Ws { url: url.into() }
             } else {
-                RpcConnectionConf::Http { url }
+                RpcConnectionConf::Http { url: url.into() }
             };
         }
-        ChainConnectionConf::Sealevel(conn) => conn.urls = vec![url],
-        ChainConnectionConf::Starknet(conn) => conn.urls = vec![url],
+        ChainConnectionConf::Sealevel(conn) => conn.urls = vec![url].into(),
+        ChainConnectionConf::Starknet(conn) => conn.urls = vec![url].into(),
         ChainConnectionConf::Cosmos(conn) | ChainConnectionConf::CosmosNative(conn) => {
-            conn.grpc_urls = vec![url]
+            conn.grpc_urls = vec![url].into()
         }
-        ChainConnectionConf::Tron(conn) => conn.wallet_solidity_urls = vec![url],
-        ChainConnectionConf::Radix(conn) => conn.core = vec![url],
+        ChainConnectionConf::Tron(conn) => conn.wallet_solidity_urls = vec![url].into(),
+        ChainConnectionConf::Radix(conn) => conn.core = vec![url].into(),
         #[cfg(feature = "aleo")]
-        ChainConnectionConf::Aleo(conn) => conn.rpcs = vec![url],
-        ChainConnectionConf::Fuel(_) => {
-            unreachable!("Fuel rejected when selecting read endpoints")
-        }
+        ChainConnectionConf::Aleo(conn) => conn.rpcs = vec![url].into(),
     }
     chain_conf.metrics_conf.rpc_role = role;
     chain_conf

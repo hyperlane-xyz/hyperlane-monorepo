@@ -18,7 +18,9 @@ const FASTPATH_VALIDATOR_REORG_PERIOD = 1;
 // bsc (PoSA) and polygon (PoS) have a history of multi-block reorgs, so they
 // use a small non-zero reorg period instead of 1 even on the fast path.
 const FASTPATH_REORG_PRONE_REORG_PERIOD = 3;
-export const fastPathReorgPeriodOverrides: Record<string, number> = {
+// A number of blocks, or a block tag (e.g. 'safe' / 'finalized') for EVM chains
+// whose RPC fork-choice head tracks the tip closely enough to stay on the fast path.
+export const fastPathReorgPeriodOverrides: Record<string, number | string> = {
   arbitrum: FASTPATH_VALIDATOR_REORG_PERIOD,
   base: FASTPATH_VALIDATOR_REORG_PERIOD,
   bsc: FASTPATH_REORG_PRONE_REORG_PERIOD,
@@ -59,6 +61,38 @@ export const validatorChainConfig = (
 ): ValidatorBaseChainConfigMap => {
   const validatorsConfig = validatorBaseConfigsFn(environment, context);
   const configs: ValidatorBaseChainConfigMap = {
+    aevo: {
+      interval: DEFAULT_VALIDATOR_INTERVAL,
+      reorgPeriod: getReorgPeriod('aevo'),
+      validators: validatorsConfig(
+        { [Contexts.Hyperlane]: [AW_VALIDATOR] },
+        'aevo',
+      ),
+    },
+    collect: {
+      interval: DEFAULT_VALIDATOR_INTERVAL,
+      reorgPeriod: getReorgPeriod('collect'),
+      validators: validatorsConfig(
+        { [Contexts.Hyperlane]: [AW_VALIDATOR] },
+        'collect',
+      ),
+    },
+    elysium: {
+      interval: DEFAULT_VALIDATOR_INTERVAL,
+      reorgPeriod: getReorgPeriod('elysium'),
+      validators: validatorsConfig(
+        { [Contexts.Hyperlane]: [AW_VALIDATOR] },
+        'elysium',
+      ),
+    },
+    tempo: {
+      interval: DEFAULT_VALIDATOR_INTERVAL,
+      reorgPeriod: getReorgPeriod('tempo'),
+      validators: validatorsConfig(
+        { [Contexts.Hyperlane]: [AW_VALIDATOR] },
+        'tempo',
+      ),
+    },
     celo: {
       interval: 5,
       reorgPeriod: getReorgPeriod('celo'),
@@ -185,17 +219,6 @@ export const validatorChainConfig = (
         'base',
       ),
     },
-    bob: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('bob'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [],
-        },
-        'bob',
-      ),
-    },
     fraxtal: {
       interval: 5,
       reorgPeriod: getReorgPeriod('fraxtal'),
@@ -229,17 +252,6 @@ export const validatorChainConfig = (
         'mantle',
       ),
     },
-    sei: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('sei'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [AW_RC_VALIDATOR],
-        },
-        'sei',
-      ),
-    },
     solanamainnet: {
       interval: 5,
       reorgPeriod: getReorgPeriod('solanamainnet'),
@@ -260,17 +272,6 @@ export const validatorChainConfig = (
           [Contexts.ReleaseCandidate]: [''],
         },
         'eclipsemainnet',
-      ),
-    },
-    taiko: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('taiko'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [],
-        },
-        'taiko',
       ),
     },
     paradex: {
@@ -294,17 +295,6 @@ export const validatorChainConfig = (
         'viction',
       ),
     },
-    blast: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('blast'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [AW_RC_VALIDATOR],
-        },
-        'blast',
-      ),
-    },
     mode: {
       interval: 5,
       reorgPeriod: getReorgPeriod('mode'),
@@ -316,17 +306,6 @@ export const validatorChainConfig = (
         'mode',
       ),
     },
-    lisk: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('lisk'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [''],
-        },
-        'lisk',
-      ),
-    },
     lukso: {
       interval: 5,
       reorgPeriod: getReorgPeriod('lukso'),
@@ -336,27 +315,6 @@ export const validatorChainConfig = (
           [Contexts.ReleaseCandidate]: [''],
         },
         'lukso',
-      ),
-    },
-    metis: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('metis'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [''],
-        },
-        'metis',
-      ),
-    },
-    zksync: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('zksync'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'zksync',
       ),
     },
     apechain: {
@@ -409,26 +367,6 @@ export const validatorChainConfig = (
         'soneium',
       ),
     },
-    sonic: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('sonic'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'sonic',
-      ),
-    },
-    abstract: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('abstract'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'abstract',
-      ),
-    },
     sonicsvm: {
       interval: 5,
       reorgPeriod: getReorgPeriod('sonicsvm'),
@@ -437,16 +375,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'sonicsvm',
-      ),
-    },
-    berachain: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('berachain'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'berachain',
       ),
     },
     starknet: {
@@ -519,16 +447,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'solaxy',
-      ),
-    },
-    tac: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('tac'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'tac',
       ),
     },
     galactica: {
@@ -621,16 +539,6 @@ export const validatorChainConfig = (
         'mantra',
       ),
     },
-    carrchain: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('carrchain'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'carrchain',
-      ),
-    },
     monad: {
       interval: 5,
       reorgPeriod: getReorgPeriod('monad'),
@@ -639,46 +547,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'monad',
-      ),
-    },
-    somnia: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('somnia'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'somnia',
-      ),
-    },
-    lazai: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('lazai'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'lazai',
-      ),
-    },
-    megaeth: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('megaeth'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'megaeth',
-      ),
-    },
-    adichain: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('adichain'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'adichain',
       ),
     },
     stable: {
@@ -762,16 +630,6 @@ export const validatorChainConfig = (
         'tron',
       ),
     },
-    mocachain: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('mocachain'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'mocachain',
-      ),
-    },
     fluent: {
       interval: 5,
       reorgPeriod: getReorgPeriod('fluent'),
@@ -792,26 +650,6 @@ export const validatorChainConfig = (
         'kiichain',
       ),
     },
-    nesa: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('nesa'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'nesa',
-      ),
-    },
-    nexus: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('nexus'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'nexus',
-      ),
-    },
     robinhood: {
       interval: 5,
       reorgPeriod: getReorgPeriod('robinhood'),
@@ -820,16 +658,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'robinhood',
-      ),
-    },
-    tea: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('tea'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'tea',
       ),
     },
     arc: {

@@ -1,6 +1,3 @@
-use std::cmp::Ord;
-use std::env;
-
 use super::*;
 
 #[derive(Debug, Serialize)]
@@ -105,9 +102,7 @@ fn test_encoding_pending_operation_status() {
 }
 
 #[test]
-fn test_queue_operation_ord_without_mixing() {
-    env::set_var("HYPERLANE_RELAYER_MIXING_ENABLED", "false");
-
+fn test_queue_operation_ord_same_origin_by_priority() {
     let op1 = Box::new(MockQueueOperation {
         id: H256::from_low_u64_be(1),
         origin_domain_id: 1,
@@ -120,43 +115,4 @@ fn test_queue_operation_ord_without_mixing() {
     }) as QueueOperation;
 
     assert!(op1 > op2); // Higher priority value means lower priority
-}
-
-#[test]
-fn test_queue_operation_ord_with_mixing() {
-    env::set_var("HYPERLANE_RELAYER_MIXING_ENABLED", "true");
-    env::set_var("HYPERLANE_RELAYER_MIXING_SALT", "123");
-
-    let op1 = Box::new(MockQueueOperation {
-        id: H256::from_low_u64_be(1),
-        origin_domain_id: 1,
-        priority: 10,
-    }) as QueueOperation;
-    let op2 = Box::new(MockQueueOperation {
-        id: H256::from_low_u64_be(2),
-        origin_domain_id: 1,
-        priority: 5,
-    }) as QueueOperation;
-
-    // Calculate salted hashes for both operations
-    let salt = env::var("HYPERLANE_RELAYER_MIXING_SALT")
-        .map_or(0, |v| v.parse::<u32>().unwrap_or(0))
-        .to_vec();
-    let salted_hash_op1 = H256::from_slice(
-        Keccak256::new()
-            .chain(op1.id())
-            .chain(&salt)
-            .finalize()
-            .as_slice(),
-    );
-    let salted_hash_op2 = H256::from_slice(
-        Keccak256::new()
-            .chain(op2.id())
-            .chain(&salt)
-            .finalize()
-            .as_slice(),
-    );
-
-    // Assert that the ordering matches the salted hash comparison
-    assert_eq!(op1.cmp(&op2), salted_hash_op1.cmp(&salted_hash_op2));
 }

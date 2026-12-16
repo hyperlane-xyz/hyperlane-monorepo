@@ -1,5 +1,166 @@
 # @hyperlane-xyz/metrics
 
+## 1.0.7
+
+### Patch Changes
+
+- 1f31dfc: Routers over Aevo xERC20 tokens were given a `TokenStandard` of their own, `EvmHypAevoXERC20`, which broke an exhaustive `Record<TokenStandard, ...>` or `switch` over it, and an SDK without it did not parse a route config that carries it. `EvmHypAevoXERC20Adapter` reported the limits of such a router like those of any other xERC20 router, from its authority, its cap and the amount it had minted and not burned, which it read through the undocumented getter behind the exported `AEVO_OUTSTANDING_SELECTOR`. What the router had bridged was that amount, not the supply of the token. The authority, the cap and that amount were read at one block, the latest one as `getBlock('latest')` reported it, so that a block that changes them while they are read was not seen in part, and `getLimits()` returned the four limits of the router from them. The burn maximum of a router with a cap was its cap, or the amount minted and not burned where that was beyond the cap, as the token bounds a burn by that amount and not by the cap, so the burn limit never exceeded it. The amount minted and not burned was read only where a limit needed it: the mint maximum, which the authority and the cap alone decide, and the mint limit and the burn maximum of a router without a cap did not read it, so a failure to read it did not fail them. An Aevo router needed no approval of its token for itself from the sender, as the burn of the token took no allowance.
+
+  `warp deploy` and a `warp apply` that adds a chain wrote the standard of each EVM xERC20 router from its token, as the exported `deriveEvmXERC20Standard` gave it: `EvmHypAevoXERC20` for an Aevo token, and `EvmHypVSXERC20` for a Velodrome token, which was written as `EvmHypXERC20` before. For a re-exported Velodrome route, `WarpCore` and the rebalancer then limited a transfer to half of the buffer cap of its router, and its balance and limits metrics were labelled `EvmHypVSXERC20` where they were labelled `xERC20` and `EvmHypXERC20`, with the router as the `wallet_address` of its balance metric in place of the xERC20 token. `warp deploy` resolved the standards of all its routers before it deployed any, and reused them for the registry config. A `warp apply` that adds a chain resolved the standards of the chains that already existed before it deployed any token router, and where the token of one could not be read it kept the standard of its registry token, with a warning, if that token was still the configured token and of its token type, and aborted if it was not. It resolved the standard of each new chain before deploying its router, so that a chain whose token could not be read, such as an Aevo token without the outstanding getter, failed alone: the other new chains were deployed and saved to the registry, and the command then reported the failed chain. A route that deployed all its new chains together, with a hybrid hook and ISM, resolved the standards of all of them before it deployed any.
+
+  `warp read` logged the limits of an Aevo router in the same table as the other xERC20 routers, read through `getLimits()`. It warned of an xERC20 router whose limits it could not read and left it out of the table, instead of failing before it derived any config. `getXERC20Info` of `@hyperlane-xyz/metrics` read an Aevo token through `getLimits()`, so that its four limits came from one block.
+
+  `deriveXERC20TokenType` and `deriveEvmXERC20Standard` threw an `Error`, not an `UnknownXERC20TypeError`, for a token behind an EIP-1967 proxy whose implementation had no bytecode, as they did for a token address without any, instead of reading it as a token of no known type. `warp read` and `warp check` failed for a route whose xERC20 proxy had an implementation without bytecode, where they had warned and skipped its xERC20 config. `deriveEvmXERC20Standard` threw an `Error` naming the token and the selector for an Aevo token without the getter behind `AEVO_OUTSTANDING_SELECTOR`, instead of answering `EvmHypAevoXERC20` for a router whose limits and bridged supply could not be read, so that `warp deploy` failed for such a token before deploying any router, and a `warp apply` that adds a chain failed the new chain of such a token alone.
+
+  `contractDouble`, the typed partial test double of a contract, was exported from `@hyperlane-xyz/sdk` for the tests of other packages.
+
+- Updated dependencies [ee9486d]
+- Updated dependencies [ee9486d]
+- Updated dependencies [5ad5b80]
+- Updated dependencies [bb87f05]
+- Updated dependencies [9ca9eaa]
+- Updated dependencies [1f31dfc]
+- Updated dependencies [27a97af]
+- Updated dependencies [e4d30ea]
+- Updated dependencies [cdeacee]
+- Updated dependencies [d61a29e]
+- Updated dependencies [ce47020]
+- Updated dependencies [ce47020]
+- Updated dependencies [45001f9]
+- Updated dependencies [5e9627d]
+- Updated dependencies [4ce76cb]
+- Updated dependencies [f32ac07]
+- Updated dependencies [9808703]
+- Updated dependencies [8509874]
+- Updated dependencies [c640d1f]
+- Updated dependencies [a300484]
+- Updated dependencies [e3b9c16]
+- Updated dependencies [94917ea]
+- Updated dependencies [b88e58c]
+- Updated dependencies [d5e4e91]
+- Updated dependencies [78deaf4]
+- Updated dependencies [b60bcbb]
+- Updated dependencies [e927ec6]
+- Updated dependencies [e927ec6]
+  - @hyperlane-xyz/core@12.4.0
+  - @hyperlane-xyz/sdk@46.0.0
+  - @hyperlane-xyz/utils@46.0.0
+
+## 1.0.6
+
+### Patch Changes
+
+- c520224: Invariant regular expressions were reused across calls, redundant URL parsing was removed from RPC-header and explorer helpers, and independent token reads were overlapped with bounded concurrency and failure draining. URL normalization, validation, and dependent read ordering were preserved.
+- Updated dependencies [d2ea605]
+- Updated dependencies [bdeb314]
+- Updated dependencies [048d1f3]
+- Updated dependencies [f265d2f]
+- Updated dependencies [fe5dfda]
+- Updated dependencies [8b65668]
+- Updated dependencies [aa84958]
+- Updated dependencies [e48ffe7]
+- Updated dependencies [4623acb]
+- Updated dependencies [d0ec60c]
+- Updated dependencies [63fa540]
+- Updated dependencies [c520224]
+- Updated dependencies [d770c3b]
+- Updated dependencies [1baa78e]
+- Updated dependencies [6e5db5f]
+- Updated dependencies [7be44b5]
+- Updated dependencies [9ef15ff]
+- Updated dependencies [8868234]
+- Updated dependencies [02c6ef4]
+- Updated dependencies [2bc0b3e]
+- Updated dependencies [48cd574]
+  - @hyperlane-xyz/sdk@45.2.0
+  - @hyperlane-xyz/core@12.3.0
+  - @hyperlane-xyz/utils@45.2.0
+
+## 1.0.5
+
+### Patch Changes
+
+- Updated dependencies [b6fdd2d]
+- Updated dependencies [a7b65cb]
+- Updated dependencies [1467e4c]
+- Updated dependencies [a27ce72]
+- Updated dependencies [4b0f32c]
+- Updated dependencies [447569f]
+- Updated dependencies [b43bc9f]
+- Updated dependencies [0ceb556]
+- Updated dependencies [7203aec]
+- Updated dependencies [341418a]
+- Updated dependencies [5c6593b]
+- Updated dependencies [62225a3]
+- Updated dependencies [0063de6]
+- Updated dependencies [77dbf5d]
+- Updated dependencies [5a8eed5]
+- Updated dependencies [670000c]
+- Updated dependencies [bfbb755]
+  - @hyperlane-xyz/sdk@45.1.0
+  - @hyperlane-xyz/utils@45.1.0
+  - @hyperlane-xyz/core@12.2.0
+
+## 1.0.4
+
+### Patch Changes
+
+- Updated dependencies [4efffd5]
+- Updated dependencies [35d3002]
+- Updated dependencies [fe26a26]
+- Updated dependencies [19dbb59]
+  - @hyperlane-xyz/sdk@45.0.1
+  - @hyperlane-xyz/utils@45.0.1
+  - @hyperlane-xyz/core@12.2.0
+
+## 1.0.3
+
+### Patch Changes
+
+- a8d6bf0: Consolidated token balance and USD value into one INFO observation while retaining the separate value event at DEBUG, reducing repeated metric labels in monitor and rebalancer logs.
+- a8d6bf0: Reused the collateral address from the current managed-lockbox balance observation when reading token metadata, avoiding a duplicate contract lookup while retaining fresh metadata and standalone lookup behavior.
+- a8d6bf0: Resolved the xERC20 address once per limit observation instead of repeating the same read for each limit and label. Preserved fresh address and limit reads on every monitoring cycle.
+- a8d6bf0: Moved per-chain value-at-risk success logs to debug level to reduce repeated log serialization and ingestion in warp monitors and rebalancers. Retained per-token balance/value observations at info level and preserved all metric series.
+- Updated dependencies [e0d3394]
+- Updated dependencies [b83bac5]
+- Updated dependencies [9b9de8d]
+- Updated dependencies [4975a40]
+- Updated dependencies [d02c93e]
+- Updated dependencies [ee50f43]
+- Updated dependencies [12678bc]
+- Updated dependencies [0aeb76a]
+- Updated dependencies [9a59116]
+- Updated dependencies [d26e4c4]
+- Updated dependencies [ebf3922]
+- Updated dependencies [87b2c63]
+- Updated dependencies [28eda66]
+- Updated dependencies [f05bb6d]
+- Updated dependencies [8373a74]
+- Updated dependencies [0015102]
+- Updated dependencies [6f7b511]
+- Updated dependencies [249517a]
+- Updated dependencies [2762075]
+- Updated dependencies [f9cf910]
+- Updated dependencies [323faae]
+- Updated dependencies [55e6699]
+- Updated dependencies [e994943]
+- Updated dependencies [28eda66]
+- Updated dependencies [6eaa8c6]
+- Updated dependencies [11d5de3]
+- Updated dependencies [98ec7d5]
+- Updated dependencies [2a938f3]
+- Updated dependencies [43f89c6]
+- Updated dependencies [4e2ab65]
+- Updated dependencies [4c644c0]
+- Updated dependencies [d26e4c4]
+- Updated dependencies [692cdb4]
+- Updated dependencies [ea5b010]
+- Updated dependencies [b83bac5]
+- Updated dependencies [67f3cd3]
+  - @hyperlane-xyz/sdk@45.0.0
+  - @hyperlane-xyz/core@12.2.0
+  - @hyperlane-xyz/utils@45.0.0
+
 ## 1.0.2
 
 ### Patch Changes

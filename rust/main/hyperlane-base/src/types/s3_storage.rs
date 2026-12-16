@@ -17,6 +17,7 @@ use eyre::{bail, Result};
 use prometheus::IntGauge;
 use tokio::sync::OnceCell;
 use tracing::error;
+use url::Url;
 
 use hyperlane_core::{
     accumulator::incremental::MerkleTreeSnapshot, ReorgEvent, ReorgEventResponse,
@@ -274,6 +275,31 @@ impl CheckpointSyncer for S3Storage {
         ret
     }
 
+    async fn has_checkpoint_objects(&self) -> Result<bool> {
+        let prefix = self.get_composite_key("checkpoint_".to_owned());
+        let mut pages = self
+            .authenticated_client()
+            .await
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(&prefix)
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            for object in page?.contents() {
+                if object
+                    .key()
+                    .and_then(|key| key.strip_prefix(&prefix))
+                    .and_then(|name| name.strip_suffix("_with_id.json"))
+                    .is_some_and(|index| index.parse::<u32>().is_ok())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     async fn write_latest_index(&self, index: u32) -> Result<()> {
         let serialized_index = serde_json::to_vec(&index)?;
         self.write_to_bucket(S3Storage::latest_index_key(), serialized_index)
@@ -340,6 +366,41 @@ impl CheckpointSyncer for S3Storage {
                 format!("s3://{}/{}/{}", self.bucket, self.region, folder_str)
             }
         }
+    }
+
+    fn checkpoint_location(&self, index: u32) -> Option<String> {
+        let location = Url::parse(&format!("s3://{}", self.bucket)).ok()?;
+        if !location.username().is_empty()
+            || location.password().is_some()
+            || location.query().is_some()
+            || location.fragment().is_some()
+            || !location.path().is_empty()
+        {
+            return None;
+        }
+        let bucket = location.host_str()?;
+        if bucket != self.bucket {
+            return None;
+        }
+        let region = self.region.as_ref();
+        if !region
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return None;
+        }
+        let key = self.get_composite_key(Self::checkpoint_key(index));
+        if key.contains('?') || key.contains('#') {
+            return None;
+        }
+        let aws_domain = if region.starts_with("cn-") {
+            "amazonaws.com.cn"
+        } else {
+            "amazonaws.com"
+        };
+        let mut public = Url::parse(&format!("https://s3.{region}.{aws_domain}")).ok()?;
+        public.set_path(&format!("{bucket}/{}", key.replace('%', "%25")));
+        Some(public.into())
     }
 
     async fn write_reorg_status(&self, reorged_event: &ReorgEvent) -> Result<()> {
@@ -413,6 +474,62 @@ mod tests {
         );
         let location = s3_storage.announcement_location();
         assert_eq!(location, "s3://test-bucket/us-east-1");
+    }
+
+    #[test]
+    fn checkpoint_location_is_public_https() {
+        let storage = S3Storage::new(
+            "test-bucket".to_owned(),
+            Some("test-folder".to_owned()),
+            Region::new("us-east-1"),
+            None,
+        );
+        assert_eq!(
+            storage.checkpoint_location(7).as_deref(),
+            Some(
+                "https://s3.us-east-1.amazonaws.com/test-bucket/test-folder/checkpoint_7_with_id.json"
+            )
+        );
+
+        let storage = S3Storage::new(
+            "user:secret@test-bucket".to_owned(),
+            None,
+            Region::new("us-east-1"),
+            None,
+        );
+        assert_eq!(storage.checkpoint_location(7), None);
+
+        let storage = S3Storage::new(
+            "test-bucket".to_owned(),
+            Some("test-folder?token=secret#fragment".to_owned()),
+            Region::new("us-east-1"),
+            None,
+        );
+        assert_eq!(storage.checkpoint_location(7), None);
+
+        let storage = S3Storage::new(
+            "test.bucket".to_owned(),
+            None,
+            Region::new("cn-north-1"),
+            None,
+        );
+        assert_eq!(
+            storage.checkpoint_location(7).as_deref(),
+            Some("https://s3.cn-north-1.amazonaws.com.cn/test.bucket/checkpoint_7_with_id.json")
+        );
+
+        let storage = S3Storage::new(
+            "test-bucket".to_owned(),
+            Some("foo%20bar//nested".to_owned()),
+            Region::new("us-east-1"),
+            None,
+        );
+        assert_eq!(
+            storage.checkpoint_location(7).as_deref(),
+            Some(
+                "https://s3.us-east-1.amazonaws.com/test-bucket/foo%2520bar//nested/checkpoint_7_with_id.json"
+            )
+        );
     }
 
     #[tokio::test]

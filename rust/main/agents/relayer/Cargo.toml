@@ -9,6 +9,8 @@ publish.workspace = true
 version.workspace = true
 
 [dependencies]
+bs58 = { workspace = true, features = ["check"] }
+redact.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -35,6 +37,7 @@ prometheus.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["json"] }
+sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha3.workspace = true
@@ -71,6 +74,7 @@ hyperlane-operation-verifier = { path = "../../applications/hyperlane-operation-
 lander = { path = "../../lander" }
 
 [dev-dependencies]
+message-activity-migration = { path = "migration" }
 tokio-tungstenite.workspace = true
 axum = { workspace = true, features = ["macros"] }
 http-body-util.workspace = true
@@ -83,13 +87,12 @@ tracing-subscriber.workspace = true
 hyperlane-test = { path = "../../hyperlane-test" }
 hyperlane-base = { path = "../../hyperlane-base", features = ["test-utils"] }
 hyperlane-core = { path = "../../hyperlane-core", features = ["agent", "async", "matching-list", "test-utils"] }
-ethers-prometheus = { path = "../../ethers-prometheus", features = ["serde"] }
+ethers-prometheus = { path = "../../ethers-prometheus" }
 tempfile.workspace = true
 
 [features]
-default = ["color-eyre", "oneline-errors"]
+default = ["oneline-errors"]
 oneline-errors = ["hyperlane-base/oneline-errors"]
-color-eyre = ["hyperlane-base/color-eyre"]
 test-utils = ["hyperlane-base/test-utils"]
 memory-profiling = ["dep:ctrlc", "dep:dhat"]
 aleo = ["dep:hyperlane-aleo", "hyperlane-base/aleo", "lander/aleo"]

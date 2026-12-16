@@ -275,6 +275,15 @@ export async function moduleMatchesConfig(
     return eqAddress(moduleAddress, config);
   }
 
+  // Sealevel-only: ismTypeToModuleType maps it to MESSAGE_ID_MULTISIG so the
+  // relayer can verify it like one, which would let an EVM MessageIdMultisig
+  // module pass the module type check below and then hit the unsupported arm.
+  // COMPOSITE needs no such guard: its module type has no EVM counterpart, so
+  // the same type check already returns false.
+  if (config.type === IsmType.ROUTING_MESSAGE_ID_MULTISIG) {
+    return false;
+  }
+
   // If the module address is zero, it can't match any object-based config.
   // The subsequent check of what moduleType it is will throw, so we fail here.
   if (eqAddress(moduleAddress, ethers.constants.AddressZero)) {
@@ -823,6 +832,10 @@ export function collectValidators(
     config.type === IsmType.MESSAGE_ID_MULTISIG
   ) {
     validators = config.validators;
+  } else if (config.type === IsmType.ROUTING_MESSAGE_ID_MULTISIG) {
+    if (Object.keys(config.domains).includes(origin)) {
+      validators = [...config.domains[origin].validators];
+    }
   } else if (config.type === IsmType.ROUTING) {
     if (Object.keys(config.domains).includes(origin)) {
       const domainValidators = collectValidators(
@@ -899,5 +912,56 @@ export function offchainLookupRequestMessageHash(
   return utils.solidityKeccak256(
     ['string', 'address', 'bytes', 'string'],
     ['HYPERLANE_OFFCHAINLOOKUP', sender, callData, urlTemplate],
+  );
+}
+
+const OFFCHAIN_LOOKUP_V2_TAG = 'HYPERLANE_OFFCHAINLOOKUP_V2';
+
+/** The fields a framed (v2) offchain lookup signature covers. */
+export interface OffchainLookupRequest {
+  /** Public URL template the request is sent to. */
+  urlTemplate: string;
+  /** `OffchainLookup.sender`: the ISM that reverted with the lookup. */
+  sender: string;
+  /** `OffchainLookup.callData`, hex encoded. */
+  callData: string;
+  /** Id of the message being delivered; taken from that message, never from `callData`. */
+  messageId: string;
+  /** Hash of the transaction that dispatched the message, hex encoded. */
+  originTxHash: string;
+  /** Unix seconds at which the request was signed. */
+  issuedAt: number;
+}
+
+/**
+ * `keccak256(abi.encode(keccak256(tag), keccak256(url), sender,
+ * keccak256(callData), messageId, keccak256(originTxHash), uint64 issuedAt))`.
+ * The first word is a hash, so no packed v1 preimage is a v2 preimage.
+ */
+export function offchainLookupRequestHash(
+  request: OffchainLookupRequest,
+): string {
+  return utils.keccak256(
+    utils.defaultAbiCoder.encode(
+      [
+        'bytes32',
+        'bytes32',
+        'address',
+        'bytes32',
+        'bytes32',
+        'bytes32',
+        'uint64',
+      ],
+      [
+        utils.id(OFFCHAIN_LOOKUP_V2_TAG),
+        utils.keccak256(utils.toUtf8Bytes(request.urlTemplate)),
+        // ABI address encoding rejects mixed-case addresses with a bad checksum.
+        request.sender.toLowerCase(),
+        utils.keccak256(request.callData),
+        request.messageId,
+        utils.keccak256(request.originTxHash),
+        request.issuedAt,
+      ],
+    ),
   );
 }

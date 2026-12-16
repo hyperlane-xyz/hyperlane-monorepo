@@ -19,7 +19,6 @@ extend-exclude = [
 
   # JSON config, fixtures, and ABIs (full of hashes/addresses that trigger false positives)
   "rust/main/config/",
-  "rust/main/chains/hyperlane-fuel/abis/",
   "rust/main/chains/hyperlane-sealevel/src/log_meta_composer/*.json",
   "rust/main/chains/hyperlane-sealevel/src/provider/recipient/*.json",
   "rust/main/chains/hyperlane-aleo/src/indexer/mock_responses/",
@@ -47,6 +46,10 @@ extend-ignore-identifiers-re = [
 ]
 
 [default.extend-words]
+# PostgreSQL Block Range Index
+BRIN = "BRIN"
+brin = "brin"
+
 # Chain / token names
 superseed = "superseed"
 Superseed = "Superseed"
@@ -65,8 +68,6 @@ TRE = "TRE"
 transferrable = "transferrable"
 # Solana processed-message discriminator (fixed 8-byte value)
 PROCESSD = "PROCESSD"
-# Fuel ABI field name (external API)
-configurables = "configurables"
 # "Datas" used as a type name suffix
 Datas = "Datas"
 # GraphQL _nin operator (Hasura "not in" filter)
@@ -87,6 +88,8 @@ writeable = "writeable"
 # External API field names that cannot be changed
 # Etherscan API uses "constructorArguements" (their typo)
 Arguements = "Arguements"
+# Tron protobuf Transaction.Result.code wire value (the protocol spelling)
+SUCESS = "SUCESS"
 # Tron API error code
 BANDWITH = "BANDWITH"
 # tron_rs library type "BlockExtention"

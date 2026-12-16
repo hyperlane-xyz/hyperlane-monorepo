@@ -23,10 +23,14 @@ import {
 } from '@hyperlane-xyz/core';
 import { type TestChainMetadata } from '@hyperlane-xyz/provider-sdk/chain';
 import {
+  type DeployedAevoXERC20Token,
   type MultiProvider,
   type WarpCoreConfig,
   WarpCoreConfigSchema,
   type WarpRouteDeployConfig,
+  deployAevoXERC20Token,
+  increaseTime,
+  mine,
 } from '@hyperlane-xyz/sdk';
 import {
   type Address,
@@ -34,6 +38,7 @@ import {
   assert,
   ensure0x,
   inCIMode,
+  isNullish,
 } from '@hyperlane-xyz/utils';
 
 import { TronWallet } from '@hyperlane-xyz/tron-sdk';
@@ -197,7 +202,7 @@ export async function getDomainId(
  * Set the appropriate signer type on the MultiProvider based on the chain's
  * technical stack (TronWallet for Tron chains, ethers.Wallet otherwise).
  */
-function setSignerForChain(
+export function setSignerForChain(
   multiProvider: MultiProvider,
   chain: string,
   privateKey: string,
@@ -332,6 +337,24 @@ export async function deployXERC20LockboxToken(
   ]);
 }
 
+export async function deployAevoXERC20TokenOnChain(
+  privateKey: string,
+  chain: string,
+): Promise<DeployedAevoXERC20Token> {
+  const { multiProvider } = await getContext({
+    registryUris: [REGISTRY_PATH],
+    key: privateKey,
+  });
+
+  const provider = new ethers.providers.JsonRpcProvider(
+    multiProvider.getChainMetadata(chain).rpcUrls[0].http,
+  );
+
+  return deployAevoXERC20Token({
+    deployer: new ethers.Wallet(privateKey, provider),
+  });
+}
+
 export async function deployTestOffchainLookupISM(
   privateKey: string,
   chain: string,
@@ -404,6 +427,7 @@ export function hyperlaneStatus({
   relay,
   key,
   quick,
+  registry = REGISTRY_PATH,
 }: {
   origin: string;
   messageId?: string;
@@ -411,9 +435,10 @@ export function hyperlaneStatus({
   relay?: boolean;
   key?: string;
   quick?: boolean;
+  registry?: string;
 }) {
   return $`${localTestRunCmdPrefix()} hyperlane status \
-        --registry ${REGISTRY_PATH} \
+        --registry ${registry} \
         --origin ${origin} \
         ${messageId ? ['--id', messageId] : []} \
         ${dispatchTx ? ['--dispatchTx', dispatchTx] : []} \
@@ -435,7 +460,7 @@ export function hyperlaneRelayer(chains: string[], warpRouteId?: string) {
 }
 
 /**
- * True for the two ways a relayer process can already be gone by the time it is
+ * True for the two ways a spawned process can already be gone by the time it is
  * signalled: zx refusing to signal a settled process, and the OS reporting no
  * such process.
  */
@@ -458,8 +483,73 @@ export async function stopRelayer(relayer: ProcessPromise): Promise<void> {
   }
 }
 
-export function createSnapshot(rpcUrl: string) {
-  return snapshotBaseCall<string>(rpcUrl, 'evm_snapshot', []);
+/**
+ * Starts the real ccip-server with only the given modules enabled.
+ *
+ * Running the actual server — rather than re-mounting the routes in-process —
+ * keeps the Fastify wiring, the ABI handler, and the CCIP-read response shape
+ * inside the calling test's blast radius, which is the point of the E2E.
+ */
+export async function startCcipServer({
+  port,
+  modules,
+  env = {},
+}: {
+  port: number;
+  modules: string[];
+  env?: Record<string, string>;
+}): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const serverProcess: ProcessPromise = $({
+    env: {
+      ...process.env,
+      ENABLED_MODULES: modules.join(','),
+      SERVER_PORT: String(port),
+      REGISTRY_URI: REGISTRY_PATH,
+      // The relayer supplies origin_tx_hash, so the Explorer is never reached.
+      HYPERLANE_EXPLORER_URL: 'http://127.0.0.1:1',
+      ...env,
+    },
+    nothrow: true,
+  })`pnpm --filter @hyperlane-xyz/ccip-server run start`;
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const close = async () => {
+    await serverProcess.kill();
+  };
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${baseUrl}/health`);
+      if (response.ok) return { baseUrl, close };
+    } catch {
+      // Not listening yet.
+    }
+    const exited = serverProcess.output;
+    assert(
+      !exited,
+      `ccip-server on port ${port} exited with code ${exited?.exitCode} before becoming healthy:\n${exited?.stdall}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  try {
+    await serverProcess.kill();
+  } catch (error) {
+    if (!isAlreadyExitedError(error)) throw error;
+  }
+  const output = await serverProcess;
+  throw new Error(
+    `ccip-server on port ${port} did not become healthy within 60s:\n${output.stdall}`,
+  );
+}
+
+export async function createSnapshot(rpcUrl: string): Promise<string> {
+  const snapshotId = await snapshotBaseCall<string>(rpcUrl, 'evm_snapshot', []);
+  assert(
+    typeof snapshotId === 'string' && snapshotId.length > 0,
+    'evm_snapshot returned no snapshot id',
+  );
+  return snapshotId;
 }
 
 export async function restoreSnapshot(
@@ -470,6 +560,19 @@ export async function restoreSnapshot(
     snapshotId,
   ]);
   assert(result, 'Failed to restore snapshot');
+}
+
+/**
+ * Advances the node clock by `seconds` and mines a block so the next
+ * transaction observes the new timestamp.
+ */
+export async function increaseEvmTime(
+  rpcUrl: string,
+  seconds: number,
+): Promise<void> {
+  const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
+  await increaseTime(provider, seconds);
+  await mine(provider);
 }
 
 async function snapshotBaseCall<T>(
@@ -489,7 +592,8 @@ async function snapshotBaseCall<T>(
       params,
     }),
   });
-  const { result } = await response.json();
+  const { result, error } = await response.json();
+  assert(isNullish(error), `${method} failed: ${error?.message}`);
   return result;
 }
 
@@ -499,17 +603,19 @@ export async function hyperlaneSubmit({
   signerConfigPath,
   receiptsPath,
   hypKey,
+  registry = REGISTRY_PATH,
 }: {
   transactionsPath: string;
   strategyPath?: string;
   signerConfigPath?: string;
   receiptsPath?: string;
   hypKey?: string;
+  registry?: string;
 }) {
   return $`${
     hypKey ? ['HYP_KEY=' + hypKey] : []
   } ${localTestRunCmdPrefix()} hyperlane submit \
-        --registry ${REGISTRY_PATH} \
+        --registry ${registry} \
         --transactions ${transactionsPath} \
         ${
           signerConfigPath

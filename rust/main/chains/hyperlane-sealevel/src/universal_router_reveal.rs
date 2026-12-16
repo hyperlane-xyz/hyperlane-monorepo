@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::{bail, eyre, Result};
-use hyperlane_core::HyperlaneMessage;
+use hyperlane_core::{offchain_lookup::sign_offchain_lookup, HyperlaneMessage, HyperlaneSigner};
 use reqwest::Client;
 use serde::Deserialize;
 use solana_commitment_config::CommitmentConfig;
@@ -42,11 +42,12 @@ use solana_sdk::{
     transaction::Transaction,
 };
 use solana_transaction_status::TransactionStatus;
+use tokio::sync::OnceCell;
 use tracing::{debug, error, info, warn, Instrument};
 
 use crate::{
     priority_fee::PriorityFeeOracle, rpc::fallback::SealevelFallbackRpcClient, SealevelKeypair,
-    SealevelTxType,
+    SealevelProvider, SealevelTxType,
 };
 
 const REVEAL_COMPUTE_UNITS: u32 = 600_000;
@@ -374,9 +375,10 @@ struct CcsRevealAccount {
 pub fn maybe_spawn_reveal(
     message: &HyperlaneMessage,
     config: &UniversalRouterRevealConfig,
-    rpc_client: SealevelFallbackRpcClient,
+    provider: Arc<SealevelProvider>,
     priority_fee_oracle: Arc<dyn PriorityFeeOracle>,
     fee_payer: SealevelKeypair,
+    ccs_signer: Arc<dyn HyperlaneSigner>,
 ) {
     let body_len = message.body.len();
     if body_len != 96 {
@@ -406,6 +408,7 @@ pub fn maybe_spawn_reveal(
     let recipient: [u8; 32] = message.body[64..96]
         .try_into()
         .expect("body is exactly 96 bytes");
+
     let origin = message.origin;
     let sender = message.sender.0;
     let commitment_hex = hex::encode(commitment);
@@ -426,11 +429,14 @@ pub fn maybe_spawn_reveal(
     let ccs_url = config.ccs_url.trim_end_matches('/').to_owned();
 
     tokio::spawn(async move {
+        let rpc_client = provider.rpc_client();
         let http_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(CCS_REQUEST_TIMEOUT_SECS))
             .build()
             .expect("HTTP client build failed — invalid configuration");
         let ctx = RevealContext {
+            use_v1: provider.use_v1_transactions,
             ccs_url: &ccs_url,
             program_id,
             commitment,
@@ -438,9 +444,11 @@ pub fn maybe_spawn_reveal(
             sender,
             user_salt,
             recipient,
-            rpc_client: &rpc_client,
+            rpc_client,
             priority_fee_oracle,
             fee_payer: &fee_payer,
+            ccs_signer: ccs_signer.as_ref(),
+            ccs_signature: OnceCell::new(),
             http_client,
         };
         // Phase 1: wait for the pending_swap PDA to appear at confirmed commitment.
@@ -510,7 +518,7 @@ pub fn maybe_spawn_reveal(
             }
 
             // Fetch CCS to discover the input token program and mint.
-            let ccs_opt = match fetch_from_ccs(&ctx.http_client, &ccs_url, &commitment).await {
+            let ccs_opt = match fetch_from_ccs(&ctx.http_client, &ccs_url, &commitment, ctx.ccs_signer, &ctx.ccs_signature).await {
                 Ok(c) => Some(c),
                 Err(e) => {
                     warn!(error = ?e, "CCS fetch failed while waiting for tokens; retrying in 5s");
@@ -650,9 +658,10 @@ pub fn maybe_spawn_reveal(
 pub async fn try_recover_duplicate_commit(
     message: &HyperlaneMessage,
     config: &UniversalRouterRevealConfig,
-    rpc_client: &SealevelFallbackRpcClient,
+    provider: &SealevelProvider,
     priority_fee_oracle: Arc<dyn PriorityFeeOracle>,
     fee_payer: &SealevelKeypair,
+    ccs_signer: &dyn HyperlaneSigner,
 ) -> Result<bool> {
     if message.body.len() != 96 {
         return Ok(false);
@@ -672,6 +681,7 @@ pub async fn try_recover_duplicate_commit(
     let recipient: [u8; 32] = message.body[64..96]
         .try_into()
         .expect("body is exactly 96 bytes");
+    let rpc_client = provider.rpc_client();
     let origin = message.origin;
     let sender = message.sender.0;
 
@@ -704,10 +714,19 @@ pub async fn try_recover_duplicate_commit(
 
     let ccs_url = config.ccs_url.trim_end_matches('/').to_owned();
     let http_client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(CCS_REQUEST_TIMEOUT_SECS))
         .build()
         .map_err(|e| eyre!("HTTP client build failed: {e}"))?;
-    let ccs = fetch_from_ccs(&http_client, &ccs_url, &commitment).await?;
+    let ccs_signature = OnceCell::new();
+    let ccs = fetch_from_ccs(
+        &http_client,
+        &ccs_url,
+        &commitment,
+        ccs_signer,
+        &ccs_signature,
+    )
+    .await?;
     let reveal_accounts = ccs
         .reveal_accounts
         .as_deref()
@@ -739,6 +758,7 @@ pub async fn try_recover_duplicate_commit(
     );
 
     let ctx = RevealContext {
+        use_v1: provider.use_v1_transactions,
         ccs_url: &ccs_url,
         program_id,
         commitment,
@@ -749,6 +769,8 @@ pub async fn try_recover_duplicate_commit(
         rpc_client,
         priority_fee_oracle,
         fee_payer,
+        ccs_signer,
+        ccs_signature,
         http_client,
     };
     send_and_confirm(
@@ -763,6 +785,7 @@ pub async fn try_recover_duplicate_commit(
 }
 
 struct RevealContext<'a> {
+    use_v1: bool,
     ccs_url: &'a str,
     program_id: Pubkey,
     commitment: [u8; 32],
@@ -773,11 +796,62 @@ struct RevealContext<'a> {
     rpc_client: &'a SealevelFallbackRpcClient,
     priority_fee_oracle: Arc<dyn PriorityFeeOracle>,
     fee_payer: &'a SealevelKeypair,
+    ccs_signer: &'a dyn HyperlaneSigner,
+    ccs_signature: OnceCell<String>,
     http_client: reqwest::Client,
 }
 
+impl RevealContext<'_> {
+    fn transaction(
+        &self,
+        instructions: &[Instruction],
+        compute_units: u32,
+        price: u64,
+        blockhash: Option<solana_sdk::hash::Hash>,
+    ) -> Result<SealevelTxType> {
+        let payer = self.fee_payer;
+        if self.use_v1 {
+            let signers = [payer.keypair()];
+            return Ok(crate::v1::build(
+                &payer.pubkey(),
+                instructions,
+                blockhash.unwrap_or_default(),
+                compute_units,
+                Some(price),
+                blockhash.map(|_| signers.as_slice()),
+            )?);
+        }
+        let Some(blockhash) = blockhash else {
+            return Ok(Transaction::new_unsigned(Message::new(
+                instructions,
+                Some(&payer.pubkey()),
+            ))
+            .into());
+        };
+        let mut ixs = vec![
+            ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
+            ComputeBudgetInstruction::set_compute_unit_price(price),
+        ];
+        ixs.extend_from_slice(instructions);
+        Ok(Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&payer.pubkey()),
+            &[payer.keypair()],
+            blockhash,
+        )
+        .into())
+    }
+}
+
 async fn submit_reveal(ctx: &RevealContext<'_>) -> Result<()> {
-    let ccs = fetch_from_ccs(&ctx.http_client, ctx.ccs_url, &ctx.commitment).await?;
+    let ccs = fetch_from_ccs(
+        &ctx.http_client,
+        ctx.ccs_url,
+        &ctx.commitment,
+        ctx.ccs_signer,
+        &ctx.ccs_signature,
+    )
+    .await?;
     let (built, close_accounts) = build_instruction(ctx, &ccs).await?;
 
     // Simulate before submitting. A failed swap CPI aborts the whole Reveal
@@ -790,10 +864,7 @@ async fn submit_reveal(ctx: &RevealContext<'_>) -> Result<()> {
     // program's 1-minute expiry has passed, so an early attempt here simply
     // fails harmlessly with SwapNotExpired and the outer retry loop tries
     // again later.
-    let sim_tx = SealevelTxType::Legacy(Transaction::new_unsigned(Message::new(
-        &built,
-        Some(&ctx.fee_payer.pubkey()),
-    )));
+    let sim_tx = ctx.transaction(&built, REVEAL_COMPUTE_UNITS, 0, None)?;
     match ctx.rpc_client.simulate_sealevel_tx(&sim_tx).await {
         Ok(result) if result.err.is_some() => {
             warn!(
@@ -903,10 +974,7 @@ async fn send_and_confirm(
 ) -> Result<()> {
     // Build a probe tx from the real instructions so the oracle can price based
     // on the actual hot accounts rather than a global estimate.
-    let probe = SealevelTxType::Legacy(Transaction::new_unsigned(Message::new(
-        instructions,
-        Some(&ctx.fee_payer.pubkey()),
-    )));
+    let probe = ctx.transaction(instructions, compute_units, 0, None)?;
     let priority_fee = ctx
         .priority_fee_oracle
         .get_priority_fee(&probe)
@@ -925,19 +993,12 @@ async fn send_and_confirm(
             .await
             .map_err(|e| eyre!("get_latest_blockhash: {e}"))?;
 
-        let mut full_instructions = vec![
-            ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
-            ComputeBudgetInstruction::set_compute_unit_price(priority_fee),
-        ];
-        full_instructions.extend_from_slice(instructions);
-
-        let message = Message::new(&full_instructions, Some(&ctx.fee_payer.pubkey()));
-        let tx = Transaction::new(&[ctx.fee_payer.keypair()], message, blockhash);
+        let tx = ctx.transaction(instructions, compute_units, priority_fee, Some(blockhash))?;
 
         // skip_preflight=true to avoid BlockhashNotFound race on multi-RPC setups.
         let signature = ctx
             .rpc_client
-            .send_transaction(&tx, true)
+            .send_sealevel_tx(&tx, true)
             .await
             .map_err(|e| eyre!("send_transaction (attempt {send_attempt}): {e}"))?;
 
@@ -949,7 +1010,7 @@ async fn send_and_confirm(
 
             // Resend periodically to keep the tx in the leader queue within the validity window.
             if poll % RESEND_INTERVAL_POLLS == 0 {
-                if let Err(e) = ctx.rpc_client.send_transaction(&tx, true).await {
+                if let Err(e) = ctx.rpc_client.send_sealevel_tx(&tx, true).await {
                     debug!(%signature, error = ?e, "Resend error (non-fatal)");
                 }
             }
@@ -987,16 +1048,47 @@ async fn send_and_confirm(
     )
 }
 
+/// Validate the CCS endpoint before enabling automated reveals.
+pub fn validate_ccs_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some()
+    {
+        bail!("CCS requires an HTTPS URL without credentials, query, or fragment");
+    }
+    Ok(url)
+}
+
 async fn fetch_from_ccs(
     http: &Client,
     ccs_url: &str,
     commitment: &[u8; 32],
+    signer: &dyn HyperlaneSigner,
+    signature_cache: &OnceCell<String>,
 ) -> Result<CcsGetResponse> {
     let commitment_hex = hex::encode(commitment);
-    let url = format!("{ccs_url}/calldata/0x{commitment_hex}");
-    debug!(url, "GET CCS calldata");
+    let url = validate_ccs_url(&format!("{ccs_url}/calldata/0x{commitment_hex}"))?;
+    let sender = signer.eth_address();
+    // One fixed commitment and signer per reveal context. Failed signing attempts
+    // remain retryable, but successful signatures are reused across polls.
+    let url_template = format!("{ccs_url}/calldata");
+    let signature = signature_cache
+        .get_or_try_init(|| {
+            sign_offchain_lookup(signer, sender, commitment, url_template.as_bytes())
+        })
+        .await?;
+    let authorization = format!("Hyperlane-Signature {signature}");
+    debug!(%url, "GET CCS calldata");
     for attempt in 1..=CCS_MAX_RETRIES {
-        let resp = http.get(&url).send().await?;
+        let resp = http
+            .get(url.clone())
+            .header("Authorization", &authorization)
+            .header("X-Hyperlane-Sender", format!("{sender:#x}"))
+            .send()
+            .await?;
         let status = resp.status();
         match status {
             s if s.is_success() => {
@@ -1438,6 +1530,106 @@ fn hex_decode_fixed32(hex_str: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the local HTTPS CCS + PostgreSQL fixture server (CCS_E2E_FIXTURES)"]
+    async fn ccs_e2e_svm_authenticated_fetch() -> eyre::Result<()> {
+        // The fixture supplies valid EVM signatures and expected hashes. This
+        // exercises the real SVM HTTP path without an Ethereum crate dependency.
+        #[derive(Debug)]
+        struct FixtureSigner {
+            address: hyperlane_core::H160,
+            hash: hyperlane_core::H256,
+            signature: hyperlane_core::Signature,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl HyperlaneSigner for FixtureSigner {
+            fn eth_address(&self) -> hyperlane_core::H160 {
+                self.address
+            }
+            async fn sign_hash(
+                &self,
+                hash: &hyperlane_core::H256,
+            ) -> Result<hyperlane_core::Signature, hyperlane_core::HyperlaneSignerError>
+            {
+                assert_eq!(
+                    hash, &self.hash,
+                    "SVM must sign exactly the expected EVM payload"
+                );
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.signature)
+            }
+        }
+        #[derive(Deserialize)]
+        struct Fixtures {
+            base: String,
+            ca: String,
+            cases: Vec<Case>,
+        }
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            commitment: String,
+            data: String,
+            salt: String,
+            signatures: Vec<Credentials>,
+        }
+        #[derive(Deserialize)]
+        struct Credentials {
+            address: hyperlane_core::H160,
+            hash: hyperlane_core::H256,
+            signature: String,
+        }
+        let fixtures: Fixtures =
+            serde_json::from_slice(&std::fs::read(std::env::var("CCS_E2E_FIXTURES")?)?)?;
+        let client = Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
+                fixtures.ca,
+            )?)?)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        for case in fixtures
+            .cases
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains("svm"))
+        {
+            let commitment = hex_decode_fixed32(&case.commitment)?;
+            for (i, credentials) in case.signatures.iter().enumerate() {
+                let signature = hex_decode_bytes(&credentials.signature)?;
+                let signer = FixtureSigner {
+                    address: credentials.address,
+                    hash: credentials.hash,
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    signature: hyperlane_core::Signature {
+                        r: hyperlane_core::U256::from_big_endian(&signature[..32]),
+                        s: hyperlane_core::U256::from_big_endian(&signature[32..64]),
+                        v: u64::from(signature[64]),
+                    },
+                };
+                let cache = OnceCell::new();
+                let repeated =
+                    fetch_from_ccs(&client, &fixtures.base, &commitment, &signer, &cache).await;
+                let result =
+                    fetch_from_ccs(&client, &fixtures.base, &commitment, &signer, &cache).await;
+                assert_eq!(repeated.is_ok(), result.is_ok());
+                assert_eq!(signer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                let allowed = i != 2 && (!case.name.starts_with("restricted") || i == 1);
+                if allowed {
+                    let response = result?;
+                    assert_eq!(response.data, case.data);
+                    assert_eq!(response.salt, case.salt);
+                    assert!(response.reveal_accounts.is_some());
+                } else {
+                    assert!(result
+                        .expect_err("unauthorized signer must fail")
+                        .to_string()
+                        .contains("403"));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn close_pending_swap_creates_missing_pda_input_ata_before_close() {

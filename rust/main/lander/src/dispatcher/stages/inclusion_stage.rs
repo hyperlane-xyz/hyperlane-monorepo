@@ -22,8 +22,9 @@ use crate::{
 
 use super::{
     utils::{
-        buffer_ordered_bounded, call_until_success_or_nonretryable_error,
-        read_transaction_status_batch, FinalizedStatusRead,
+        buffer_ordered_bounded, call_until_success_or_attempts_exhausted,
+        call_until_success_or_nonretryable_error, read_transaction_status_batch,
+        FinalizedStatusRead,
     },
     DispatcherState,
 };
@@ -44,11 +45,17 @@ const REPROCESS_TXS_LIVENESS_RATE: Duration = Duration::from_secs(5);
 // Bounds idle reorg-detection latency without reducing the liveness heartbeat rate.
 const MAX_REPROCESS_TXS_POLL_RATE: Duration = Duration::from_secs(5 * 60);
 const STATUS_READ_CONCURRENCY: usize = 16;
+/// Before a transaction is first broadcast, a retryable simulation or estimation
+/// error is retried in place at most this many times in total; after that the
+/// transaction is dropped, so the payloads' submitter (the relayer) can prepare
+/// them again, and it does not hold later transactions in the sequential
+/// inclusion stage.
+pub(crate) const MAX_PREFLIGHT_ATTEMPTS: u32 = 5;
 
 #[derive(Debug)]
 enum SubmitOutcome {
     Submitted(Transaction),
-    GasCapReached(Transaction),
+    RetryLater(Transaction, LanderError),
 }
 
 pub struct InclusionStage {
@@ -479,9 +486,14 @@ impl InclusionStage {
                 Self::process_pending_tx(tx, state, pool, domain).await
             }
             TransactionStatus::Included | TransactionStatus::Finalized => {
-                update_tx_status(state, &mut tx, tx_status.clone()).await?;
+                // Finality owns the terminal commit, after payload verification.
+                // Keep failed/cancelled handoffs recoverable in the DB and pool.
+                update_tx_status(state, &mut tx, TransactionStatus::Included).await?;
                 let tx_uuid = tx.uuid.clone();
                 pool.lock().await.insert(tx_uuid.clone(), tx.clone());
+                // Preserve the observed status in the handoff to avoid another
+                // RPC for transactions already known to be finalized.
+                tx.status = tx_status.clone();
                 finality_stage_sender.send(tx).await.map_err(|err| {
                     tracing::error!(?err, "Failed to send tx to finality stage");
                     LanderError::ChannelSendFailure(Box::new(err))
@@ -514,25 +526,34 @@ impl InclusionStage {
         tx.submission_attempts = tx.submission_attempts.saturating_add(1);
         tx.last_submission_attempt = Some(chrono::Utc::now());
 
-        // Simulating transaction if it has never been submitted before
-        tx = Self::simulate_tx(tx, state).await?;
-
-        // Estimating transaction just before we submit it
-        tx = Self::estimate_tx(&tx, state).await?;
+        let preflight = async {
+            tx = Self::simulate_tx(tx.clone(), state).await?;
+            tx = Self::estimate_tx(&tx, state).await?;
+            Ok::<_, LanderError>(())
+        }
+        .await;
+        match preflight {
+            Ok(()) => {}
+            Err(reason @ LanderError::TxSubmissionDeferred) => {
+                // No broadcast attempt occurred. In particular, a timed-out
+                // simulation must run again on the next pass.
+                tx.submission_attempts = tx.submission_attempts.saturating_sub(1);
+                return Self::retain_for_retry(tx, reason, state, pool, domain).await;
+            }
+            Err(err) => return Err(err),
+        }
 
         // Submitting transaction to the node
         tx = match Self::submit_tx(tx, state).await? {
             SubmitOutcome::Submitted(tx) => tx,
-            SubmitOutcome::GasCapReached(mut tx) => {
-                warn!(
-                    ?tx,
-                    "Transaction reached the current gas cap; retaining it for a later retry"
-                );
-                Self::update_inclusion_stage_metric(state, domain, &LanderError::TxGasCapReached);
-                let status = tx.status.clone();
-                update_tx_status(state, &mut tx, status).await?;
-                pool.lock().await.insert(tx.uuid.clone(), tx);
-                return Ok(());
+            SubmitOutcome::RetryLater(mut tx, reason) => {
+                if matches!(reason, LanderError::TxSubmissionDeferred) && tx.tx_hashes.is_empty() {
+                    // Deferred before anything was broadcast, e.g. fees above the signer
+                    // balance. Not counting the attempt keeps simulation and gas
+                    // estimation running, so a send after a long deferral is not stale.
+                    tx.submission_attempts = tx.submission_attempts.saturating_sub(1);
+                }
+                return Self::retain_for_retry(tx, reason, state, pool, domain).await;
             }
         };
         info!(?tx, "Transaction submitted to node");
@@ -553,6 +574,21 @@ impl InclusionStage {
         Ok(())
     }
 
+    async fn retain_for_retry(
+        mut tx: Transaction,
+        reason: LanderError,
+        state: &DispatcherState,
+        pool: &InclusionStagePool,
+        domain: &str,
+    ) -> Result<(), LanderError> {
+        warn!(?tx, ?reason, "Retaining transaction for a later retry");
+        Self::update_inclusion_stage_metric(state, domain, &reason);
+        let status = tx.status.clone();
+        update_tx_status(state, &mut tx, status).await?;
+        pool.lock().await.insert(tx.uuid.clone(), tx);
+        Ok(())
+    }
+
     async fn submit_tx(
         tx: Transaction,
         state: &DispatcherState,
@@ -564,18 +600,18 @@ impl InclusionStage {
         // by the node.
         // at this point, not all VMs return information about whether the tx was reverted.
         // so dropping reverted payloads has to happen in the finality step
-        let gas_cap_reached = call_until_success_or_nonretryable_error(
+        let deferred_reason = call_until_success_or_nonretryable_error(
             || async {
                 let mut tx_guard = tx_shared.lock().await;
                 let submit_result = with_rpc_operation(RpcOperation::TransactionLifecycle, state.adapter.submit(&mut tx_guard)).await;
 
                 match submit_result {
-                    Ok(()) => Ok(false),
+                    Ok(()) => Ok(None),
                     Err(err) if matches!(err, LanderError::TxAlreadyExists) => {
                         warn!(tx=?tx_guard, ?err, "Transaction resubmission failed, will check the status of transaction before dropping it");
-                        Ok(false)
+                        Ok(None)
                     }
-                    Err(LanderError::TxGasCapReached) => Ok(true),
+                    Err(err @ (LanderError::TxGasCapReached | LanderError::TxSubmissionDeferred)) => Ok(Some(err)),
                     Err(err) => Err(err),
                 }
             },
@@ -584,8 +620,8 @@ impl InclusionStage {
         )
         .await?;
         let submitted_tx = tx_shared.into_inner();
-        if gas_cap_reached {
-            Ok(SubmitOutcome::GasCapReached(submitted_tx))
+        if let Some(reason) = deferred_reason {
+            Ok(SubmitOutcome::RetryLater(submitted_tx, reason))
         } else {
             state.notify_reprocess_txs_activity();
             Ok(SubmitOutcome::Submitted(submitted_tx))
@@ -596,26 +632,62 @@ impl InclusionStage {
         tx: &Transaction,
         state: &DispatcherState,
     ) -> Result<Transaction, LanderError> {
-        call_until_success_or_nonretryable_error(
-            || {
-                let tx_clone = tx.clone();
-                async move {
-                    let mut tx_clone_inner = tx_clone;
-                    with_rpc_operation(
-                        RpcOperation::RelayerEstimate,
-                        state.adapter.estimate_tx(&mut tx_clone_inner),
-                    )
-                    .await?;
-                    Ok(tx_clone_inner)
-                }
-            },
-            "Estimating transaction",
-            state,
-        )
-        .await
+        let estimate = || {
+            let tx_clone = tx.clone();
+            async move {
+                let mut tx_clone_inner = tx_clone;
+                with_rpc_operation(
+                    RpcOperation::RelayerEstimate,
+                    state.adapter.estimate_tx(&mut tx_clone_inner),
+                )
+                .await?;
+                Ok(tx_clone_inner)
+            }
+        };
+        let action = "Estimating transaction";
+        let estimated = if tx.tx_hashes.is_empty() {
+            call_until_success_or_attempts_exhausted(
+                estimate,
+                action,
+                state,
+                MAX_PREFLIGHT_ATTEMPTS,
+            )
+            .await?
+        } else {
+            // Some adapters estimate again before every resubmission. A broadcast
+            // transaction keeps retrying in place: dropping it could lose its nonce.
+            call_until_success_or_nonretryable_error(estimate, action, state).await?
+        };
+
+        // The adapter may remove payloads whose own estimate reverted. Drop them,
+        // as simulation does with failed payloads.
+        let removed_payloads = tx
+            .payload_details
+            .iter()
+            .filter(|details| {
+                !estimated
+                    .payload_details
+                    .iter()
+                    .any(|remaining| remaining.uuid == details.uuid)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !removed_payloads.is_empty() {
+            state
+                .update_status_for_payloads(
+                    &removed_payloads,
+                    PayloadStatus::Dropped(PayloadDropReason::FailedSimulation),
+                )
+                .await;
+        }
+
+        Ok(estimated)
     }
 
-    async fn simulate_tx(tx: Transaction, state: &DispatcherState) -> Result<Transaction> {
+    async fn simulate_tx(
+        tx: Transaction,
+        state: &DispatcherState,
+    ) -> Result<Transaction, LanderError> {
         if tx.submission_attempts > 1 {
             info!(
                 ?tx,
@@ -625,7 +697,7 @@ impl InclusionStage {
         }
 
         // simulate transaction if the transaction has not been submitted yet
-        let (transaction, failed_payloads) = call_until_success_or_nonretryable_error(
+        let (transaction, failed_payloads) = call_until_success_or_attempts_exhausted(
             || {
                 let tx_clone = tx.clone();
                 async move {
@@ -640,6 +712,7 @@ impl InclusionStage {
             },
             "Simulating transaction",
             state,
+            MAX_PREFLIGHT_ATTEMPTS,
         )
         .await?;
 

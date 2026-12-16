@@ -23,6 +23,7 @@ use tower::ServiceExt;
 
 use crate::msg::db_loader::tests::DummyApplicationOperationVerifier;
 use crate::msg::gas_payment::GasPaymentEnforcer;
+use crate::msg::message_filters::MessageFilters;
 use crate::msg::pending_message::MessageContext;
 use crate::msg::QueueOperationBatch;
 use crate::relay_api::handlers::{
@@ -230,6 +231,7 @@ async fn make_state_multi_with_capacity(
         transaction_gas_limit: None,
         metrics: dummy_submission_metrics(),
         application_operation_verifier: Arc::new(DummyApplicationOperationVerifier {}),
+        origin_sender_check: None,
     };
     let msg_ctx = Arc::new(msg_ctx);
 
@@ -298,6 +300,7 @@ async fn make_state_with_distinct_channels(
         transaction_gas_limit: None,
         metrics: dummy_submission_metrics(),
         application_operation_verifier: Arc::new(DummyApplicationOperationVerifier {}),
+        origin_sender_check: None,
     });
     let mut indexers = HashMap::new();
     indexers.insert("ethereum".to_string(), indexer);
@@ -639,7 +642,76 @@ async fn test_blacklisted_message_rejected() {
 
     // Blacklist that matches our test message's destination domain
     let blacklist = Arc::new(MatchingList::with_destination_domain(DEST_ID));
-    let status = send_relay(state.with_message_blacklist(blacklist).router(), TX_HASH).await;
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                blacklist,
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rx.len(), 0, "nothing should be enqueued");
+}
+
+#[tokio::test]
+async fn test_runtime_denylisted_message_rejected() {
+    let msg = test_msg(ORIGIN_ID, DEST_ID, 1);
+    let denylist = Arc::new(
+        crate::msg::runtime_denylist::RuntimeDenylist::from_rules_for_test(serde_json::json!([
+            { "reason": "test", "addedBy": "test", "match": { "messageId": format!("{:?}", msg.id()) } }
+        ])),
+    );
+    let TestHarness {
+        state,
+        rx,
+        _tempdir,
+    } = make_state(Arc::new(MockIndexer::cctp(msg)), ORIGIN_ID, DEST_ID).await;
+
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                runtime_denylist: denylist,
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rx.len(), 0, "nothing should be enqueued");
+}
+
+#[tokio::test]
+async fn test_runtime_denylisted_signer_rejected() {
+    let msg = test_msg(ORIGIN_ID, DEST_ID, 1);
+    let signer = H256::random();
+    let denylist = crate::msg::runtime_denylist::RuntimeDenylist::from_rules_for_test(
+        serde_json::json!([{ "reason": "test", "addedBy": "test", "address": format!("{signer:?}") }]),
+    );
+    denylist
+        .cache_origin_signers_for_test(msg.id(), vec![signer])
+        .await;
+    let TestHarness {
+        state,
+        rx,
+        _tempdir,
+    } = make_state(Arc::new(MockIndexer::cctp(msg)), ORIGIN_ID, DEST_ID).await;
+
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                runtime_denylist: Arc::new(denylist),
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(rx.len(), 0, "nothing should be enqueued");
@@ -656,7 +728,16 @@ async fn test_non_whitelisted_message_rejected() {
 
     // Whitelist that matches only destination domain 999 — our message (dest=2) won't match
     let whitelist = Arc::new(MatchingList::with_destination_domain(999));
-    let status = send_relay(state.with_message_whitelist(whitelist).router(), TX_HASH).await;
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                whitelist,
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(rx.len(), 0, "nothing should be enqueued");
@@ -727,6 +808,7 @@ async fn test_partial_send_failure_releases_dedup_for_retry() {
         transaction_gas_limit: None,
         metrics: dummy_submission_metrics(),
         application_operation_verifier: Arc::new(DummyApplicationOperationVerifier {}),
+        origin_sender_check: None,
     });
 
     let (tx_a, _rx_a2) = mpsc::channel::<QueueOperationBatch>(10);
@@ -847,6 +929,7 @@ async fn test_igp_payments_stored_before_enqueue() {
         transaction_gas_limit: None,
         metrics: dummy_submission_metrics(),
         application_operation_verifier: Arc::new(DummyApplicationOperationVerifier {}),
+        origin_sender_check: None,
     });
 
     let mut indexers = HashMap::new();

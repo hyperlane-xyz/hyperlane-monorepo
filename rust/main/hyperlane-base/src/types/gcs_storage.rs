@@ -1,20 +1,23 @@
 use crate::CheckpointSyncer;
 use async_trait::async_trait;
 use derive_new::new;
-use eyre::{bail, Result};
+use eyre::{bail, ensure, Result};
+use hyperlane_core::accumulator::incremental::MerkleTreeSnapshot;
 use hyperlane_core::{
     ReorgEvent, ReorgEventResponse, SignedAnnouncement, SignedCheckpointWithMessageId,
 };
 use std::fmt;
 use tracing::{error, info, instrument};
-use ya_gcp::{
-    storage::{
-        api::{error::HttpStatusError, http::StatusCode, Error},
-        ObjectError, StorageClient,
-    },
-    AuthFlow, ClientBuilder, ClientBuilderConfig,
-};
+use url::Url;
+use ya_gcp::AuthFlow;
 
+mod client;
+use client::StorageClient;
+
+// A depth-32 frontier serializes to < 5 KiB of JSON even at the largest index.
+// Keep its bound separate from ordinary checkpoint and error responses.
+const MAX_MERKLE_SNAPSHOT_SIZE: usize = 8 * 1024;
+const MERKLE_SNAPSHOT_KEY: &str = "merkle_snapshot.json";
 const LATEST_INDEX_KEY: &str = "gcsLatestIndexKey";
 const METADATA_KEY: &str = "gcsMetadataKey";
 const ANNOUNCEMENT_KEY: &str = "gcsAnnouncementKey";
@@ -80,8 +83,7 @@ pub struct GcsStorageClientBuilder {
 /// Enables use of any of service account key OR user secrets to authenticate
 /// For anonymous access to public data provide `(None, None)` to Builder
 pub struct GcsStorageClient {
-    // GCS storage client
-    // # Details: <https://docs.rs/ya-gcp/latest/ya_gcp/storage/struct.StorageClient.html>
+    // Authenticated, bounded GCS storage transport
     inner: StorageClient,
     // bucket name of this client's storage
     bucket: String,
@@ -90,7 +92,7 @@ pub struct GcsStorageClient {
 }
 
 impl GcsStorageClientBuilder {
-    /// Instantiates `ya_gcp:StorageClient` based on provided auth method
+    /// Instantiates the bounded GCS transport with the provided auth method
     /// # Param
     /// * `bucket_name` - String name of target bucket to work with, will be used by all store and get ops
     pub async fn build(
@@ -98,9 +100,7 @@ impl GcsStorageClientBuilder {
         bucket_name: impl Into<String>,
         folder: Option<String>,
     ) -> Result<GcsStorageClient> {
-        let inner = ClientBuilder::new(ClientBuilderConfig::new().auth_flow(self.auth))
-            .await?
-            .build_storage_client();
+        let inner = StorageClient::new(self.auth).await?;
 
         let bucket = bucket_name.into();
         let mut processed_folder = folder;
@@ -161,16 +161,9 @@ impl GcsStorageClient {
             }
             Err(e) => {
                 error!("Failed to upload to '{}': {:?}", object_name, e);
-                Err(e.into())
+                Err(e)
             }
         }
-    }
-
-    // #test only method[s]
-    #[cfg(test)]
-    pub(crate) async fn get_by_path(&self, path: impl AsRef<str>) -> Result<()> {
-        self.inner.get_object(&self.bucket, path).await?;
-        Ok(())
     }
 }
 
@@ -186,26 +179,42 @@ impl fmt::Debug for GcsStorageClient {
 
 #[async_trait]
 impl CheckpointSyncer for GcsStorageClient {
-    // Keep the trait's no-snapshot defaults: ya-gcp collects entire objects and
-    // cannot bound snapshot downloads before allocation. GCS uses cold replay.
+    async fn read_merkle_snapshot(&self) -> Result<Option<MerkleTreeSnapshot>> {
+        self.inner
+            .get_object_with_limit(
+                &self.bucket,
+                &self.object_path(MERKLE_SNAPSHOT_KEY),
+                MAX_MERKLE_SNAPSHOT_SIZE,
+            )
+            .await?
+            .map(|data| serde_json::from_slice(&data).map_err(Into::into))
+            .transpose()
+    }
+
+    async fn write_merkle_snapshot(&self, snapshot: &MerkleTreeSnapshot) -> Result<()> {
+        let data = serde_json::to_vec(snapshot)?;
+        ensure!(
+            data.len() < MAX_MERKLE_SNAPSHOT_SIZE,
+            "Merkle snapshot exceeds GCS snapshot size limit"
+        );
+        self.upload_and_log(&self.object_path(MERKLE_SNAPSHOT_KEY), data)
+            .await
+    }
+
     /// Read the highest index of this Syncer
     #[instrument(skip(self))]
     async fn latest_index(&self) -> Result<Option<u32>> {
-        match self
-            .inner
-            .get_object(&self.bucket, self.object_path(LATEST_INDEX_KEY))
+        self.inner
+            .get_object(&self.bucket, &self.object_path(LATEST_INDEX_KEY))
+            .await?
+            .map(|data| serde_json::from_slice(&data).map_err(Into::into))
+            .transpose()
+    }
+
+    async fn has_checkpoint_objects(&self) -> Result<bool> {
+        self.inner
+            .has_checkpoint_objects(&self.bucket, &self.object_path("checkpoint_"))
             .await
-        {
-            Ok(data) => Ok(Some(serde_json::from_slice(data.as_ref())?)),
-            Err(e) => match e {
-                // never written before to this bucket
-                ObjectError::InvalidName(_) => Ok(None),
-                ObjectError::Failure(Error::HttpStatus(HttpStatusError(StatusCode::NOT_FOUND))) => {
-                    Ok(None)
-                }
-                _ => bail!(e),
-            },
-        }
     }
 
     /// Writes the highest index of this Syncer
@@ -219,22 +228,14 @@ impl CheckpointSyncer for GcsStorageClient {
     /// Attempt to fetch the signed (checkpoint, messageId) tuple at this index
     #[instrument(skip(self, index))]
     async fn fetch_checkpoint(&self, index: u32) -> Result<Option<SignedCheckpointWithMessageId>> {
-        match self
-            .inner
+        self.inner
             .get_object(
                 &self.bucket,
-                self.object_path(&GcsStorageClient::get_checkpoint_key(index)),
+                &self.object_path(&GcsStorageClient::get_checkpoint_key(index)),
             )
-            .await
-        {
-            Ok(data) => Ok(Some(serde_json::from_slice(data.as_ref())?)),
-            Err(e) => match e {
-                ObjectError::Failure(Error::HttpStatus(HttpStatusError(StatusCode::NOT_FOUND))) => {
-                    Ok(None)
-                }
-                _ => bail!(e),
-            },
-        }
+            .await?
+            .map(|data| serde_json::from_slice(&data).map_err(Into::into))
+            .transpose()
     }
 
     /// Write the signed (checkpoint, messageId) tuple to this syncer
@@ -277,6 +278,11 @@ impl CheckpointSyncer for GcsStorageClient {
         location
     }
 
+    fn checkpoint_location(&self, index: u32) -> Option<String> {
+        let key = Self::get_checkpoint_key(index);
+        public_checkpoint_location(&self.bucket, &self.object_path(&key))
+    }
+
     /// Write the reorg status to this syncer
     #[instrument(skip(self, reorg_event))]
     async fn write_reorg_status(&self, reorg_event: &ReorgEvent) -> Result<()> {
@@ -306,25 +312,43 @@ impl CheckpointSyncer for GcsStorageClient {
                 return Ok(root_status);
             }
         }
+        self.reorg_status_at_announced_location().await
+    }
+
+    async fn reorg_status_at_announced_location(&self) -> Result<ReorgEventResponse> {
         self.fetch_reorg_status_at(&self.object_path(REORG_FLAG_KEY))
             .await
     }
 }
 
+fn public_checkpoint_location(bucket: &str, key: &str) -> Option<String> {
+    let location = Url::parse(&format!("gs://{bucket}")).ok()?;
+    if !location.username().is_empty()
+        || location.password().is_some()
+        || location.query().is_some()
+        || location.fragment().is_some()
+        || !location.path().is_empty()
+        || key.contains('?')
+        || key.contains('#')
+    {
+        return None;
+    }
+    if location.host_str()? != bucket {
+        return None;
+    }
+    let mut public = Url::parse("https://storage.googleapis.com").ok()?;
+    public.set_path(&format!("{bucket}/{}", key.replace('%', "%25")));
+    Some(public.into())
+}
+
 impl GcsStorageClient {
     async fn fetch_reorg_status_at(&self, key: &str) -> Result<ReorgEventResponse> {
-        let object = match self.inner.get_object(&self.bucket, key).await {
-            Ok(data) => data,
-            Err(err) => match err {
-                ObjectError::Failure(Error::HttpStatus(HttpStatusError(StatusCode::NOT_FOUND))) => {
-                    return Ok(ReorgEventResponse {
-                        exists: false,
-                        event: None,
-                        content: None,
-                    });
-                }
-                _ => bail!(err),
-            },
+        let Some(object) = self.inner.get_object(&self.bucket, key).await? else {
+            return Ok(ReorgEventResponse {
+                exists: false,
+                event: None,
+                content: None,
+            });
         };
         match serde_json::from_slice(&object) {
             Ok(s) => Ok(ReorgEventResponse {
@@ -354,6 +378,10 @@ async fn object_path_prefixes_every_key_with_the_folder() {
     // Every syncer key must be scoped under the folder — otherwise validators
     // sharing a bucket across chains via folder prefixes silently collide,
     // and a write under the folder is unreadable by a read that isn't scoped.
+    assert_eq!(
+        client.object_path(MERKLE_SNAPSHOT_KEY),
+        "sepolia/merkle_snapshot.json"
+    );
     assert_eq!(
         client.object_path(LATEST_INDEX_KEY),
         "sepolia/gcsLatestIndexKey"
@@ -386,36 +414,45 @@ async fn object_path_is_unprefixed_without_a_folder() {
     );
 }
 
-#[tokio::test]
-async fn merkle_snapshot_uses_cold_replay_without_gcs_access() {
-    use hyperlane_core::accumulator::incremental::{IncrementalMerkle, MerkleTreeSnapshot};
-
-    // An invalid bucket makes any accidental object request fail immediately.
-    let client = GcsStorageClientBuilder::new(AuthFlow::NoAuth)
-        .build("", None)
-        .await
-        .expect("unauthenticated client");
-    let mut tree = IncrementalMerkle::default();
-    tree.ingest(hyperlane_core::H256::from_low_u64_be(1));
-    let snapshot = MerkleTreeSnapshot::capture(&tree).expect("snapshot");
-
+#[test]
+fn checkpoint_location_is_public_https() {
     assert_eq!(
-        client.read_merkle_snapshot().await.expect("no snapshot"),
+        public_checkpoint_location("test-bucket", "sepolia/checkpoint_5_with_id.json").as_deref(),
+        Some("https://storage.googleapis.com/test-bucket/sepolia/checkpoint_5_with_id.json")
+    );
+    assert_eq!(
+        public_checkpoint_location("test-bucket", "checkpoint_5_with_id.json").as_deref(),
+        Some("https://storage.googleapis.com/test-bucket/checkpoint_5_with_id.json")
+    );
+    assert_eq!(
+        public_checkpoint_location(
+            "test-bucket",
+            "sepolia?token=secret/checkpoint_5_with_id.json#fragment",
+        ),
         None
     );
-    client
-        .write_merkle_snapshot(&snapshot)
-        .await
-        .expect("no-op write");
+    assert_eq!(
+        public_checkpoint_location("user:secret@test-bucket", "checkpoint_5_with_id.json"),
+        None
+    );
+    assert_eq!(
+        public_checkpoint_location("test-bucket", "foo%20bar//checkpoint_5_with_id.json")
+            .as_deref(),
+        Some("https://storage.googleapis.com/test-bucket/foo%2520bar//checkpoint_5_with_id.json")
+    );
 }
 
-#[tokio::test]
-async fn public_landset_no_auth_works_test() {
-    const LANDSAT_BUCKET: &str = "gcp-public-data-landsat";
-    const LANDSAT_KEY: &str = "LC08/01/001/003/LC08_L1GT_001003_20140812_20170420_01_T2/LC08_L1GT_001003_20140812_20170420_01_T2_B3.TIF";
-    let client = GcsStorageClientBuilder::new(AuthFlow::NoAuth)
-        .build(LANDSAT_BUCKET, None)
-        .await
-        .unwrap();
-    assert!(client.get_by_path(LANDSAT_KEY).await.is_ok());
+#[test]
+fn snapshot_frontier_fits_dedicated_cap_at_maximum_supported_count() {
+    use hyperlane_core::{accumulator::incremental::IncrementalMerkle, H256};
+    // All byte values are 255: worst-case JSON width for the fixed frontier.
+    let tree = IncrementalMerkle::new([H256::repeat_byte(255); 32], u32::MAX as usize);
+    let snapshot = MerkleTreeSnapshot::capture(&tree).unwrap();
+    let data = serde_json::to_vec(&snapshot).unwrap();
+    println!(
+        "maximum supported count snapshot JSON bytes: {}",
+        data.len()
+    );
+    assert!(data.len() < MAX_MERKLE_SNAPSHOT_SIZE);
+    assert_eq!(snapshot.restore().unwrap().root(), tree.root());
 }

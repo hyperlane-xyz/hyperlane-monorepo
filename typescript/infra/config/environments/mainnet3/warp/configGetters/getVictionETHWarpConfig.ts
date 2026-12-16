@@ -13,11 +13,14 @@ import {
 
 import { legacyEthIcaRouter } from '../../../../../src/config/chain.js';
 import { RouterConfigWithoutOwner } from '../../../../../src/config/warp.js';
+import { awIcas } from '../../governance/ica/aw.js';
 import { awSafes } from '../../governance/safe/aw.js';
-import { getWarpFeeOwner } from '../../governance/utils.js';
+import { WARP_FEES_TURNKEY_OWNER } from '../../governance/utils.js';
 import { chainOwners } from '../../owners.js';
+import { QUOTE_SIGNER } from '../consts.js';
 
 import {
+  buildFastpathIsm,
   getFixedRoutingFeeConfig,
   getNativeTokenConfigForChain,
 } from './utils.js';
@@ -27,6 +30,7 @@ const awProxyAdminOwners: ChainMap<string | undefined> = {
   base: awSafes.base,
   ethereum: awSafes.ethereum,
   optimism: awSafes.optimism,
+  robinhood: awIcas.robinhood,
 } as const;
 
 const deploymentChains = [
@@ -34,33 +38,38 @@ const deploymentChains = [
   'base',
   'ethereum',
   'optimism',
+  'robinhood',
   'viction',
 ] as const;
 
 type DeploymentChain = (typeof deploymentChains)[number];
+
+const fastpathOrigins = ['arbitrum', 'base', 'ethereum'];
 
 const nativeChains = [
   'arbitrum',
   'base',
   'ethereum',
   'optimism',
+  'robinhood',
 ] as const satisfies DeploymentChain[];
 
 const ownersByChain: Record<DeploymentChain, string> = {
   ethereum: awSafes.ethereum,
-  arbitrum: '0xD2757Bbc28C80789Ed679f22Ac65597Cacf51A45', // ICA on ethereum
-  base: '0x61756c4beBC1BaaC09d89729E2cbaD8BD30c62B7', // ICA on ethereum
-  optimism: '0x1E2afA8d1B841c53eDe9474D188Cd4FcfEd40dDC', // ICA on ethereum
-  viction: awSafes.viction,
+  arbitrum: awIcas.arbitrum,
+  base: awIcas.base,
+  optimism: awIcas.optimism,
+  robinhood: awIcas.robinhood,
+  viction: awIcas.viction,
 };
 
 export const getVictionETHWarpConfig = async (
   routerConfig: ChainMap<RouterConfigWithoutOwner>,
-  abacusWorksEnvOwnerConfig: ChainMap<OwnableConfig>,
+  _abacusWorksEnvOwnerConfig: ChainMap<OwnableConfig>,
 ): Promise<ChainMap<HypTokenRouterConfig>> => {
   const configs: Array<[DeploymentChain, HypTokenRouterConfig]> = [];
 
-  // Configure native chains with routing fees (10 bps for transfers to other native chains)
+  // Native-to-native transfers use signed quotes with a permanent 30 bps fallback.
   for (const currentChain of nativeChains) {
     const baseConfig = getNativeTokenConfigForChain(
       currentChain,
@@ -75,10 +84,16 @@ export const getVictionETHWarpConfig = async (
       {
         ...baseConfig,
         decimals: 18,
+        interchainSecurityModule: buildFastpathIsm(
+          ownersByChain[currentChain],
+          fastpathOrigins.filter((origin) => origin !== currentChain),
+        ),
         tokenFee: getFixedRoutingFeeConfig(
-          getWarpFeeOwner(currentChain),
+          WARP_FEES_TURNKEY_OWNER,
           feeDestinations,
-          10,
+          30,
+          undefined,
+          [QUOTE_SIGNER],
         ),
         proxyAdmin: {
           owner:
@@ -93,7 +108,6 @@ export const getVictionETHWarpConfig = async (
     'viction',
     {
       ...routerConfig.viction,
-      ...abacusWorksEnvOwnerConfig.viction,
       owner: ownersByChain.viction,
       type: TokenType.synthetic,
       name: 'ETH',

@@ -1,4 +1,5 @@
 import {
+  ArtifactManagerReadContext,
   ChainMetadataForAltVM,
   getProtocolProvider,
 } from '@hyperlane-xyz/provider-sdk';
@@ -21,7 +22,8 @@ import { Logger, rootLogger } from '@hyperlane-xyz/utils';
  *
  * @param chainMetadata Chain metadata for the target chain (protocol type is extracted from metadata.protocol)
  * @param chainLookup Chain lookup interface for resolving chain names and domain IDs
- * @param context Optional deployment context (e.g. mailbox address needed by SVM for merkle tree hook detection)
+ * @param context Optional deployment context (e.g. mailbox address needed by SVM for merkle tree hook detection).
+ * See `ArtifactManagerReadContext` (provider-sdk) for `readProvider`
  * @returns A HookReader instance
  *
  * @example
@@ -33,7 +35,7 @@ import { Logger, rootLogger } from '@hyperlane-xyz/utils';
 export function createHookReader(
   chainMetadata: ChainMetadataForAltVM,
   chainLookup: ChainLookup,
-  context?: { mailbox?: string },
+  context?: { mailbox?: string } & ArtifactManagerReadContext,
 ): HookReader {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
   const artifactManager: IRawHookArtifactManager =

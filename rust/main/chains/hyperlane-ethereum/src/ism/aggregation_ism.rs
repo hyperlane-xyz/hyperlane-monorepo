@@ -1,7 +1,6 @@
 #![allow(clippy::enum_variant_names)]
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,13 +8,11 @@ use ethers::providers::Middleware;
 use tracing::instrument;
 
 use hyperlane_core::{
-    AggregationIsm, ChainResult, ContractLocator, HyperlaneAbi, HyperlaneChain, HyperlaneContract,
+    AggregationIsm, ChainResult, ContractLocator, HyperlaneChain, HyperlaneContract,
     HyperlaneDomain, HyperlaneMessage, HyperlaneProvider, RawHyperlaneMessage, H256,
 };
 
-use crate::interfaces::i_aggregation_ism::{
-    IAggregationIsm as EthereumAggregationIsmInternal, IAGGREGATIONISM_ABI,
-};
+use crate::interfaces::i_aggregation_ism::IAggregationIsm as EthereumAggregationIsmInternal;
 use crate::{BuildableWithProvider, ConnectionConf, EthereumProvider};
 
 pub struct AggregationIsmBuilder {}
@@ -24,6 +21,10 @@ pub struct AggregationIsmBuilder {}
 impl BuildableWithProvider for AggregationIsmBuilder {
     type Output = Box<dyn AggregationIsm>;
     const NEEDS_SIGNER: bool = false;
+
+    fn shares_fallback_client(&self) -> bool {
+        true
+    }
 
     async fn build_with_provider<M: Middleware + 'static>(
         &self,
@@ -105,15 +106,5 @@ where
             .await?;
         let isms_h256 = isms.iter().map(|address| (*address).into()).collect();
         Ok((isms_h256, threshold))
-    }
-}
-
-pub struct EthereumAggregationIsmAbi;
-
-impl HyperlaneAbi for EthereumAggregationIsmAbi {
-    const SELECTOR_SIZE_BYTES: usize = 4;
-
-    fn fn_map() -> HashMap<Vec<u8>, &'static str> {
-        crate::extract_fn_map(&IAGGREGATIONISM_ABI)
     }
 }

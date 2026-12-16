@@ -63,7 +63,10 @@ export function createHookWriter(
 ): HookWriter {
   const protocolProvider = getProtocolProvider(chainMetadata.protocol);
   const artifactManager: IRawHookArtifactManager =
-    protocolProvider.createHookArtifactManager(chainMetadata, context);
+    protocolProvider.createHookArtifactManager(chainMetadata, {
+      mailbox: context?.mailbox,
+      readProvider: signer.getProvider(),
+    });
 
   return new HookWriter(artifactManager, chainLookup, signer);
 }

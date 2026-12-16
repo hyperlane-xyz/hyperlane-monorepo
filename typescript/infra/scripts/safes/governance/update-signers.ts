@@ -26,13 +26,15 @@ import { writeAndFormatJsonAtPath } from '../../../src/utils/utils.js';
 import { withChains, withPropose } from '../../agent-utils.js';
 import { getEnvironmentConfig } from '../../core-utils.js';
 
+const TIMESTAMP_PUNCTUATION_REGEX = /[:.]/g;
+
 // Root directory for Safe Transaction Builder batch files. Each run gets its own
 // subfolder, with one file per chain that could not be proposed automatically.
 const OUTPUT_ROOT = 'safe-tx-output';
 
 // Per-chain outcome, surfaced in the end-of-run summary table.
 enum ChainOutcome {
-  Proposed = 'proposed', // submitted to the Safe transaction service
+  Proposed = 'proposed', // submitted to Safe
   File = 'file', // wrote a Safe-UI-importable Transaction Builder batch
   FileRaw = 'file *', // wrote raw calldata (NOT Safe-UI-importable)
   NoChange = 'no change', // owners already match, nothing to do
@@ -104,7 +106,7 @@ async function main() {
   const runDir = join(
     OUTPUT_ROOT,
     governanceType,
-    new Date().toISOString().replace(/[:.]/g, '-'),
+    new Date().toISOString().replace(TIMESTAMP_PUNCTUATION_REGEX, '-'),
   );
 
   // Process a single chain end-to-end and return its outcome. Chains are
@@ -189,7 +191,7 @@ async function main() {
             value: call.value,
           })),
         );
-        rootLogger.info(`[${chain}] proposed via Safe transaction service`);
+        rootLogger.info(`[${chain}] proposed in Safe`);
         return {
           chain,
           outcome: ChainOutcome.Proposed,

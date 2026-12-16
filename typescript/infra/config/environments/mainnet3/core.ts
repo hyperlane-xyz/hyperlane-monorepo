@@ -44,34 +44,13 @@ let coreCache: ChainMap<CoreConfig> | undefined;
 // These deployed core hook trees predate the current deployer path. Keep this
 // list explicit so registry availability changes cannot silently opt another
 // chain into in-place recovery.
-const legacyCoreHookRecoveryChains: ChainName[] = [
+export const legacyCoreHookRecoveryChains: ChainName[] = [
   'coti',
   'electroneum',
   'krown',
-  'metis',
   'pulsechain',
-  'sei',
-  'sonic',
-  'taiko',
   'viction',
 ];
-
-// Metis has two live MerkleTreeHooks: its fallback routing hook points at the
-// newer block-18,010,430 deployment, while its immutable aggregation hook
-// still contains the older block-18,009,558 deployment. Model both addresses
-// instead of substituting the registry's canonical active tree into either
-// immutable position.
-const legacyCoreHookTopologyOverrides: Partial<
-  ChainMap<{
-    fallbackMerkleTreeHook: Address;
-    aggregationMerkleTreeHook: Address;
-  }>
-> = {
-  metis: {
-    fallbackMerkleTreeHook: '0x5F954cA945671e48466680eA815727948Ca340ef',
-    aggregationMerkleTreeHook: '0xF5da68b2577EF5C0A0D98aA2a58483a68C2f232a',
-  },
-};
 
 export function getCore(): ChainMap<CoreConfig> {
   if (coreCache) {
@@ -94,8 +73,6 @@ export function getCore(): ChainMap<CoreConfig> {
       supportedChainNames
         // no reflexivity
         .filter((chain) => chain !== local)
-        // exclude forma as it's not a core chain
-        .filter((chain) => chain !== 'forma')
         // exclude eden as it's only connected to celestia
         .filter((chain) => chain !== 'eden')
         .map((origin) => [origin, defaultMultisigConfigs[origin]]),
@@ -144,7 +121,7 @@ export function getCore(): ChainMap<CoreConfig> {
     const pausableIsm: PausableIsmConfig = {
       type: IsmType.PAUSABLE,
       paused: false,
-      owner: PAUSER, // dedicated Turnkey pauser (pause solo, unpause gated)
+      owner: PAUSER,
     };
 
     // No static aggregation ISM support on zkSync
@@ -165,7 +142,7 @@ export function getCore(): ChainMap<CoreConfig> {
     const pausableHook: PausableHookConfig = {
       type: HookType.PAUSABLE,
       paused: false,
-      owner: PAUSER, // dedicated Turnkey pauser (pause solo, unpause gated)
+      owner: PAUSER,
     };
 
     // No static aggregation hook support on zkSync
@@ -207,9 +184,7 @@ export function getCore(): ChainMap<CoreConfig> {
             ...owner,
           };
 
-    // Forma keeps the legacy IGP, but its externally managed core deployment
-    // has no pausable ISM to recover.
-    if (legacyIgpChains.includes(local) && local !== 'forma') {
+    if (legacyIgpChains.includes(local)) {
       const addresses = getChainAddresses()[local];
       const requiredHookAddress = isZksyncChain
         ? addresses?.merkleTreeHook
@@ -254,22 +229,19 @@ export function getCore(): ChainMap<CoreConfig> {
           ...pausableHook,
           address: addresses.pausableHook,
         };
-        const hookTopology = legacyCoreHookTopologyOverrides[local];
         // Derivable reference to the existing fallback routing hook tree, so
         // that core apply/check traverses the nested pausable hook (now owned
         // by the pauser) and reconciles it in place instead of redeploying
         // hooks this chain cannot run. The on-chain aggregation child order
         // varies per chain; comparison and reconciliation are
-        // order-insensitive. Preserve the fallback hook by its actual enrolled
-        // address; it can differ from the registry's canonical MerkleTreeHook.
+        // order-insensitive.
         defaultHook = {
           type: HookType.FALLBACK_ROUTING,
           // Preserve the existing legacy routing-hook owner. AW-739 only
           // rotates the nested PAUSABLE module to the dedicated pauser.
           owner: DEPLOYER,
           address: addresses.fallbackRoutingHook,
-          fallback:
-            hookTopology?.fallbackMerkleTreeHook ?? addresses.merkleTreeHook,
+          fallback: addresses.merkleTreeHook,
           domains: objMap(
             originMultisigs,
             (): WithAddress<AggregationHookConfig> => ({
@@ -278,8 +250,7 @@ export function getCore(): ChainMap<CoreConfig> {
               hooks: [
                 recoveredPausableHook,
                 addresses.interchainGasPaymaster,
-                hookTopology?.aggregationMerkleTreeHook ??
-                  addresses.merkleTreeHook,
+                addresses.merkleTreeHook,
               ],
             }),
           ),
