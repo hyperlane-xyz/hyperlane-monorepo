@@ -118,7 +118,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     mantle: true,
     mantra: true,
     metal: true,
-    metis: true,
+    metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
     mocachain: true,
     mode: true,
@@ -185,7 +185,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     mantle: true,
     mantra: true,
     metal: true,
-    metis: true,
+    metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
     mocachain: true,
     mode: true,
@@ -252,7 +252,7 @@ export const hyperlaneContextAgentChainConfig: AgentChainConfig<
     mantle: true,
     mantra: true,
     metal: true,
-    metis: true,
+    metis: false, // disabled 2026-12-15: no traffic, scraper reorg halts; removal per ENG-3770
     mitosis: true,
     mocachain: true,
     mode: true,
