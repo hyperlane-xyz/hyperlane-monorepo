@@ -211,9 +211,9 @@ contract InterchainGasPaymaster is
     }
 
     /**
-     * @notice Sets the maximum native drop for a remote domain.
+     * @notice Sets the maximum native drop per request for a remote domain.
      * @dev Enable only when the oracle rate directly prices destination native units.
-     * @param _remoteDomain The remote domain.
+     * @param _remoteDomain The destination domain.
      * @param _cap The maximum payout in destination native units, or zero to disable drops.
      */
     function setNativeDropCap(
@@ -257,8 +257,7 @@ contract InterchainGasPaymaster is
             _destinationDomain,
             _gasLimit,
             _refundAddress,
-            _payment,
-            0
+            _payment
         );
     }
 
@@ -287,8 +286,7 @@ contract InterchainGasPaymaster is
             _destinationDomain,
             _gasLimit,
             msg.sender,
-            _payment,
-            0
+            _payment
         );
     }
 
@@ -462,17 +460,15 @@ contract InterchainGasPaymaster is
     // ============ Internal Functions ============
 
     /**
-     * @notice Collects payment for message delivery and an optional native drop.
-     * @dev Refunds excess native payment or pulls the exact ERC20 fee from the payer.
-     *      GasPayment records the delivery fee separately from the drop fee.
+     * @notice Internal helper to handle gas payments for both native and ERC20 tokens.
+     * @dev For native: checks msg.value >= payment and refunds overpayment to _payer.
+     *      For tokens: transfers exact payment amount from _payer.
      * @param _feeToken The token to pay with, or NATIVE_TOKEN (address(0)) for native.
      * @param _messageId The ID of the message to pay for.
      * @param _destinationDomain The domain of the message's destination chain.
      * @param _gasLimit The amount of destination gas to pay for.
      * @param _payerOrRefundAddress For native: refund address. For tokens: address to transfer from.
-     * @param _gasPayment The delivery fee in the origin fee token's smallest units.
-     * @param _dropPayment The fee for the payout and its gas, in origin native units.
-     *      Zero for payments without a drop.
+     * @param _payment The payment amount (from quoteGasPayment).
      */
     function _payForGas(
         address _feeToken,
@@ -480,11 +476,18 @@ contract InterchainGasPaymaster is
         uint32 _destinationDomain,
         uint256 _gasLimit,
         address _payerOrRefundAddress,
-        uint256 _gasPayment,
-        uint256 _dropPayment
+        uint256 _payment
     ) internal {
-        uint256 _payment = _gasPayment + _dropPayment;
+        _collectPayment(_feeToken, _payerOrRefundAddress, _payment);
+        emit GasPayment(_messageId, _destinationDomain, _gasLimit, _payment);
+    }
 
+    /// @dev Refund excess native payment or pull the exact ERC20 amount from the payer.
+    function _collectPayment(
+        address _feeToken,
+        address _payerOrRefundAddress,
+        uint256 _payment
+    ) internal {
         if (_feeToken == address(0)) {
             // Native payment: check msg.value and refund overpayment
             require(
@@ -516,8 +519,6 @@ contract InterchainGasPaymaster is
                 _payment
             );
         }
-
-        emit GasPayment(_messageId, _destinationDomain, _gasLimit, _gasPayment);
     }
 
     /// @inheritdoc AbstractPostDispatchHook
@@ -545,7 +546,6 @@ contract InterchainGasPaymaster is
             _feeToken,
             _amount
         );
-
         uint256 _gasPayment = _quoteGasPayment(
             _feeToken,
             _destinationDomain,
@@ -557,18 +557,14 @@ contract InterchainGasPaymaster is
             ? metadata.refundAddress(message.senderAddress())
             : message.senderAddress();
 
-        bytes32 _id = message.id();
-
-        _payForGas(
+        _collectPayment(
             _feeToken,
-            _id,
-            _destinationDomain,
-            _gasLimit,
             _payerOrRefundAddress,
-            _gasPayment,
-            _dropPayment
+            _gasPayment + _dropPayment
         );
 
+        bytes32 _id = message.id();
+        emit GasPayment(_id, _destinationDomain, _gasLimit, _gasPayment);
         if (_dropPayment != 0) {
             emit NativeDropRequested(
                 _id,
@@ -607,6 +603,7 @@ contract InterchainGasPaymaster is
     /**
      * @notice Quotes the value forwarded through Mailbox.process and the gas to forward it.
      * @dev Only one hook on the dispatch path should charge for metadata.msgValue.
+     *      Return the cap used at quote time so a refund callback cannot change the reported cap.
      * @param _message The Hyperlane message associated with the drop.
      * @param _feeToken The origin fee token. Native drops require native payment.
      * @param _amount The requested value in destination native units.
