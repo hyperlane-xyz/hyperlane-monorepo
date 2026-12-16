@@ -58,7 +58,7 @@ function registerServiceWithNoopHandlers(app: CcipApp): void {
   }
 }
 
-async function startTestServer() {
+async function buildServiceApp(): Promise<CcipApp> {
   const app = Fastify({
     loggerInstance: pino({ level: 'silent' }),
     requestTimeout: 300_000,
@@ -66,6 +66,11 @@ async function startTestServer() {
   });
   await registerRateLimiting(app);
   registerServiceWithNoopHandlers(app);
+  return app;
+}
+
+async function startTestServer() {
+  const app = await buildServiceApp();
 
   await app.listen({ host: '127.0.0.1', port: 0 });
   const address = app.server.address();
@@ -171,22 +176,6 @@ describe('Call commitments rate limiting', () => {
     }
   });
 
-  it('returns a generic response for unexpected errors', async () => {
-    const app = Fastify({ loggerInstance: pino({ level: 'silent' }) });
-    await registerRateLimiting(app);
-    app.get('/failure', async () => {
-      throw new Error('sensitive internal detail');
-    });
-    try {
-      const response = await app.inject({ method: 'GET', url: '/failure' });
-      expect(response.statusCode).to.equal(500);
-      expect(response.json()).to.deep.equal({ error: 'Internal server error' });
-      expect(response.body).not.to.include('sensitive internal detail');
-    } finally {
-      await app.close();
-    }
-  });
-
   it('uses independent read and write buckets', async () => {
     const { app, request } = await startTestServer();
 
@@ -223,4 +212,113 @@ describe('Call commitments rate limiting', () => {
       await app.close();
     }
   });
+});
+
+class StatusError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: number,
+  ) {
+    super(message);
+  }
+}
+
+describe('Request error responses', () => {
+  interface ParseCase {
+    name: string;
+    contentType: string;
+    payload: string;
+    statusCode: number;
+    error: string;
+  }
+
+  const parseCases: ParseCase[] = [
+    {
+      name: 'answers malformed JSON with 400',
+      contentType: 'application/json',
+      payload: '{"data":',
+      statusCode: 400,
+      error: 'Bad request',
+    },
+    {
+      name: 'answers an empty JSON body with 400',
+      contentType: 'application/json',
+      payload: '',
+      statusCode: 400,
+      error: 'Bad request',
+    },
+    {
+      name: 'answers an unsupported content type with 415',
+      contentType: 'application/xml',
+      payload: '<data/>',
+      statusCode: 415,
+      error: 'Unsupported media type',
+    },
+  ];
+
+  afterEach(() => sinon.restore());
+
+  for (const c of parseCases) {
+    it(c.name, async () => {
+      const app = await buildServiceApp();
+      try {
+        const response = await app.inject({
+          headers: { 'content-type': c.contentType },
+          method: 'POST',
+          payload: c.payload,
+          url: '/calldata',
+        });
+        expect(response.statusCode).to.equal(c.statusCode);
+        expect(response.json()).to.deep.equal({ error: c.error });
+      } finally {
+        await app.close();
+      }
+    });
+  }
+
+  interface ThrownCase {
+    name: string;
+    thrown: Error;
+    statusCode: number;
+    error: string;
+  }
+
+  const thrownCases: ThrownCase[] = [
+    {
+      name: 'returns a generic response for unexpected errors',
+      thrown: new Error('sensitive internal detail'),
+      statusCode: 500,
+      error: 'Internal server error',
+    },
+    {
+      name: 'returns a generic response for server errors with a status',
+      thrown: new StatusError('sensitive internal detail', 503),
+      statusCode: 500,
+      error: 'Internal server error',
+    },
+    {
+      name: 'returns the status of client errors without their message',
+      thrown: new StatusError('sensitive internal detail', 422),
+      statusCode: 422,
+      error: 'Bad request',
+    },
+  ];
+
+  for (const c of thrownCases) {
+    it(c.name, async () => {
+      const app = Fastify({ loggerInstance: pino({ level: 'silent' }) });
+      await registerRateLimiting(app);
+      app.get('/failure', async () => {
+        throw c.thrown;
+      });
+      try {
+        const response = await app.inject({ method: 'GET', url: '/failure' });
+        expect(response.statusCode).to.equal(c.statusCode);
+        expect(response.json()).to.deep.equal({ error: c.error });
+        expect(response.body).not.to.include('sensitive internal detail');
+      } finally {
+        await app.close();
+      }
+    });
+  }
 });

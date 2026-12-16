@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": ".",
+    "types": ["node", "mocha"]
+  },
+  "include": ["./src/**/*.ts", "./tests/**/*.ts"],
+  "exclude": [
+    "./node_modules/",
+    "./dist/",
+    "./tests/services/CallCommitmentsService.test.ts",
+    "./tests/services/CcsAuth.test.ts",
+    "./tests/services/HyperlaneService.test.ts",
+    "./tests/services/LightClientService.test.ts",
+    "./tests/services/LookupMetrics.test.ts",
+    "./tests/services/ProofsService.test.ts",
+    "./tests/services/RPCService.test.ts"
+  ]
+}

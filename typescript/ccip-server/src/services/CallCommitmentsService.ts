@@ -75,6 +75,10 @@ import {
 const REVEAL_MESSAGE_ID_MISMATCH =
   'Reveal does not match the signed message id';
 
+// Bounds the JSON request body of the call upload routes. Calls are hex in it,
+// so they can take up roughly half of this in bytes.
+const CALL_UPLOAD_BODY_LIMIT_BYTES = 20 * 1_024;
+
 export const CalldataLookupEnabledSchema = z
   .enum(['true', 'false'])
   .optional()
@@ -1454,12 +1458,15 @@ export class CallCommitmentsService extends BaseService {
       await prisma.$disconnect();
     });
 
-    const writeRateLimit = { preHandler: createRateLimitHook(app, 'write') };
+    const uploadRouteOptions = {
+      bodyLimit: CALL_UPLOAD_BODY_LIMIT_BYTES,
+      preHandler: createRateLimitHook(app, 'write'),
+    };
     const readRateLimit = { preHandler: createRateLimitHook(app, 'read') };
 
     app.post(
       `${prefix}${RateLimitedRoute.Calls}`,
-      writeRateLimit,
+      uploadRouteOptions,
       this.handleCommitment.bind(this),
     );
     app.get<{ Params: CommitmentParams }>(
@@ -1469,7 +1476,7 @@ export class CallCommitmentsService extends BaseService {
     );
     app.post(
       `${prefix}${RateLimitedRoute.Calldata}`,
-      writeRateLimit,
+      uploadRouteOptions,
       this.handleCalldataPost.bind(this),
     );
     // GET /calldata/:commitment is disabled by default while the Sealevel

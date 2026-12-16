@@ -1,24 +1,20 @@
 import 'zod/compile';
 
-import cors from '@fastify/cors';
-import Fastify, { LogController } from 'fastify';
 import { Registry } from 'prom-client';
 
 import { startMetricsServer } from '@hyperlane-xyz/metrics/dist/server.js';
 import { createServiceLogger } from '@hyperlane-xyz/utils';
 
+import { createCcipApp, registerNotFoundHandler } from './app.js';
 import { getEnabledModules } from './config.js';
-import { CCIP_KEEP_ALIVE_TIMEOUT_MS, CCIP_ROUTER_OPTIONS } from './http.js';
 import { moduleRegistry } from './moduleRegistry.js';
 import { HealthService } from './services/HealthService.js';
-import { registerRequestLogging, trustGceIngressProxy } from './utils/http.js';
 import {
   PrometheusMetrics,
   UnhandledErrorReason,
   initializeMetrics,
   registerLookupMetrics,
 } from './utils/prometheus.js';
-import { registerRateLimiting } from './utils/rateLimit.js';
 import { closeServers } from './utils/shutdown.js';
 
 async function startServer() {
@@ -34,18 +30,7 @@ async function startServer() {
   const register = new Registry();
   initializeMetrics(register);
 
-  const app = Fastify({
-    bodyLimit: 10 * 1_024,
-    keepAliveTimeout: CCIP_KEEP_ALIVE_TIMEOUT_MS,
-    logController: new LogController({ disableRequestLogging: true }),
-    routerOptions: CCIP_ROUTER_OPTIONS,
-    loggerInstance: logger,
-    requestTimeout: 300_000,
-    trustProxy: trustGceIngressProxy,
-  });
-  await app.register(cors);
-  registerRequestLogging(app);
-  await registerRateLimiting(app);
+  const app = await createCcipApp(logger);
 
   const enabledModules = getEnabledModules();
   if (enabledModules.length === 0) {
@@ -100,16 +85,7 @@ async function startServer() {
   healthService.registerRoutes(app, '/health');
 
   // Log and handle undefined endpoints
-  app.setNotFoundHandler(async (request, reply) => {
-    request.log.info(
-      {
-        method: request.method,
-        url: request.raw.url,
-      },
-      'Undefined request',
-    );
-    return reply.code(404).send({ error: 'Endpoint not found' });
-  });
+  registerNotFoundHandler(app);
 
   const port = parseInt(process.env.SERVER_PORT ?? '3000');
   await app.listen({ host: '0.0.0.0', port });

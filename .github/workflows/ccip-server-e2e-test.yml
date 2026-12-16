@@ -1,0 +1,84 @@
+name: CCIP Server E2E Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'typescript/ccip-server/**'
+      - 'typescript/sdk/**'
+      - 'typescript/utils/**'
+      - 'typescript/metrics/**'
+      - 'pnpm-workspace.yaml'
+      - '.nvmrc'
+      - '.github/workflows/ccip-server-e2e-test.yml'
+  pull_request:
+    paths:
+      - 'typescript/ccip-server/**'
+      - 'typescript/sdk/**'
+      - 'typescript/utils/**'
+      - 'typescript/metrics/**'
+      - 'pnpm-workspace.yaml'
+      - '.nvmrc'
+      - '.github/workflows/ccip-server-e2e-test.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ccip-server-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TURBO_TELEMETRY_DISABLED: 1
+  TURBO_API: https://cache.depot.dev
+  TURBO_TOKEN: ${{ secrets.DEPOT_TURBO_TOKEN }}
+  TURBO_TEAM: ${{ secrets.DEPOT_ORG_ID }}
+
+jobs:
+  ccip-server-e2e-run:
+    name: ccip-server-e2e-run
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - name: pnpm-build
+        uses: ./.github/actions/pnpm-build-with-cache
+        with:
+          build-filter: '@hyperlane-xyz/ccip-server...'
+
+      - name: Type-check sources and tests
+        working-directory: typescript/ccip-server
+        run: pnpm check
+
+      # Must match POSTGRES_IMAGE in typescript/ccip-server/tests/utils/postgresContainer.ts.
+      - name: Pre-pull testcontainers images
+        run: |
+          for image in postgres:17-alpine; do
+            for attempt in 1 2 3; do
+              if docker pull "$image"; then
+                break
+              fi
+              if [[ "$attempt" == "3" ]]; then
+                echo "Failed to pull $image after $attempt attempts"
+                exit 1
+              fi
+              echo "$image pull failed; retrying in $((attempt * 10)) seconds"
+              sleep $((attempt * 10))
+            done
+          done
+
+      - name: Run CCIP server E2E tests
+        working-directory: typescript/ccip-server
+        run: pnpm test:e2e
+
+  ccip-server-e2e-test:
+    name: ccip-server-e2e-test
+    if: always()
+    needs: ccip-server-e2e-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check E2E run
+        run: test '${{ needs.ccip-server-e2e-run.result }}' = success
