@@ -72,6 +72,15 @@ A lightweight Fastify server for CCIP Read/Write commitments, using Zod validati
   NODE_ENV=production pnpm start
   ```
 
+## Testing
+
+- `pnpm test` runs the unit tests.
+- `pnpm check` type-checks the sources and the tests not excluded in
+  `tsconfig.test.json`.
+- `pnpm test:e2e` runs the end-to-end tests against the HTTP server and a
+  `postgres:17-alpine` container started with testcontainers, so Docker must be
+  running. It applies the Prisma migrations and needs no other service.
+
 ## API Routes
 
 Commitment calldata reads require signed requests from a configured service address.

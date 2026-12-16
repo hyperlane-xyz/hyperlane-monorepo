@@ -21,6 +21,7 @@
     "dev": "NODE_ENV=development LOG_FORMAT=pretty tsx watch src/server.ts",
     "test": "mocha --config .mocharc.json",
     "test:ci": "pnpm test",
+    "test:e2e": "mocha --config .mocharc.e2e.json",
     "lint": "oxlint -c ../../oxlint.json",
     "format": "oxfmt --write ./src ./tests"
   },
@@ -63,6 +64,7 @@
     "nodemon": "^3.0.3",
     "pino-pretty": "catalog:",
     "sinon": "catalog:",
+    "testcontainers": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:"
   },
