@@ -11,12 +11,15 @@ import type { IRegistry } from '@hyperlane-xyz/registry';
 import type {
   ChainMap,
   ChainMetadata,
+  ChainName,
   MultiProtocolProvider,
   MultiProvider,
   WarpCoreConfig,
   WarpRouteDeployConfigMailboxRequired,
 } from '@hyperlane-xyz/sdk';
 import { ProtocolType } from '@hyperlane-xyz/utils';
+
+import type { DusterConfigFile } from '../duster/types.js';
 
 export const SignerKeyProtocolMapSchema = z
   .partialRecord(z.enum(ProtocolType), z.string().nonempty(), {
@@ -59,6 +62,9 @@ export interface CommandContext extends Omit<
   warpCoreConfig?: WarpCoreConfig;
   warpDeployConfig?: WarpRouteDeployConfigMailboxRequired;
   resolvedWarpRouteId?: string;
+  chains?: ChainName[];
+  dusterWarpCoreConfigs?: WarpCoreConfig[];
+  dusterConfigFile?: DusterConfigFile;
   altVmSigners: ChainMap<AltVM.ISigner<AnnotatedTx, TxReceipt>>;
 }
 

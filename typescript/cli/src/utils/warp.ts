@@ -39,7 +39,7 @@ export async function getWarpCoreConfigOrExit({
   warpRouteId,
   chains,
 }: {
-  context: CommandContext;
+  context: Pick<CommandContext, 'registry'> & { skipConfirmation?: boolean };
   warpRouteId?: string;
   chains?: string[];
 }): Promise<WarpCoreConfig> {
@@ -79,7 +79,7 @@ export function findWarpTokenForChain<T extends { chainName: ChainName }>(
  *   specified chains.
  */
 export async function resolveWarpRouteId(args: {
-  context: CommandContext;
+  context: Pick<CommandContext, 'registry'> & { skipConfirmation?: boolean };
   warpRouteId?: string;
   promptByDeploymentConfigs?: boolean;
   /** Filter routes to only those spanning all specified chains */

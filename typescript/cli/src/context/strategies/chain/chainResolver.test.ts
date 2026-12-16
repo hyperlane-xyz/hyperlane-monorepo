@@ -3,7 +3,13 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { TxSubmitterType } from '@hyperlane-xyz/sdk';
+import {
+  MultiProvider,
+  TokenStandard,
+  TxSubmitterType,
+  type WarpCoreConfig,
+} from '@hyperlane-xyz/sdk';
+import { ProtocolType } from '@hyperlane-xyz/utils';
 
 import { type ExtendedSubmissionStrategy } from '../../../submitters/types.js';
 
@@ -218,5 +224,320 @@ describe('resolveChains — HOOK_APPLY command', () => {
     expect(
       await resolveChains({ _: ['hook', 'apply'], chain: 'arbitrum' }),
     ).to.deep.equal(['arbitrum']);
+  });
+});
+
+describe('resolveChains — WARP_DUSTER command', () => {
+  let temporaryDirectory: string;
+
+  beforeEach(() => {
+    temporaryDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'warp-duster-chains-'),
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  });
+
+  function makeDusterContext(warpRoutes: Record<string, WarpCoreConfig>) {
+    const multiProvider = new MultiProvider({
+      ethereum: {
+        name: 'ethereum',
+        chainId: 1,
+        domainId: 1,
+        protocol: ProtocolType.Ethereum,
+        rpcUrls: [{ http: 'http://127.0.0.1:8545' }],
+      },
+      arbitrum: {
+        name: 'arbitrum',
+        chainId: 42161,
+        domainId: 42161,
+        protocol: ProtocolType.Ethereum,
+        rpcUrls: [{ http: 'http://127.0.0.1:8546' }],
+      },
+      solanamainnet: {
+        name: 'solanamainnet',
+        chainId: 1399811149,
+        domainId: 1399811149,
+        protocol: ProtocolType.Sealevel,
+        rpcUrls: [{ http: 'http://127.0.0.1:8899' }],
+      },
+    });
+
+    const registry = {
+      listRegistryContent: async () => ({
+        deployments: {
+          warpRoutes: Object.fromEntries(
+            Object.keys(warpRoutes).map((k) => [k, k]),
+          ),
+          warpDeployConfig: {},
+        },
+      }),
+      getWarpRoute: async (id: string) => warpRoutes[id] ?? null,
+      getWarpRoutes: async () => warpRoutes,
+    };
+
+    return { multiProvider, registry, skipConfirmation: true };
+  }
+
+  it('filters mixed EVM + Sealevel warp routes to EVM destination chains only', async () => {
+    const routeId = 'USDC/ethereum-solanamainnet';
+    const context = makeDusterContext({
+      [routeId]: {
+        tokens: [
+          {
+            chainName: 'ethereum',
+            standard: TokenStandard.EvmHypCollateral,
+            name: 'USD Coin',
+            symbol: 'USDC',
+            decimals: 6,
+            addressOrDenom: '0x1111111111111111111111111111111111111111',
+          },
+          {
+            chainName: 'solanamainnet',
+            standard: TokenStandard.SealevelHypSynthetic,
+            name: 'USD Coin',
+            symbol: 'USDC',
+            decimals: 6,
+            addressOrDenom: '11111111111111111111111111111111',
+          },
+        ],
+      },
+    });
+
+    const chains = await resolveChains({
+      _: ['warp', 'duster'],
+      warpRouteId: routeId,
+      context,
+    });
+    expect(chains).to.deep.equal(['ethereum']);
+  });
+
+  it('rejects explicitly requested non-EVM chains in --chains', async () => {
+    const routeId = 'USDC/ethereum-solanamainnet';
+    const context = makeDusterContext({
+      [routeId]: {
+        tokens: [
+          {
+            chainName: 'ethereum',
+            standard: TokenStandard.EvmHypCollateral,
+            name: 'USD Coin',
+            symbol: 'USDC',
+            decimals: 6,
+            addressOrDenom: '0x1111111111111111111111111111111111111111',
+          },
+          {
+            chainName: 'solanamainnet',
+            standard: TokenStandard.SealevelHypSynthetic,
+            name: 'USD Coin',
+            symbol: 'USDC',
+            decimals: 6,
+            addressOrDenom: '11111111111111111111111111111111',
+          },
+        ],
+      },
+    });
+
+    let caughtError: unknown;
+    try {
+      await resolveChains({
+        _: ['warp', 'duster'],
+        warpRouteId: routeId,
+        chains: ['solanamainnet'],
+        context,
+      });
+    } catch (err) {
+      caughtError = err;
+    }
+    expect(caughtError).to.be.instanceOf(Error);
+    if (caughtError instanceof Error) {
+      expect(caughtError.message).to.include('solanamainnet');
+      expect(caughtError.message).to.include('supports EVM chains only');
+    }
+  });
+
+  it('does not restore disabled or native-only chains via empty-set fallback', async () => {
+    const nativeRouteId = 'ETH/ethereum-arbitrum';
+    const context = makeDusterContext({
+      [nativeRouteId]: {
+        tokens: [
+          {
+            chainName: 'ethereum',
+            standard: TokenStandard.EvmHypNative,
+            name: 'Ether',
+            symbol: 'ETH',
+            decimals: 18,
+            addressOrDenom: '0x1111111111111111111111111111111111111111',
+          },
+          {
+            chainName: 'arbitrum',
+            standard: TokenStandard.EvmHypSynthetic,
+            name: 'Ether',
+            symbol: 'ETH',
+            decimals: 18,
+            addressOrDenom: '0x2222222222222222222222222222222222222222',
+          },
+        ],
+      },
+    });
+
+    // Excludes native-only ethereum leg during signer chain resolution
+    const eligibleChains = await resolveChains({
+      _: ['warp', 'duster'],
+      warpRouteId: nativeRouteId,
+      context,
+    });
+    expect(eligibleChains).to.deep.equal(['arbitrum']);
+
+    // Explicitly requesting a chain disabled in config rejects instead of restoring it
+    const disabledConfigPath = path.join(
+      temporaryDirectory,
+      'disabled-chain.json',
+    );
+    fs.writeFileSync(
+      disabledConfigPath,
+      JSON.stringify({
+        warpRouteId: nativeRouteId,
+        chains: {
+          arbitrum: {
+            enabled: false,
+          },
+        },
+      }),
+    );
+
+    let disabledErr: unknown;
+    try {
+      await resolveChains({
+        _: ['warp', 'duster'],
+        config: disabledConfigPath,
+        chains: ['arbitrum'],
+        context: makeDusterContext({
+          [nativeRouteId]: {
+            tokens: [
+              {
+                chainName: 'arbitrum',
+                standard: TokenStandard.EvmHypSynthetic,
+                name: 'Ether',
+                symbol: 'ETH',
+                decimals: 18,
+                addressOrDenom: '0x2222222222222222222222222222222222222222',
+              },
+            ],
+          },
+        }),
+      });
+    } catch (err) {
+      disabledErr = err;
+    }
+    expect(disabledErr).to.be.instanceOf(Error);
+    if (disabledErr instanceof Error) {
+      expect(disabledErr.message).to.include('No eligible EVM chains found');
+    }
+  });
+
+  it('resolves multiple symbol-only routes that split the requested --chains list', async () => {
+    const configPath = path.join(temporaryDirectory, 'multi-symbol.json');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        warpRouteIds: ['USDC', 'DAI'],
+      }),
+    );
+
+    const context = makeDusterContext({
+      'USDC/ethereum-solanamainnet': {
+        tokens: [
+          {
+            chainName: 'ethereum',
+            standard: TokenStandard.EvmHypCollateral,
+            name: 'USD Coin',
+            symbol: 'USDC',
+            decimals: 6,
+            addressOrDenom: '0x1111111111111111111111111111111111111111',
+          },
+          {
+            chainName: 'solanamainnet',
+            standard: TokenStandard.SealevelHypSynthetic,
+            name: 'USD Coin',
+            symbol: 'USDC',
+            decimals: 6,
+            addressOrDenom: '11111111111111111111111111111111',
+          },
+        ],
+      },
+      'DAI/arbitrum-solanamainnet': {
+        tokens: [
+          {
+            chainName: 'arbitrum',
+            standard: TokenStandard.EvmHypCollateral,
+            name: 'Dai',
+            symbol: 'DAI',
+            decimals: 18,
+            addressOrDenom: '0x2222222222222222222222222222222222222222',
+          },
+          {
+            chainName: 'solanamainnet',
+            standard: TokenStandard.SealevelHypSynthetic,
+            name: 'Dai',
+            symbol: 'DAI',
+            decimals: 9,
+            addressOrDenom: '11111111111111111111111111111111',
+          },
+        ],
+      },
+    });
+
+    const chains = await resolveChains({
+      _: ['warp', 'duster'],
+      config: configPath,
+      chains: ['ethereum', 'arbitrum'],
+      context,
+    });
+    expect(chains).to.deep.equal(['ethereum', 'arbitrum']);
+  });
+
+  it('rejects non-array --chains values at dispatch validation', async () => {
+    const context = makeDusterContext({});
+    let validationErr: unknown;
+    try {
+      await resolveChains({
+        _: ['warp', 'duster'],
+        chains: 'ethereum',
+        context,
+      });
+    } catch (err) {
+      validationErr = err;
+    }
+    expect(validationErr).to.be.instanceOf(Error);
+    if (validationErr instanceof Error) {
+      expect(validationErr.message).to.include(
+        'Expected --chains to be an array',
+      );
+    }
+  });
+
+  it('resolves explicit router chains from a duster config file', async () => {
+    const configPath = path.join(temporaryDirectory, 'duster.json');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        dustAmount: '0.0005',
+        chains: {
+          arbitrum: {
+            routers: ['0x2222222222222222222222222222222222222222'],
+          },
+        },
+      }),
+    );
+
+    const context = makeDusterContext({});
+    const chains = await resolveChains({
+      _: ['warp', 'dust'],
+      config: configPath,
+      context,
+    });
+    expect(chains).to.deep.equal(['arbitrum']);
   });
 });

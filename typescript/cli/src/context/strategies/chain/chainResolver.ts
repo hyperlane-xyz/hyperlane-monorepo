@@ -20,6 +20,11 @@ import { CommandType } from '../../../commands/signCommands.js';
 import { readCoreDeployConfigs } from '../../../config/core.js';
 import { getTransactions } from '../../../config/submit.js';
 import { readChainSubmissionStrategy } from '../../../deploy/warp.js';
+import {
+  type WarpDusterResolutionContext,
+  resolveDusterConfigAndRoutes,
+} from '../../../duster/runner.js';
+import { resolveEligibleDusterChains } from '../../../duster/types.js';
 import { type ExtendedSubmissionStrategy } from '../../../submitters/types.js';
 import {
   filterOutDisabledChains,
@@ -74,6 +79,9 @@ export async function resolveChains(
       return resolveWarpCheckChains(argv);
     case CommandType.WARP_REBALANCER:
       return resolveWarpRebalancerChains(argv);
+    case CommandType.WARP_DUSTER:
+    case CommandType.WARP_DUST:
+      return resolveWarpDusterChains(parseWarpDusterResolverArgs(argv));
 
     case CommandType.SUBMIT:
       return resolveSubmitChains(argv);
@@ -396,6 +404,123 @@ async function resolveWarpRebalancerChains(
   assert(chains.length !== 0, 'No chains configured in rebalancer config');
 
   return chains;
+}
+
+interface WarpDusterResolverArgs {
+  context: WarpDusterResolutionContext;
+  warpRouteId?: string;
+  config?: string;
+  chains?: ChainName[];
+  snapshotCarrier: object;
+}
+
+function isWarpDusterResolutionContext(
+  value: unknown,
+): value is WarpDusterResolutionContext {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'multiProvider' in value &&
+    'registry' in value &&
+    typeof value.multiProvider === 'object' &&
+    value.multiProvider !== null &&
+    typeof value.registry === 'object' &&
+    value.registry !== null
+  );
+}
+
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((entry) => typeof entry === 'string' && entry.length > 0)
+  );
+}
+
+function parseWarpDusterResolverArgs(
+  argv: Record<string, unknown>,
+): WarpDusterResolverArgs {
+  assert(
+    isWarpDusterResolutionContext(argv.context),
+    'Expected command context for warp duster chain resolution',
+  );
+
+  let chains: ChainName[] | undefined;
+  if (argv.chains !== undefined) {
+    assert(
+      isNonEmptyStringArray(argv.chains),
+      'Expected --chains to be an array of non-empty chain names',
+    );
+    chains = argv.chains.length > 0 ? argv.chains : undefined;
+  }
+
+  let warpRouteId: string | undefined;
+  if (argv.warpRouteId !== undefined) {
+    assert(
+      typeof argv.warpRouteId === 'string',
+      'Expected --warp-route-id to be a string',
+    );
+    warpRouteId = argv.warpRouteId.length > 0 ? argv.warpRouteId : undefined;
+  }
+
+  let config: string | undefined;
+  if (argv.config !== undefined) {
+    assert(typeof argv.config === 'string', 'Expected --config to be a string');
+    config = argv.config.length > 0 ? argv.config : undefined;
+  }
+
+  return {
+    context: argv.context,
+    warpRouteId,
+    config,
+    chains,
+    snapshotCarrier: argv,
+  };
+}
+
+async function resolveWarpDusterChains(
+  input: WarpDusterResolverArgs,
+): Promise<ChainName[]> {
+  const {
+    context,
+    warpRouteId,
+    config,
+    chains: explicitChains,
+    snapshotCarrier,
+  } = input;
+  const { multiProvider } = context;
+
+  if (explicitChains) {
+    for (const chain of explicitChains) {
+      const protocol = multiProvider.getProtocol(chain);
+      assert(
+        protocol === ProtocolType.Ethereum,
+        `Chain "${chain}" uses protocol "${protocol}" — \`hyperlane warp duster\` currently supports EVM chains only`,
+      );
+    }
+  }
+
+  const { configFile, warpCoreConfigs } = await resolveDusterConfigAndRoutes({
+    context,
+    warpRouteId,
+    configPath: config,
+    chains: explicitChains,
+    snapshotCarrier,
+  });
+
+  const resolvedChains = resolveEligibleDusterChains({
+    multiProvider,
+    warpCoreConfigs,
+    configFile,
+    chainsFilter: explicitChains,
+  });
+
+  assert(
+    resolvedChains.length > 0,
+    'No eligible EVM chains found for `hyperlane warp duster`',
+  );
+
+  context.chains = resolvedChains;
+  return resolvedChains;
 }
 
 /**
