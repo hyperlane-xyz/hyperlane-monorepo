@@ -2,6 +2,7 @@ import { BigNumberish } from 'ethers';
 import { Logger } from 'pino';
 import { z } from 'zod';
 
+import { warpConfigToWarpAddresses } from '@hyperlane-xyz/registry';
 import {
   AgentConfig,
   AgentChainMetadata,
@@ -11,14 +12,20 @@ import {
   HyperlaneFactories,
   IsmCacheConfig,
   MatchingList,
+  TOKEN_CROSS_COLLATERAL_STANDARDS,
+  TOKEN_STANDARD_TO_PROTOCOL,
+  TokenConnectionType,
   RelayerConfig as RelayerAgentConfig,
+  parseTokenConnectionId,
   type WarpCoreConfig,
 } from '@hyperlane-xyz/sdk';
 import {
   Address,
+  ProtocolType,
   ZERO_ADDRESS_HEX_32,
   addressToBytes32,
   assert,
+  isAddressEvm,
   isEVMLike,
   isValidAddressEvm,
   objMap,
@@ -437,6 +444,86 @@ export class RelayerConfigHelper extends AgentConfigHelper<RelayerConfig> {
 // Gets the matching list for the given warp route using addresses from the registry.
 export function warpRouteMatchingList(warpRouteId: string): MatchingList {
   return matchingList(getWarpAddresses(warpRouteId));
+}
+
+function routerBytes32(address: Address, protocol: ProtocolType): string {
+  // Tron registry entries can use either base58 or a 20-byte EVM hex address.
+  return addressToBytes32(
+    address,
+    protocol === ProtocolType.Tron && isAddressEvm(address)
+      ? ProtocolType.Ethereum
+      : protocol,
+  ).toLowerCase();
+}
+
+/** Metric contexts for CCRs follow the connections of each individual sender. */
+export function warpRouteMetricMatchingList(
+  routeId: string,
+  route: WarpCoreConfig,
+): MatchingList {
+  const { tokens } = route;
+  if (
+    !tokens.some(({ standard }) =>
+      TOKEN_CROSS_COLLATERAL_STANDARDS.has(standard),
+    )
+  ) {
+    return matchingList(warpConfigToWarpAddresses(route));
+  }
+
+  const lanes = new Map<
+    string,
+    {
+      originDomain: number;
+      sender: string;
+      destinationDomain: number;
+      recipients: Set<string>;
+    }
+  >();
+  for (const source of tokens) {
+    for (const { token, type } of source.connections ?? []) {
+      if (type && type !== TokenConnectionType.Hyperlane) continue;
+      const target = parseTokenConnectionId(token);
+      if (target.chainName === source.chainName) continue;
+      const recipient = routerBytes32(target.addressOrDenom, target.protocol);
+      const registered = tokens.some(
+        ({ chainName, standard, addressOrDenom }) =>
+          chainName === target.chainName &&
+          TOKEN_STANDARD_TO_PROTOCOL[standard] === target.protocol &&
+          addressOrDenom &&
+          routerBytes32(addressOrDenom, target.protocol) === recipient,
+      );
+      assert(registered, `Missing connected router in ${routeId}: ${token}`);
+
+      assert(
+        source.addressOrDenom,
+        `Missing source router on ${source.chainName} in ${routeId}`,
+      );
+      const sender = routerBytes32(
+        source.addressOrDenom,
+        TOKEN_STANDARD_TO_PROTOCOL[source.standard],
+      );
+      const originDomain = getDomainId(source.chainName);
+      const destinationDomain = getDomainId(target.chainName);
+      const key = `${originDomain}:${sender}:${destinationDomain}`;
+      const lane = lanes.get(key) ?? {
+        originDomain,
+        sender,
+        destinationDomain,
+        recipients: new Set<string>(),
+      };
+      lane.recipients.add(recipient);
+      lanes.set(key, lane);
+    }
+  }
+  return Array.from(
+    lanes.values(),
+    ({ originDomain, sender, destinationDomain, recipients }) => ({
+      originDomain,
+      senderAddress: [sender],
+      destinationDomain,
+      recipientAddress: [...recipients].sort(),
+    }),
+  );
 }
 
 export function routerMatchingList(
