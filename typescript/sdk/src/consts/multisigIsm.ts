@@ -85,15 +85,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
     validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
   },
 
-  abstract: {
-    threshold: 2,
-    validators: [
-      DEFAULT_AW_VALIDATOR,
-      DEFAULT_MERKLY_VALIDATOR,
-      DEFAULT_MITOSIS_VALIDATOR,
-    ],
-  },
-
   aleo: {
     threshold: 3,
     validators: [
@@ -460,11 +451,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
     ],
   },
 
-  lazai: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
-  },
-
   linea: {
     threshold: 4,
     validators: [
@@ -535,24 +521,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
     ],
   },
 
-  metis: {
-    threshold: 4,
-    validators: [
-      DEFAULT_AW_VALIDATOR,
-      DEFAULT_MERKLY_VALIDATOR,
-      DEFAULT_MITOSIS_VALIDATOR,
-      DEFAULT_ZEE_PRIME_VALIDATOR,
-      {
-        address: '0xad1df94ae078631bfea1623520125e93a6085555',
-        alias: 'Luganodes',
-      },
-      {
-        address: '0x4272e7b93e127da5bc7cee617febf47bcad20def',
-        alias: 'Enigma',
-      },
-    ],
-  },
-
   mitosis: {
     threshold: 3,
     validators: [
@@ -568,11 +536,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
         alias: 'Substance Labs',
       },
     ],
-  },
-
-  mocachain: {
-    threshold: 2,
-    validators: [DEFAULT_AW_VALIDATOR, DEFAULT_MITOSIS_VALIDATOR],
   },
 
   mode: {
@@ -750,24 +713,6 @@ export const defaultMultisigConfigs: ChainMap<MultisigConfig> = {
       },
       DEFAULT_TESSELLATED_VALIDATOR,
       DEFAULT_ZEE_PRIME_VALIDATOR,
-    ],
-  },
-
-  sonic: {
-    threshold: 4,
-    validators: [
-      DEFAULT_AW_VALIDATOR,
-      DEFAULT_MERKLY_VALIDATOR,
-      DEFAULT_MITOSIS_VALIDATOR,
-      DEFAULT_ZEE_PRIME_VALIDATOR,
-      {
-        address: '0x7f0e75c5151d0938eaa9ab8a30f9ddbd74c4ebef',
-        alias: 'Luganodes',
-      },
-      {
-        address: '0x4e3d1c926843dcc8ff47061bbd7143a2755899f3',
-        alias: 'Enigma',
-      },
     ],
   },
 

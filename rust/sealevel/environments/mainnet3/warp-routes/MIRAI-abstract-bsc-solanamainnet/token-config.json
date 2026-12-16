@@ -1,12 +1,4 @@
 {
-  "abstract": {
-    "type": "synthetic",
-    "decimals": 6,
-    "name": "Project Mirai",
-    "symbol": "MIRAI",
-    "owner": "",
-    "foreignDeployment": "0xbCdA9Ae6A148Bc4fb411979fFA883c9D1DF08F43"
-  },
   "bsc": {
     "type": "synthetic",
     "decimals": 6,

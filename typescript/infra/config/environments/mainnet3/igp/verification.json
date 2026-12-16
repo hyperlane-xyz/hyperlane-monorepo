@@ -336,14 +336,6 @@
       "isProxy": false
     }
   ],
-  "lazai": [
-    {
-      "name": "InterchainGasPaymaster",
-      "address": "0xDD76364b089488631d1c9ffe54F8D6D0a738e2FC",
-      "constructorArguments": "",
-      "isProxy": false
-    }
-  ],
   "kiichain": [
     {
       "name": "InterchainGasPaymaster",
@@ -372,14 +364,6 @@
     {
       "name": "InterchainGasPaymaster",
       "address": "0x5c8Ff9E82C28C4D0Feb635839FbB692Be070BeAa",
-      "constructorArguments": "",
-      "isProxy": false
-    }
-  ],
-  "mocachain": [
-    {
-      "name": "InterchainGasPaymaster",
-      "address": "0xb42497707d37C45e0D616b976F3d74D2Ab9cD858",
       "constructorArguments": "",
       "isProxy": false
     }
@@ -436,14 +420,6 @@
     {
       "name": "InterchainGasPaymaster",
       "address": "0x50008d8280C1C9465e9b88a6a97e666b8B598583",
-      "constructorArguments": "",
-      "isProxy": false
-    }
-  ],
-  "abstract": [
-    {
-      "name": "InterchainGasPaymaster",
-      "address": "0xA7cca97599aA762a248bDAc94b50154dc0f7D452",
       "constructorArguments": "",
       "isProxy": false
     }
