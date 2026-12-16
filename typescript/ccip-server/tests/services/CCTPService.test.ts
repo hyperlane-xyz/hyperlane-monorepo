@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { ethers } from 'ethers';
-import pino from 'pino';
+import { pino } from 'pino';
 import { Registry } from 'prom-client';
 import sinon from 'sinon';
 
