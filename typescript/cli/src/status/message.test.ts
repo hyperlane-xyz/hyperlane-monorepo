@@ -2,7 +2,10 @@ import { expect } from 'chai';
 
 import { type DispatchedMessage, type MultiProvider } from '@hyperlane-xyz/sdk';
 
-import { filterRelayableMessages } from './message.js';
+import {
+  filterRelayableMessages,
+  selectDispatchedMessages,
+} from './message.js';
 
 describe('filterRelayableMessages', () => {
   function createMockMessage(
@@ -94,5 +97,35 @@ describe('filterRelayableMessages', () => {
 
     expect(result.relayable).to.have.lengthOf(0);
     expect(result.skipped).to.have.lengthOf(0);
+  });
+});
+
+describe('selectDispatchedMessages', () => {
+  const first = { id: 'msg1' } as DispatchedMessage;
+  const second = { id: 'msg2' } as DispatchedMessage;
+
+  it('returns all messages when no ID is supplied', () => {
+    expect(selectDispatchedMessages([first, second])).to.deep.equal([
+      first,
+      second,
+    ]);
+  });
+
+  it('returns only the requested message', () => {
+    expect(selectDispatchedMessages([first, second], 'msg2')).to.deep.equal([
+      second,
+    ]);
+  });
+
+  it('rejects an ID not present in the receipt', () => {
+    expect(() => selectDispatchedMessages([first], 'msg2')).to.throw(
+      'Message msg2 was not found in the dispatch transaction',
+    );
+  });
+
+  it('rejects an explicit ID when the receipt has no dispatches', () => {
+    expect(() => selectDispatchedMessages([], 'msg2')).to.throw(
+      'Message msg2 was not found in the dispatch transaction',
+    );
   });
 });
