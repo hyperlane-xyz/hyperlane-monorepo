@@ -1,4 +1,7 @@
 export const INTERNAL_SERVER_ERROR = 'Internal server error';
+export const BAD_REQUEST = 'Bad request';
+export const PAYLOAD_TOO_LARGE = 'Payload too large';
+export const UNSUPPORTED_MEDIA_TYPE = 'Unsupported media type';
 
 /**
  * The lookup has no answer yet and the caller should retry. The message is
