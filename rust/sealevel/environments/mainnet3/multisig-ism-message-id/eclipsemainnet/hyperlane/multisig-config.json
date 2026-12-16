@@ -35,15 +35,6 @@
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
-  "abstract": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
   "aleo": {
     "type": "messageIdMultisigIsm",
     "threshold": 3,
@@ -283,14 +274,6 @@
       "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
-  "lazai": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
-    ]
-  },
   "linea": {
     "type": "messageIdMultisigIsm",
     "threshold": 4,
@@ -335,18 +318,6 @@
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc"
     ]
   },
-  "metis": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 4,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
-      "0x5450447aee7b544c462c9352bef7cad049b0c2dc",
-      "0xad1df94ae078631bfea1623520125e93a6085555",
-      "0x4272e7b93e127da5bc7cee617febf47bcad20def"
-    ]
-  },
   "mitosis": {
     "type": "messageIdMultisigIsm",
     "threshold": 3,
@@ -356,14 +327,6 @@
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc",
       "0x401f25ff73769ed85bdb449a4347a4fd2678acfe",
       "0x340058f071e8376c2ecff219e1e6620deea8a3c7"
-    ]
-  },
-  "mocachain": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 2,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36"
     ]
   },
   "mode": {
@@ -484,18 +447,6 @@
       "0x6c5f6ab7a369222e6691218ad981fe08a5def094",
       "0x0d4c1394a255568ec0ecd11795b28d1bda183ca4",
       "0x5450447aee7b544c462c9352bef7cad049b0c2dc"
-    ]
-  },
-  "sonic": {
-    "type": "messageIdMultisigIsm",
-    "threshold": 4,
-    "validators": [
-      "0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03",
-      "0xcf0211fafbb91fd9d06d7e306b30032dc3a1934f",
-      "0x4f977a59fdc2d9e39f6d780a84d5b4add1495a36",
-      "0x5450447aee7b544c462c9352bef7cad049b0c2dc",
-      "0x7f0e75c5151d0938eaa9ab8a30f9ddbd74c4ebef",
-      "0x4e3d1c926843dcc8ff47061bbd7143a2755899f3"
     ]
   },
   "sonicsvm": {
