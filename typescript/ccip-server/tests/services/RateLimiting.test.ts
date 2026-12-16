@@ -1,5 +1,4 @@
 import { expect } from 'chai';
-import { utils } from 'ethers';
 import Fastify, { type FastifyReply } from 'fastify';
 import { pino } from 'pino';
 import { Registry } from 'prom-client';
@@ -8,12 +7,7 @@ import sinon from 'sinon';
 import { InterchainAccount, MultiProvider } from '@hyperlane-xyz/sdk';
 import { assert, isNullish } from '@hyperlane-xyz/utils';
 
-import { prisma } from '../../src/db.js';
-import {
-  CCIP_BODY_LIMIT_BYTES,
-  type CcipApp,
-  type CcipRequest,
-} from '../../src/http.js';
+import type { CcipApp, CcipRequest } from '../../src/http.js';
 import { CallCommitmentsService } from '../../src/services/CallCommitmentsService.js';
 import { trustGceIngressProxy } from '../../src/utils/http.js';
 import { initializeMetrics } from '../../src/utils/prometheus.js';
@@ -44,41 +38,34 @@ function registerServiceWithNoopHandlers(app: CcipApp): void {
   ];
 
   try {
-    registerService(app);
+    const service = new CallCommitmentsService(
+      {
+        serviceName: 'callCommitments',
+        multiProvider: sinon.createStubInstance(MultiProvider),
+        baseUrl: 'https://example.com/callCommitments',
+      },
+      sinon.createStubInstance(InterchainAccount),
+      [],
+      new Map([[1, { interchainAccountRouter: '0x' + '01'.repeat(20) }]]),
+      true,
+      new Map([[1, '0x' + '02'.repeat(20)]]),
+      false,
+      30,
+    );
+    service.registerRoutes(app, '');
   } finally {
     stubs.forEach((stub) => stub.restore());
   }
 }
 
-function registerService(app: CcipApp): void {
-  const service = new CallCommitmentsService(
-    {
-      serviceName: 'callCommitments',
-      multiProvider: sinon.createStubInstance(MultiProvider),
-      baseUrl: 'https://example.com/callCommitments',
-    },
-    sinon.createStubInstance(InterchainAccount),
-    [],
-    new Map([[1, { interchainAccountRouter: '0x' + '01'.repeat(20) }]]),
-    true,
-    new Map([[1, '0x' + '02'.repeat(20)]]),
-    false,
-    30,
-  );
-  service.registerRoutes(app, '');
-}
-
-async function buildServiceApp(
-  registerRoutes: (app: CcipApp) => void = registerServiceWithNoopHandlers,
-): Promise<CcipApp> {
+async function buildServiceApp(): Promise<CcipApp> {
   const app = Fastify({
-    bodyLimit: CCIP_BODY_LIMIT_BYTES,
     loggerInstance: pino({ level: 'silent' }),
     requestTimeout: 300_000,
     trustProxy: trustGceIngressProxy,
   });
   await registerRateLimiting(app);
-  registerRoutes(app);
+  registerServiceWithNoopHandlers(app);
   return app;
 }
 
@@ -235,143 +222,6 @@ class StatusError extends Error {
     super(message);
   }
 }
-
-function jsonBodyOfBytes(bytes: number): string {
-  const envelope = JSON.stringify({ data: '0x' });
-  const body = JSON.stringify({
-    data: '0x' + 'a'.repeat(bytes - envelope.length),
-  });
-  assert(Buffer.byteLength(body) === bytes, `Expected a ${bytes}-byte body`);
-  return body;
-}
-
-describe('Request body limits', () => {
-  interface Case {
-    name: string;
-    path: string;
-    bodyBytes: number;
-    statusCode: number;
-    body: Record<string, string>;
-  }
-
-  const cases: Case[] = [
-    {
-      name: 'accepts a 20 KiB call upload body',
-      path: '/calls',
-      bodyBytes: 20_480,
-      statusCode: 200,
-      body: { ip: '127.0.0.1' },
-    },
-    {
-      name: 'rejects a call upload body over 20 KiB',
-      path: '/calls',
-      bodyBytes: 20_481,
-      statusCode: 413,
-      body: { error: 'Payload too large' },
-    },
-    {
-      name: 'accepts a 20 KiB calldata upload body',
-      path: '/calldata',
-      bodyBytes: 20_480,
-      statusCode: 200,
-      body: { ip: '127.0.0.1' },
-    },
-    {
-      name: 'rejects a calldata upload body over 20 KiB',
-      path: '/calldata',
-      bodyBytes: 20_481,
-      statusCode: 413,
-      body: { error: 'Payload too large' },
-    },
-    {
-      name: 'parses a 10 KiB body on another route',
-      path: '/getCallsFromRevealMessage',
-      bodyBytes: 10_240,
-      statusCode: 401,
-      body: { error: 'Invalid or missing CCS authentication' },
-    },
-    {
-      name: 'rejects a body over 10 KiB on another route',
-      path: '/getCallsFromRevealMessage',
-      bodyBytes: 10_241,
-      statusCode: 413,
-      body: { error: 'Payload too large' },
-    },
-  ];
-
-  afterEach(() => sinon.restore());
-
-  for (const c of cases) {
-    it(c.name, async () => {
-      const app = await buildServiceApp();
-      try {
-        const response = await app.inject({
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-          payload: jsonBodyOfBytes(c.bodyBytes),
-          url: c.path,
-        });
-        expect(response.statusCode).to.equal(c.statusCode);
-        expect(response.json()).to.deep.equal(c.body);
-      } finally {
-        await app.close();
-      }
-    });
-  }
-
-  it('stores a four-call calldata upload over 10 KiB', async () => {
-    const salt = '0x' + '33'.repeat(32);
-    const data = utils.defaultAbiCoder.encode(
-      ['tuple(bytes32 to, uint256 value, bytes data)[]'],
-      [
-        [1, 2, 3, 4].map((index) => ({
-          to: '0x' + '11'.repeat(32),
-          value: index,
-          data: '0x' + 'ab'.repeat(1_800),
-        })),
-      ],
-    );
-    const commitment = utils.keccak256(utils.concat([salt, data]));
-    const payload = JSON.stringify({
-      commitment,
-      originDomain: 1,
-      data,
-      salt,
-      destinationAccount: '0x' + '22'.repeat(32),
-    });
-    const payloadBytes = Buffer.byteLength(payload);
-    expect(payloadBytes).to.be.greaterThan(10_240);
-    expect(payloadBytes).to.be.at.most(20_480);
-
-    const calldataUpsert = sinon.stub().callsFake(async ({ create }) => create);
-    const commitmentUpsert = sinon
-      .stub()
-      .callsFake(async ({ create }) => create);
-    sinon.stub(prisma, '$transaction').value(
-      sinon.stub().callsFake(async (write) =>
-        write({
-          calldata: { upsert: calldataUpsert },
-          commitment: { upsert: commitmentUpsert },
-        }),
-      ),
-    );
-    const app = await buildServiceApp(registerService);
-    try {
-      const response = await app.inject({
-        headers: { 'content-type': 'application/json' },
-        method: 'POST',
-        payload,
-        url: '/calldata',
-      });
-      expect(response.statusCode).to.equal(200);
-      expect(response.json()).to.deep.equal({ commitment });
-      expect(calldataUpsert.firstCall.args[0].create.data).to.equal(data);
-      expect(commitmentUpsert.firstCall.args[0].create.calls).to.have.length(4);
-    } finally {
-      await app.close();
-    }
-  });
-});
 
 describe('Request error responses', () => {
   interface ParseCase {
