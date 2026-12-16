@@ -1,14 +1,14 @@
-import { execFile } from 'node:child_process';
+import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 
+import pg from 'pg';
 import {
   GenericContainer,
   type StartedTestContainer,
   Wait,
 } from 'testcontainers';
 
-import { retryAsync } from '@hyperlane-xyz/utils';
+import { assert, retryAsync } from '@hyperlane-xyz/utils';
 
 // Must match the image pre-pulled in .github/workflows/ccip-server-e2e-test.yml.
 const POSTGRES_IMAGE = 'postgres:17-alpine';
@@ -27,11 +27,8 @@ const START_RETRY_MS = 5_000;
 const READY_LOG = /database system is ready to accept connections/;
 const READY_LOG_TIMES = 2;
 
-const packageDir = fileURLToPath(new URL('../..', import.meta.url));
-const prismaBin = fileURLToPath(
-  new URL('../../node_modules/.bin/prisma', import.meta.url),
-);
-const execFileAsync = promisify(execFile);
+const MIGRATIONS_DIR = new URL('../../prisma/migrations/', import.meta.url);
+const MIGRATION_FILE = 'migration.sql';
 
 export interface PostgresContainer {
   container: StartedTestContainer;
@@ -67,11 +64,33 @@ export async function startPostgresContainer(): Promise<PostgresContainer> {
   };
 }
 
-/** Applies the package's Prisma migrations to `databaseUrl`. */
+/** Applies the Prisma migration files, in name order, as one transaction. */
 export async function applyMigrations(databaseUrl: string): Promise<void> {
-  await execFileAsync(
-    prismaBin,
-    ['migrate', 'deploy', '--config', 'prisma/config.ts'],
-    { cwd: packageDir, env: { ...process.env, DATABASE_URL: databaseUrl } },
+  const entries = await readdir(MIGRATIONS_DIR, { withFileTypes: true });
+  const migrationNames = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  assert(
+    migrationNames.length > 0,
+    `No migrations found in ${fileURLToPath(MIGRATIONS_DIR)}`,
   );
+  const migrationScripts = await Promise.all(
+    migrationNames.map((name) =>
+      readFile(new URL(`${name}/${MIGRATION_FILE}`, MIGRATIONS_DIR), 'utf8'),
+    ),
+  );
+
+  const client = new pg.Client({ connectionString: databaseUrl });
+  await client.connect();
+  try {
+    // The files are sent as a single multi-statement query, which Postgres
+    // runs as one transaction, so either every migration applies or none
+    // does; unlike `prisma migrate deploy` (each statement in autocommit), a
+    // migration that cannot run inside a transaction (e.g.
+    // `CREATE INDEX CONCURRENTLY`) fails here and needs handling.
+    await client.query(migrationScripts.join('\n'));
+  } finally {
+    await client.end();
+  }
 }
