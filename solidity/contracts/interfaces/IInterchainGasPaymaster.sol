@@ -24,6 +24,23 @@ interface IInterchainGasPaymaster {
     );
 
     /**
+     * @notice Funds native value for Mailbox.process on the destination.
+     * @dev The recipient application receives the value in handle and decides how to use it.
+     * @param messageId The ID of the associated message.
+     * @param destinationDomain The domain where the relayer calls process.
+     * @param amount The requested value in destination native units.
+     * @param cap The destination cap when this payment was collected.
+     * @param payment The origin native fee for the value and forwarding gas.
+     */
+    event NativeDropRequested(
+        bytes32 indexed messageId,
+        uint32 indexed destinationDomain,
+        uint256 amount,
+        uint128 cap,
+        uint256 payment
+    );
+
+    /**
      * @notice Emitted when a token gas oracle is set.
      * @param feeToken The fee token address.
      * @param remoteDomain The remote domain.
@@ -44,6 +61,9 @@ interface IInterchainGasPaymaster {
         uint32 indexed remoteDomain,
         uint256 gasOverhead
     );
+
+    /// @notice Emitted when the maximum native drop for a remote domain changes.
+    event NativeDropCapSet(uint32 indexed remoteDomain, uint128 cap);
 
     function payForGas(
         bytes32 _messageId,

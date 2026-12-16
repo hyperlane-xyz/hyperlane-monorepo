@@ -25,6 +25,7 @@ import {Indexed} from "../../libs/Indexed.sol";
 import {EnumerableDomainSet} from "../../libs/EnumerableDomainSet.sol";
 
 // ============ External Imports ============
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -56,6 +57,8 @@ contract InterchainGasPaymaster is
 
     /// @notice The scale of gas oracle token exchange rates.
     uint256 internal constant TOKEN_EXCHANGE_RATE_SCALE = 1e10;
+    /// @notice Destination gas budget for forwarding native value during delivery.
+    uint256 public constant NATIVE_DROP_GAS = 70_000;
     /// @notice default for user call if metadata not provided
     uint256 internal immutable DEFAULT_GAS_USAGE = 50_000;
     /// @notice Sentinel address for native gas oracle lookups in tokenGasOracles
@@ -78,6 +81,9 @@ contract InterchainGasPaymaster is
     /// @dev This replaces the gasOverhead field from destinationGasConfigs.
     mapping(uint32 destinationDomain => uint256 gasOverhead)
         public destinationGasOverhead;
+
+    /// @notice Maximum amount per funded drop, in destination native units. Zero makes the IGP ignore msgValue.
+    mapping(uint32 destinationDomain => uint128 cap) public nativeDropCap;
 
     // ============ Events ============
 
@@ -202,6 +208,20 @@ contract InterchainGasPaymaster is
     ) external onlyOwner {
         destinationGasOverhead[_remoteDomain] = _gasOverhead;
         emit DestinationGasOverheadSet(_remoteDomain, _gasOverhead);
+    }
+
+    /**
+     * @notice Sets the maximum native drop per request for a remote domain.
+     * @dev Enable only when the oracle rate directly prices destination native units.
+     * @param _remoteDomain The destination domain.
+     * @param _cap The maximum payout in destination native units, or zero to disable drops.
+     */
+    function setNativeDropCap(
+        uint32 _remoteDomain,
+        uint128 _cap
+    ) external onlyOwner {
+        nativeDropCap[_remoteDomain] = _cap;
+        emit NativeDropCapSet(_remoteDomain, _cap);
     }
 
     /**
@@ -458,6 +478,16 @@ contract InterchainGasPaymaster is
         address _payerOrRefundAddress,
         uint256 _payment
     ) internal {
+        _collectPayment(_feeToken, _payerOrRefundAddress, _payment);
+        emit GasPayment(_messageId, _destinationDomain, _gasLimit, _payment);
+    }
+
+    /// @dev Refund excess native payment or pull the exact ERC20 amount from the payer.
+    function _collectPayment(
+        address _feeToken,
+        address _payerOrRefundAddress,
+        uint256 _payment
+    ) internal {
         if (_feeToken == address(0)) {
             // Native payment: check msg.value and refund overpayment
             require(
@@ -489,8 +519,6 @@ contract InterchainGasPaymaster is
                 _payment
             );
         }
-
-        emit GasPayment(_messageId, _destinationDomain, _gasLimit, _payment);
     }
 
     /// @inheritdoc AbstractPostDispatchHook
@@ -512,7 +540,13 @@ contract InterchainGasPaymaster is
             metadata.gasLimit(DEFAULT_GAS_USAGE)
         );
 
-        uint256 _payment = _quoteGasPayment(
+        uint256 _amount = metadata.msgValue(0);
+        (uint256 _dropPayment, uint128 _cap) = _quoteNativeDrop(
+            message,
+            _feeToken,
+            _amount
+        );
+        uint256 _gasPayment = _quoteGasPayment(
             _feeToken,
             _destinationDomain,
             _gasLimit,
@@ -523,14 +557,23 @@ contract InterchainGasPaymaster is
             ? metadata.refundAddress(message.senderAddress())
             : message.senderAddress();
 
-        _payForGas(
+        _collectPayment(
             _feeToken,
-            message.id(),
-            _destinationDomain,
-            _gasLimit,
             _payerOrRefundAddress,
-            _payment
+            _gasPayment + _dropPayment
         );
+
+        bytes32 _id = message.id();
+        emit GasPayment(_id, _destinationDomain, _gasLimit, _gasPayment);
+        if (_dropPayment != 0) {
+            emit NativeDropRequested(
+                _id,
+                _destinationDomain,
+                _amount,
+                _cap,
+                _dropPayment
+            );
+        }
     }
 
     /// @inheritdoc AbstractPostDispatchHook
@@ -541,13 +584,70 @@ contract InterchainGasPaymaster is
         address _feeToken = metadata.feeToken(address(0));
         uint32 _destinationDomain = message.destination();
         uint256 _gasLimit = metadata.gasLimit(DEFAULT_GAS_USAGE);
+        (uint256 _dropPayment, ) = _quoteNativeDrop(
+            message,
+            _feeToken,
+            metadata.msgValue(0)
+        );
+
         return
+            _dropPayment +
             _quoteGasPayment(
                 _feeToken,
                 _destinationDomain,
                 destinationGasLimit(_destinationDomain, _gasLimit),
                 message.senderAddress()
             );
+    }
+
+    /**
+     * @notice Quotes the value forwarded through Mailbox.process and the gas to forward it.
+     * @dev Only one hook on the dispatch path should charge for metadata.msgValue.
+     *      Return the cap used at quote time so a refund callback cannot change the reported cap.
+     * @param _message The Hyperlane message associated with the drop.
+     * @param _feeToken The origin fee token. Native drops require native payment.
+     * @param _amount The requested value in destination native units.
+     * @return payment The origin native fee, rounded up.
+     * @return cap The destination cap used to validate the request.
+     */
+    function _quoteNativeDrop(
+        bytes calldata _message,
+        address _feeToken,
+        uint256 _amount
+    ) internal view returns (uint256 payment, uint128 cap) {
+        if (_amount == 0) {
+            return (0, 0);
+        }
+
+        uint32 _destinationDomain = _message.destination();
+        cap = nativeDropCap[_destinationDomain];
+        if (cap == 0) {
+            return (0, 0);
+        }
+
+        require(
+            _feeToken == NATIVE_TOKEN,
+            "IGP: native drop requires native payment"
+        );
+        require(
+            _message.length >= Message.BODY_OFFSET,
+            "IGP: truncated message"
+        );
+        require(_amount <= cap, "IGP: native drop exceeds cap");
+
+        // A delivery discount must never subsidize a transfer of native tokens.
+        (uint128 _rate, uint128 _gasPrice) = getExchangeRateAndGasPrice(
+            _destinationDomain
+        );
+        require(_rate != 0 && _gasPrice != 0, "IGP: missing native drop price");
+
+        uint256 _destinationCost = NATIVE_DROP_GAS * _gasPrice + _amount;
+        payment = Math.mulDiv(
+            _destinationCost,
+            _rate,
+            TOKEN_EXCHANGE_RATE_SCALE,
+            Math.Rounding.Up
+        );
     }
 
     /**
