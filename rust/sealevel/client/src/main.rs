@@ -132,10 +132,17 @@ enum HyperlaneSealevelCmd {
 
 #[derive(Args)]
 pub struct EnvironmentArgs {
-    #[arg(long)]
+    #[arg(long, value_parser = parse_environment)]
     environment: String,
     #[arg(long)]
     environments_dir: PathBuf,
+}
+
+fn parse_environment(value: &str) -> Result<String, &'static str> {
+    if value.eq_ignore_ascii_case("devnet") {
+        return Err("use --environment testnet4 for solanadevnet");
+    }
+    Ok(value.to_owned())
 }
 
 #[derive(Args)]
