@@ -1,10 +1,8 @@
 import {
   type CompositeIsmConfig,
   CompositeIsmConfigSchema,
-  CompositeIsmNodeType,
   IsmType,
 } from '@hyperlane-xyz/sdk';
-import { objMap } from '@hyperlane-xyz/utils';
 import { readJson } from '@hyperlane-xyz/utils/fs';
 
 import { Contexts } from '../../config/contexts.js';
@@ -80,22 +78,22 @@ async function main() {
     }
   }
 
+  const filepath = ismConfigPath(environment, local, type, context);
   let output: typeof config | CompositeIsmConfig = config;
   if (type === SvmIsmType.Composite) {
-    // Keep ownership, pause state, and aggregation order from the template.
-    const template = ismConfigPath(environment, local, type);
-    const composite = CompositeIsmConfigSchema.parse(readJson(template));
-    const routing = getMultisigRoutingNode(composite.root);
-    routing.domains = objMap(config, (_, { threshold, validators }) => ({
-      type: CompositeIsmNodeType.MULTISIG_MESSAGE_ID,
-      threshold,
-      validators,
-    }));
+    const composite = CompositeIsmConfigSchema.parse(readJson(filepath));
+    // Adding or removing origins requires an explicit policy change.
+    const { domains } = getMultisigRoutingNode(composite.root);
+    for (const [origin, node] of Object.entries(domains)) {
+      const update = config[origin];
+      if (!update) continue;
+      node.threshold = update.threshold;
+      node.validators = update.validators;
+    }
     output = CompositeIsmConfigSchema.parse(composite);
   }
 
   if (write) {
-    const filepath = ismConfigPath(environment, local, type, context);
     console.log(`Writing config to ${filepath}`);
     await writeAndFormatJsonAtPath(filepath, output);
   } else {

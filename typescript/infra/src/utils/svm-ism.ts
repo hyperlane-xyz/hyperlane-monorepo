@@ -15,7 +15,7 @@ import {
 } from '@hyperlane-xyz/provider-sdk/ism';
 import {
   type ChainMap,
-  ChainMetadataManager,
+  type ChainMetadataManager,
   type ChainName,
   CompositeIsmConfigSchema,
   type CompositeIsmNodeConfig,
@@ -39,7 +39,6 @@ import { assert, eqAddressSol } from '@hyperlane-xyz/utils';
 import { readJson } from '@hyperlane-xyz/utils/fs';
 
 import { Contexts } from '../../config/contexts.js';
-import { getChain, getChainMetadata } from '../../config/registry.js';
 import type { DeployEnvironment } from '../config/deploy-environment.js';
 import { getSquadsKeys } from '../config/squads.js';
 
@@ -108,10 +107,15 @@ export function buildCompositeConfig(
 
 // Both ISMs use the same instruction discriminator. Resolve the actual
 // program type before interpreting any governance instruction.
-export async function getDefaultIsmType(chain: ChainName, programId: string) {
-  const url = getChain(chain).rpcUrls[0]?.http;
-  assert(url, `Missing RPC URL for ${chain}`);
-  const type = await detectIsmType(createRpc(url), address(programId));
+export async function getDefaultIsmType(
+  metadata: ChainMetadataManager,
+  chain: ChainName,
+  programId: string,
+) {
+  const type = await detectIsmType(
+    createRpc(metadata.getRpcUrl(chain)),
+    address(programId),
+  );
   assert(
     type === IsmType.COMPOSITE || type === IsmType.ROUTING_MESSAGE_ID_MULTISIG,
     `Unsupported default ISM ${programId} on ${chain}: ${type}`,
@@ -122,6 +126,7 @@ export async function getDefaultIsmType(chain: ChainName, programId: string) {
 // Build unsigned instructions using the vault as the on-chain owner. The
 // Squads proposer signs the outer transaction separately.
 export async function getCompositeUpdates(
+  metadata: ChainMetadataManager,
   environment: DeployEnvironment,
   chain: ChainName,
   program: string,
@@ -132,10 +137,10 @@ export async function getCompositeUpdates(
   const config = buildCompositeConfig(
     readJson(ismConfigPath(environment, chain, SvmIsmType.Composite, context)),
     vault,
-    new ChainMetadataManager(getChainMetadata()),
+    metadata,
   );
   const signer = await SealevelSigner.connectWithSigner(
-    getChain(chain),
+    metadata.getChainMetadata(chain),
     createNoopSigner(vault),
   );
   const rpc = signer.getRpc();

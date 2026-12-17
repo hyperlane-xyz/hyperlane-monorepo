@@ -2,7 +2,7 @@
  * Deploy a release candidate from the hyperlane context and hand ownership
  * and program upgrade authority to the chain's Squads vault.
  *
- *   pnpm tsx scripts/sealevel-helpers/deploy-svm-ism.ts -e mainnet3 --chains sonicsvm eclipsemainnet
+ *   pnpm tsx scripts/sealevel-helpers/deploy-svm-ism.ts -e mainnet3 --chains sonicsvm eclipsemainnet --type multisig
  *   pnpm tsx scripts/sealevel-helpers/deploy-svm-ism.ts -e mainnet3 --chains solanamainnet --type composite
  *
  * Both types set default_ism in core/program-ids.json after handoff.
@@ -267,7 +267,7 @@ async function main() {
     type,
   } = await withChains(getArgs()).option('type', {
     choices: Object.values(SvmIsmType),
-    default: SvmIsmType.Multisig,
+    demandOption: true,
     describe: 'SVM ISM program to deploy',
   }).argv;
 

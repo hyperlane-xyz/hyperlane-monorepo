@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { address, createNoopSigner } from '@solana/kit';
 import { expect } from 'chai';
+import sinon from 'sinon';
 
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import {
@@ -213,25 +214,47 @@ describe('SVM ISM deployment', () => {
         deployOrResumeIsm(writer, expected, file),
         /differs from the expected/,
       );
+      expect(deployments).to.equal(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a saved multisig candidate with no composite storage', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deploy-svm-ism-'));
+    const fetch = sinon.stub(globalThis, 'fetch').resolves(
+      Response.json({
+        jsonrpc: '2.0',
+        id: '1',
+        result: { context: { slot: 1 }, value: null },
+      }),
+    );
+    try {
+      const file = join(dir, 'program-ids.json');
+      const programId = address(
+        loadCoreProgramIds('mainnet3', chain).default_ism,
+      );
+      writeJson(file, { program_id: programId });
+      const signer = await SealevelSigner.connectWithSigner(
+        metadata.getChainMetadata(chain),
+        createNoopSigner(address(vault)),
+      );
+      const writer = new SealevelCompositeIsmWriter(
+        { program: { programId } },
+        signer.getRpc(),
+        signer,
+      );
       await rejects(
         deployOrResumeIsm(
           writer,
-          {
-            type: IsmType.ROUTING_MESSAGE_ID_MULTISIG,
-            owner: vault,
-            domains: {
-              1: {
-                validators: ['0x1111111111111111111111111111111111111111'],
-                threshold: 1,
-              },
-            },
-          },
+          buildCompositeConfig(config, vault, metadata),
           file,
         ),
-        /differs from the expected/,
+        /Composite ISM not initialized/,
       );
-      expect(deployments).to.equal(1);
+      expect(fetch.calledOnce).to.be.true;
     } finally {
+      fetch.restore();
       rmSync(dir, { recursive: true, force: true });
     }
   });

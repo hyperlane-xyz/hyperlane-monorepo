@@ -119,7 +119,7 @@ function checkValidatorsForChain(
   } else {
     rootLogger.info(
       chalk.bold.green(
-        `\nAll validators match across all chains for ${chainName}.`,
+        `\nValidators match for all ${tableData.length} configured origins on ${chainName}.`,
       ),
     );
   }
@@ -137,7 +137,10 @@ async function main() {
     if (!fs.existsSync(dir)) continue;
     for (const chain of getDirectories(dir)) {
       const file = ismConfigPath(environment, chain, type);
-      if (!fs.existsSync(file)) continue;
+      if (!fs.existsSync(file)) {
+        rootLogger.warn(`Missing ISM config: ${file}`);
+        continue;
+      }
       rootLogger.info(`Checking ${file}`);
       const config =
         type === SvmIsmType.Composite
@@ -145,6 +148,10 @@ async function main() {
               CompositeIsmConfigSchema.parse(readJson(file)).root,
             ).domains
           : readJson<ChainMap<SealevelMultisigConfig>>(file);
+      if (Object.keys(config).length === 0) {
+        rootLogger.warn(`No origins configured in ${file}`);
+        continue;
+      }
       checkValidatorsForChain(chain, type, config);
     }
   }

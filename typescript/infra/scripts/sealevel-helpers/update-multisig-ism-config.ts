@@ -351,12 +351,15 @@ async function printAndSubmitMultisigIsmUpdates(
   return updateCount;
 }
 
+type IsmStatus = 'match' | 'pending' | 'proposed' | 'skipped' | 'unreadable';
+
 /**
  * Check if the on-chain default ISM matches the configured ISM program ID.
- * If not, submit a set-default-ISM Squads proposal.
+ * Only propose a switch once the candidate matches its configuration.
  *
  * Returns:
  *   'match' — on-chain ISM equals configured, safe to do in-place validator updates
+ *   'pending' — update the composite candidate before proposing a switch
  *   'proposed' — mismatch, set-default-ISM proposal submitted
  *   'skipped' — mismatch, user declined proposal submission
  *   'unreadable' — could not read mailbox inbox
@@ -369,14 +372,11 @@ async function checkAndSubmitSetDefaultIsm(
   vaultPubkey: PublicKey,
   mpp: MultiProtocolProvider,
   adapter: SvmMultiProtocolSignerAdapter,
-): Promise<'match' | 'proposed' | 'skipped' | 'unreadable'> {
+): Promise<IsmStatus> {
   // Read on-chain default ISM from the mailbox inbox PDA
-  const chainMeta = getChain(chain);
   let inbox;
   try {
-    const rpcUrl = chainMeta.rpcUrls[0]?.http;
-    assert(rpcUrl, `No HTTP RPC configured for ${chain}`);
-    const rpc = createRpc(rpcUrl);
+    const rpc = createRpc(mpp.getRpcUrl(chain));
     inbox = await fetchMailboxInboxAccount(rpc, address(mailboxProgramId));
   } catch (error) {
     rootLogger.warn(
@@ -414,10 +414,12 @@ async function checkAndSubmitSetDefaultIsm(
     ),
   );
 
-  assert(
-    pendingCompositeChanges === 0,
-    `Refusing to propose default ISM ${configuredIsmProgramId}: ${pendingCompositeChanges} pending composite changes`,
-  );
+  if (pendingCompositeChanges > 0) {
+    rootLogger.info(
+      `[${chain}] Reconcile the composite candidate before switching the mailbox`,
+    );
+    return 'pending';
+  }
 
   // Build set-default-ISM instruction (vault is the mailbox owner/signer)
   const coreAdapter = new SealevelCoreAdapter(chain, mpp, {
@@ -506,14 +508,14 @@ async function processChain(
   chain: string;
   updated: number;
   matched: number;
-  ismStatus: 'match' | 'proposed' | 'skipped' | 'unreadable';
+  ismStatus: IsmStatus;
 }> {
   rootLogger.debug(`Configuring default ISM for ${chain} on ${environment}`);
 
   // Load core program IDs
   const coreProgramIds = loadCoreProgramIds(environment, chain);
   const programId = coreProgramIds.default_ism;
-  const type = await getDefaultIsmType(chain, programId);
+  const type = await getDefaultIsmType(mpp, chain, programId);
   rootLogger.info(`[${chain}] Configured default ISM: ${programId} (${type})`);
 
   // Load Squads vault address (the multisig that will execute the transaction)
@@ -528,12 +530,9 @@ async function processChain(
 
   const changes =
     type === IsmType.COMPOSITE
-      ? await getCompositeUpdates(environment, chain, programId, context)
+      ? await getCompositeUpdates(mpp, environment, chain, programId, context)
       : undefined;
 
-  // Check if on-chain default ISM matches configured ISM.
-  // If different, submit a set-default-ISM proposal and skip validator updates
-  // (the new ISM was already configured during deployment).
   const ismCheckResult = await checkAndSubmitSetDefaultIsm(
     chain,
     coreProgramIds.mailbox,
@@ -543,7 +542,7 @@ async function processChain(
     mpp,
     adapter,
   );
-  if (ismCheckResult !== 'match') {
+  if (ismCheckResult !== 'match' && ismCheckResult !== 'pending') {
     return {
       chain,
       updated: 0,
@@ -564,7 +563,7 @@ async function processChain(
       chain,
       updated,
       matched: changes.length === 0 ? 1 : 0,
-      ismStatus: 'match',
+      ismStatus: ismCheckResult,
     };
   }
   const multisigIsmProgramId = new PublicKey(programId);

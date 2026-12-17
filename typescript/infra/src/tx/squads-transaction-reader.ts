@@ -5,7 +5,7 @@
  * Similar to govern-transaction-reader.ts but for SVM/Squads multisigs
  */
 import { ComputeBudgetProgram, PublicKey } from '@solana/web3.js';
-import { accounts, getTransactionPda, types } from '@sqds/multisig';
+import { accounts, getTransactionPda, types, utils } from '@sqds/multisig';
 import { deserializeUnchecked } from 'borsh';
 import chalk from 'chalk';
 import fs from 'fs';
@@ -744,13 +744,14 @@ export class SquadsTransactionReader {
   private async resolveAddressLookupTables(
     chain: ChainName,
     vaultTransaction: accounts.VaultTransaction,
-  ): Promise<PublicKey[]> {
+  ) {
     const { svmProvider } = await getSquadAndProvider(chain, this.mpp);
     const accountKeys = [...vaultTransaction.message.accountKeys];
+    const writableLookups = new Set<number>();
     const lookups = vaultTransaction.message.addressTableLookups;
 
     if (!lookups || lookups.length === 0) {
-      return accountKeys;
+      return { accountKeys, writableLookups };
     }
 
     for (const lookup of lookups) {
@@ -788,6 +789,7 @@ export class SquadsTransactionReader {
         // Add writable addresses first, then readonly (matching Solana's order)
         for (const idx of lookup.writableIndexes) {
           if (idx < addresses.length) {
+            writableLookups.add(accountKeys.length);
             accountKeys.push(addresses[idx]);
           }
         }
@@ -805,7 +807,7 @@ export class SquadsTransactionReader {
       }
     }
 
-    return accountKeys;
+    return { accountKeys, writableLookups };
   }
 
   /**
@@ -831,10 +833,8 @@ export class SquadsTransactionReader {
     const warnings: string[] = [];
 
     // Resolve address lookup tables to get complete account keys
-    const accountKeys = await this.resolveAddressLookupTables(
-      chain,
-      vaultTransaction,
-    );
+    const { accountKeys, writableLookups } =
+      await this.resolveAddressLookupTables(chain, vaultTransaction);
     const computeBudgetProgramId = ComputeBudgetProgram.programId;
 
     // Parse all instructions, skipping compute budget setup instructions
@@ -914,6 +914,7 @@ export class SquadsTransactionReader {
 
         if (programId.equals(corePrograms.defaultIsm)) {
           ismType ??= await getDefaultIsmType(
+            this.mpp,
             chain,
             coreProgramIds.default_ism,
           );
@@ -929,6 +930,7 @@ export class SquadsTransactionReader {
             ) {
               expectedUpdates ??= compositeDomainInstructions(
                 await getCompositeUpdates(
+                  this.mpp,
                   this.environment,
                   chain,
                   coreProgramIds.default_ism,
@@ -937,10 +939,18 @@ export class SquadsTransactionReader {
               verified = expectedUpdates.some(
                 (ix) =>
                   ix.data.equals(instructionData) &&
-                  ix.keys.length === accounts.length &&
-                  ix.keys.every(({ pubkey }, index) =>
-                    pubkey.equals(accounts[index]),
-                  ),
+                  ix.keys.length === instruction.accountIndexes.length &&
+                  ix.keys.every(({ pubkey, isSigner, isWritable }, index) => {
+                    const key = instruction.accountIndexes[index];
+                    const { message } = vaultTransaction;
+                    return (
+                      accountKeys[key]?.equals(pubkey) &&
+                      (!isSigner || utils.isSignerIndex(message, key)) &&
+                      (!isWritable ||
+                        utils.isStaticWritableIndex(message, key) ||
+                        writableLookups.has(key))
+                    );
+                  }),
               );
             }
             parsed = {
@@ -1322,9 +1332,10 @@ export class SquadsTransactionReader {
         issues: [`Expected ${default_ism}, got ${ismAddress}`],
       };
     }
-    const type = await getDefaultIsmType(chain, ismAddress);
+    const type = await getDefaultIsmType(this.mpp, chain, ismAddress);
     if (type === IsmType.COMPOSITE) {
       const changes = await getCompositeUpdates(
+        this.mpp,
         this.environment,
         chain,
         ismAddress,
