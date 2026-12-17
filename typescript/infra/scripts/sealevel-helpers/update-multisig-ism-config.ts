@@ -361,14 +361,14 @@ type IsmStatus = 'match' | 'pending' | 'proposed' | 'skipped' | 'unreadable';
  *   'match' — on-chain ISM equals configured, safe to do in-place validator updates
  *   'pending' — update the composite candidate before proposing a switch
  *   'proposed' — mismatch, set-default-ISM proposal submitted
- *   'skipped' — mismatch, user declined proposal submission
+ *   'skipped' — switch declined or outside the Hyperlane context
  *   'unreadable' — could not read mailbox inbox
  */
 async function checkAndSubmitSetDefaultIsm(
   chain: ChainName,
   mailboxProgramId: string,
   configuredIsmProgramId: string,
-  pendingCompositeChanges: number,
+  composite: { context: Contexts; pendingChanges: number } | undefined,
   vaultPubkey: PublicKey,
   mpp: MultiProtocolProvider,
   adapter: SvmMultiProtocolSignerAdapter,
@@ -414,11 +414,17 @@ async function checkAndSubmitSetDefaultIsm(
     ),
   );
 
-  if (pendingCompositeChanges > 0) {
+  if (composite && composite.pendingChanges > 0) {
     rootLogger.info(
       `[${chain}] Reconcile the composite candidate before switching the mailbox`,
     );
     return 'pending';
+  }
+  if (composite && composite.context !== Contexts.Hyperlane) {
+    rootLogger.warn(
+      `[${chain}] Rerun with --context hyperlane to verify the composite ISM before switching the mailbox`,
+    );
+    return 'skipped';
   }
 
   // Build set-default-ISM instruction (vault is the mailbox owner/signer)
@@ -537,7 +543,7 @@ async function processChain(
     chain,
     coreProgramIds.mailbox,
     programId,
-    changes?.length ?? 0,
+    changes && { context, pendingChanges: changes.length },
     vaultPubkey,
     mpp,
     adapter,

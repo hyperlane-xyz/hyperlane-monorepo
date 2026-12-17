@@ -63,7 +63,7 @@ import {
   SvmIsmType,
 } from '../../src/utils/svm-ism.js';
 import { chainIsProtocol } from '../../src/utils/utils.js';
-import { getAgentConfig, getArgs, withChains } from '../agent-utils.js';
+import { getAgentConfig, getArgs, withChainsRequired } from '../agent-utils.js';
 import { getEnvironmentConfig } from '../core-utils.js';
 
 const logger = rootLogger.child({ module: 'deploy-svm-ism' });
@@ -261,27 +261,15 @@ async function processChain(
 // ── Main ───────────────────────────────────────────────────────────────
 
 async function main() {
-  const {
-    environment,
-    chains: chainsArg,
-    type,
-  } = await withChains(getArgs()).option('type', {
+  const { environment, chains, type } = await withChainsRequired(
+    getArgs(),
+  ).option('type', {
     choices: Object.values(SvmIsmType),
     demandOption: true,
     describe: 'SVM ISM program to deploy',
   }).argv;
 
   const envConfig = getEnvironmentConfig(environment);
-  const chains =
-    !chainsArg || chainsArg.length === 0
-      ? envConfig.supportedChainNames.filter(
-          (c) =>
-            chainIsProtocol(c, ProtocolType.Sealevel) &&
-            !chainsToSkip.includes(c) &&
-            (type === SvmIsmType.Multisig ||
-              existsSync(ismConfigPath(environment, c, type))),
-        )
-      : chainsArg;
   assert(chains.length > 0, `No Sealevel chains selected for ${environment}`);
   for (const chain of chains) {
     assert(

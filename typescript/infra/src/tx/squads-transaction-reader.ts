@@ -936,7 +936,7 @@ export class SquadsTransactionReader {
                   coreProgramIds.default_ism,
                 ),
               );
-              verified = expectedUpdates.some(
+              const match = expectedUpdates.findIndex(
                 (ix) =>
                   ix.data.equals(instructionData) &&
                   ix.keys.length === instruction.accountIndexes.length &&
@@ -952,6 +952,10 @@ export class SquadsTransactionReader {
                     );
                   }),
               );
+              if (match !== -1) {
+                expectedUpdates.splice(match, 1);
+                verified = true;
+              }
             }
             parsed = {
               instructionType: name,
