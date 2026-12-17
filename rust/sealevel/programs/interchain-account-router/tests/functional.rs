@@ -40,8 +40,8 @@ use hyperlane_sealevel_mailbox::{
     accounts::DispatchedMessageAccount,
     error::Error as MailboxError,
     instruction::{InboxProcess, Instruction as MailboxInstruction},
-    mailbox_dispatched_message_pda_seeds, mailbox_process_authority_pda_seeds,
-    mailbox_processed_message_pda_seeds,
+    mailbox_dispatched_message_pda_seeds, mailbox_message_dispatch_authority_pda_seeds,
+    mailbox_process_authority_pda_seeds, mailbox_processed_message_pda_seeds,
     protocol_fee::ProtocolFee,
 };
 use hyperlane_sealevel_message_recipient_interface::{
@@ -166,6 +166,10 @@ fn ica_for(body: &InterchainAccountMessage) -> Pubkey {
     .0
 }
 
+fn dispatch_sender() -> Pubkey {
+    Pubkey::find_program_address(mailbox_message_dispatch_authority_pda_seeds!(), &ROUTER).0
+}
+
 fn native_call(instruction: Instruction) -> Call {
     Call {
         to: instruction.program_id.to_bytes().into(),
@@ -262,12 +266,13 @@ impl TestContext {
             processor!(router_processor),
         );
         test.set_compute_max_units(1_400_000);
-        // SBF_OUT_DIR selects compiled programs when available.
         test.add_program(
             "hyperlane_sealevel_mailbox",
             mailbox_id(),
             processor!(hyperlane_sealevel_mailbox::processor::process_instruction),
         );
+        // Keep the router and mailbox SBF when SBF_OUT_DIR is set.
+        test.prefer_bpf(false);
         test.add_program(
             "hyperlane_sealevel_composite_ism",
             CUSTOM_ISM,
@@ -285,7 +290,6 @@ impl TestContext {
             hyperlane_sealevel_test_ism::id(),
             processor!(hyperlane_sealevel_test_ism::program::process_instruction),
         );
-        test.prefer_bpf(false);
         test.add_program("stateless_ism", STATELESS_ISM, processor!(stateless_ism));
         test.add_program(
             "hyperlane_sealevel_token_native",
@@ -1409,6 +1413,31 @@ async fn does_not_inherit_the_relayer_signature() {
 }
 
 #[tokio::test]
+async fn rejects_explicitly_signed_relayer_payer() {
+    let mut test = TestContext::new().await;
+    let valid = message(body(vec![]));
+    let recipient = Pubkey::new_unique();
+    let transfer = solana_system_interface::instruction::transfer(
+        &test.context.payer.pubkey(),
+        &recipient,
+        1_000_000,
+    );
+    let message = message(body(vec![native_call(transfer)]));
+    assert!(handle_account_metas(&ROUTER, &handle(&message)).is_err());
+
+    // Build valid delivery accounts, then submit the hostile body directly.
+    let mut delivery = test.delivery_instruction(&valid).await;
+    delivery.accounts[4].pubkey = processed_message(&message);
+    delivery.data = inbox_process(&message, vec![]);
+    assert_instruction_error(
+        test.submit(delivery).await,
+        InstructionError::MissingRequiredSignature,
+    );
+    assert!(!test.delivered(&message).await);
+    assert!(test.account(recipient).await.is_none());
+}
+
+#[tokio::test]
 async fn enrollment_matches_evm_immutability_and_unenrollment() {
     use RouterInstruction::*;
 
@@ -1572,6 +1601,9 @@ async fn configuration_requires_owner_signature_and_supports_ownership_transfer(
         router_config_instruction(ROUTER, new_owner, EnrollRemoteRouter(1, [2; 32].into()))
             .unwrap();
     test.submit(enroll).await.unwrap();
+    // Earlier the same instruction failed under the old owner. Use a fresh
+    // blockhash so this submission cannot be deduplicated with that attempt.
+    test.context.warp_to_slot(100).unwrap();
     test.submit(router_config_instruction(ROUTER, new_owner, TransferOwnership(None)).unwrap())
         .await
         .unwrap();
@@ -1681,7 +1713,7 @@ async fn call_remote_uses_enrolled_defaults_and_overrides_remain_explicit() {
             .await
             .unwrap();
         let message = test.dispatched_message(&unique).await;
-        assert_eq!(message.sender, ROUTER.to_bytes().into());
+        assert_eq!(message.sender, dispatch_sender().to_bytes().into());
         assert_eq!(message.destination, destination);
         assert_eq!(message.recipient, expected_router);
         assert_eq!(
@@ -1777,7 +1809,7 @@ async fn dispatches_evm_calls_with_authenticated_owner() {
         .await
         .unwrap();
     let message = test.dispatched_message(&unique_message).await;
-    assert_eq!(message.sender, ROUTER.to_bytes().into());
+    assert_eq!(message.sender, dispatch_sender().to_bytes().into());
     assert_eq!(message.destination, ORIGIN);
     assert_eq!(message.recipient, [22; 32].into());
     assert_eq!(message.body, evm.encode());

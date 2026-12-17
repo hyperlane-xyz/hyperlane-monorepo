@@ -513,7 +513,7 @@ fn dispatch(
     };
 
     let data = MailboxInstruction::OutboxDispatch(OutboxDispatch {
-        sender: *program_id,
+        sender: authority,
         destination_domain: call.destination,
         recipient: call.router,
         message_body: message.encode(),

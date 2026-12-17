@@ -205,7 +205,13 @@ jobs:
         uses: ./.github/actions/setup-sbf
 
       - name: Build sealevel SBF programs
-        run: cargo build-sbf --manifest-path programs/ism/composite-ism/Cargo.toml
+        run: |
+          cargo build-sbf --manifest-path programs/ism/composite-ism/Cargo.toml
+          cargo build-sbf --manifest-path programs/mailbox/Cargo.toml
+          cargo build-sbf --manifest-path programs/interchain-account-router/Cargo.toml
+        working-directory: ./rust/sealevel
+      - name: Test ICA router SBF domain scale
+        run: SBF_OUT_DIR="$PWD/target/deploy" cargo test -p hyperlane-sealevel-interchain-account-router --test functional dispatch_and_delivery_with_many_enrolled_domains -- --exact
         working-directory: ./rust/sealevel
       - name: Run tests for sealevel workspace
         run: cargo test
