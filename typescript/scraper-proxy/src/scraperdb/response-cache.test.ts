@@ -114,3 +114,23 @@ void it('bounds prepared documents with LRU eviction and skips oversized query t
     );
   }
 });
+
+void it('keeps fragment variables in the cache key and drops directive-only variables', () => {
+  const cache = new GraphqlResponseCache();
+  const schema = buildSchema(source);
+  const query = `
+    fragment Page on query_root { domain(limit: $limit) { id } }
+    query First($limit: Int!, $ttl: Int!, $unused: String) @cached(ttl: $ttl) {
+      ...Page
+    }
+  `;
+  const prepare = (limit: number, ttl: number) => {
+    const request = cache.prepare(schema, { query, variables: { limit, ttl } });
+    assert(request);
+    return request;
+  };
+  const first = prepare(1, 30);
+  cache.write(first, 'page');
+  assert.equal(cache.read(prepare(1, 60))?.body, 'page');
+  assert.equal(cache.read(prepare(2, 30)), null);
+});

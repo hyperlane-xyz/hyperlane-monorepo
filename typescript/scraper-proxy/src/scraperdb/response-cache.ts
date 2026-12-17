@@ -9,7 +9,6 @@ import {
   validate,
   type GraphQLSchema,
   print,
-  visit,
   type DocumentNode,
   type OperationDefinitionNode,
 } from 'graphql';
@@ -120,7 +119,7 @@ export class GraphqlResponseCache {
     if (!operation || !cacheDirective(operation)) return null;
     const prepared = {
       operation,
-      cacheDocument: prepareCacheDocument(document),
+      cacheDocument: prepareCacheDocument(document, operation),
     };
     // Bound retained ASTs as well as response bodies. Large queries still work.
     if (Buffer.byteLength(key) <= MAX_PREPARED_DOCUMENT_BYTES) {
@@ -178,19 +177,31 @@ export class GraphqlResponseCache {
   }
 }
 
-function prepareCacheDocument(document: DocumentNode): CacheDocument {
-  const normalized = stripUnusedVariables(
-    visit(document, {
-      Directive: (node) => (node.name.value === 'cached' ? null : undefined),
-    }),
-  );
-  const usedVariables = new Set<string>();
-  visit(normalized, {
-    Variable: ({ name }) => {
-      usedVariables.add(name.value);
-    },
+function prepareCacheDocument(
+  document: DocumentNode,
+  operation: OperationDefinitionNode,
+): CacheDocument {
+  // Validation guarantees a single operation and @cached only on that operation.
+  const normalized = stripUnusedVariables({
+    ...document,
+    definitions: document.definitions.map((node) =>
+      node === operation
+        ? {
+            ...node,
+            directives: node.directives?.filter(
+              ({ name }) => name.value !== 'cached',
+            ),
+          }
+        : node,
+    ),
   });
-  return { query: print(normalized), usedVariables };
+  const variables = getOperationAST(normalized)?.variableDefinitions;
+  return {
+    query: print(normalized),
+    usedVariables: new Set(
+      variables?.map(({ variable }) => variable.name.value),
+    ),
+  };
 }
 
 function cacheKey(
