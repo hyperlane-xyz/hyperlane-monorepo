@@ -6,6 +6,7 @@ import {
   bytesToProtocolAddress,
   eqAddress,
   eqAddressEvm,
+  eqAddressSol,
   isAddressStarknet,
   isValidAddressStarknet,
   isZeroishAddress,
@@ -58,6 +59,16 @@ describe('Address utilities', () => {
     expect(eqAddressEvm(bare, '0x' + bare)).to.be.true;
     expect(eqAddressEvm('0xAb', '0xab')).to.be.false;
     expect(eqAddressEvm('0x0', ETH_ZERO_ADDR)).to.be.false;
+  });
+
+  it('keeps Sealevel comparisons case sensitive and unknown protocols unequal', () => {
+    expect(eqAddress(SOL_NON_ZERO_ADDR, SOL_NON_ZERO_ADDR)).to.be.true;
+    expect(eqAddress(SOL_NON_ZERO_ADDR, SOL_NON_ZERO_ADDR.toLowerCase())).to.be
+      .false;
+    expect(eqAddressSol('111', '1111')).to.be.false;
+    expect(eqAddressSol('invalid', 'invalid')).to.be.true;
+    expect(eqAddress('invalid', 'invalid')).to.be.false;
+    expect(eqAddress(ETH_NON_ZERO_ADDR, SOL_NON_ZERO_ADDR)).to.be.false;
   });
 
   describe('isZeroishAddress', () => {
