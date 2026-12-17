@@ -9,6 +9,7 @@ describe('module registry', () => {
       'cctp',
       'layerzero',
       'opstack',
+      'scroll',
       'wormhole',
     ]);
     expect(moduleRegistry.unknown).to.equal(undefined);
@@ -19,6 +20,7 @@ describe('module registry', () => {
     ['cctp', 'HYPERLANE_EXPLORER_URL'],
     ['layerzero', 'HYPERLANE_EXPLORER_URL'],
     ['opstack', 'HYPERLANE_EXPLORER_API'],
+    ['scroll', 'HYPERLANE_EXPLORER_URL'],
     ['wormhole', 'HYPERLANE_EXPLORER_URL'],
   ] as const) {
     it(`loads ${name} and preserves required configuration validation`, async function () {
