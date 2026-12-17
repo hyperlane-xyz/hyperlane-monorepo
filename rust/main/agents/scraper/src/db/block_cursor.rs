@@ -4,7 +4,7 @@ use eyre::Result;
 use migration::{Alias, Expr, Func, OnConflict};
 use sea_orm::{prelude::*, ActiveValue::*, Insert, Order, QueryOrder, QuerySelect};
 use tokio::sync::RwLock;
-use tracing::{debug, info, instrument, warn};
+use tracing::{info, instrument, trace, warn};
 
 use crate::{date_time, db::ScraperDb};
 
@@ -112,7 +112,7 @@ impl BlockCursor {
     pub async fn flush(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
         let height = inner.height;
-        debug!(
+        trace!(
             height,
             domain = self.domain,
             event_type = self.event_type,
@@ -144,7 +144,7 @@ impl BlockCursor {
         inner.last_saved_height = height;
         inner.last_saved_at = Some(Instant::now());
         let inner = inner.downgrade();
-        debug!(cursor = ?*inner, "Flushed cursor");
+        trace!(cursor = ?*inner, "Flushed cursor");
         Ok(())
     }
 }

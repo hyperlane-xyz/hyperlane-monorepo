@@ -49,7 +49,7 @@ async fn read_tx_hash_block(
             "Transaction not found".to_string(),
         )),
         Ok(Some(receipt)) => {
-            tracing::debug!(?receipt, "tx receipt");
+            tracing::trace!(?hash, ?receipt, "tx receipt");
             Ok(receipt.block_number)
         }
         Err(err) => Err(LanderError::TxHashNotFound(err.to_string())),
