@@ -39,6 +39,7 @@ version = "4.0.0"
 
 [workspace.dependencies]
 Inflector = "0.11.4"
+aho-corasick = "1"
 anyhow = "1.0"
 async-trait = "0.1"
 async-rwlock = "1.3"

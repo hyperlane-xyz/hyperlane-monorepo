@@ -374,7 +374,7 @@ impl BaseAgent for Relayer {
 
         let message_whitelist = Arc::new(settings.whitelist);
         let message_blacklist = Arc::new(settings.blacklist);
-        let address_blacklist = Arc::new(AddressBlacklist::new(settings.address_blacklist));
+        let address_blacklist = Arc::new(AddressBlacklist::new(settings.address_blacklist)?);
         let runtime_denylist = Arc::new(RuntimeDenylist::new(
             settings.runtime_denylist.clone(),
             RuntimeDenylistMetrics::new(&core_metrics)?,
