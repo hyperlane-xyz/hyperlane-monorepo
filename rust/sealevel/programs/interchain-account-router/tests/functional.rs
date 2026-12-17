@@ -2,7 +2,16 @@
 
 use account_utils::SizedData;
 use borsh::{BorshDeserialize, BorshSerialize};
-use hyperlane_core::{Decode, Encode, HyperlaneMessage, H256, U256};
+use ecdsa_signature::EcdsaSignature;
+use hyperlane_core::{
+    Checkpoint, CheckpointWithMessageId, Decode, Encode, HyperlaneMessage, ModuleType, Signable,
+    H256, U256,
+};
+use hyperlane_sealevel_composite_ism::accounts::{
+    derive_domain_pda, CompositeIsmAccount, CompositeIsmStorage, DomainIsmAccount,
+    DomainIsmStorage, IsmNode,
+};
+use hyperlane_sealevel_composite_ism::instruction::verify_metadata_spec_instruction;
 use hyperlane_sealevel_connection_client::{
     gas_router::GasRouterConfig, router::RemoteRouterConfig,
 };
@@ -17,11 +26,15 @@ use hyperlane_sealevel_interchain_account_router::{
     accounts::{config_address, interchain_account_address, RouterConfig, RouterConfigAccount},
     instruction::{
         call_remote_instruction, call_remote_with_overrides_instruction, init_instruction,
-        router_config_instruction, CallRemote, CallRemoteWithOverrides,
-        Instruction as RouterInstruction, RemoteRouterAndIsm,
+        router_config_instruction, set_default_ism_instruction, CallRemote,
+        CallRemoteWithOverrides, Instruction as RouterInstruction, RemoteRouterAndIsm,
     },
     message::{Call, InterchainAccountMessage, SealevelCallData},
     processor::{handle_account_metas, process_instruction as router_processor},
+};
+use hyperlane_sealevel_interchain_security_module_interface::{
+    InterchainSecurityModuleInstruction, MetadataSpec, MetadataSpecResult, VerifyInstruction,
+    VERIFY_ACCOUNT_METAS_PDA_SEEDS,
 };
 use hyperlane_sealevel_mailbox::{
     accounts::DispatchedMessageAccount,
@@ -34,6 +47,7 @@ use hyperlane_sealevel_mailbox::{
 use hyperlane_sealevel_message_recipient_interface::{
     HandleInstruction, MessageRecipientInstruction,
 };
+use hyperlane_sealevel_multisig_ism_message_id as multisig;
 use hyperlane_sealevel_test_ism::test_client::TestIsmTestClient;
 use hyperlane_sealevel_token_lib::{
     accounts::{FeeConfig, HyperlaneToken, HyperlaneTokenAccount},
@@ -46,20 +60,22 @@ use hyperlane_sealevel_token_lib::{
 };
 use hyperlane_sealevel_token_native::plugin::NativePlugin;
 use hyperlane_test_utils::{
-    assert_lamports, assert_transaction_error, get_process_account_metas, get_recipient_ism,
-    initialize_mailbox, mailbox_id, process_instruction, simulate_instruction, MailboxAccounts,
+    assert_lamports, assert_transaction_error, eth_address, get_ism_verify_account_metas,
+    get_process_account_metas, get_recipient_ism, initialize_mailbox, mailbox_id,
+    process_instruction, sign_hash, simulate_instruction, MailboxAccounts,
 };
+use k256::ecdsa::SigningKey;
+use multisig_ism::MultisigIsmMessageIdMetadata;
 use serializable_account_meta::SimulationReturnData;
 use solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoaderState};
 use solana_program::{
+    account_info::AccountInfo,
     instruction::{AccountMeta, Instruction, InstructionError},
     program_error::ProgramError,
     pubkey::Pubkey,
     rent::Rent,
 };
-use solana_program_test::{
-    processor, tokio, BanksClientError, ProgramTest, ProgramTestBanksClientExt, ProgramTestContext,
-};
+use solana_program_test::{processor, tokio, BanksClientError, ProgramTest, ProgramTestContext};
 use solana_sdk::{
     account::Account,
     signature::Signer,
@@ -71,8 +87,39 @@ const ROUTER: Pubkey = Pubkey::new_from_array([41; 32]);
 const WARP: Pubkey = Pubkey::new_from_array([42; 32]);
 const FEE: Pubkey = Pubkey::new_from_array([43; 32]);
 const SECOND_WARP: Pubkey = Pubkey::new_from_array([44; 32]);
+const CUSTOM_ISM: Pubkey = Pubkey::new_from_array([45; 32]);
+const MULTISIG_ISM: Pubkey = Pubkey::new_from_array([46; 32]);
+const STATELESS_ISM: Pubkey = Pubkey::new_from_array([47; 32]);
 const ORIGIN: u32 = 1;
 const DESTINATION: u32 = 1399811149;
+
+// Exercise the real multisig processor with the legacy instruction surface.
+fn legacy_multisig(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> Result<(), ProgramError> {
+    if matches!(
+        InterchainSecurityModuleInstruction::decode(data),
+        Ok(InterchainSecurityModuleInstruction::VerifyMetadataSpec(_))
+    ) {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    multisig::processor::process_instruction(program_id, accounts, data)
+}
+
+fn stateless_ism(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> Result<(), ProgramError> {
+    match InterchainSecurityModuleInstruction::decode(data)? {
+        InterchainSecurityModuleInstruction::VerifyAccountMetas(_) => Ok(()),
+        InterchainSecurityModuleInstruction::Verify(_) if accounts.is_empty() => Ok(()),
+        InterchainSecurityModuleInstruction::Verify(_) => Err(ProgramError::InvalidArgument),
+        _ => hyperlane_sealevel_test_ism::program::process_instruction(program_id, accounts, data),
+    }
+}
 
 fn body(calls: Vec<Call>) -> InterchainAccountMessage {
     InterchainAccountMessage {
@@ -104,8 +151,19 @@ fn handle(message: &HyperlaneMessage) -> HandleInstruction {
 }
 
 fn ica() -> Pubkey {
-    let body = body(vec![]);
-    interchain_account_address(&ROUTER, ORIGIN, &body.owner, &[22; 32].into(), &body.salt).0
+    ica_for(&body(vec![]))
+}
+
+fn ica_for(body: &InterchainAccountMessage) -> Pubkey {
+    interchain_account_address(
+        &ROUTER,
+        ORIGIN,
+        &body.owner,
+        &[22; 32].into(),
+        &body.ism,
+        &body.salt,
+    )
+    .0
 }
 
 fn native_call(instruction: Instruction) -> Call {
@@ -149,9 +207,9 @@ fn processed_message(message: &HyperlaneMessage) -> Pubkey {
     .0
 }
 
-fn inbox_process(message: &HyperlaneMessage) -> Vec<u8> {
+fn inbox_process(message: &HyperlaneMessage, metadata: Vec<u8>) -> Vec<u8> {
     MailboxInstruction::InboxProcess(InboxProcess {
-        metadata: vec![],
+        metadata,
         message: message.to_vec(),
     })
     .into_instruction_data()
@@ -210,12 +268,25 @@ impl TestContext {
             mailbox_id(),
             processor!(hyperlane_sealevel_mailbox::processor::process_instruction),
         );
-        test.prefer_bpf(false);
+        test.add_program(
+            "hyperlane_sealevel_composite_ism",
+            CUSTOM_ISM,
+            processor!(hyperlane_sealevel_composite_ism::processor::process_instruction),
+        );
+
+        // Native tests enforce the legacy interface, SBF tests use the current binary.
+        test.add_program(
+            "hyperlane_sealevel_multisig_ism_message_id",
+            MULTISIG_ISM,
+            processor!(legacy_multisig),
+        );
         test.add_program(
             "hyperlane_sealevel_test_ism",
             hyperlane_sealevel_test_ism::id(),
             processor!(hyperlane_sealevel_test_ism::program::process_instruction),
         );
+        test.prefer_bpf(false);
+        test.add_program("stateless_ism", STATELESS_ISM, processor!(stateless_ism));
         test.add_program(
             "hyperlane_sealevel_token_native",
             WARP,
@@ -283,7 +354,14 @@ impl TestContext {
     }
 
     fn init(&self, mailbox: Pubkey, authority: Pubkey) -> Instruction {
-        init_instruction(ROUTER, mailbox, self.context.payer.pubkey(), authority).unwrap()
+        init_instruction(
+            ROUTER,
+            mailbox,
+            self.context.payer.pubkey(),
+            authority,
+            hyperlane_sealevel_test_ism::id(),
+        )
+        .unwrap()
     }
 
     async fn initialize(&mut self) -> Result<(), BanksClientError> {
@@ -297,11 +375,19 @@ impl TestContext {
     }
 
     async fn delivery_instruction(&mut self, message: &HyperlaneMessage) -> Instruction {
+        self.delivery_with_metadata(message, vec![]).await
+    }
+
+    async fn delivery_with_metadata(
+        &mut self,
+        message: &HyperlaneMessage,
+        metadata: Vec<u8>,
+    ) -> Instruction {
         let accounts = get_process_account_metas(
             &mut self.context.banks_client,
             &self.context.payer,
             &self.mailbox,
-            vec![],
+            metadata.clone(),
             message,
         )
         .await
@@ -309,7 +395,7 @@ impl TestContext {
         Instruction {
             program_id: mailbox_id(),
             accounts,
-            data: inbox_process(message),
+            data: inbox_process(message, metadata),
         }
     }
 
@@ -322,6 +408,11 @@ impl TestContext {
         instruction: Instruction,
     ) -> Result<(), BanksClientError> {
         submit_signed(&mut self.context, instruction, &[&self.upgrade_authority]).await
+    }
+
+    async fn set_default_ism(&mut self, ism: Pubkey) -> Result<(), BanksClientError> {
+        let ix = set_default_ism_instruction(ROUTER, self.upgrade_authority.pubkey(), ism).unwrap();
+        self.submit_as_authority(ix).await
     }
 
     async fn configure(&mut self, instruction: RouterInstruction) -> Result<(), BanksClientError> {
@@ -377,6 +468,45 @@ impl TestContext {
         );
     }
 
+    fn set_custom_ism(&mut self, node: IsmNode) {
+        let (vam, bump_seed) =
+            Pubkey::find_program_address(VERIFY_ACCOUNT_METAS_PDA_SEEDS, &CUSTOM_ISM);
+        let storage = CompositeIsmAccount::from(CompositeIsmStorage {
+            bump_seed,
+            owner: None,
+            root: Some(IsmNode::Routing),
+        });
+        let mut data = vec![0; storage.size()];
+        storage.store_in_slice(&mut data).unwrap();
+        self.context
+            .set_account(&vam, &rent_exempt_account(CUSTOM_ISM, data).into());
+        let (domain, bump_seed) = derive_domain_pda(&CUSTOM_ISM, ORIGIN);
+        let storage = DomainIsmAccount::from(DomainIsmStorage {
+            bump_seed,
+            domain: ORIGIN,
+            ism: Some(node),
+        });
+        let mut data = vec![0; storage.size()];
+        storage.store_in_slice(&mut data).unwrap();
+        self.context
+            .set_account(&domain, &rent_exempt_account(CUSTOM_ISM, data).into());
+    }
+
+    async fn metadata_spec(&mut self, message: &HyperlaneMessage) -> MetadataSpec {
+        // Match the relayer: a fixed root VAM plus replaceable extra accounts.
+        let mut extra = vec![derive_domain_pda(&ROUTER, message.origin).0];
+        for _ in 0..10 {
+            let ix = verify_metadata_spec_instruction(ROUTER, message.to_vec(), extra).unwrap();
+            let result = self.simulate::<MetadataSpecResult>(ix).await;
+            if let Some(spec) = result.spec {
+                return spec;
+            }
+            assert_eq!(result.accounts[0], config_address(&ROUTER).0);
+            extra = result.accounts[1..].to_vec();
+        }
+        panic!("metadata discovery did not converge");
+    }
+
     async fn router_config(&mut self) -> RouterConfig {
         let account = self.account(config_address(&ROUTER).0).await.unwrap();
         *RouterConfigAccount::fetch(&mut account.data.as_slice())
@@ -388,14 +518,19 @@ impl TestContext {
         &mut self,
         instruction: RouterInstruction,
     ) -> T {
+        self.simulate(Instruction::new_with_bytes(
+            ROUTER,
+            &borsh::to_vec(&instruction).unwrap(),
+            vec![AccountMeta::new_readonly(config_address(&ROUTER).0, false)],
+        ))
+        .await
+    }
+
+    async fn simulate<T: BorshSerialize + BorshDeserialize>(&mut self, ix: Instruction) -> T {
         simulate_instruction::<SimulationReturnData<T>>(
             &mut self.context.banks_client,
             &self.context.payer,
-            Instruction::new_with_bytes(
-                ROUTER,
-                &borsh::to_vec(&instruction).unwrap(),
-                vec![AccountMeta::new_readonly(config_address(&ROUTER).0, false)],
-            ),
+            ix,
         )
         .await
         .unwrap()
@@ -715,78 +850,374 @@ async fn executes_calls_in_order_and_rolls_back_a_failed_batch() {
 }
 
 #[tokio::test]
-async fn uses_mailbox_default_ism_and_rejects_nonzero_incoming_ism() {
+async fn validates_default_ism_on_init_and_rotation() {
+    let mut test = TestContext::uninitialized().await;
+    let invalid = [
+        (Pubkey::default(), InstructionError::InvalidArgument),
+        (ROUTER, InstructionError::InvalidArgument),
+        (mailbox_id(), InstructionError::InvalidArgument),
+        (test.token, InstructionError::IncorrectProgramId),
+    ];
+    for (ism, error) in invalid.clone() {
+        let mut init = test.init(mailbox_id(), test.upgrade_authority.pubkey());
+        init.accounts[6].pubkey = ism;
+        assert_instruction_error(test.submit_as_authority(init).await, error);
+    }
+    test.initialize().await.unwrap();
+    for (ism, error) in invalid {
+        assert_instruction_error(test.set_default_ism(ism).await, error);
+    }
+    assert_eq!(
+        test.query::<Pubkey>(RouterInstruction::GetDefaultIsm).await,
+        hyperlane_sealevel_test_ism::id()
+    );
+}
+
+#[tokio::test]
+async fn explicitly_selecting_the_default_uses_a_separate_ica() {
     let mut test = TestContext::new().await;
-    let selected = simulate_instruction::<Option<Pubkey>>(
-        &mut test.context.banks_client,
-        &test.context.payer,
-        Instruction::new_with_bytes(
+    let mut explicit = body(vec![]);
+    explicit.ism = test
+        .query::<Pubkey>(RouterInstruction::GetDefaultIsm)
+        .await
+        .to_bytes()
+        .into();
+    let mut delivery = test.delivery_instruction(&message(explicit.clone())).await;
+    let authority = delivery.accounts.last().unwrap().pubkey;
+    assert_ne!(authority, ica());
+
+    // Even when both routes select the same verifier, an explicit ISM cannot
+    // authorize a call signed by the zero-ISM account.
+    explicit.calls.push(native_call(
+        transfer_ownership_instruction(WARP, ica(), None).unwrap(),
+    ));
+    let attempted = message(explicit);
+    assert_eq!(
+        handle_account_metas(&ROUTER, &handle(&attempted)),
+        Err(ProgramError::MissingRequiredSignature)
+    );
+    delivery.accounts.extend([
+        AccountMeta::new_readonly(WARP, false),
+        AccountMeta::new_readonly(ica(), false),
+        AccountMeta::new(test.token, false),
+    ]);
+    delivery.accounts[4].pubkey = processed_message(&attempted);
+    delivery.data = inbox_process(&attempted, vec![]);
+    assert_instruction_error(
+        test.submit(delivery).await,
+        InstructionError::MissingRequiredSignature,
+    );
+    assert!(!test.delivered(&attempted).await);
+    assert_eq!(test.token_state().await.owner, Some(ica()));
+}
+
+#[tokio::test]
+async fn custom_ism_overrides_default_without_failure_fallback() {
+    let mut test = TestContext::new().await;
+    test.set_custom_ism(IsmNode::Test { accept: true });
+    let mut default = test.ism_client();
+    default.set_accept(false).await.unwrap();
+    let mut custom_body = body(vec![]);
+    custom_body.ism = CUSTOM_ISM.to_bytes().into();
+    custom_body.salt = H256::repeat_byte(7);
+    let custom_ica = ica_for(&custom_body);
+    test.fund(custom_ica, 1_000_000_000);
+    let recipient = Pubkey::new_unique();
+    custom_body
+        .calls
+        .push(native_call(solana_system_interface::instruction::transfer(
+            &custom_ica,
+            &recipient,
+            1_000_000,
+        )));
+    let custom_message = message(custom_body.clone());
+    assert_eq!(test.recipient_ism().await, ROUTER);
+    let module_type = test
+        .simulate::<u32>(Instruction::new_with_bytes(
             ROUTER,
-            &MessageRecipientInstruction::InterchainSecurityModule
-                .encode()
-                .unwrap(),
-            vec![],
+            &InterchainSecurityModuleInstruction::Type.encode().unwrap(),
+            vec![AccountMeta::new_readonly(config_address(&ROUTER).0, false)],
+        ))
+        .await;
+    assert_eq!(module_type, ModuleType::Composite as u32);
+    assert_eq!(
+        test.metadata_spec(&custom_message).await,
+        MetadataSpec::Null
+    );
+    test.deliver(&custom_message).await.unwrap();
+    assert!(test.delivered(&custom_message).await);
+    assert_lamports(&mut test.context.banks_client, &recipient, 1_000_000).await;
+
+    // A rejecting custom ISM must never fall back to an accepting default.
+    default.set_accept(true).await.unwrap();
+    test.set_custom_ism(IsmNode::Test { accept: false });
+    let rejected = message_with_nonce(custom_body, 1);
+    assert_eq!(
+        test.metadata_spec(&rejected).await,
+        MetadataSpec::CannotVerify
+    );
+    assert_instruction_error(
+        test.deliver(&rejected).await,
+        InstructionError::Custom(
+            hyperlane_sealevel_composite_ism::error::Error::VerifyRejected as u32,
         ),
+    );
+    assert!(!test.delivered(&rejected).await);
+    assert_lamports(&mut test.context.banks_client, &recipient, 1_000_000).await;
+}
+
+#[tokio::test]
+async fn zero_ism_tracks_router_default_and_rejects_stale_accounts() {
+    let mut test = TestContext::new().await;
+    let message = message(body(vec![native_call(
+        transfer_ownership_instruction(WARP, ica(), None).unwrap(),
+    )]));
+    assert_eq!(test.metadata_spec(&message).await, MetadataSpec::Null);
+    let stale = test.delivery_instruction(&message).await;
+    test.set_custom_ism(IsmNode::Test { accept: false });
+    test.set_default_ism(CUSTOM_ISM).await.unwrap();
+    assert_eq!(
+        test.query::<Pubkey>(RouterInstruction::GetDefaultIsm).await,
+        CUSTOM_ISM
+    );
+    assert_instruction_error(test.submit(stale).await, InstructionError::InvalidArgument);
+    assert!(!test.delivered(&message).await);
+    assert_eq!(
+        test.metadata_spec(&message).await,
+        MetadataSpec::CannotVerify
+    );
+    assert_instruction_error(
+        test.deliver(&message).await,
+        InstructionError::Custom(
+            hyperlane_sealevel_composite_ism::error::Error::VerifyRejected as u32,
+        ),
+    );
+    assert_eq!(test.token_state().await.owner, Some(ica()));
+    test.set_custom_ism(IsmNode::Test { accept: true });
+    test.context.warp_to_slot(100).unwrap();
+    test.deliver(&message).await.unwrap();
+    assert!(test.delivered(&message).await);
+    // Changing the default ISM doesn't change the zero-ISM ICA authority.
+    assert_eq!(test.token_state().await.owner, None);
+}
+
+#[tokio::test]
+async fn stateless_child_receives_no_discovery_accounts_on_verify() {
+    let mut test = TestContext::new().await;
+    let mut custom = body(vec![]);
+    custom.ism = STATELESS_ISM.to_bytes().into();
+    let message = message(custom);
+    assert_eq!(test.metadata_spec(&message).await, MetadataSpec::Null);
+    test.deliver(&message).await.unwrap();
+    assert!(test.delivered(&message).await);
+}
+
+#[tokio::test]
+async fn multisig_default_discovers_validators_and_verifies_signatures() {
+    let mut test = TestContext::new().await;
+    let payer = test.context.payer.pubkey();
+    let signer = SigningKey::from_slice(&[7; 32]).unwrap();
+    let validators = vec![eth_address(&signer)];
+    test.submit(multisig::instruction::init_instruction(MULTISIG_ISM, payer).unwrap())
+        .await
+        .unwrap();
+    test.submit(
+        multisig::instruction::set_validators_and_threshold_instruction(
+            MULTISIG_ISM,
+            payer,
+            ORIGIN,
+            multisig::instruction::ValidatorsAndThreshold {
+                validators: validators.clone(),
+                threshold: 1,
+            },
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
-    assert_eq!(selected, Some(None));
-    assert_eq!(
-        test.recipient_ism().await,
-        hyperlane_sealevel_test_ism::id()
-    );
+    test.set_default_ism(MULTISIG_ISM).await.unwrap();
 
-    let mut custom = body(vec![]);
-    custom.ism = Pubkey::new_unique().to_bytes().into();
-    let rejected = message(custom);
-    assert!(handle_account_metas(&ROUTER, &handle(&rejected)).is_err());
-    let accepted = message(body(vec![]));
-    let mut delivery = test.delivery_instruction(&accepted).await;
-    // Keep valid delivery metas and substitute the rejected payload and its replay PDA.
-    delivery.accounts[4].pubkey = processed_message(&rejected);
-    delivery.data = inbox_process(&rejected);
-    assert_instruction_error(
-        test.submit(delivery).await,
-        InstructionError::InvalidInstructionData,
-    );
-    assert!(!test.delivered(&rejected).await);
-
-    let delivery = test.delivery_instruction(&accepted).await;
-    let mut ism = test.ism_client();
-    ism.set_accept(false).await.unwrap();
-    assert!(test.submit(delivery).await.is_err());
-    assert!(!test.delivered(&accepted).await);
-    ism.set_accept(true).await.unwrap();
-    let previous = test
-        .context
-        .banks_client
-        .get_latest_blockhash()
-        .await
-        .unwrap();
-    // ProgramTest waits for a new blockhash, so this retry gets a distinct signature.
+    // Owning the discovery PDA must not prepend it to Verify's domain-only accounts.
+    let vam = Pubkey::find_program_address(VERIFY_ACCOUNT_METAS_PDA_SEEDS, &MULTISIG_ISM).0;
     test.context
-        .banks_client
-        .get_new_latest_blockhash(&previous)
+        .set_account(&vam, &rent_exempt_account(MULTISIG_ISM, vec![1]).into());
+    let message = message(body(vec![]));
+    assert_eq!(
+        test.metadata_spec(&message).await,
+        MetadataSpec::MultisigMessageId {
+            validators,
+            threshold: 1
+        }
+    );
+    let checkpoint = CheckpointWithMessageId {
+        checkpoint: Checkpoint {
+            merkle_tree_hook_address: H256::repeat_byte(1),
+            mailbox_domain: ORIGIN,
+            root: H256::repeat_byte(2),
+            index: 3,
+        },
+        message_id: message.id(),
+    };
+    let digest = checkpoint.eth_signed_message_hash();
+    let signature = sign_hash(&signer, digest.as_fixed_bytes());
+    let metadata = MultisigIsmMessageIdMetadata {
+        origin_merkle_tree_hook: checkpoint.checkpoint.merkle_tree_hook_address,
+        merkle_root: checkpoint.checkpoint.root,
+        merkle_index: checkpoint.checkpoint.index,
+        validator_signatures: vec![EcdsaSignature::from_bytes(&signature).unwrap()],
+    }
+    .to_vec();
+    let mut other = message.clone();
+    other.nonce += 1;
+    let rejected = test.delivery_with_metadata(&other, metadata.clone()).await;
+    assert_instruction_error(
+        test.submit(rejected).await,
+        InstructionError::Custom(multisig::error::Error::ThresholdNotMet as u32),
+    );
+    assert!(!test.delivered(&other).await);
+    let valid = test.delivery_with_metadata(&message, metadata).await;
+    test.submit(valid).await.unwrap();
+    assert!(test.delivered(&message).await);
+}
+
+#[tokio::test]
+async fn custom_trusted_relayer_requires_a_distinct_identity_signature() {
+    let mut test = TestContext::new().await;
+    let identity = Keypair::new();
+    let relayer = identity.pubkey();
+    test.set_custom_ism(IsmNode::TrustedRelayer { relayer });
+    let mut custom = body(vec![]);
+    custom.ism = CUSTOM_ISM.to_bytes().into();
+    let message = message(custom);
+    assert_eq!(
+        test.metadata_spec(&message).await,
+        MetadataSpec::TrustedRelayer { relayer }
+    );
+    let delivery = test.delivery_instruction(&message).await;
+    let mut unsigned = delivery.clone();
+    let meta = unsigned
+        .accounts
+        .iter_mut()
+        .find(|meta| meta.pubkey == relayer)
+        .unwrap();
+    assert!(meta.is_signer && !meta.is_writable);
+    meta.is_signer = false;
+    assert_instruction_error(
+        test.submit(unsigned).await,
+        InstructionError::Custom(
+            hyperlane_sealevel_composite_ism::error::Error::RelayerNotSigner as u32,
+        ),
+    );
+    assert!(!test.delivered(&message).await);
+    submit_signed(&mut test.context, delivery, &[&identity])
         .await
         .unwrap();
-    test.deliver(&accepted).await.unwrap();
-    assert!(test.delivered(&accepted).await);
+    assert!(test.delivered(&message).await);
+}
 
-    let next_default = Pubkey::new_unique();
-    test.submit(Instruction {
-        program_id: mailbox_id(),
-        accounts: vec![
-            AccountMeta::new(test.mailbox.inbox, false),
-            AccountMeta::new_readonly(test.mailbox.outbox, false),
-            AccountMeta::new_readonly(test.context.payer.pubkey(), true),
-        ],
-        data: MailboxInstruction::InboxSetDefaultIsm(next_default)
-            .into_instruction_data()
-            .unwrap(),
-    })
+#[tokio::test]
+async fn forwards_metadata_and_discovers_nested_ism_accounts() {
+    let mut test = TestContext::new().await;
+    test.set_custom_ism(IsmNode::Aggregation {
+        threshold: 1,
+        sub_isms: vec![IsmNode::Test { accept: true }],
+    });
+    let mut custom = body(vec![]);
+    custom.ism = CUSTOM_ISM.to_bytes().into();
+    let message = message(custom);
+    assert_eq!(
+        test.metadata_spec(&message).await,
+        MetadataSpec::Aggregation {
+            threshold: 1,
+            sub_specs: vec![MetadataSpec::Null],
+        }
+    );
+    // Discover with valid aggregation metadata; malformed metadata can itself
+    // prevent the child's account discovery from succeeding.
+    let metadata = vec![0, 0, 0, 8, 0, 0, 0, 8];
+    let delivery = test.delivery_with_metadata(&message, metadata).await;
+    // Routing discovery must resolve the composite's domain PDA.
+    assert!(delivery
+        .accounts
+        .iter()
+        .any(|meta| meta.pubkey == derive_domain_pda(&CUSTOM_ISM, ORIGIN).0));
+    let mut missing = delivery.clone();
+    missing.data = inbox_process(&message, vec![]);
+    assert_instruction_error(
+        test.submit(missing).await,
+        InstructionError::Custom(
+            hyperlane_sealevel_composite_ism::error::Error::InvalidMetadata as u32,
+        ),
+    );
+    assert!(!test.delivered(&message).await);
+    test.submit(delivery).await.unwrap();
+    assert!(test.delivered(&message).await);
+}
+
+#[tokio::test]
+async fn ism_rejects_substituted_accounts_and_invalid_targets() {
+    let mut test = TestContext::new().await;
+    test.set_custom_ism(IsmNode::Test { accept: true });
+    let mut custom = body(vec![]);
+    custom.ism = CUSTOM_ISM.to_bytes().into();
+    let message = message(custom.clone());
+    let accounts = get_ism_verify_account_metas(
+        &mut test.context.banks_client,
+        &test.context.payer,
+        ROUTER,
+        vec![],
+        message.to_vec(),
+    )
     .await
     .unwrap();
-    assert_eq!(test.recipient_ism().await, next_default);
+    let verify = |accounts, message: &HyperlaneMessage| {
+        Instruction::new_with_bytes(
+            ROUTER,
+            &InterchainSecurityModuleInstruction::Verify(VerifyInstruction::new(
+                vec![],
+                message.to_vec(),
+            ))
+            .encode()
+            .unwrap(),
+            accounts,
+        )
+    };
+    for (index, error) in [
+        (0, InstructionError::InvalidArgument),
+        (1, InstructionError::InvalidArgument),
+        // The child's first account is authenticated by the composite ISM.
+        (
+            2,
+            InstructionError::Custom(
+                hyperlane_sealevel_composite_ism::error::Error::ProgramIdNotOwner as u32,
+            ),
+        ),
+    ] {
+        let mut substituted = accounts.clone();
+        substituted[index].pubkey = test.context.payer.pubkey();
+        assert_instruction_error(test.submit(verify(substituted, &message)).await, error);
+    }
+    // Native ProgramTest cannot convert UnsupportedProgramId to ProgramError
+    // and reports the failed CPI as ProgramFailedToComplete instead.
+    let non_executable =
+        if std::env::var_os("BPF_OUT_DIR").is_some() || std::env::var_os("SBF_OUT_DIR").is_some() {
+            InstructionError::UnsupportedProgramId
+        } else {
+            InstructionError::ProgramFailedToComplete
+        };
+    for (ism, error) in [
+        (ROUTER, InstructionError::InvalidArgument),
+        (mailbox_id(), InstructionError::InvalidArgument),
+        (test.token, non_executable),
+    ] {
+        let mut invalid = custom.clone();
+        invalid.ism = ism.to_bytes().into();
+        let invalid = crate::message(invalid);
+        let mut matching = accounts.clone();
+        matching[1].pubkey = ism;
+        matching[2].pubkey = Pubkey::find_program_address(VERIFY_ACCOUNT_METAS_PDA_SEEDS, &ism).0;
+        assert_instruction_error(test.submit(verify(matching, &invalid)).await, error);
+    }
 }
 
 #[tokio::test]
@@ -878,8 +1309,14 @@ async fn retries_evm_v3_transfer_after_funding_the_ica() {
         "../../../../../vectors/ica-v3-evm-to-sealevel.hex"
     ));
     let owner = H256::from_low_u64_be(0xabcd);
-    let (authority, _) =
-        interchain_account_address(&ROUTER, ORIGIN, &owner, &message.sender, &H256::zero());
+    let (authority, _) = interchain_account_address(
+        &ROUTER,
+        ORIGIN,
+        &owner,
+        &message.sender,
+        &H256::zero(),
+        &H256::zero(),
+    );
     assert!(test.deliver(&message).await.is_err());
     assert!(!test.delivered(&message).await);
     test.fund(authority, 100_000_000);
@@ -1084,11 +1521,15 @@ async fn configuration_requires_owner_signature_and_supports_ownership_transfer(
         EnrollRemoteRouterAndIsms(vec![]),
         UnenrollRemoteRouter(enrolled_domain),
         UnenrollRemoteRouters(vec![enrolled_domain]),
+        SetDefaultIsm,
         TransferOwnership(None),
     ] {
-        let mut unsigned =
-            router_config_instruction(ROUTER, test.upgrade_authority.pubkey(), instruction)
-                .unwrap();
+        let owner = test.upgrade_authority.pubkey();
+        let mut unsigned = match instruction {
+            SetDefaultIsm => set_default_ism_instruction(ROUTER, owner, CUSTOM_ISM),
+            _ => router_config_instruction(ROUTER, owner, instruction),
+        }
+        .unwrap();
         unsigned.accounts[2].is_signer = false;
         assert_instruction_error(
             test.submit(unsigned.clone()).await,
@@ -1170,7 +1611,11 @@ async fn dispatch_and_delivery_with_many_enrolled_domains() {
         .await
         .unwrap();
 
-    // Incoming verification and execution need only the mailbox, not the maps.
+    // Outbound enrollment leaves the inbound default unchanged.
+    assert_eq!(
+        test.query::<Pubkey>(RouterInstruction::GetDefaultIsm).await,
+        hyperlane_sealevel_test_ism::id()
+    );
     let new_owner = Pubkey::new_unique();
     let call = transfer_ownership_instruction(WARP, ica(), Some(new_owner)).unwrap();
     let incoming = message(body(vec![native_call(call)]));
@@ -1465,7 +1910,7 @@ async fn rejects_value_and_foreign_signers() {
                 .push(AccountMeta::new_readonly(account, false));
         }
         delivery.accounts[4].pubkey = processed_message(&message);
-        delivery.data = inbox_process(&message);
+        delivery.data = inbox_process(&message, vec![]);
         assert_instruction_error(test.submit(delivery).await, expected_error);
         assert!(!test.delivered(&message).await);
     }
@@ -1490,18 +1935,20 @@ fn derives_separate_authorities_for_all_identity_fields() {
         &ROUTER,
     );
     assert_eq!(
-        interchain_account_address(&ROUTER, ORIGIN, &owner, &sender, &salt),
+        interchain_account_address(&ROUTER, ORIGIN, &owner, &sender, &identity.ism, &salt),
         expected
     );
-    for (origin, owner, sender, salt) in [
-        (ORIGIN + 1, owner, sender, salt),
-        (ORIGIN, H256::repeat_byte(12), sender, salt),
-        (ORIGIN, owner, H256::repeat_byte(23), salt),
-        (ORIGIN, owner, sender, H256::repeat_byte(1)),
+    let ism = identity.ism;
+    for (origin, owner, sender, ism, salt) in [
+        (ORIGIN + 1, owner, sender, ism, salt),
+        (ORIGIN, H256::repeat_byte(12), sender, ism, salt),
+        (ORIGIN, owner, H256::repeat_byte(23), ism, salt),
+        (ORIGIN, owner, sender, CUSTOM_ISM.to_bytes().into(), salt),
+        (ORIGIN, owner, sender, ism, H256::repeat_byte(1)),
     ] {
         assert_ne!(
-            interchain_account_address(&ROUTER, origin, &owner, &sender, &salt).0,
-            ica()
+            interchain_account_address(&ROUTER, origin, &owner, &sender, &ism, &salt).0,
+            expected.0
         );
     }
     assert_ne!(config_address(&ROUTER).0, ica());
