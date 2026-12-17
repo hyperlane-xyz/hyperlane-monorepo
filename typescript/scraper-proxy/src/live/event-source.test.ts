@@ -154,9 +154,12 @@ for (const eventType of [
 ] satisfies EventType[]) {
   void it(`shares ${eventType} reads across 100 connections and ten confirmation policies`, async () => {
     const f = fixture();
+    // One distant policy retains enough rows that visiting every reader
+    // for every row would exhaust until's 100 event-loop turns.
+    const policies = [0, 1, 2, 3, 4, 5, 6, 7, 8, 90];
     const subscribers = await Promise.all(
       Array.from({ length: 100 }, (_, i) =>
-        f.subscribe(i % 10, [1], eventType),
+        f.subscribe(policies[i % policies.length], [1], eventType),
       ),
     );
     assert.equal(
@@ -181,11 +184,12 @@ for (const eventType of [
       'each new height is read once for all policies',
     );
     for (const [index, sub] of subscribers.entries()) {
+      const count = policies[index % policies.length];
       assert.deepEqual(
         sub.frames.map((frame) => frame.height),
-        [String(101 - (index % 10)), String(102 - (index % 10))],
+        [String(101 - count), String(102 - count)],
       );
-      assert(sub.frames.every((frame) => frame.confirmations === index % 10));
+      assert(sub.frames.every((frame) => frame.confirmations === count));
       sub.close();
     }
     assert.deepEqual(f.source.metrics(), { ranges: 0, rows: 0, bytes: 0 });
