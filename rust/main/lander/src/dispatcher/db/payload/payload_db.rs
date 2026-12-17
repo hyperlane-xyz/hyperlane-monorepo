@@ -213,10 +213,6 @@ impl PayloadDb for HyperlaneRocksDB {
         let payload_index = if let Some(payload_index) = self
             .retrieve_value_by_key::<_, u32>(PAYLOAD_INDEX_BY_UUID_STORAGE_PREFIX, payload.uuid())?
         {
-            debug!(
-                payload_uuid = ?payload.uuid(),
-                "Payload with UUID already exists, not updating index",
-            );
             payload_index
         } else {
             let highest_index: u32 = self
@@ -241,7 +237,7 @@ impl PayloadDb for HyperlaneRocksDB {
                 payload.uuid(),
             );
             debug!(
-                ?payload,
+                payload_uuid = ?payload.uuid(),
                 index = payload_index,
                 "Updated highest index for incoming payload"
             );

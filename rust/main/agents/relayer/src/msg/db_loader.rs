@@ -961,7 +961,7 @@ impl MessageDbLoader {
                 Rejection::NotWhitelisted => {
                     self.metrics
                         .record_destination_outcome(DESTINATION_OUTCOME_NOT_WHITELISTED);
-                    debug!(?message, "Message not whitelisted, skipping");
+                    trace!(hyp_message = ?message, "Message not whitelisted, skipping");
                 }
                 Rejection::Blacklisted => {
                     self.metrics

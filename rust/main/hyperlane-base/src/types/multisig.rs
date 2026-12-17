@@ -317,7 +317,7 @@ impl MultisigCheckpointSyncer {
             });
             match latest_index {
                 Ok(Some(index)) => {
-                    debug!(?validator, ?index, "Validator returned latest index");
+                    tracing::trace!(?validator, ?index, "Validator returned latest index");
                     latest_indices.insert(*validator, Some(index));
                 }
                 result => {
@@ -665,7 +665,7 @@ impl MultisigCheckpointSyncer {
                     signers,
                 });
             }
-            debug!(
+            tracing::trace!(
                 validator = format!("{:#x}", validator),
                 index = index,
                 root = format!("{:#x}", root),

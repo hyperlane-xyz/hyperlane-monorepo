@@ -129,7 +129,7 @@ impl<P: TronProviderForLander> AdaptsChain for TronAdapter<P> {
                 "Transaction not found".to_string(),
             )),
             Some(receipt) => {
-                debug!(?receipt, "tx receipt");
+                tracing::trace!(?hash, ?receipt, "tx receipt");
 
                 let block_number = receipt.block_number;
                 let Some(block_number) = block_number else {

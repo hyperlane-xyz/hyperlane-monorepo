@@ -199,7 +199,7 @@ impl<T: LoadableFromDb + Debug> DirectionalIndexIterator<T> {
                     return;
                 }
                 self.index = self.index.saturating_sub(1);
-                debug!(?self, "Iterating low nonce");
+                tracing::trace!(?self, "Iterating low nonce");
             }
         }
     }

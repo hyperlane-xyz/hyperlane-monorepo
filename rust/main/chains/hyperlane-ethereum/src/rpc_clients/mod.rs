@@ -72,7 +72,7 @@ fn categorize_client_response<R>(
             RetryableErr(ReqwestError(e))
         }
         Err(SerdeJson { err, text }) => {
-            warn!(provider_host, error=%err, text, "SerdeJson error in http provider");
+            warn!(provider_host, method, error=%err, response_bytes=text.len(), "SerdeJson error in http provider");
             RetryableErr(SerdeJson { err, text })
         }
 
@@ -101,7 +101,7 @@ fn categorize_client_response<R>(
             } else {
                 // the assumption is this is not a "provider error" but rather an invalid
                 // request, e.g. nonce too low, not enough gas, ...
-                warn!(provider_host, error=%e, "Retryable JsonRpcError in http provider");
+                warn!(provider_host, method, code=e.code, error=%e.message, "Retryable JsonRpcError in http provider");
                 RetryableErr(JsonRpcError(e))
             }
         }
