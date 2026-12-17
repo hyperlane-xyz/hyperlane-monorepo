@@ -1,3 +1,4 @@
+import { isAddress } from '@solana/kit';
 import {
   AccountMeta,
   ComputeBudgetProgram,
@@ -9,7 +10,8 @@ import {
 } from '@solana/web3.js';
 import { deserializeUnchecked, serialize } from 'borsh';
 import chalk from 'chalk';
-import path, { resolve } from 'path';
+import { resolve } from 'path';
+import { z } from 'zod';
 
 import {
   ChainMap,
@@ -30,7 +32,6 @@ import {
 import { rootLogger } from '@hyperlane-xyz/utils';
 import { readJson } from '@hyperlane-xyz/utils/fs';
 
-import { Contexts } from '../../config/contexts.js';
 import { DeployEnvironment } from '../config/deploy-environment.js';
 
 import { getValidatorAlias } from './consts.js';
@@ -149,6 +150,7 @@ export const COMPUTE_BUDGET_PROGRAM_ID = new PublicKey(
 export enum ProgramName {
   MAILBOX = 'Mailbox',
   MULTISIG_ISM = 'MultisigIsmMessageId',
+  COMPOSITE_ISM = 'CompositeIsm',
   WARP_ROUTE = 'WarpRoute',
   SQUADS_V4 = 'SquadsV4',
   SYSTEM_PROGRAM = 'System Program',
@@ -286,16 +288,6 @@ export const svmGasOracleConfigPath = (environment: DeployEnvironment) =>
   resolve(
     getMonorepoRoot(),
     `rust/sealevel/environments/${environment}/gas-oracle-configs.json`,
-  );
-
-export const multisigIsmConfigPath = (
-  environment: DeployEnvironment,
-  context: Contexts,
-  local: ChainName,
-) =>
-  path.resolve(
-    getMonorepoRoot(),
-    `rust/sealevel/environments/${environment}/multisig-ism-message-id/${local}/${context}/multisig-config.json`,
   );
 
 /**
@@ -482,28 +474,36 @@ export async function batchAndSendTransactions<T>(params: {
 /**
  * Load core program IDs from environment configuration
  */
-export interface CoreProgramIds {
-  mailbox: string;
-  validator_announce: string;
-  multisig_ism_message_id: string;
-  igp_program_id: string;
-  overhead_igp_account: string;
-  igp_account: string;
+export const CoreProgramIdsSchema = z.object({
+  mailbox: z.string(),
+  validator_announce: z.string(),
+  default_ism: z
+    .string()
+    .refine(isAddress, 'Expected a default ISM program address'),
+  igp_program_id: z.string(),
+  overhead_igp_account: z.string(),
+  igp_account: z.string(),
+});
+export type CoreProgramIds = z.infer<typeof CoreProgramIdsSchema>;
+
+export function coreProgramIdsPath(environment: string, chain: string): string {
+  return resolve(
+    getMonorepoRoot(),
+    `rust/sealevel/environments/${environment}/${chain}/core/program-ids.json`,
+  );
 }
 
 export function loadCoreProgramIds(
   environment: string,
   chain: string,
 ): CoreProgramIds {
-  const programIdsPath = resolve(
-    getMonorepoRoot(),
-    `rust/sealevel/environments/${environment}/${chain}/core/program-ids.json`,
-  );
-
+  const programIdsPath = coreProgramIdsPath(environment, chain);
   try {
-    return readJson(programIdsPath);
-  } catch {
-    throw new Error(`Failed to load program IDs from ${programIdsPath}.`);
+    return CoreProgramIdsSchema.parse(readJson(programIdsPath));
+  } catch (error) {
+    throw new Error(
+      `Failed to load program IDs from ${programIdsPath}: ${error}`,
+    );
   }
 }
 

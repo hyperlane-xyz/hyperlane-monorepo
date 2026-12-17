@@ -1,27 +1,26 @@
 import chalk from 'chalk';
 // eslint-disable-next-line
 import fs from 'fs';
-// eslint-disable-next-line
-import path from 'path';
 
 import {
   ChainMap,
   ChainName,
   defaultMultisigConfigs,
+  CompositeIsmConfigSchema,
 } from '@hyperlane-xyz/sdk';
 import { rootLogger } from '@hyperlane-xyz/utils';
+import { readJson } from '@hyperlane-xyz/utils/fs';
+import {
+  LEGACY_MULTISIG_MAX_THRESHOLD,
+  getMultisigRoutingNode,
+  ismConfigDir,
+  ismConfigPath,
+  SvmIsmType,
+} from '../../src/utils/svm-ism.js';
 
-import { DeployEnvironment } from '../../src/config/deploy-environment.js';
 import { getArgs } from '../agent-utils.js';
 
-const rootDir = (environment: DeployEnvironment) =>
-  path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
-    `../../../../rust/sealevel/environments/${environment}/multisig-ism-message-id`,
-  );
-
 type SealevelMultisigConfig = {
-  type: string;
   threshold: number;
   validators: string[];
 };
@@ -35,18 +34,27 @@ function getDirectories(source: string): string[] {
 
 function checkValidatorsForChain(
   chainName: ChainName,
+  type: SvmIsmType,
   config: ChainMap<SealevelMultisigConfig>,
 ): void {
   rootLogger.info(`\nChain: ${chainName}`);
 
   const tableData = [];
-  const discrepancies: ChainMap<{ missing: string[]; extra: string[] }> = {};
+  const discrepancies: ChainMap<{
+    missing: string[];
+    extra: string[];
+    threshold?: string;
+  }> = {};
 
   for (const [chain, multisigConfig] of Object.entries(config)) {
     const validators: string[] = multisigConfig.validators;
-    const defaultValidators = defaultMultisigConfigs[chain]?.validators || [];
+    const defaultValidators = defaultMultisigConfigs[chain]?.validators ?? [];
 
-    const defaultThreshold = defaultMultisigConfigs[chain]?.threshold || 0;
+    const defaultThreshold = defaultMultisigConfigs[chain]?.threshold ?? 0;
+    const expectedThreshold =
+      type === SvmIsmType.Multisig
+        ? Math.min(defaultThreshold, LEGACY_MULTISIG_MAX_THRESHOLD)
+        : defaultThreshold;
     const sealevelThreshold = multisigConfig.threshold;
 
     const missingValidators = validators.filter(
@@ -59,22 +67,26 @@ function checkValidatorsForChain(
       )
       .map((v) => v.address);
 
-    const matchStatus =
-      missingValidators.length === 0 && extraValidators.length === 0
-        ? '✅'
-        : '⚠️';
+    const matches =
+      missingValidators.length === 0 &&
+      extraValidators.length === 0 &&
+      expectedThreshold === sealevelThreshold;
 
     tableData.push({
       Chain: chain,
-      Default: `${defaultThreshold} of ${defaultValidators.length}`,
+      Expected: `${expectedThreshold} of ${defaultValidators.length}`,
       Sealevel: `${sealevelThreshold} of ${validators.length}`,
-      Match: matchStatus,
+      Match: matches ? '✅' : '⚠️',
     });
 
-    if (missingValidators.length > 0 || extraValidators.length > 0) {
+    if (!matches) {
       discrepancies[chain] = {
         missing: missingValidators,
         extra: extraValidators,
+        threshold:
+          expectedThreshold === sealevelThreshold
+            ? undefined
+            : `Expected threshold ${expectedThreshold}, got ${sealevelThreshold}`,
       };
     }
   }
@@ -90,8 +102,11 @@ function checkValidatorsForChain(
     );
 
     rootLogger.info(`\nDiscrepancies Summary for ${chainName}:`);
-    for (const [chain, { missing, extra }] of Object.entries(discrepancies)) {
+    for (const [chain, { missing, extra, threshold }] of Object.entries(
+      discrepancies,
+    )) {
       rootLogger.info(`\nChain: ${chain}`);
+      if (threshold) rootLogger.info(threshold);
       if (missing.length > 0) {
         rootLogger.info('In sealevel but not default:');
         missing.forEach((validator) => rootLogger.info(`  - ${validator}`));
@@ -117,27 +132,25 @@ function checkValidatorsForChain(
 async function main() {
   const { environment } = await getArgs().argv;
 
-  const basePath = rootDir(environment);
-  const directories = getDirectories(basePath);
-
-  for (const dir of directories) {
-    const configPath = path.join(
-      basePath,
-      dir,
-      'hyperlane',
-      'multisig-config.json',
-    );
-    rootLogger.info(`Checking ${configPath}`);
-    if (fs.existsSync(configPath)) {
-      const config: ChainMap<SealevelMultisigConfig> = JSON.parse(
-        fs.readFileSync(configPath, 'utf-8'),
-      );
-      checkValidatorsForChain(dir, config);
-    } else {
-      // eslint-disable-next-line no-console
-      console.log(`No multisig-config.json found for ${dir}`);
+  for (const type of Object.values(SvmIsmType)) {
+    const dir = ismConfigDir(environment, type);
+    if (!fs.existsSync(dir)) continue;
+    for (const chain of getDirectories(dir)) {
+      const file = ismConfigPath(environment, chain, type);
+      if (!fs.existsSync(file)) continue;
+      rootLogger.info(`Checking ${file}`);
+      const config =
+        type === SvmIsmType.Composite
+          ? getMultisigRoutingNode(
+              CompositeIsmConfigSchema.parse(readJson(file)).root,
+            ).domains
+          : readJson<ChainMap<SealevelMultisigConfig>>(file);
+      checkValidatorsForChain(chain, type, config);
     }
   }
 }
 
-main().catch(rootLogger.error);
+main().catch((error) => {
+  rootLogger.error(error);
+  process.exitCode = 1;
+});

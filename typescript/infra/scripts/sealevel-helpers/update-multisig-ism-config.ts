@@ -15,7 +15,9 @@ import {
   SvmMultiProtocolSignerAdapter,
 } from '@hyperlane-xyz/sdk';
 import {
+  type AnnotatedSealevelTransaction,
   createRpc,
+  decodeCompositeIsmInstruction,
   fetchMailboxInboxAccount,
 } from '@hyperlane-xyz/sealevel-sdk';
 import { ProtocolType, assert, rootLogger } from '@hyperlane-xyz/utils';
@@ -28,6 +30,8 @@ import { chainsToSkip } from '../../src/config/chain.js';
 import { DeployEnvironment } from '../../src/config/deploy-environment.js';
 import { squadsConfigs } from '../../src/config/squads.js';
 import {
+  MAX_TX_SIZE,
+  estimateTransactionSize,
   SQUADS_PROPOSAL_OVERHEAD,
   SvmMultisigConfigMap,
   batchInstructionsBySize,
@@ -36,10 +40,16 @@ import {
   fetchMultisigIsmState,
   isComputeBudgetInstruction,
   loadCoreProgramIds,
-  multisigIsmConfigPath,
   serializeMultisigIsmDifference,
 } from '../../src/utils/sealevel.js';
 import { submitProposalToSquads } from '../../src/utils/squads.js';
+import {
+  compositeDomainInstructions,
+  getCompositeUpdates,
+  ismConfigPath,
+  SvmIsmType,
+  getDefaultIsmType,
+} from '../../src/utils/svm-ism.js';
 import { getTurnkeySealevelDeployerSigner } from '../../src/utils/turnkey.js';
 import { chainIsProtocol } from '../../src/utils/utils.js';
 import { getArgs, withChains } from '../agent-utils.js';
@@ -355,6 +365,7 @@ async function checkAndSubmitSetDefaultIsm(
   chain: ChainName,
   mailboxProgramId: string,
   configuredIsmProgramId: string,
+  pendingCompositeChanges: number,
   vaultPubkey: PublicKey,
   mpp: MultiProtocolProvider,
   adapter: SvmMultiProtocolSignerAdapter,
@@ -403,6 +414,11 @@ async function checkAndSubmitSetDefaultIsm(
     ),
   );
 
+  assert(
+    pendingCompositeChanges === 0,
+    `Refusing to propose default ISM ${configuredIsmProgramId}: ${pendingCompositeChanges} pending composite changes`,
+  );
+
   // Build set-default-ISM instruction (vault is the mailbox owner/signer)
   const coreAdapter = new SealevelCoreAdapter(chain, mpp, {
     mailbox: mailboxProgramId,
@@ -436,8 +452,49 @@ async function checkAndSubmitSetDefaultIsm(
   return 'skipped';
 }
 
+async function proposeCompositeUpdates(
+  chain: ChainName,
+  changes: AnnotatedSealevelTransaction[],
+  vault: PublicKey,
+  mpp: MultiProtocolProvider,
+  adapter: SvmMultiProtocolSignerAdapter,
+) {
+  // The writer chunks for direct submission. Reserve room for the Squads wrapper.
+  const instructions = compositeDomainInstructions(changes);
+  const batches = batchInstructionsBySize(
+    instructions,
+    vault,
+    SQUADS_PROPOSAL_OVERHEAD,
+  );
+  for (const batch of batches) {
+    assert(
+      estimateTransactionSize(batch, vault) + SQUADS_PROPOSAL_OVERHEAD <=
+        MAX_TX_SIZE,
+      `Composite ISM update exceeds Squads transaction size on ${chain}`,
+    );
+  }
+  let proposed = 0;
+  for (const [index, batch] of batches.entries()) {
+    const memo = `Update composite ISM on ${chain} (${index + 1}/${batches.length})`;
+    rootLogger.info(
+      { changes: batch.map((ix) => decodeCompositeIsmInstruction(ix.data)) },
+      memo,
+    );
+    if (
+      !(await confirm({
+        message: `Submit Squads proposal: ${memo}?`,
+        default: false,
+      }))
+    )
+      break;
+    await submitProposalToSquads(chain, batch, mpp, adapter, memo);
+    proposed += batch.length;
+  }
+  return proposed;
+}
+
 /**
- * Process a single chain's MultisigIsm configuration
+ * Reconcile the configured default ISM using its on-chain program type.
  */
 async function processChain(
   environment: DeployEnvironment,
@@ -451,17 +508,13 @@ async function processChain(
   matched: number;
   ismStatus: 'match' | 'proposed' | 'skipped' | 'unreadable';
 }> {
-  rootLogger.debug(`Configuring MultisigIsm for ${chain} on ${environment}`);
+  rootLogger.debug(`Configuring default ISM for ${chain} on ${environment}`);
 
   // Load core program IDs
   const coreProgramIds = loadCoreProgramIds(environment, chain);
-  const multisigIsmProgramId = new PublicKey(
-    coreProgramIds.multisig_ism_message_id,
-  );
-
-  rootLogger.debug(
-    `Using MultisigIsm program ID: ${multisigIsmProgramId.toBase58()}`,
-  );
+  const programId = coreProgramIds.default_ism;
+  const type = await getDefaultIsmType(chain, programId);
+  rootLogger.info(`[${chain}] Configured default ISM: ${programId} (${type})`);
 
   // Load Squads vault address (the multisig that will execute the transaction)
   if (!squadsConfigs[chain]) {
@@ -473,13 +526,19 @@ async function processChain(
     `Using Turnkey signer (proposal creator): ${await adapter.address()}`,
   );
 
+  const changes =
+    type === IsmType.COMPOSITE
+      ? await getCompositeUpdates(environment, chain, programId, context)
+      : undefined;
+
   // Check if on-chain default ISM matches configured ISM.
   // If different, submit a set-default-ISM proposal and skip validator updates
   // (the new ISM was already configured during deployment).
   const ismCheckResult = await checkAndSubmitSetDefaultIsm(
     chain,
     coreProgramIds.mailbox,
-    coreProgramIds.multisig_ism_message_id,
+    programId,
+    changes?.length ?? 0,
     vaultPubkey,
     mpp,
     adapter,
@@ -493,8 +552,29 @@ async function processChain(
     };
   }
 
+  if (changes) {
+    const updated = await proposeCompositeUpdates(
+      chain,
+      changes,
+      vaultPubkey,
+      mpp,
+      adapter,
+    );
+    return {
+      chain,
+      updated,
+      matched: changes.length === 0 ? 1 : 0,
+      ismStatus: 'match',
+    };
+  }
+  const multisigIsmProgramId = new PublicKey(programId);
   // Load configuration from file
-  const configPath = multisigIsmConfigPath(environment, context, chain);
+  const configPath = ismConfigPath(
+    environment,
+    chain,
+    SvmIsmType.Multisig,
+    context,
+  );
   const config: SvmMultisigConfigMap = readJson(configPath);
 
   rootLogger.info(
@@ -547,7 +627,7 @@ async function main() {
     chains: chainsArg,
     context = Contexts.Hyperlane,
   } = await withChains(getArgs())
-    .describe('context', 'MultisigIsm context to update')
+    .describe('context', 'Default ISM context to update')
     .choices('context', [Contexts.Hyperlane, Contexts.ReleaseCandidate])
     .alias('x', 'context').argv;
 
@@ -571,7 +651,7 @@ async function main() {
   );
 
   rootLogger.info(
-    `Configuring MultisigIsm for chains: ${chains.join(', ')} on ${environment} (context: ${context})`,
+    `Configuring default ISM for chains: ${chains.join(', ')} on ${environment} (context: ${context})`,
   );
 
   // Process all chains sequentially (to avoid overwhelming the user with prompts)
@@ -607,9 +687,13 @@ async function main() {
 
   // Print results
   console.table(results);
+  if (
+    results.some((r) => r.ismStatus === 'error' || r.ismStatus === 'unreadable')
+  )
+    process.exitCode = 1;
 }
 
 main().catch((err) => {
-  rootLogger.error('Error configuring MultisigIsm:', err);
+  rootLogger.error('Error configuring default ISM:', err);
   process.exit(1);
 });

@@ -1,9 +1,21 @@
-import { IsmType } from '@hyperlane-xyz/sdk';
+import {
+  type CompositeIsmConfig,
+  CompositeIsmConfigSchema,
+  CompositeIsmNodeType,
+  IsmType,
+} from '@hyperlane-xyz/sdk';
+import { objMap } from '@hyperlane-xyz/utils';
+import { readJson } from '@hyperlane-xyz/utils/fs';
 
 import { Contexts } from '../../config/contexts.js';
 import { multisigIsms } from '../../config/multisigIsm.js';
 import { getChains } from '../../config/registry.js';
-import { multisigIsmConfigPath } from '../../src/utils/sealevel.js';
+import {
+  LEGACY_MULTISIG_MAX_THRESHOLD,
+  getMultisigRoutingNode,
+  ismConfigPath,
+  SvmIsmType,
+} from '../../src/utils/svm-ism.js';
 import { writeAndFormatJsonAtPath } from '../../src/utils/utils.js';
 import { getArgs, withWrite } from '../agent-utils.js';
 
@@ -16,7 +28,14 @@ async function main() {
     local,
     context = Contexts.Hyperlane,
     write,
+    type,
   } = await withWrite(getArgs())
+    .option('type', {
+      choices: Object.values(SvmIsmType),
+      default: SvmIsmType.Multisig,
+      describe:
+        'Refresh validator sets in a multisig or existing composite ISM config',
+    })
     .describe('context', 'write multisig ISM config to context')
     .choices('context', [Contexts.Hyperlane, Contexts.ReleaseCandidate])
     .alias('x', 'context')
@@ -32,15 +51,13 @@ async function main() {
     Contexts.Hyperlane,
   );
 
-  // Cap any thresholds to 4 due to the Sealevel transaction size limit.
+  // Cap legacy multisig thresholds to 4 due to the Sealevel transaction size limit.
   // Any higher than 4 at the moment will cause warp route synthetic deliveries to fail.
   // Example message Solana -> Eclipse that mints a synthetic:
   // https://explorer.eclipse.xyz/tx/3wcMvqZZjQon9o8nD49e3ci16AUJopZRLAfsAfs16ZrxgoNLoboNvrbV1hQHbnN3KXrWSqHmKnmM28mUvh5Un5Hd/inspect.
   // At the time, the Solana threshold was 3. Taking the max tx size of 1232 and the tx's size 1121,
   // we can find the number of additional signatures to be: floor((1232 - 1121)/65) = floor(1.707) = 1.
   // So the total number of signatures is 3 + 1 = 4.
-
-  const MAX_THRESHOLD = 4;
 
   for (const chain of Object.keys(config)) {
     // `multisigIsms` already restricts origins to the environment's supported
@@ -52,24 +69,37 @@ async function main() {
       continue;
     }
 
-    if (config[chain].threshold > MAX_THRESHOLD) {
+    if (
+      type === SvmIsmType.Multisig &&
+      config[chain].threshold > LEGACY_MULTISIG_MAX_THRESHOLD
+    ) {
       console.warn(
-        `Threshold for ${chain} is ${config[chain].threshold}. Capping to ${MAX_THRESHOLD}.`,
+        `Threshold for ${chain} is ${config[chain].threshold}. Capping to ${LEGACY_MULTISIG_MAX_THRESHOLD}.`,
       );
-      config[chain].threshold = MAX_THRESHOLD;
+      config[chain].threshold = LEGACY_MULTISIG_MAX_THRESHOLD;
     }
   }
 
+  let output: typeof config | CompositeIsmConfig = config;
+  if (type === SvmIsmType.Composite) {
+    // Keep ownership, pause state, and aggregation order from the template.
+    const template = ismConfigPath(environment, local, type);
+    const composite = CompositeIsmConfigSchema.parse(readJson(template));
+    const routing = getMultisigRoutingNode(composite.root);
+    routing.domains = objMap(config, (_, { threshold, validators }) => ({
+      type: CompositeIsmNodeType.MULTISIG_MESSAGE_ID,
+      threshold,
+      validators,
+    }));
+    output = CompositeIsmConfigSchema.parse(composite);
+  }
+
   if (write) {
-    // write to the context directory
-    // we use the `hyperlane` context for all config generation
-    // but when deploying new SVM ISMS, we deploy/configure a new "release candidate" ISM
-    // before promoting it to the `hyperlane` context and setting it as the default ISM
-    const filepath = multisigIsmConfigPath(environment, context, local);
+    const filepath = ismConfigPath(environment, local, type, context);
     console.log(`Writing config to ${filepath}`);
-    await writeAndFormatJsonAtPath(filepath, config);
+    await writeAndFormatJsonAtPath(filepath, output);
   } else {
-    console.log(JSON.stringify(config, null, 2));
+    console.log(JSON.stringify(output, null, 2));
   }
 }
 
