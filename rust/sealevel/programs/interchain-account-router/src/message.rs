@@ -4,7 +4,10 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use ethabi::{ethereum_types::U256 as AbiUint, ParamType, Token};
 use hyperlane_core::{H256, U256};
 use serializable_account_meta::SerializableAccountMeta;
-use solana_program::program_error::{ProgramError, ProgramError::InvalidInstructionData};
+use solana_program::{
+    program_error::{ProgramError, ProgramError::InvalidInstructionData},
+    pubkey::Pubkey,
+};
 
 /// Equivalent to Solidity `CallLib.Call`.
 #[derive(BorshDeserialize, BorshSerialize, Debug, Clone, PartialEq, Eq)]
@@ -31,7 +34,7 @@ pub struct SealevelCallData {
 pub struct InterchainAccountMessage {
     /// Account that initiated the call on the origin chain.
     pub owner: H256,
-    /// Destination ISM. Incoming Sealevel messages require zero.
+    /// Destination ISM. Zero selects the destination default.
     pub ism: H256,
     /// User-selected salt separating accounts with otherwise equal identities.
     pub salt: H256,
@@ -65,12 +68,28 @@ impl InterchainAccountMessage {
         .concat()
     }
 
-    /// Decodes EVM CALLS messages. Commitment/reveal messages are not supported.
-    pub fn decode(body: &[u8]) -> Result<Self, ProgramError> {
+    /// Read only the CALLS header during ISM discovery and verification.
+    fn decode_ism(body: &[u8]) -> Result<H256, ProgramError> {
         if body.len() < 97 || body[0] != 0 {
             return Err(InvalidInstructionData);
         }
 
+        Ok(H256::from_slice(&body[33..65]))
+    }
+
+    /// Select the verifier without changing the raw ISM used for ICA derivation.
+    pub(crate) fn resolve_ism(body: &[u8], default_ism: Pubkey) -> Result<Pubkey, ProgramError> {
+        let ism = Self::decode_ism(body)?;
+        Ok(if ism.is_zero() {
+            default_ism
+        } else {
+            Pubkey::new_from_array(ism.0)
+        })
+    }
+
+    /// Decodes EVM CALLS messages. Commitment/reveal messages are not supported.
+    pub fn decode(body: &[u8]) -> Result<Self, ProgramError> {
+        let ism = Self::decode_ism(body)?;
         let call_type = ParamType::Tuple(vec![
             ParamType::FixedBytes(32),
             ParamType::Uint(256),
@@ -102,7 +121,7 @@ impl InterchainAccountMessage {
 
         Ok(Self {
             owner: H256::from_slice(&body[1..33]),
-            ism: H256::from_slice(&body[33..65]),
+            ism,
             salt: H256::from_slice(&body[65..97]),
             calls,
         })

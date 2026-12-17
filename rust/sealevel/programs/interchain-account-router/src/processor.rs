@@ -3,7 +3,11 @@
 use access_control::AccessControl;
 use account_utils::{create_pda_account, verify_account_uninitialized, SizedData};
 use borsh::{BorshDeserialize, BorshSerialize};
-use hyperlane_core::H256;
+use hyperlane_core::{ModuleType, H256};
+use hyperlane_sealevel_interchain_security_module_interface::{
+    InterchainSecurityModuleInstruction as IsmInstruction, MetadataSpecResult,
+    VERIFY_ACCOUNT_METAS_PDA_SEEDS,
+};
 use hyperlane_sealevel_mailbox::{
     instruction::{Instruction as MailboxInstruction, OutboxDispatch},
     mailbox_message_dispatch_authority_pda_seeds, mailbox_process_authority_pda_seeds,
@@ -18,7 +22,7 @@ use solana_program::{
     entrypoint::ProgramResult,
     instruction::{AccountMeta, Instruction},
     msg,
-    program::{invoke_signed, set_return_data, MAX_RETURN_DATA},
+    program::{invoke, invoke_signed, set_return_data, MAX_RETURN_DATA},
     program_error::ProgramError,
     pubkey::Pubkey,
     rent::Rent,
@@ -27,11 +31,13 @@ use solana_program::{
 use solana_system_interface::program as system_program;
 
 use crate::{
-    accounts::{
-        config_address, interchain_account_address, RouterConfig, RouterConfigAccount, CONFIG_SEED,
+    accounts::{config_address, interchain_account_address, RouterConfig, RouterConfigAccount},
+    instruction::{
+        child_ism_instruction, CallRemote, CallRemoteWithOverrides,
+        Instruction as RouterInstruction,
     },
-    instruction::{CallRemote, CallRemoteWithOverrides, Instruction as RouterInstruction},
     interchain_account_seeds,
+    ism::{validate_default_ism, IsmRoute},
     message::{Call, InterchainAccountMessage, SealevelCallData},
 };
 
@@ -55,7 +61,7 @@ pub fn process_instruction(
     if let Ok(instruction) = MessageRecipientInstruction::decode(data) {
         return match instruction {
             MessageRecipientInstruction::InterchainSecurityModule => {
-                set_return_data(&borsh::to_vec(&Option::<Pubkey>::None)?);
+                set_return_data(&borsh::to_vec(&Some(*program_id))?);
                 Ok(())
             }
             MessageRecipientInstruction::InterchainSecurityModuleAccountMetas => {
@@ -76,6 +82,20 @@ pub fn process_instruction(
         };
     }
 
+    if let Ok(instruction) = IsmInstruction::decode(data) {
+        return match instruction {
+            // The Sealevel relayer uses Composite for metadata discovery.
+            IsmInstruction::Type => simulation_result(ModuleType::Composite as u32),
+            IsmInstruction::Verify(ix) => verify(program_id, accounts, &ix.message, data),
+            IsmInstruction::VerifyAccountMetas(ix) => {
+                verify_account_metas(program_id, accounts, &ix.message, data)
+            }
+            IsmInstruction::VerifyMetadataSpec(ix) => {
+                verify_metadata_spec(program_id, accounts, &ix.message, data)
+            }
+        };
+    }
+
     match RouterInstruction::try_from_slice(data)
         .map_err(|_| ProgramError::InvalidInstructionData)?
     {
@@ -83,10 +103,11 @@ pub fn process_instruction(
         RouterInstruction::CallRemote(call) => call_remote(program_id, accounts, call),
         RouterInstruction::CallRemoteWithOverrides(call) => {
             let config = accounts.first().ok_or(ProgramError::NotEnoughAccountKeys)?;
-            let mailbox = RouterConfig::load_mailbox(program_id, config)?;
+            let (mailbox, _) = RouterConfig::load_verification_config(program_id, config)?;
             dispatch(program_id, accounts, mailbox, call)
         }
         instruction @ (RouterInstruction::GetOwner
+        | RouterInstruction::GetDefaultIsm
         | RouterInstruction::Routers(_)
         | RouterInstruction::Isms(_)
         | RouterInstruction::Domains) => query_router(program_id, accounts, instruction),
@@ -94,9 +115,9 @@ pub fn process_instruction(
     }
 }
 
-/// Accounts: system, payer, config, canonical loader ProgramData, upgrade authority, mailbox.
+/// Accounts: system, payer, config, canonical loader ProgramData, upgrade authority, mailbox, default ISM.
 fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
-    let [system, payer, config, program_data, authority, mailbox] = accounts else {
+    let [system, payer, config, program_data, authority, mailbox, default_ism] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
 
@@ -126,13 +147,18 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
 
     verify_account_uninitialized(config)?;
+    validate_default_ism(program_id, mailbox.key, default_ism)?;
 
     let state = RouterConfigAccount::from(RouterConfig {
         mailbox: *mailbox.key,
+        default_ism: *default_ism.key,
         owner: Some(*authority.key),
         ..RouterConfig::default()
     });
 
+    let bump_seed = [bump];
+    let mut seeds = VERIFY_ACCOUNT_METAS_PDA_SEEDS.to_vec();
+    seeds.push(&bump_seed);
     create_pda_account(
         payer,
         &Rent::get()?,
@@ -140,7 +166,7 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         program_id,
         system,
         config,
-        &[CONFIG_SEED, &[bump]],
+        &seeds,
     )?;
 
     state.store(config, false)?;
@@ -155,7 +181,7 @@ fn update_router(
     accounts: &[AccountInfo],
     instruction: RouterInstruction,
 ) -> ProgramResult {
-    let [system, config_info, owner] = accounts else {
+    let [system, config_info, owner, extra @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
 
@@ -163,12 +189,23 @@ fn update_router(
         return Err(ProgramError::IncorrectProgramId);
     }
 
+    if !extra.is_empty() && !matches!(instruction, RouterInstruction::SetDefaultIsm) {
+        return Err(ProgramError::InvalidArgument);
+    }
     let mut config = RouterConfig::load(program_id, config_info)?;
     if let RouterInstruction::TransferOwnership(new_owner) = instruction {
         config.transfer_ownership(owner, new_owner)?;
     } else {
         config.ensure_owner_signer(owner)?;
         match instruction {
+            RouterInstruction::SetDefaultIsm => {
+                let [program] = extra else {
+                    return Err(ProgramError::NotEnoughAccountKeys);
+                };
+                validate_default_ism(program_id, &config.mailbox, program)?;
+                config.default_ism = *program.key;
+                msg!("Set default ISM to {}", program.key);
+            }
             RouterInstruction::EnrollRemoteRouter(domain, router) => {
                 config.enroll(domain, router, H256::zero())?;
             }
@@ -215,6 +252,7 @@ fn query_router(
 
     let config = RouterConfig::load(program_id, config_info)?;
     match instruction {
+        RouterInstruction::GetDefaultIsm => simulation_result(config.default_ism),
         RouterInstruction::GetOwner => simulation_result(config.owner),
         RouterInstruction::Routers(domain) => simulation_result(config.router(domain)),
         RouterInstruction::Isms(domain) => simulation_result(config.ism(domain)),
@@ -235,20 +273,79 @@ fn simulation_result<T: BorshSerialize + BorshDeserialize>(value: T) -> ProgramR
     Ok(())
 }
 
+fn verify(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    message: &[u8],
+    data: &[u8],
+) -> ProgramResult {
+    let route = IsmRoute::resolve(program_id, accounts, message)?;
+    let child = route
+        .child_accounts(accounts)
+        .ok_or(ProgramError::InvalidArgument)?;
+    invoke(&child_ism_instruction(route.ism, child, data), child)
+}
+
+fn verify_account_metas(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    message: &[u8],
+    data: &[u8],
+) -> ProgramResult {
+    let route = IsmRoute::resolve(program_id, accounts, message)?;
+    let readonly = |key| SerializableAccountMeta::from(AccountMeta::new_readonly(key, false));
+    let mut metas = vec![readonly(route.config), readonly(route.ism)];
+    // Mirror the relayer: bootstrap with the VAM, then replay exactly the
+    // account list the child requested, including flags and repeated keys.
+    if let Some(child) = route.child_accounts(accounts) {
+        // The relayer treats a successful query with no return data as no accounts.
+        if let Some(requested) = route.query::<Vec<SerializableAccountMeta>>(child, data)? {
+            metas.extend(requested);
+        }
+    } else {
+        metas.push(AccountMeta::new(route.discovery_pda(), false).into());
+    }
+    simulation_result(metas)
+}
+
+fn verify_metadata_spec(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    message: &[u8],
+    data: &[u8],
+) -> ProgramResult {
+    let route = IsmRoute::resolve(program_id, accounts, message)?;
+    let vam = route.discovery_pda();
+    let Some(child) = route
+        .child_accounts(accounts)
+        .filter(|child| child.first().map(|a| *a.key) == Some(vam))
+    else {
+        return simulation_result(MetadataSpecResult {
+            spec: None,
+            accounts: vec![route.config, route.ism, vam],
+        });
+    };
+    let mut result = route.metadata_spec(child, message, data)?;
+    if result.spec.is_none() {
+        if result.accounts.first() != Some(&vam) {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        result.accounts.splice(..0, [route.config, route.ism]);
+    }
+    simulation_result(result)
+}
+
 fn incoming_message(
     program_id: &Pubkey,
     handle: &HandleInstruction,
 ) -> Result<(InterchainAccountMessage, (Pubkey, u8)), ProgramError> {
     let body = InterchainAccountMessage::decode(&handle.message)?;
-    if body.ism != H256::zero() {
-        return Err(ProgramError::InvalidInstructionData);
-    }
-
     let authority = interchain_account_address(
         program_id,
         handle.origin,
         &body.owner,
         &handle.sender,
+        &body.ism,
         &body.salt,
     );
     Ok((body, authority))
@@ -322,7 +419,7 @@ fn handle_message(
         return Err(ProgramError::NotEnoughAccountKeys);
     };
 
-    let mailbox = RouterConfig::load_mailbox(program_id, config)?;
+    let (mailbox, _) = RouterConfig::load_verification_config(program_id, config)?;
     let (expected, _) =
         Pubkey::find_program_address(mailbox_process_authority_pda_seeds!(program_id), &mailbox);
     if process_authority.key != &expected {
@@ -338,8 +435,14 @@ fn handle_message(
         return Err(ProgramError::InvalidArgument);
     }
 
-    let seeds =
-        interchain_account_seeds!(handle.origin, body.owner, handle.sender, body.salt, bump);
+    let seeds = interchain_account_seeds!(
+        handle.origin,
+        body.owner,
+        handle.sender,
+        body.ism,
+        body.salt,
+        bump
+    );
 
     for call in body.calls {
         let instruction = native_instruction(call, &ica)?;

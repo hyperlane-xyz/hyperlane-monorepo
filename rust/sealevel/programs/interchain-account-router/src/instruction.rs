@@ -7,6 +7,7 @@ use hyperlane_sealevel_mailbox::{
     mailbox_outbox_pda_seeds,
 };
 use solana_program::{
+    account_info::AccountInfo,
     instruction::{AccountMeta, Instruction as SolanaInstruction},
     program_error::ProgramError,
     pubkey::Pubkey,
@@ -31,7 +32,7 @@ pub struct RemoteRouterAndIsm {
     pub domain: u32,
     /// Destination ICA router.
     pub router: H256,
-    /// Destination ISM; zero selects the destination mailbox default.
+    /// Destination ISM; zero selects the destination default.
     pub ism: H256,
 }
 
@@ -81,24 +82,57 @@ pub enum Instruction {
     Isms(u32),
     /// Returns enrolled domains in ascending order as `SimulationReturnData<Vec<u32>>`.
     Domains,
+    /// Set the inbound default ISM. Owner only, requires the executable ISM account.
+    SetDefaultIsm,
+    /// Returns the inbound default ISM as `SimulationReturnData<Pubkey>`.
+    GetDefaultIsm,
+}
+
+/// Forward the original ISM instruction and the selected child's account privileges.
+pub(crate) fn child_ism_instruction(
+    ism: Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> SolanaInstruction {
+    let metas = accounts
+        .iter()
+        .map(|info| AccountMeta {
+            pubkey: *info.key,
+            is_signer: info.is_signer,
+            is_writable: info.is_writable,
+        })
+        .collect();
+    SolanaInstruction::new_with_bytes(ism, data, metas)
 }
 
 /// Builds an owner-only configuration instruction: system, config, owner/payer.
-/// The owner funds rent increases, matching Hyp token enrollment.
+/// The owner funds rent increases. Use `set_default_ism_instruction` for ISM rotation.
 pub fn router_config_instruction(
     program_id: Pubkey,
     owner: Pubkey,
     instruction: Instruction,
 ) -> Result<SolanaInstruction, ProgramError> {
+    let accounts = vec![
+        AccountMeta::new_readonly(system_program::ID, false),
+        AccountMeta::new(config_address(&program_id).0, false),
+        AccountMeta::new(owner, true),
+    ];
     Ok(SolanaInstruction::new_with_bytes(
         program_id,
         &borsh::to_vec(&instruction)?,
-        vec![
-            AccountMeta::new_readonly(system_program::ID, false),
-            AccountMeta::new(config_address(&program_id).0, false),
-            AccountMeta::new(owner, true),
-        ],
+        accounts,
     ))
+}
+
+/// The executable account supplies the new default, as in initialization.
+pub fn set_default_ism_instruction(
+    program_id: Pubkey,
+    owner: Pubkey,
+    ism: Pubkey,
+) -> Result<SolanaInstruction, ProgramError> {
+    let mut ix = router_config_instruction(program_id, owner, Instruction::SetDefaultIsm)?;
+    ix.accounts.push(AccountMeta::new_readonly(ism, false));
+    Ok(ix)
 }
 
 /// Builds the router initialization instruction.
@@ -107,6 +141,7 @@ pub fn init_instruction(
     mailbox: Pubkey,
     payer: Pubkey,
     upgrade_authority: Pubkey,
+    default_ism: Pubkey,
 ) -> Result<SolanaInstruction, ProgramError> {
     Ok(SolanaInstruction::new_with_bytes(
         program_id,
@@ -121,6 +156,7 @@ pub fn init_instruction(
             ),
             AccountMeta::new_readonly(upgrade_authority, true),
             AccountMeta::new_readonly(mailbox, false),
+            AccountMeta::new_readonly(default_ism, false),
         ],
     ))
 }
