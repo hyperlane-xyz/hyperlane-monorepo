@@ -1380,7 +1380,9 @@ for (const route of ['agents', 'messages']) {
         { eventType: 'dispatch', domains: [1], confirmations: 0 },
       ]);
     }
-    await waitUntil(() => snapshotStarted);
+    await waitUntil(
+      () => snapshotStarted && socket.readyState === WebSocket.OPEN,
+    );
     if (route === 'messages')
       assert.equal(await gauge(events, 'messagePendingSetups'), 1);
     await closeAll(socket);
