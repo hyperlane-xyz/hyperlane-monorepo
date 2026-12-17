@@ -309,6 +309,11 @@ export function normalizeAddress(address: Address, protocol?: ProtocolType) {
 }
 
 export function eqAddressEvm(a1: Address, a2: Address) {
+  // Normalization recomputes the checksum from lowercase hex. For two
+  // full EVM addresses the casing adds no information to equality.
+  if (isAddressEvm(a1) && isAddressEvm(a2)) {
+    return a1.toLowerCase() === a2.toLowerCase();
+  }
   return normalizeAddressEvm(a1) === normalizeAddressEvm(a2);
 }
 

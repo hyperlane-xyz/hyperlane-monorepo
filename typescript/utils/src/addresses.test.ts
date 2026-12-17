@@ -4,6 +4,8 @@ import {
   addressToBytes,
   addressToBytes32,
   bytesToProtocolAddress,
+  eqAddress,
+  eqAddressEvm,
   isAddressStarknet,
   isValidAddressStarknet,
   isZeroishAddress,
@@ -42,6 +44,22 @@ const STARKNET_ADDRESSES = [
 
 // TODO increase address utility test coverage
 describe('Address utilities', () => {
+  it('compares EVM addresses independently of checksum casing', () => {
+    const lower = '0x' + 'ab'.repeat(20);
+    const mixed = lower.replace('ab', 'Ab');
+    expect(eqAddress(mixed, lower)).to.be.true;
+    expect(eqAddressEvm(mixed, normalizeAddressEvm(lower))).to.be.true;
+    expect(eqAddressEvm(mixed, lower.replace('ab', 'ac'))).to.be.false;
+    expect(eqAddressEvm(ETH_ZERO_ADDR, ETH_NON_ZERO_ADDR)).to.be.false;
+  });
+
+  it('keeps normalization rules for nonstandard EVM inputs', () => {
+    const bare = 'ab'.repeat(20);
+    expect(eqAddressEvm(bare, '0x' + bare)).to.be.true;
+    expect(eqAddressEvm('0xAb', '0xab')).to.be.false;
+    expect(eqAddressEvm('0x0', ETH_ZERO_ADDR)).to.be.false;
+  });
+
   describe('isZeroishAddress', () => {
     it('Identifies 0-ish addresses', () => {
       expect(isZeroishAddress('0x')).to.be.true;
