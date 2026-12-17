@@ -1,4 +1,6 @@
-import { expect } from 'chai';
+import chai, { expect } from 'chai';
+import chaiAsPromised from 'chai-as-promised';
+import sinon from 'sinon';
 
 import type { IRegistry } from '@hyperlane-xyz/registry';
 import type { WarpCoreConfig } from '@hyperlane-xyz/sdk';
@@ -7,9 +9,12 @@ import type { CommandContext } from '../context/types.js';
 
 import {
   findWarpTokenForChain,
+  getWarpConfigs,
   getWarpCoreConfigOrExit,
   resolveWarpRouteId,
 } from './warp.js';
+
+chai.use(chaiAsPromised);
 
 describe('resolveWarpRouteId', () => {
   const mockWarpRoutes = {
@@ -103,6 +108,16 @@ describe('resolveWarpRouteId', () => {
         'No warp route found with ID "ETH/does-not-exist"',
       );
     }
+  });
+
+  it('requires a listed deployment when only the core config exists', async () => {
+    await expect(
+      resolveWarpRouteId({
+        context: createMockContext(),
+        warpRouteId: 'ETH/ethereum-optimism',
+        promptByDeploymentConfigs: true,
+      }),
+    ).to.be.rejectedWith('No warp route found with ID "ETH/ethereum-optimism"');
   });
 
   it('should throw explicit error for legacy symbol/warp params', async () => {
@@ -311,6 +326,27 @@ describe('getWarpCoreConfigOrExit', () => {
       registry: createMockRegistry(),
       skipConfirmation,
     }) as CommandContext;
+
+  it('reads a full route once without listing the registry', async () => {
+    const context = createMockContext();
+    const list = sinon.spy(context.registry, 'listRegistryContent');
+    const get = sinon.spy(context.registry, 'getWarpRoute');
+    const warpRouteId = 'ETH/ethereum-arbitrum';
+
+    const config = await getWarpCoreConfigOrExit({ context, warpRouteId });
+
+    expect(config).to.deep.equal(mockWarpCoreConfigs[warpRouteId]);
+    expect(get.calledOnceWithExactly(warpRouteId)).to.equal(true);
+    expect(list.called).to.equal(false);
+  });
+
+  it('still validates the core config before reading deployment settings', async () => {
+    const context = createMockContext();
+    // The minimal token fixtures omit required fields like decimals.
+    await expect(
+      getWarpConfigs({ context, warpRouteId: 'ETH/ethereum-arbitrum' }),
+    ).to.be.rejectedWith(/decimals/);
+  });
 
   it('should resolve and return config using chain filtering', async () => {
     const context = createMockContext();
