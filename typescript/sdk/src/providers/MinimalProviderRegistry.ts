@@ -61,7 +61,10 @@ export class MinimalProviderRegistry<
   override extendChainMetadata<NewExt = {}>(
     additionalMetadata: ChainMap<NewExt>,
   ): MinimalProviderRegistry<MetaExt & NewExt> {
-    const newMetadata = super.extendChainMetadata(additionalMetadata).metadata;
+    const newMetadata = MinimalProviderRegistry.getExtendedMetadata(
+      this.metadata,
+      additionalMetadata,
+    );
     return new MinimalProviderRegistry(newMetadata, {
       ...this.options,
       providers: this.providers,
@@ -225,10 +228,11 @@ export class MinimalProviderRegistry<
     intersection: ChainName[];
     result: MinimalProviderRegistry<MetaExt>;
   } {
-    const { intersection, result } = super.intersect(chains, throwIfNotSubset);
+    const { intersection, metadata } =
+      MinimalProviderRegistry.intersectMetadata(this, chains, throwIfNotSubset);
     return {
       intersection,
-      result: new MinimalProviderRegistry(result.metadata, {
+      result: new MinimalProviderRegistry(metadata, {
         ...this.options,
         providers: pick(this.providers, intersection),
         providerBuilders: this.providerBuilders,
