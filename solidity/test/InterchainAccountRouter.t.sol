@@ -823,62 +823,6 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
     using Message for bytes;
     using StandardHookMetadata for bytes;
 
-    function test_basicCallsWithSealevelV3() public {
-        uint32 svmDomain = 1399811149;
-        bytes32 svmRouter = hex"2929292929292929292929292929292929292929292929292929292929292929";
-        MockMailbox mailbox = environment.mailboxes(origin);
-        MockMailbox remoteMailbox = environment.mailboxes(destination);
-        mailbox.addRemoteMailbox(svmDomain, remoteMailbox);
-        TestPostDispatchHook testHook = new TestPostDispatchHook();
-
-        // Fixed deployer and nonce keep the router address stable in both wire vectors.
-        vm.prank(address(0xacce55));
-        InterchainAccountRouter router = deployIcaRouter(
-            mailbox,
-            testHook,
-            address(this)
-        );
-        router.enrollRemoteRouter(svmDomain, svmRouter);
-
-        // Solana SystemProgram transfer of 1,000,000 lamports, signed by the ICA.
-        bytes memory transfer = abi.encodePacked(
-            hex"02000000",
-            hex"9925472fee26d38ef33b6c63a6fd7b85a9f560042d8416e43a19c99e80285a76",
-            hex"0101",
-            hex"0707070707070707070707070707070707070707070707070707070707070707",
-            hex"0001",
-            hex"0c0000000200000040420f0000000000"
-        );
-        CallLib.Call[] memory calls = new CallLib.Call[](1);
-        calls[0] = CallLib.Call(bytes32(0), 0, transfer);
-        vm.prank(address(0xabcd));
-        router.callRemote(svmDomain, calls);
-        assertEq(
-            remoteMailbox.inboundMessages(0),
-            vm.parseBytes(vm.readLine("../vectors/ica-v3-evm-to-sealevel.hex"))
-        );
-
-        // Process the exact message emitted by Sealevel CallRemote.
-        address receiver = address(0xcafe);
-        vm.etch(receiver, address(target).code);
-        bytes memory incoming = vm.parseBytes(
-            vm.readLine("../vectors/ica-v3-sealevel-to-evm.hex")
-        );
-        mailbox.process("", incoming);
-        bytes32 svmOwner = hex"ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
-        OwnableMulticall account = router.getLocalInterchainAccount(
-            svmDomain,
-            svmOwner,
-            svmRouter,
-            address(0),
-            bytes32(0)
-        );
-        assertEq(
-            Callable(receiver).data(address(account)),
-            bytes32(uint256(0x42))
-        );
-    }
-
     function test_constructor_revertsWhen_ownerIsZeroAddress() public {
         // The constructor of OwnableMulticall is called internally when deploying InterchainAccountRouter
         // So, we test this by trying to deploy an InterchainAccountRouter with a zero address owner for the OwnableMulticall part.

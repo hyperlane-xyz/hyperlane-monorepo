@@ -24,6 +24,8 @@ pub struct Call {
 #[derive(BorshDeserialize, BorshSerialize, Debug)]
 pub struct SealevelCallData {
     /// Ordered CPI account metas. Only this message's ICA may be a signer.
+    /// The relayer rejects its transaction payer here, even as a nonsigner.
+    /// Use a different relayer payer if a call needs to access that account.
     pub accounts: Vec<SerializableAccountMeta>,
     /// Native instruction bytes passed unchanged to the target program.
     pub data: Vec<u8>,
