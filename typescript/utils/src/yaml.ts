@@ -25,117 +25,72 @@ export function tryParseJsonOrYaml<T = any>(input: string): Result<T> {
   }
 }
 
-/**
- * Types for the comment preservation system
- */
-type LineIndex = number;
-type CommentBlock = string[];
-type IndentationString = string;
-
-interface CommentMaps {
-  lineCommentMap: Map<LineIndex, string[]>;
-  contentToLineMap: Map<string, LineIndex>;
-  transformedContentMap: Map<string, LineIndex>;
-  inlineCommentMap: Map<LineIndex, string>;
-  commentBlocks: Map<LineIndex, CommentBlock>;
-  indentationMap: Map<LineIndex, IndentationString>;
-}
-
-/**
- * Preserves comments from the original YAML text when transformed text is generated.
- * This ensures comments stay with their associated content after transformation.
- */
 function preserveYamlComments(
   originalText: string,
   transformedText: string,
 ): string {
   const originalLines = originalText.split('\n');
   const transformedLines = transformedText.split('\n');
+  const inlineComments = extractInlineComments(originalLines);
+  const transformedContentMap = mapTransformedContent(transformedLines);
+  const commentsByLine = new Map<number, string[]>();
 
-  const maps = buildCommentMaps(originalLines, transformedLines);
-
-  return assembleResultWithComments(originalLines, transformedLines, maps);
-}
-
-/**
- * Builds all the necessary maps for tracking and preserving comments
- */
-function buildCommentMaps(
-  originalLines: string[],
-  transformedLines: string[],
-): CommentMaps {
-  const { contentToLineMap, inlineCommentMap } =
-    extractContentLines(originalLines);
-  return {
-    inlineCommentMap,
-    contentToLineMap,
-    lineCommentMap: extractLineComments(originalLines),
-    transformedContentMap: mapTransformedContent(transformedLines),
-    commentBlocks: collectCommentBlocks(originalLines),
-    indentationMap: detectIndentation(transformedLines),
-  };
-}
-
-/**
- * Extract line comments from original text and maps them to line numbers
- */
-function extractLineComments(lines: string[]): Map<LineIndex, string[]> {
-  const lineCommentMap = new Map<LineIndex, string[]>();
-
-  lines.forEach((line, index) => {
-    const lineNum = index + 1;
-    const trimmedLine = line.trim();
-
-    if (trimmedLine.startsWith('#')) {
-      // Full line comment - associate with line number
-      const comments = lineCommentMap.get(lineNum) || [];
-      comments.push(line);
-      lineCommentMap.set(lineNum, comments);
+  // Match once per block. Multiple blocks can resolve to the same output line.
+  for (const [line, comments] of collectCommentBlocks(originalLines)) {
+    const target = findBestMatchForComment(
+      line - comments.length,
+      originalLines,
+      transformedContentMap,
+    );
+    if (target === null) continue;
+    const existing = commentsByLine.get(target);
+    if (existing) {
+      for (const comment of comments) existing.push(comment);
+    } else {
+      commentsByLine.set(target, comments);
     }
-  });
+  }
 
-  return lineCommentMap;
-}
-
-/**
- * Extract content lines and inline comments from original text
- */
-function extractContentLines(lines: string[]): {
-  contentToLineMap: Map<string, LineIndex>;
-  inlineCommentMap: Map<LineIndex, string>;
-} {
-  const contentToLineMap = new Map<string, LineIndex>();
-  const inlineCommentMap = new Map<LineIndex, string>();
-
-  lines.forEach((line, index) => {
-    const lineNum = index + 1;
-    const trimmedLine = line.trim();
-
-    if (trimmedLine && !trimmedLine.startsWith('#')) {
-      // Content line - check for inline comments
-      const hashIndex = line.indexOf('#');
-
-      if (hashIndex >= 0) {
-        inlineCommentMap.set(lineNum, line.substring(hashIndex));
+  const result: string[] = [];
+  const usedComments = new Set<string>();
+  transformedLines.forEach((line, index) => {
+    const comments = commentsByLine.get(index + 1);
+    if (comments) {
+      const indentation = line.match(INDENTATION_REGEX)?.[1] ?? '';
+      for (const comment of comments) {
+        if (usedComments.has(comment)) continue;
+        result.push(
+          comment.startsWith('#') ? indentation + comment.trim() : comment,
+        );
+        usedComments.add(comment);
       }
-
-      // Extract content without comments for mapping
-      const contentWithoutComment =
-        hashIndex >= 0 ? line.substring(0, hashIndex).trim() : trimmedLine;
-
-      // Store mapping from content to line number
-      contentToLineMap.set(contentWithoutComment, lineNum);
     }
+
+    const inline = inlineComments.get(line.trim());
+    result.push(inline ? `${line} ${inline}` : line);
   });
 
-  return { contentToLineMap, inlineCommentMap };
+  return result.join('\n');
+}
+
+function extractInlineComments(lines: string[]) {
+  const comments = new Map<string, string>();
+  for (const line of lines) {
+    const content = line.trim();
+    if (!content || content.startsWith('#')) continue;
+    const hash = line.indexOf('#');
+    // As with full-line matches, the last occurrence wins.
+    if (hash < 0) comments.delete(content);
+    else comments.set(line.slice(0, hash).trim(), line.slice(hash));
+  }
+  return comments;
 }
 
 /**
  * Map transformed content lines to their line numbers
  */
-function mapTransformedContent(lines: string[]): Map<string, LineIndex> {
-  const transformedContentMap = new Map<string, LineIndex>();
+function mapTransformedContent(lines: string[]): Map<string, number> {
+  const transformedContentMap = new Map<string, number>();
 
   lines.forEach((line, index) => {
     const lineNum = index + 1;
@@ -152,8 +107,8 @@ function mapTransformedContent(lines: string[]): Map<string, LineIndex> {
 /**
  * Collects comment blocks and associates them with the next content line
  */
-function collectCommentBlocks(lines: string[]): Map<LineIndex, CommentBlock> {
-  const commentBlocks = new Map<LineIndex, string[]>();
+function collectCommentBlocks(lines: string[]): Map<number, string[]> {
+  const commentBlocks = new Map<number, string[]>();
   let currentBlock: string[] = [];
   let lastCommentLine = 0;
 
@@ -182,29 +137,13 @@ function collectCommentBlocks(lines: string[]): Map<LineIndex, CommentBlock> {
 }
 
 /**
- * Detects indentation patterns in the transformed text
- */
-function detectIndentation(lines: string[]): Map<LineIndex, string> {
-  const indentationMap = new Map<LineIndex, string>();
-
-  lines.forEach((line, index) => {
-    const match = line.match(INDENTATION_REGEX);
-    if (match) {
-      indentationMap.set(index + 1, match[1]);
-    }
-  });
-
-  return indentationMap;
-}
-
-/**
  * Finds the best matching line in transformed text for a comment from original text
  */
 function findBestMatchForComment(
-  commentLine: LineIndex,
+  commentLine: number,
   originalLines: string[],
-  transformedContentMap: Map<string, LineIndex>,
-): LineIndex | null {
+  transformedContentMap: Map<string, number>,
+): number | null {
   // Find the content line that follows this comment
   let targetLine = commentLine;
   while (
@@ -239,110 +178,6 @@ function findBestMatchForComment(
   }
 
   return null;
-}
-
-/**
- * Assembles the final result with preserved comments
- */
-function assembleResultWithComments(
-  originalLines: string[],
-  transformedLines: string[],
-  maps: CommentMaps,
-): string {
-  const {
-    contentToLineMap,
-    transformedContentMap,
-    inlineCommentMap,
-    commentBlocks,
-    indentationMap,
-  } = maps;
-
-  const result: string[] = [];
-  const usedComments = new Set<string>();
-
-  // Processed each transformed line and add comments as needed
-  transformedLines.forEach((line, index) => {
-    const lineNum = index + 1;
-    const trimmedLine = line.trim();
-
-    // Check if we should insert comments before this line
-    insertCommentsBeforeLine(
-      lineNum,
-      commentBlocks,
-      originalLines,
-      transformedContentMap,
-      indentationMap,
-      usedComments,
-      result,
-    );
-
-    // Add the content line, with inline comment if applicable
-    addContentLineWithInlineComment(
-      line,
-      trimmedLine,
-      contentToLineMap,
-      inlineCommentMap,
-      result,
-    );
-  });
-
-  return result.join('\n');
-}
-
-/**
- * Inserts comment blocks before a line if they match
- */
-function insertCommentsBeforeLine(
-  lineNum: LineIndex,
-  commentBlocks: Map<LineIndex, CommentBlock>,
-  originalLines: string[],
-  transformedContentMap: Map<string, LineIndex>,
-  indentationMap: Map<LineIndex, string>,
-  usedComments: Set<string>,
-  result: string[],
-): void {
-  for (const [commentLine, comments] of commentBlocks.entries()) {
-    const bestMatch = findBestMatchForComment(
-      commentLine - comments.length,
-      originalLines,
-      transformedContentMap,
-    );
-
-    if (bestMatch === lineNum) {
-      // Add comments with proper indentation
-      const indentation = indentationMap.get(lineNum) || '';
-      for (const comment of comments) {
-        if (!usedComments.has(comment)) {
-          result.push(
-            comment.startsWith('#') ? indentation + comment.trim() : comment,
-          );
-          usedComments.add(comment);
-        }
-      }
-    }
-  }
-}
-
-/**
- * Adds a content line with its inline comment if it has one
- */
-function addContentLineWithInlineComment(
-  line: string,
-  trimmedLine: string,
-  contentToLineMap: Map<string, LineIndex>,
-  inlineCommentMap: Map<LineIndex, string>,
-  result: string[],
-): void {
-  const contentWithoutComment = trimmedLine.trim();
-  const originalLineNum = contentToLineMap.get(contentWithoutComment);
-
-  if (originalLineNum && inlineCommentMap.has(originalLineNum)) {
-    // Has inline comment - reattach it
-    const inlineComment = inlineCommentMap.get(originalLineNum);
-    result.push(`${line} ${inlineComment}`);
-  } else {
-    result.push(line);
-  }
 }
 
 /**
