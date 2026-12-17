@@ -16,11 +16,6 @@ import { buildByPk, buildCount, buildSelect, type SelectArgs } from './sql.js';
 import type { TableName } from './tables.js';
 import type { ScraperDbDatabase, ScraperDbRow } from './database.js';
 
-type AggregateResult = {
-  aggregate: { args: SelectArgs; table: TableName };
-  nodes: ScraperDbRow[];
-};
-
 export interface MessageSelectArgs extends Omit<SelectArgs, 'offset'> {
   confirmations?: number | null;
 }
@@ -257,24 +252,6 @@ export class ScraperDbService {
     const query = buildByPk(table, id, columns);
     const [row] = await this.db.query(query.sql, query.values);
     return row ?? null;
-  }
-
-  async aggregate(
-    table: TableName,
-    args: SelectArgs,
-    columns?: string[],
-  ): Promise<AggregateResult> {
-    const select = columns && buildSelect(table, { ...args, columns });
-    return {
-      aggregate: { args, table },
-      nodes: select
-        ? await this.historyQuery(
-            select.sql,
-            select.values,
-            lookupCharge(table, args),
-          )
-        : [],
-    };
   }
 
   async count(table: TableName, selectArgs: SelectArgs): Promise<number> {
