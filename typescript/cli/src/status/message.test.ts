@@ -1,8 +1,10 @@
 import { expect } from 'chai';
+import sinon from 'sinon';
 
-import { type DispatchedMessage, type MultiProvider } from '@hyperlane-xyz/sdk';
+import { HyperlaneCore, type DispatchedMessage, type MultiProvider } from '@hyperlane-xyz/sdk';
 
-import { filterRelayableMessages } from './message.js';
+import type { CommandContext } from '../context/types.js';
+import { filterRelayableMessages, getMessageStatusRecords } from './message.js';
 
 describe('filterRelayableMessages', () => {
   function createMockMessage(
@@ -94,5 +96,77 @@ describe('filterRelayableMessages', () => {
 
     expect(result.relayable).to.have.lengthOf(0);
     expect(result.skipped).to.have.lengthOf(0);
+  });
+});
+
+describe('getMessageStatusRecords', () => {
+  const receipt = { transactionHash: 'dispatch' };
+  const message = { id: 'wanted', parsed: { destinationChain: 'destination' } };
+  let lookup: sinon.SinonStub;
+  let receiptLookup: sinon.SinonStub;
+  let delivered: sinon.SinonStub;
+  let processed: sinon.SinonStub;
+  let context: CommandContext;
+
+  beforeEach(() => {
+    lookup = sinon.stub().resolves(receipt);
+    receiptLookup = sinon.stub().resolves(receipt);
+    delivered = sinon.stub().resolves(true);
+    processed = sinon.stub().resolves({ transactionHash: 'processed' });
+    sinon.stub(HyperlaneCore, 'fromAddressesMap').returns({
+      tryGetDispatchTx: lookup,
+      getDispatchedMessages: () => [message],
+      isDelivered: delivered,
+      getProcessedReceipt: processed,
+    } as unknown as HyperlaneCore);
+    context = {
+      registry: { getAddresses: async () => ({}) },
+      multiProvider: {
+        getProvider: () => ({ getTransactionReceipt: receiptLookup }),
+      },
+    } as unknown as CommandContext;
+  });
+
+  afterEach(() => sinon.restore());
+
+  it('reports missing transaction receipts as not_found', async () => {
+    receiptLookup.resolves(null);
+    expect(await getMessageStatusRecords({
+      context, origin: 'origin', dispatchTx: 'dispatch',
+    })).to.deep.equal({ status: 'not_found', messages: [] });
+  });
+
+  it('distinguishes no matching dispatch event from RPC failure', async () => {
+    lookup.resolves(null);
+    const options = { context, origin: 'origin', messageId: 'wanted' };
+    expect((await getMessageStatusRecords(options)).status).to.equal('not_found');
+    lookup.rejects(new Error('RPC unavailable'));
+    expect((await getMessageStatusRecords(options)).status).to.equal('unknown');
+  });
+
+  it('filters unrelated messages', async () => {
+    expect(await getMessageStatusRecords({
+      context, origin: 'origin', dispatchTx: 'dispatch', messageId: 'other',
+    })).to.deep.equal({ status: 'not_found', messages: [] });
+    expect(delivered.called).to.equal(false);
+  });
+
+  it('reports delivery RPC failure as unknown', async () => {
+    delivered.rejects(new Error('RPC unavailable'));
+    const report = await getMessageStatusRecords({
+      context, origin: 'origin', dispatchTx: 'dispatch',
+    });
+    expect(report.status).to.equal('unknown');
+    expect(report.messages[0].status).to.equal('unknown');
+  });
+
+  it('preserves confirmed delivery when processed receipt lookup fails', async () => {
+    processed.rejects(new Error('RPC unavailable'));
+    const report = await getMessageStatusRecords({
+      context, origin: 'origin', dispatchTx: 'dispatch',
+    });
+    expect(report.status).to.equal('ok');
+    expect(report.messages[0].status).to.equal('delivered');
+    expect(report.messages[0].processedTx).to.equal(null);
   });
 });
