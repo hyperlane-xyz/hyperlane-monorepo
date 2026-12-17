@@ -7,7 +7,6 @@ import {
   DeployedCoreAddressesSchema,
   EvmCoreReader,
   TxSubmitterType,
-  WarpCoreConfigSchema,
 } from '@hyperlane-xyz/sdk';
 import {
   ProtocolType,
@@ -30,7 +29,7 @@ import {
   getWarpConfigs,
   getWarpRouteDeployConfig,
   getWarpCoreConfigOrExit,
-  resolveWarpRouteId,
+  getWarpConfigsForCheck,
 } from '../../../utils/warp.js';
 import { requestAndSaveApiKeys } from '../../apiKeys.js';
 import { type CommandContext } from '../../types.js';
@@ -69,9 +68,8 @@ export async function resolveChains(
     case CommandType.WARP_QUOTE_CREATE:
       return resolveWarpQuoteCreateChains(argv);
     case CommandType.WARP_APPLY:
-      return resolveWarpConfigChains(argv);
     case CommandType.WARP_CHECK:
-      return resolveWarpCheckChains(argv);
+      return resolveWarpConfigChains(argv, commandKey);
     case CommandType.WARP_REBALANCER:
       return resolveWarpRebalancerChains(argv);
 
@@ -250,15 +248,31 @@ async function resolveHookApplyChains(argv: {
 
 async function resolveWarpConfigChains(
   argv: Record<string, any>,
+  command: CommandType.WARP_CHECK | CommandType.WARP_APPLY,
 ): Promise<ChainName[]> {
+  const loadConfigs =
+    command === CommandType.WARP_CHECK
+      ? getWarpConfigsForCheck
+      : getWarpConfigs;
   const { warpCoreConfig, warpDeployConfig, resolvedWarpRouteId } =
-    await getWarpConfigs({
+    await loadConfigs({
       context: argv.context,
       warpRouteId: argv.warpRouteId,
     });
   argv.context.warpCoreConfig = warpCoreConfig;
   argv.context.warpDeployConfig = warpDeployConfig;
   argv.context.resolvedWarpRouteId = resolvedWarpRouteId;
+  if (!warpDeployConfig) {
+    const chains = [
+      ...new Set(warpCoreConfig.tokens.map((token) => token.chainName)),
+    ];
+    assert(
+      chains.length > 0,
+      `No chains found for warp route "${resolvedWarpRouteId}"`,
+    );
+    argv.context.chains = chains;
+    return chains;
+  }
   argv.context.chains = Object.keys(warpDeployConfig);
 
   assert(
@@ -280,40 +294,6 @@ async function resolveWarpConfigChains(
   }
 
   return Array.from(chains);
-}
-
-async function resolveWarpCheckChains(
-  argv: Record<string, any>,
-): Promise<ChainName[]> {
-  const context = argv.context;
-  const resolvedId = await resolveWarpRouteId({
-    context,
-    warpRouteId: argv.warpRouteId,
-  });
-
-  const rawDeployConfig =
-    await context.registry.getWarpDeployConfig(resolvedId);
-  if (!rawDeployConfig) {
-    // CROSS route: no deploy config, get chains from core config
-    const warpCoreConfigRaw = await context.registry.getWarpRoute(resolvedId);
-    assert(warpCoreConfigRaw, `No warp route config found for "${resolvedId}"`);
-
-    const warpCoreConfig = WarpCoreConfigSchema.parse(warpCoreConfigRaw);
-    const uniqueChains = [
-      ...new Set(warpCoreConfig.tokens.map((t) => t.chainName)),
-    ];
-    assert(
-      uniqueChains.length > 0,
-      `No chains found for warp route "${resolvedId}"`,
-    );
-
-    context.warpCoreConfig = warpCoreConfig;
-    context.resolvedWarpRouteId = resolvedId;
-    context.chains = uniqueChains;
-    return uniqueChains;
-  }
-
-  return resolveWarpConfigChains(argv);
 }
 
 async function resolveWarpSendChains(

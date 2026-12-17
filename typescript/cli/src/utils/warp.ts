@@ -216,13 +216,23 @@ export async function getWarpConfigs(args: WarpCoreConfigArgs): Promise<{
   warpCoreConfig: WarpCoreConfig;
   resolvedWarpRouteId: string;
 }> {
+  const configs = await getWarpConfigsForCheck(args);
+  const { warpDeployConfig } = configs;
+  assert(warpDeployConfig, 'No warp route deploy config found!');
+  return { ...configs, warpDeployConfig };
+}
+
+// CROSS routes can be checked without their own deployment config.
+export async function getWarpConfigsForCheck(args: WarpCoreConfigArgs) {
   const { resolvedWarpRouteId, warpCoreConfig: rawConfig } =
     await resolveWarpCoreConfig(args);
   const warpCoreConfig = WarpCoreConfigSchema.parse(rawConfig);
-  const warpDeployConfig = await readWarpRouteDeployConfig({
-    warpRouteId: resolvedWarpRouteId,
-    context: args.context,
-  });
+  const config =
+    await args.context.registry.getWarpDeployConfig(resolvedWarpRouteId);
+  const warpDeployConfig =
+    config == null
+      ? undefined
+      : await readWarpRouteDeployConfig({ context: args.context, config });
 
   return { warpDeployConfig, warpCoreConfig, resolvedWarpRouteId };
 }

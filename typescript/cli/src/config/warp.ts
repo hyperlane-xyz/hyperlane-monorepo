@@ -137,11 +137,17 @@ export async function readWarpRouteDeployConfig({
   | {
       context: CommandContext;
       filePath: string;
+    }
+  | {
+      context: CommandContext;
+      config: WarpRouteDeployConfig;
     }): Promise<WarpRouteDeployConfigMailboxRequired> {
   let config =
     'filePath' in args
       ? readYamlOrJson(args.filePath)
-      : await context.registry.getWarpDeployConfig(args.warpRouteId);
+      : 'config' in args
+        ? args.config
+        : await context.registry.getWarpDeployConfig(args.warpRouteId);
 
   assert(config, `No warp route deploy config found!`);
 
