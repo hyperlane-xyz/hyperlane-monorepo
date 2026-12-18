@@ -1568,11 +1568,6 @@ export class EventWebSocketServer {
     return false;
   }
 
-  private explorerMessageIds(socket: WebSocket, ids: string[]): string[] {
-    const filter = this.explorerClients.get(socket)?.messageIds;
-    return filter ? ids.filter((id) => filter.has(id)) : ids;
-  }
-
   private async publishExplorer(messageIds: string[]): Promise<void> {
     if (!this.explorerClients.size) return;
     this.messageSource.invalidateIds(messageIds);
@@ -1589,29 +1584,33 @@ export class EventWebSocketServer {
 
   private async publishCanonicalMessages(messageIds: string[]): Promise<void> {
     const canonicalIds = new Set<string>();
-    for (const [socket, client] of this.explorerClients) {
-      if (client.ready && !client.custom)
-        for (const id of this.explorerMessageIds(socket, messageIds))
+    for (const client of this.explorerClients.values()) {
+      if (!client.ready || client.custom) continue;
+      for (const id of messageIds) {
+        if (!client.messageIds || client.messageIds.has(id))
           canonicalIds.add(id);
+      }
+      if (!client.messageIds) break;
     }
     if (!canonicalIds.size) return;
+    const ids = [...canonicalIds];
     let rows: Row[];
     try {
-      rows = await this.store.canonicalMessages([...canonicalIds]);
+      rows = await this.store.canonicalMessages(ids);
     } catch (error) {
       for (const [socket, client] of this.explorerClients)
         if (
           client.ready &&
           !client.custom &&
-          this.explorerMessageIds(socket, [...canonicalIds]).length
+          (!client.messageIds || ids.some((id) => client.messageIds?.has(id)))
         )
           this.failSocket(socket, formatError(error));
       return;
     }
-    const messages = rows.map((row) => ({
-      id: row.msg_id,
-      frame: serialize({ data: row, type: 'message_upsert' }),
-    }));
+    const allFrames = rows.map((row) =>
+      serialize({ data: row, type: 'message_upsert' }),
+    );
+    let allBytes: number | undefined;
     const budget = Math.min(
       FANOUT_BYTES_PER_TURN,
       this.outboundQuota('messages'),
@@ -1619,18 +1618,17 @@ export class EventWebSocketServer {
     let bytes = 0;
     for (const [socket, client] of this.explorerClients) {
       if (!client.ready || client.custom) continue;
-      const frames = messages
-        .filter(
-          ({ id }) =>
-            !client.messageIds ||
-            (typeof id === 'string' && client.messageIds.has(id)),
-        )
-        .map(({ frame }) => frame);
+      const { messageIds: filter } = client;
+      const frames = filter
+        ? allFrames.filter((_, index) => {
+            const id = rows[index].msg_id;
+            return typeof id === 'string' && filter.has(id);
+          })
+        : allFrames;
       if (!frames.length) continue;
-      const frameBytes = frames.reduce(
-        (total, frame) => total + frame.length,
-        0,
-      );
+      const frameBytes = filter
+        ? batchBytes(frames)
+        : (allBytes ??= batchBytes(allFrames));
       if (bytes && bytes + frameBytes > budget) {
         bytes = 0;
         await nextTurn();
@@ -2138,4 +2136,8 @@ function consumeMessage(client: Client): boolean {
     client.messages = 0;
   }
   return ++client.messages <= MAX_CLIENT_MESSAGES;
+}
+
+function batchBytes(frames: Buffer[]): number {
+  return frames.reduce((total, frame) => total + frame.length, 0);
 }
