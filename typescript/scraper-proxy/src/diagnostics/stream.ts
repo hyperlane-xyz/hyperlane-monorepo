@@ -32,6 +32,7 @@ type SnapshotPublication = {
  */
 export class DiagnosticsStream {
   private readonly subscribers = new Set<Subscriber>();
+  private readonly watchers = new Map<string, Set<Subscriber>>();
   private readonly pending = new Set<string>();
   private readonly updates: NotificationWorker;
   private fanoutStart?: Pick<SnapshotPublication, 'id' | 'subscriber'>;
@@ -70,9 +71,7 @@ export class DiagnosticsStream {
     );
     if (ipIds.size > MAX_DIAGNOSTICS_IDS_PER_IP)
       throw new Error('Diagnostics subscription per-IP capacity exceeded');
-    const allIds = new Set(
-      [...this.subscribers].flatMap((s) => s.ids).concat(ids),
-    );
+    const allIds = new Set([...this.watchers.keys(), ...ids]);
     if (allIds.size > MAX_DIAGNOSTICS_IDS)
       throw new Error('Diagnostics subscription capacity exceeded');
     const subscriber: Subscriber = {
@@ -83,8 +82,19 @@ export class DiagnosticsStream {
       inFlight: new Map(),
     };
     this.subscribers.add(subscriber);
+    for (const id of ids) {
+      const group = this.watchers.get(id) ?? new Set<Subscriber>();
+      group.add(subscriber);
+      this.watchers.set(id, group);
+    }
     this.enqueue(ids, 0);
-    return () => this.subscribers.delete(subscriber);
+    return () => {
+      if (!this.subscribers.delete(subscriber)) return;
+      for (const id of ids) {
+        const group = this.watchers.get(id);
+        if (group?.delete(subscriber) && !group.size) this.watchers.delete(id);
+      }
+    };
   }
 
   /** Drain queued wakeups immediately. */
@@ -100,6 +110,7 @@ export class DiagnosticsStream {
     await this.stopListening?.();
     await this.running;
     this.subscribers.clear();
+    this.watchers.clear();
     this.pending.clear();
   }
 
@@ -157,20 +168,17 @@ export class DiagnosticsStream {
   }
 
   private notify(payload: string): void {
-    if (!/^[0-9a-f]{64}$/i.test(payload)) return;
+    if (!this.watchers.size || !/^[0-9a-f]{64}$/i.test(payload)) return;
     this.enqueue([`0x${payload.toLowerCase()}`]);
   }
 
+  // Reconnect in current subscriber order, even if the first watcher of an ID left.
   private watchedIds(): string[] {
     return [...new Set([...this.subscribers].flatMap(({ ids }) => ids))];
   }
 
-  private watched(id: string): boolean {
-    return [...this.subscribers].some(({ ids }) => ids.includes(id));
-  }
-
   private enqueue(ids: string[], delay = NOTIFICATION_BATCH_MS): void {
-    for (const id of ids) if (this.watched(id)) this.pending.add(id);
+    for (const id of ids) if (this.watchers.has(id)) this.pending.add(id);
     if (this.pending.size) this.updates.schedule(delay);
   }
 
@@ -187,7 +195,7 @@ export class DiagnosticsStream {
   }
 
   private async drain(): Promise<void> {
-    const queued = [...this.pending].filter((id) => this.watched(id));
+    const queued = [...this.pending].filter((id) => this.watchers.has(id));
     this.pending.clear();
     const snapshots: SnapshotFrame['data'][] = [];
     for (
@@ -210,16 +218,17 @@ export class DiagnosticsStream {
   private publish(snapshots: SnapshotFrame['data'][]): void {
     const publications = snapshots.flatMap((data) => {
       const id = data.message_id;
+      const watchers = this.watchers.get(id);
+      if (!watchers) return [];
       const fingerprint = JSON.stringify(data);
       const frame: SnapshotFrame = {
         type: DiagnosticsEventType.Snapshot,
         data,
       };
-      return [...this.subscribers]
+      return [...watchers]
         .filter((subscriber) => {
           const pending = subscriber.inFlight.get(id);
           return (
-            subscriber.ids.includes(id) &&
             pending !== fingerprint &&
             (subscriber.previous.get(id) !== fingerprint || pending === null)
           );

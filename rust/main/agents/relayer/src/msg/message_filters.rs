@@ -47,7 +47,7 @@ impl MessageFilters {
         }
         // The queues drop the message on pop for the same reason.
         self.runtime_denylist
-            .deny_reason_for_cached_signers(&message.id())
+            .deny_reason_for_cached_signers(|| message.id())
             .await
             .map(Rejection::OriginSignerDenylisted)
     }

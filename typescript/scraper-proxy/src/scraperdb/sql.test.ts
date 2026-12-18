@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { buildByPk, buildCount, buildSelect } from './sql.js';
+import {
+  buildByPk,
+  buildCount,
+  buildProvisionalSelect,
+  buildSelect,
+} from './sql.js';
 
 void describe('scraper database SQL', () => {
   void it('builds bounded parameterized selects', () => {
@@ -23,17 +28,28 @@ void describe('scraper database SQL', () => {
     );
   });
 
-  void it('preserves parameters supplied by a custom relation', () => {
-    const query = buildSelect(
-      'message_view',
-      { limit: 5, where: { origin_domain_id: { _eq: 1 } } },
-      { relation: 'provisional_message_view', values: [0] },
+  void it('reuses bindings after the three snapshot parameters for all provisional selects', () => {
+    const ids = ['\\x01', '\\x02'];
+    const query = buildProvisionalSelect({
+      columns: ['id'],
+      limit: 5,
+      where: { msg_id: { _in: ids } },
+      order_by: { id: 'desc' },
+    });
+    assert.deepEqual(query.values, [ids, 5]);
+    const clause = ' WHERE (("msg_id" = ANY($4))) ORDER BY "id" DESC LIMIT $5';
+    for (const source of [
+      'canonical_message_view',
+      'affected_projection',
+      'provisional_message_view',
+    ]) {
+      assert.ok(query.sql.includes(`FROM "${source}"${clause}`));
+    }
+    assert.ok(
+      query.sql.endsWith(
+        `SELECT "id" FROM "provisional_message_view"${clause}`,
+      ),
     );
-    assert.match(
-      query.sql,
-      /FROM "provisional_message_view" WHERE \(\("origin_domain_id" = \$2\)\) LIMIT \$3$/,
-    );
-    assert.deepEqual(query.values, [0, 1, 5]);
   });
 
   void it('preserves the public dispatch name while filtering every read through confirmed history', () => {

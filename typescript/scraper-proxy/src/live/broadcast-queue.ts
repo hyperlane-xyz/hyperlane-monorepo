@@ -59,16 +59,18 @@ export class BroadcastQueue {
       this.fail(socket);
       return false;
     }
-    const incoming = new Set(messages);
-    const added = () => {
-      let total = 0;
+    // The per-socket charge is an upper bound. Only check for sharing
+    // under pressure, and recheck refs after each eviction.
+    let incoming: Set<Buffer> | undefined;
+    while (this.bytes + bytes > this.limits.totalBytes) {
+      incoming ??= new Set(messages);
+      let added = 0;
       for (const message of incoming)
-        if (!this.refs.has(message)) total += message.length;
-      return total;
-    };
-    while (this.bytes + added() > this.limits.totalBytes) {
+        if (!this.refs.has(message)) added += message.length;
+      if (this.bytes + added <= this.limits.totalBytes) break;
+
       let victim = socket;
-      let largest = this.exclusiveBytes(client) + added();
+      let largest = this.exclusiveBytes(client) + added;
       let largestBacklog = client.bytes + bytes;
       let backlogPeer = socket;
       for (const [peer, queued] of this.clients) {
@@ -89,14 +91,17 @@ export class BroadcastQueue {
       this.fail(victim);
       if (victim === socket) return false;
     }
-    for (const message of messages) {
+    // In-flight sends have a separate budget. Only retain waiting frames.
+    const first = client.sending ? undefined : messages[0];
+    for (let i = first ? 1 : 0; i < messages.length; i++) {
+      const message = messages[i];
       const refs = this.refs.get(message) ?? 0;
       if (!refs) this.bytes += message.length;
       this.refs.set(message, refs + 1);
+      client.messages.push(message);
+      client.bytes += message.length;
     }
-    client.messages.push(...messages);
-    client.bytes += bytes;
-    if (!client.sending) void this.drain(socket, client);
+    if (first) void this.drain(socket, client, first);
     return true;
   }
 
@@ -134,19 +139,18 @@ export class BroadcastQueue {
     }
   }
 
-  private async drain(socket: WebSocket, client: Client) {
+  private async drain(socket: WebSocket, client: Client, message: Buffer) {
     client.sending = true;
     try {
-      while (this.clients.get(socket) === client) {
-        const message = client.messages.shift();
-        if (!message) return;
-        this.release(message);
-        client.bytes -= message.length;
-        if (!(await this.io.send(socket, message))) {
-          this.remove(socket);
-          return;
-        }
+      while (await this.io.send(socket, message)) {
+        if (this.clients.get(socket) !== client) return;
+        const next = client.messages.shift();
+        if (!next) return;
+        this.release(next);
+        client.bytes -= next.length;
+        message = next;
       }
+      this.remove(socket);
     } finally {
       client.sending = false;
     }

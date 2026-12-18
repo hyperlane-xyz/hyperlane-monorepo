@@ -11,7 +11,7 @@ import { ProtocolType, assert, mustGet } from '@hyperlane-xyz/utils';
 import { type WriteCommandContext } from '../context/types.js';
 import { log, logGray, logGreen, logRed } from '../logger.js';
 import { indentYamlOrJson } from '../utils/files.js';
-import { findWarpTokenForChain, resolveWarpRouteId } from '../utils/warp.js';
+import { findWarpTokenForChain, resolveWarpCoreConfig } from '../utils/warp.js';
 
 export async function runWarpAltCreate({
   context,
@@ -29,16 +29,10 @@ export async function runWarpAltCreate({
   // Resolve the id up front: `--warp-route-id` accepts symbol shorthand, and
   // the frozen ALTs must be persisted under the same id every later `read` /
   // `check` resolves to (the on-chain ALTs are irreversible once frozen).
-  const resolvedWarpRouteId = await resolveWarpRouteId({
+  const { resolvedWarpRouteId, warpCoreConfig } = await resolveWarpCoreConfig({
     context,
     warpRouteId,
   });
-  const warpCoreConfig =
-    await context.registry.getWarpRoute(resolvedWarpRouteId);
-  assert(
-    warpCoreConfig,
-    `No warp route found with ID "${resolvedWarpRouteId}"`,
-  );
 
   const chainLookup = altVmChainLookup(context.multiProvider);
 

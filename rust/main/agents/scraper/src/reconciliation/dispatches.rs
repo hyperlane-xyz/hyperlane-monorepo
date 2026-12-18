@@ -196,32 +196,24 @@ impl HyperlaneDbStore {
 
     async fn reconcile_candidates(
         &self,
-        raw_dispatches: Vec<crate::db::RawDispatchForEnrichment>,
+        mut raw_dispatches: Vec<crate::db::RawDispatchForEnrichment>,
         retry_backoff: &mut RetryBackoff,
     ) -> Result<PageResult> {
         let now = OffsetDateTime::now_utc();
+        let candidate_count = raw_dispatches.len();
+        raw_dispatches.retain(|row| retry_backoff.should_attempt(row.raw_id, now));
+        let attempted_count = raw_dispatches.len();
+        let skipped_backoff_count = candidate_count.saturating_sub(attempted_count);
         if raw_dispatches.is_empty() {
-            return Ok(PageResult::default());
-        }
-        let skipped_backoff_count = raw_dispatches
-            .iter()
-            .filter(|raw_dispatch| !retry_backoff.should_attempt(raw_dispatch.raw_id, now))
-            .count();
-        let raw_dispatches_to_attempt = raw_dispatches
-            .iter()
-            .filter(|raw_dispatch| retry_backoff.should_attempt(raw_dispatch.raw_id, now))
-            .collect::<Vec<_>>();
-
-        if raw_dispatches_to_attempt.is_empty() {
             return Ok(PageResult {
-                candidate_count: raw_dispatches.len(),
+                candidate_count,
                 skipped_backoff_count,
                 ..Default::default()
             });
         }
 
         let txns: HashMap<H512, i64> = self
-            .ensure_blocks_and_txns(raw_dispatches_to_attempt.iter().map(|r| &r.meta))
+            .ensure_blocks_and_txns(raw_dispatches.iter().map(|r| &r.meta))
             .await?
             .collect();
         // Start retry delays after the enrichment attempt finishes. A slow RPC batch must
@@ -232,13 +224,12 @@ impl HyperlaneDbStore {
         let mut unique_missing_tx_hashes = HashSet::new();
         let mut stored_raw_ids = Vec::new();
         let mut missing_raw_dispatches = Vec::new();
-        let storable = raw_dispatches_to_attempt
-            .iter()
-            .filter_map(
-                |raw_dispatch| match txn_id_for_meta(&txns, &raw_dispatch.meta) {
+        let storable =
+            raw_dispatches.into_iter().filter_map(|raw_dispatch| {
+                match txn_id_for_meta(&txns, &raw_dispatch.meta) {
                     Some(txn_id) => {
                         stored_raw_ids.push(raw_dispatch.raw_id);
-                        Some(raw_dispatch.storable_message(txn_id))
+                        Some(raw_dispatch.into_storable_message(txn_id))
                     }
                     None => {
                         missing_raw_dispatches
@@ -248,17 +239,12 @@ impl HyperlaneDbStore {
                         }
                         None
                     }
-                },
-            )
-            .collect::<Vec<_>>();
+                }
+            });
 
         let stored = self
             .db
-            .store_dispatched_messages(
-                self.domain.id(),
-                &self.mailbox_address,
-                storable.into_iter(),
-            )
+            .store_dispatched_messages(self.domain.id(), &self.mailbox_address, storable)
             .await?;
         for raw_id in stored_raw_ids {
             retry_backoff.record_success(raw_id);
@@ -279,8 +265,8 @@ impl HyperlaneDbStore {
 
         if !missing_tx_hashes.is_empty() {
             warn!(
-                candidate_count = raw_dispatches.len(),
-                attempted = raw_dispatches_to_attempt.len(),
+                candidate_count,
+                attempted = attempted_count,
                 skipped_backoff = skipped_backoff_count,
                 stored,
                 missing_tx_hashes = ?missing_tx_hashes,
@@ -289,8 +275,8 @@ impl HyperlaneDbStore {
         }
 
         Ok(PageResult {
-            candidate_count: raw_dispatches.len(),
-            attempted_count: raw_dispatches_to_attempt.len(),
+            candidate_count,
+            attempted_count,
             skipped_backoff_count,
             untracked_count,
             stored_count: stored as u32,

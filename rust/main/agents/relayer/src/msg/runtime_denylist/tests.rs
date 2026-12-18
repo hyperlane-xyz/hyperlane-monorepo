@@ -59,6 +59,33 @@ fn warp_body(recipient: H256) -> Vec<u8> {
     body
 }
 
+#[tokio::test]
+async fn skips_signer_id_without_address_rules() {
+    let denylist = denylist_with(json!([message_rule(H256::random())]));
+    let reason = denylist
+        .deny_reason_for_cached_signers(|| unreachable!("no address rules"))
+        .await;
+    assert_eq!(reason, None);
+}
+
+#[test]
+fn message_and_operation_preserve_first_matching_reason() {
+    use crate::msg::op_queue::tests::MockPendingOperation;
+
+    let msg = message(evm(EVM_ADDRESS), H256::random(), vec![]);
+    let op = MockPendingOperation::with_message_data(msg.clone());
+    let denylist = denylist_with(json!([
+        address_rule(EVM_ADDRESS),
+        { "reason": "wrong route", "addedBy": "a", "match": { "destinationDomain": 1 } },
+        { "reason": "wrong body", "addedBy": "a", "match": { "originDomain": 0, "bodyRegex": "^ab$" } },
+        { "reason": "first", "addedBy": "a", "match": { "messageId": format!("{:?}", msg.id()), "bodyRegex": "^$" } },
+        message_rule(msg.id())
+    ]));
+    let expected = Some("first (added by a)");
+    assert_eq!(denylist.deny_reason_for_message(&msg).as_deref(), expected);
+    assert_eq!(denylist.deny_reason_for_op(&op).as_deref(), expected);
+}
+
 #[test]
 fn parses_message_and_address_rules() {
     let rules = parse(json!([
@@ -113,7 +140,7 @@ fn opt_in_body_matching_preserves_nested_ica_payout_coverage_and_removal() {
             .position(|bytes| bytes == &listed.as_bytes()[12..]),
         Some(337)
     );
-    let old = AddressBlacklist::new(vec![listed.as_bytes()[12..].to_vec()]);
+    let old = AddressBlacklist::new(vec![listed.as_bytes()[12..].to_vec()]).unwrap();
     assert!(old.find_blacklisted_address(&msg).is_some());
 
     let address_only = json!([address_rule(EVM_ADDRESS)]);
@@ -898,7 +925,7 @@ pub(crate) mod origin_sender {
         assert!(s
             .check
             .denylist
-            .deny_reason_for_cached_signers(&message.id())
+            .deny_reason_for_cached_signers(|| message.id())
             .await
             .is_some());
     }
