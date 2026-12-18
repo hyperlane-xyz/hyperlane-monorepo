@@ -115,10 +115,14 @@ export class ExplorerPendingTransfersClient {
     this.domains = [...domains];
   }
 
+  get supportsPendingTransfers(): boolean {
+    return !unsupportedPendingEndpoints.has(this.apiUrl);
+  }
+
   async getPendingDestinationTransfers(
     limit = DEFAULT_EXPLORER_QUERY_LIMIT,
   ): Promise<PendingDestinationTransfer[] | null> {
-    if (unsupportedPendingEndpoints.has(this.apiUrl)) return null;
+    if (!this.supportsPendingTransfers) return null;
     const rows = await this.queryInflightTransfers(limit);
     if (rows === null) return null;
     const transfers: PendingDestinationTransfer[] = [];
@@ -281,7 +285,7 @@ export class ExplorerPendingTransfersClient {
             'Delivery status filters require a provisional-only feed',
         )
       ) {
-        if (!unsupportedPendingEndpoints.has(this.apiUrl)) {
+        if (this.supportsPendingTransfers) {
           unsupportedPendingEndpoints.add(this.apiUrl);
           this.logger.error(
             'The Explorer GraphQL API does not support filtering finalized messages by delivery status. Pending transfer and projected deficit metrics are unavailable. Restart the monitor after the API supports this query.',
