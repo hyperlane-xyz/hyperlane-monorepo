@@ -44,12 +44,13 @@ async function main() {
     chainsToCheck,
   );
 
-  const pendingTxs = await getPendingTimelockTxs(
+  const { transactions: pendingTxs, failures } = await getPendingTimelockTxs(
     chainsToCheck,
     multiProvider,
     timelocks,
   );
   if (pendingTxs.length === 0) {
+    if (failures.length) throw new Error(failures.join('\n'));
     rootLogger.info(chalk.green('No pending transactions found!'));
     process.exit(0);
   }
@@ -75,6 +76,7 @@ async function main() {
     ['chain', 'timelockAddress', 'id', 'earliestExecution', 'status'],
   );
 
+  if (failures.length) throw new Error(failures.join('\n'));
   const executableTxs = pendingTxs.filter(
     (tx) =>
       tx.status === TimelockOperationStatus.READY_TO_EXECUTE &&

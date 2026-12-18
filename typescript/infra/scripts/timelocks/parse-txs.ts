@@ -47,12 +47,13 @@ async function main() {
   );
 
   // Get the pending transactions for the relevant chains, for the chosen governance type
-  const pendingTxs = await getPendingTimelockTxs(
+  const { transactions: pendingTxs, failures } = await getPendingTimelockTxs(
     chainsToCheck,
     multiProvider,
     timelocks,
   );
   if (pendingTxs.length === 0) {
+    if (failures.length) throw new Error(failures.join('\n'));
     rootLogger.info(chalk.green('No pending transactions found!'));
     process.exit(0);
   }
@@ -98,7 +99,7 @@ async function main() {
 
   processGovernorReaderResult(
     chainResultEntries,
-    reader.errors,
+    [...reader.errors, ...failures],
     'timelock-tx-parse-result',
   );
 }

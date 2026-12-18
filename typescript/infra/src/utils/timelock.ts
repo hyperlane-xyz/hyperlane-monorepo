@@ -261,19 +261,39 @@ async function getPendingTimelockTxsOnChain(
   );
 }
 
+function selectedControllers(
+  chains: ChainName[],
+  timelocks: ChainMap<Address>,
+) {
+  return chains.filter((chain) => {
+    if (timelocks[chain]) return true;
+    rootLogger.warn(`Skipping ${chain}: no timelock configured`);
+    return false;
+  });
+}
+
 export async function getPendingTimelockTxs(
   chains: ChainName[],
   multiProvider: MultiProvider,
   timelocks: ChainMap<Address>,
-): Promise<TimelockTransactionStatus[]> {
-  const transactions = await Promise.all(
-    chains.map((chain) =>
-      timelocks[chain]
-        ? getPendingTimelockTxsOnChain(chain, timelocks[chain], multiProvider)
-        : [],
+) {
+  const selected = selectedControllers(chains, timelocks);
+  const results = await Promise.allSettled(
+    selected.map((chain) =>
+      getPendingTimelockTxsOnChain(chain, timelocks[chain], multiProvider),
     ),
   );
-  return transactions.flat();
+  const transactions: TimelockTransactionStatus[] = [];
+  const failures: string[] = [];
+  results.forEach((result, i) => {
+    const chain = selected[i];
+    if (result.status === 'fulfilled') transactions.push(...result.value);
+    else
+      failures.push(
+        `Failed to scan ${chain} at ${timelocks[chain]}: ${result.reason}`,
+      );
+  });
+  return { transactions, failures };
 }
 
 export async function deleteTimelockTx(
@@ -317,9 +337,8 @@ export async function cancelAllTimelockTxs(
   multiProvider: MultiProvider,
 ): Promise<void> {
   const results = await Promise.allSettled(
-    chains.map(async (chain) => {
+    selectedControllers(chains, timelocks).map(async (chain) => {
       const address = timelocks[chain];
-      if (!address) return;
       const { scheduledTxs } = await readPendingOperations(
         chain,
         address,

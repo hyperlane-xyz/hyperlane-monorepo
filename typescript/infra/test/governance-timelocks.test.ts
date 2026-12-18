@@ -2,7 +2,10 @@ import { expect } from 'chai';
 import { constants, providers, Wallet, utils } from 'ethers';
 import sinon from 'sinon';
 import { EvmTimelockReader, MultiProvider } from '@hyperlane-xyz/sdk';
-import { cancelAllTimelockTxs } from '../src/utils/timelock.js';
+import {
+  cancelAllTimelockTxs,
+  getPendingTimelockTxs,
+} from '../src/utils/timelock.js';
 import yargs from 'yargs';
 
 import {
@@ -121,8 +124,48 @@ describe('core controller selection', () => {
   });
 });
 
-describe('bulk cancellation', () => {
+describe('timelock operations', () => {
   afterEach(() => sinon.restore());
+
+  it('keeps healthy results and identifies failed controllers', async () => {
+    const provider = new providers.JsonRpcProvider();
+    const mp = MultiProvider.createTestMultiProvider({
+      provider,
+      signer: Wallet.createRandom().connect(provider),
+    });
+    const address = '0x1111111111111111111111111111111111111111';
+    const id = utils.keccak256(
+      utils.defaultAbiCoder.encode(
+        ['address', 'uint256', 'bytes', 'bytes32', 'bytes32'],
+        [address, 0, '0x', constants.HashZero, constants.HashZero],
+      ),
+    );
+    sinon
+      .stub(EvmTimelockReader.prototype, 'getPendingScheduledOperations')
+      .resolves({
+        [id]: {
+          id,
+          delay: 1,
+          predecessor: constants.HashZero,
+          salt: constants.HashZero,
+          data: [{ to: address, data: '0x' }],
+        },
+      });
+    sinon
+      .stub(EvmTimelockReader.prototype, 'getReadyOperationIds')
+      .resolves(new Set());
+    sinon
+      .stub(EvmTimelockReader.prototype, 'canExecuteOperations')
+      .resolves(false);
+    sinon.stub(provider, 'call').resolves(constants.HashZero);
+    const result = await getPendingTimelockTxs(['test1', 'unknown'], mp, {
+      test1: address,
+      unknown: address,
+    });
+    expect(result.transactions.map((tx) => tx.id)).to.deep.equal([id]);
+    expect(result.failures).to.have.length(1);
+    expect(result.failures[0]).to.include(`unknown at ${address}`);
+  });
   it('rechecks all discovered IDs even if the first is inactive, without execution reads', async () => {
     const provider = new providers.JsonRpcProvider();
     const mp = MultiProvider.createTestMultiProvider({

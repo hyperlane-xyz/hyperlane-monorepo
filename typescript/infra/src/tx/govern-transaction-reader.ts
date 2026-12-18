@@ -842,8 +842,9 @@ export class GovernTransactionReader {
         'execute(address,uint256,bytes,bytes32,bytes32)'
       ].name
     ) {
-      const [target, value, data, executor] = decoded.args;
-      insight = `Execute ${target} with ${value} ${data}. Executor: ${executor}`;
+      const [target, value, data] = decoded.args;
+      calls = [await this.read(chain, { to: target, data, value }, tx.to)];
+      insight = `Execute on ${target}`;
     }
 
     if (
