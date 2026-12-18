@@ -1,10 +1,14 @@
 import type { Interface } from '@ethersproject/abi';
-import type { BaseContract } from 'ethers';
+import { type BaseContract, ethers } from 'ethers';
 import type { FastifyReply } from 'fastify';
 
-import { redactErrorMessage, redactErrorStack } from '@hyperlane-xyz/utils';
+import {
+  assert,
+  redactErrorMessage,
+  redactErrorStack,
+} from '@hyperlane-xyz/utils';
 
-import type { CcipRequest } from '../http.js';
+import type { CcipApp, CcipRequest } from '../http.js';
 import {
   AttestationPendingError,
   CommitmentAccessDeniedError,
@@ -39,41 +43,56 @@ export const ABI_ROUTE_OPTIONS = {
   },
 } as const;
 
-/**
- * Creates a Fastify handler that:
- * 1) reads `request.body.data`
- * 2) decodes it using the given Typechain contract factory & function name
- * 3) calls the provided service method with decoded args in order
- * 4) ABI-encodes the return value
- * 5) returns { data } as JSON
- *
- * @param contractFactory  A Typechain-generated contract factory with a `createInterface()` method
- * @param functionName     A function name that must exist on the contract's interface
- * @param serviceMethod    A method that takes the decoded arguments and returns a Promise of the result
- * @param options         Optional settings including skipResultEncoding and authenticatedRelayer
- */
+export function registerAbiRoutes(
+  app: CcipApp,
+  path: string,
+  handler: ReturnType<typeof createAbiHandler>,
+) {
+  app.get<AbiRoute>(
+    `${path}/:sender/:callData.json`,
+    ABI_ROUTE_OPTIONS,
+    handler,
+  );
+  app.post<AbiRoute>(path, ABI_ROUTE_OPTIONS, handler);
+}
+
+/** Optional relayer hint for public lookups. CCS checks its signed hash separately. */
+export function originTxHint(request: CcipRequest<AbiRoute>) {
+  const hash = request.body?.origin_tx_hash;
+  return typeof hash === 'string' && ethers.utils.isHexString(hash, 32)
+    ? hash
+    : undefined;
+}
+
 export function createAbiHandler<
   Factory extends {
     createInterface(): Interface;
-    connect(...args: any[]): BaseContract;
+    connect(...args: never[]): BaseContract;
   },
   F extends keyof ReturnType<Factory['connect']>['functions'] & string,
 >(
   contractFactory: Factory,
   functionName: F,
-  serviceMethod: (...args: any[]) => Promise<any>,
+  serviceMethod: (
+    message: string,
+    logger: CcipRequest['log'],
+    request: CcipRequest<AbiRoute>,
+  ) => Promise<unknown>,
   options: {
     skipResultEncoding?: boolean;
-    authenticatedRelayer?: (request: CcipRequest<AbiRoute>) => string;
   } = {},
 ) {
   const iface = contractFactory.createInterface();
+  const fragment = iface.getFunction(functionName);
+  assert(
+    fragment.inputs.length === 1 && fragment.inputs[0].type === 'bytes',
+    `Expected a single bytes argument for ${functionName}`,
+  );
   return async (request: CcipRequest<AbiRoute>, reply: FastifyReply) => {
     const handlerLogger = request.log;
-    handlerLogger.setBindings({ function: functionName as string });
+    handlerLogger.setBindings({ function: functionName });
     const logContext = {
       requestId: request.id,
-      ...(options.authenticatedRelayer ? {} : { reqBody: request.body }),
     };
 
     handlerLogger.info(logContext, 'Processing ABI handler request');
@@ -92,31 +111,14 @@ export function createAbiHandler<
         return reply.code(400).send({ error: 'Missing callData' });
       }
 
-      const relayer = options.authenticatedRelayer?.(request);
-
-      const decoded = iface.decodeFunctionData(functionName, data);
-      const fragment = iface.getFunction(functionName);
-      const args = fragment.inputs.map((_, i) => decoded[i]);
-      const finalArgs = [...args];
-      // For methods that expect (message, relayer, logger), we need to insert relayer before logger
-      if (relayer) finalArgs.push(relayer);
-      finalArgs.push(request.log); // Logger goes last
-      const result = await serviceMethod(...finalArgs);
-
-      handlerLogger.info(logContext, 'ABI handler completed successfully');
-
-      if (skipResultEncoding) {
-        handlerLogger.info(logContext, 'Skipping result encoding');
-        return reply.send({ data: result });
-      }
-      const encoded = iface.encodeFunctionResult(
-        functionName,
-        Array.isArray(result) ? result : [result],
-      );
-      handlerLogger.info(
-        { ...logContext, ...(options.authenticatedRelayer ? {} : { encoded }) },
-        'Result encoded',
-      );
+      const [message] = iface.decodeFunctionData(fragment, data);
+      const result = await serviceMethod(message, handlerLogger, request);
+      const encoded = skipResultEncoding
+        ? result
+        : iface.encodeFunctionResult(
+            fragment,
+            Array.isArray(result) ? result : [result],
+          );
       return reply.send({ data: encoded });
     } catch (error: unknown) {
       if (error instanceof CommitmentAccessDeniedError) {
