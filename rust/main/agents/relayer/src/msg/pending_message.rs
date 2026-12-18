@@ -1103,11 +1103,13 @@ impl PendingMessage {
         app_context: Option<String>,
         max_retries: u32,
     ) -> Option<Self> {
-        let retry_state = Self::get_retry_state(ctx.origin_db.clone(), &message);
-        let legacy_num_retries = Self::get_num_retries(ctx.origin_db.clone(), &message);
+        let message_id = message.id();
+        let db = ctx.origin_db.as_ref();
+        let retry_state = Self::get_retry_state(db, &message_id);
+        let legacy_num_retries = Self::get_num_retries(db, &message_id);
         let (mut num_retries, mut retry_state) =
-            Self::reconcile_retry_state(retry_state, legacy_num_retries, &message.id());
-        let mut message_status = Self::get_message_status(ctx.origin_db.clone(), &message);
+            Self::reconcile_retry_state(retry_state, legacy_num_retries, &message_id);
+        let mut message_status = Self::get_message_status(db, &message_id);
         // Old binaries persist Manual status without clearing the versioned deadline. On
         // roll-forward the operator's manual retry remains authoritative, including at
         // the retry ceiling. Normalize it to the same zero-count state as new binaries.
@@ -1119,15 +1121,12 @@ impl PendingMessage {
                     .is_some_and(|state| state.next_attempt_at_millis.is_some()))
         {
             let normalized = PendingMessageRetryState::new(0, None, None, None);
-            if let Err(err) = ctx
-                .origin_db
-                .store_pending_message_retry_state_and_status_by_message_id(
-                    &message.id(),
-                    &normalized,
-                    &message_status,
-                )
-            {
-                warn!(message_id = ?message.id(), %err, "Failed to normalize legacy manual retry state");
+            if let Err(err) = db.store_pending_message_retry_state_and_status_by_message_id(
+                &message_id,
+                &normalized,
+                &message_status,
+            ) {
+                warn!(?message_id, %err, "Failed to normalize legacy manual retry state");
             } else {
                 num_retries = 0;
                 retry_state = Some(normalized);
@@ -1224,13 +1223,13 @@ impl PendingMessage {
     }
 
     fn get_retry_state(
-        origin_db: Arc<dyn HyperlaneDb>,
-        message: &HyperlaneMessage,
+        origin_db: &dyn HyperlaneDb,
+        message_id: &H256,
     ) -> Option<PendingMessageRetryState> {
-        match origin_db.retrieve_pending_message_retry_state_by_message_id(&message.id()) {
+        match origin_db.retrieve_pending_message_retry_state_by_message_id(message_id) {
             Ok(state) => state,
             Err(err) => {
-                warn!(message_id = ?message.id(), %err, "Failed to read durable retry state; falling back to legacy retry count");
+                warn!(?message_id, %err, "Failed to read durable retry state; falling back to legacy retry count");
                 None
             }
         }
@@ -1238,11 +1237,11 @@ impl PendingMessage {
 
     #[cfg(test)]
     fn get_retries_or_skip(
-        origin_db: Arc<dyn HyperlaneDb>,
-        message: &HyperlaneMessage,
+        origin_db: &dyn HyperlaneDb,
+        message_id: &H256,
         max_retries: u32,
     ) -> Option<u32> {
-        let num_retries = Self::get_num_retries(origin_db.clone(), message);
+        let num_retries = Self::get_num_retries(origin_db, message_id);
         if Self::should_skip(num_retries, max_retries) {
             return None;
         }
@@ -1253,28 +1252,28 @@ impl PendingMessage {
         retry_count >= max_retries
     }
 
-    fn get_num_retries(origin_db: Arc<dyn HyperlaneDb>, message: &HyperlaneMessage) -> u32 {
-        match origin_db.retrieve_pending_message_retry_count_by_message_id(&message.id()) {
+    fn get_num_retries(origin_db: &dyn HyperlaneDb, message_id: &H256) -> u32 {
+        match origin_db.retrieve_pending_message_retry_count_by_message_id(message_id) {
             Ok(Some(num_retries)) => num_retries,
             r => {
-                trace!(message_id = ?message.id(), result = ?r, "Failed to read retry count from HyperlaneDB for message.");
+                trace!(?message_id, result = ?r, "Failed to read retry count from HyperlaneDB for message.");
                 0
             }
         }
     }
 
     fn get_message_status(
-        origin_db: Arc<dyn HyperlaneDb>,
-        message: &HyperlaneMessage,
+        origin_db: &dyn HyperlaneDb,
+        message_id: &H256,
     ) -> PendingOperationStatus {
         // Attempt to fetch status about message from database
-        if let Ok(Some(status)) = origin_db.retrieve_status_by_message_id(&message.id()) {
+        if let Ok(Some(status)) = origin_db.retrieve_status_by_message_id(message_id) {
             // This event is used for E2E tests to ensure message statuses
             // are being properly loaded from the db
             if cfg!(feature = "test-utils") {
-                tracing::event!(Level::DEBUG, ?status, id=?message.id(), RETRIEVED_MESSAGE_LOG);
+                tracing::event!(Level::DEBUG, ?status, id=?message_id, RETRIEVED_MESSAGE_LOG);
             } else {
-                tracing::event!(Level::TRACE, ?status, id=?message.id(), RETRIEVED_MESSAGE_LOG);
+                tracing::event!(Level::TRACE, ?status, id=?message_id, RETRIEVED_MESSAGE_LOG);
             }
             return status;
         }
@@ -3342,11 +3341,7 @@ mod test {
 
     fn assert_get_num_retries(mock_retries: u32, expected_retries: Option<u32>, max_retries: u32) {
         let db = dummy_db_with_retries(mock_retries);
-        let num_retries = PendingMessage::get_retries_or_skip(
-            Arc::new(db),
-            &HyperlaneMessage::default(),
-            max_retries,
-        );
+        let num_retries = PendingMessage::get_retries_or_skip(&db, &H256::zero(), max_retries);
 
         assert_eq!(num_retries, expected_retries);
     }
@@ -3536,7 +3531,7 @@ mod test {
             .record_metadata_wait(pending.message.id(), None);
         pending.on_metadata_wait(observation);
         let saved =
-            PendingMessage::get_retry_state(pending.ctx.origin_db.clone(), &pending.message)
+            PendingMessage::get_retry_state(pending.ctx.origin_db.as_ref(), &pending.message.id())
                 .unwrap();
         assert_eq!(saved.retry_delay_millis, Some(500));
         assert_eq!(saved.retry_count, 0);
