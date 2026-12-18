@@ -52,6 +52,10 @@ defaultHook:
       gasPrice: '1'
       tokenDecimals: 9
       tokenExchangeRate: '10000000000'
+    svmlocal1:
+      gasPrice: '1'
+      tokenDecimals: 9
+      tokenExchangeRate: '10000000000'
   oracleKey: '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266'
   overhead:
     hyp1: 200000
@@ -64,6 +68,7 @@ defaultHook:
     radix1: 200000
     radix2: 200000
     sealevel1: 200000
+    svmlocal1: 200000
   owner: '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266'
   type: interchainGasPaymaster
 requiredHook:

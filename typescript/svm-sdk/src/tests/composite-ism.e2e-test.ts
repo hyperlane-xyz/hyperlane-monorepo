@@ -16,7 +16,12 @@ import type {
   CompositeIsmArtifactConfig,
   CompositeIsmNodeArtifactConfig,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import { assert } from '@hyperlane-xyz/utils';
+import {
+  assert,
+  formatMessage,
+  fromHexString,
+  stringifyObject,
+} from '@hyperlane-xyz/utils';
 
 import { SvmSigner } from '../clients/signer.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
@@ -24,13 +29,17 @@ import {
   CompositeIsmInstructionKind,
   decodeCompositeIsmInstructionKind,
 } from '../instructions/composite-ism.js';
+import { encodeInterchainSecurityModuleInterfaceInstruction } from '../instructions/interfaces.js';
+import { buildInstruction, readonlyAccount } from '../instructions/utils.js';
 import {
   SvmCompositeIsmReader,
   SvmCompositeIsmWriter,
 } from '../ism/composite-ism.js';
 import { SvmIsmArtifactManager } from '../ism/ism-artifact-manager.js';
+import { deriveCompositeIsmStoragePda } from '../pda.js';
 import { createRpc } from '../rpc.js';
 import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
+import { simulateInstructionsWithLogs } from '../testing/mailbox-process.js';
 import { airdropSol } from '../testing/setup.js';
 import type { AnnotatedSvmTransaction, SvmDeployedIsm } from '../types.js';
 
@@ -77,10 +86,10 @@ describe('SVM Composite ISM E2E Tests', function () {
     // instance's ProgramData account permanently locks ~2+ SOL in rent,
     // unlike buffer rent which is refunded at finalize) — once here, and
     // again in the domain-staleness, activation-ordering, batching,
-    // maximal-tree, and non-deployer-owner tests below — plus several
-    // update/pause/ownership transactions, so a larger airdrop than a
+    // maximal-tree, non-deployer-owner, and amount-routing tests below — plus
+    // several update/pause/ownership transactions, so a larger airdrop than a
     // single-deploy test needs is required.
-    await airdropSol(rpc, address(signer.getSignerAddress()), 40_000_000_000n);
+    await airdropSol(rpc, address(signer.getSignerAddress()), 50_000_000_000n);
     await airdropSol(
       rpc,
       address(altOwnerSigner.getSignerAddress()),
@@ -1093,6 +1102,118 @@ describe('SVM Composite ISM E2E Tests', function () {
       const reader = new SvmCompositeIsmReader(rpc);
       const readResult = await reader.read(deployed.deployed.programId);
       expect(readResult.config).to.deep.equal(config);
+    });
+  });
+
+  describe('amountRouting — U256 threshold above u64::MAX', () => {
+    // 100,000 tokens at 18 decimals, above u64::MAX (~1.8e19).
+    const THRESHOLD = '100000000000000000000000';
+    const VERIFY_COMPUTE_UNITS = 200_000;
+    const VERIFY_IX_INDEX = 1n;
+    const VERIFY_REJECTED = 11n;
+
+    let amountRoutingProgramId: Address;
+
+    function buildTokenMessage(amount: bigint): Uint8Array {
+      const body =
+        '0x' + '33'.repeat(32) + amount.toString(16).padStart(64, '0');
+      return Uint8Array.from(
+        fromHexString(
+          formatMessage(
+            3,
+            0,
+            1,
+            '0x' + '11'.repeat(32),
+            TEST_SVM_CHAIN_METADATA.domainId,
+            '0x' + '22'.repeat(32),
+            body,
+          ),
+        ),
+      );
+    }
+
+    async function simulateVerify(amount: bigint) {
+      const storagePda = await deriveCompositeIsmStoragePda(
+        amountRoutingProgramId,
+      );
+      return simulateInstructionsWithLogs({
+        rpc,
+        instructions: [
+          buildInstruction(
+            amountRoutingProgramId,
+            [readonlyAccount(storagePda.address)],
+            encodeInterchainSecurityModuleInterfaceInstruction({
+              type: 'verify',
+              data: {
+                metadata: new Uint8Array(),
+                message: buildTokenMessage(amount),
+              },
+            }),
+          ),
+        ],
+        payer: signer.getSignerAddress(),
+        computeUnits: VERIFY_COMPUTE_UNITS,
+      });
+    }
+
+    before(async () => {
+      const writer = new SvmCompositeIsmWriter(
+        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.compositeIsm } },
+        rpc,
+        signer,
+      );
+      const [deployed] = await writer.create({
+        artifactState: ArtifactState.NEW,
+        config: {
+          type: 'compositeIsm',
+          owner: signer.signer.address,
+          root: {
+            type: 'amountRouting',
+            threshold: THRESHOLD,
+            lower: { type: 'test', accept: true },
+            upper: { type: 'test', accept: false },
+          },
+        },
+      });
+      amountRoutingProgramId = deployed.deployed.programId;
+    });
+
+    it('reads back the exact U256 threshold', async () => {
+      const reader = new SvmCompositeIsmReader(rpc);
+      const readResult = await reader.read(amountRoutingProgramId);
+      expect(readResult.config).to.deep.equal({
+        type: 'compositeIsm',
+        owner: signer.signer.address,
+        root: {
+          type: 'amountRouting',
+          threshold: '100000000000000000000000',
+          lower: { type: 'test', accept: true },
+          upper: { type: 'test', accept: false },
+        },
+      });
+    });
+
+    it('routes threshold - 1 to the lower (accepting) node', async () => {
+      const { err, logs } = await simulateVerify(BigInt(THRESHOLD) - 1n);
+      expect(err, logs.join('\n')).to.equal(null);
+    });
+
+    it('routes threshold to the upper (rejecting) node with VerifyRejected', async () => {
+      const { err, logs } = await simulateVerify(BigInt(THRESHOLD));
+      assert(
+        err !== null && typeof err === 'object' && 'InstructionError' in err,
+        `Expected an InstructionError, got ${stringifyObject(err, 'json')}`,
+      );
+      const [ixIndex, ixError] = err.InstructionError;
+      expect(BigInt(ixIndex)).to.equal(VERIFY_IX_INDEX);
+      assert(
+        typeof ixError === 'object' && 'Custom' in ixError,
+        `Expected a custom program error, got ${stringifyObject(ixError, 'json')}`,
+      );
+      expect(BigInt(ixError.Custom)).to.equal(VERIFY_REJECTED);
+      expect(logs).to.include(
+        `Program ${amountRoutingProgramId} failed: custom program error: 0xb`,
+      );
     });
   });
 });

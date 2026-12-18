@@ -18,7 +18,7 @@ import { assert } from '@hyperlane-xyz/utils';
 import { decodeSimulatedAccountMetas } from './codecs/simulated-account-meta.js';
 import type { SvmRpc } from './types.js';
 
-const ZERO_BLOCKHASH = blockhash('11111111111111111111111111111111');
+export const ZERO_BLOCKHASH = blockhash('11111111111111111111111111111111');
 const messageEncoder = getCompiledTransactionMessageEncoder();
 const shortU16Encoder = getShortU16Encoder();
 
