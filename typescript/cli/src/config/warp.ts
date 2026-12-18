@@ -12,8 +12,6 @@ import {
   IsmType,
   type MailboxClientConfig,
   TokenType,
-  type WarpCoreConfig,
-  WarpCoreConfigSchema,
   type WarpRouteDeployConfig,
   type WarpRouteDeployConfigMailboxRequired,
   WarpRouteDeployConfigMailboxRequiredSchema,
@@ -361,34 +359,6 @@ export async function createWarpRouteDeployConfig({
 
 function restrictChoices(typeChoices: TokenType[]) {
   return TYPE_CHOICES.filter((choice) => typeChoices.includes(choice.name));
-}
-
-// Note, this is different than the function above which reads a config
-// for a DEPLOYMENT. This gets a config for using a warp route (aka WarpCoreConfig)
-export async function readWarpCoreConfig(
-  args:
-    | {
-        context: CommandContext;
-        warpRouteId: string;
-      }
-    | {
-        filePath: string;
-      },
-): Promise<WarpCoreConfig> {
-  let config: WarpCoreConfig | null = null;
-  const readWithFilePath = 'filePath' in args;
-  if (readWithFilePath) {
-    config = readYamlOrJson(args.filePath);
-  } else {
-    config = await args.context.registry.getWarpRoute(args.warpRouteId);
-  }
-  assert(
-    config,
-    `No warp route config found for warp route ${
-      readWithFilePath ? args.filePath : args.warpRouteId
-    }`,
-  );
-  return WarpCoreConfigSchema.parse(config);
 }
 
 /**
