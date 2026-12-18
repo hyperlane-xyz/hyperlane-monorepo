@@ -68,7 +68,12 @@ export async function deployAevoXERC20Token({
 }): Promise<DeployedAevoXERC20Token> {
   const provider = deployer.provider;
   assert(
-    provider instanceof providers.JsonRpcProvider,
+    // The CLI and SDK can resolve separate copies of ethers.
+    providers.Provider.isProvider(provider) &&
+      'send' in provider &&
+      typeof provider.send === 'function' &&
+      'getSigner' in provider &&
+      typeof provider.getSigner === 'function',
     'Expected the deployer to be connected to the JSON-RPC provider of the node that gets the Aevo token',
   );
 
