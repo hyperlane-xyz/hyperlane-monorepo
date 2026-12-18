@@ -103,6 +103,19 @@ describe('RegistryService', () => {
       expect(getRegistryStub.calledOnce).to.be.true;
     });
 
+    it('shares an expired refresh across concurrent readers', async () => {
+      clock = sinon.useFakeTimers(Date.now());
+      await registryService.initialize();
+      getRegistryStub.resetHistory();
+      clock.tick(REFRESH_INTERVAL + 1);
+
+      const results = await Promise.all(
+        Array.from({ length: 32 }, () => registryService.getCurrentRegistry()),
+      );
+      expect(getRegistryStub.callCount).to.equal(1);
+      expect(results.every((registry) => registry === mockRegistry)).to.be.true;
+    });
+
     it('should refresh registry if no cached registry exists', async () => {
       const registry = await registryService.getCurrentRegistry();
 
@@ -162,90 +175,52 @@ describe('RegistryService', () => {
       };
     });
 
-    it('should trigger refresh when dirty', async () => {
-      const fsRegistry = {
-        ...mockRegistry,
-        type: RegistryType.FileSystem,
-        uri: '/test/registry',
-      } as IRegistry;
-      getRegistryStub.resolves(fsRegistry);
-
+    beforeEach(async () => {
+      getRegistryStub.resolves(
+        Object.assign(mockRegistry, {
+          type: RegistryType.FileSystem,
+          uri: '/test/registry',
+        }),
+      );
       registryService = new RegistryService(
         getRegistryStub,
         REFRESH_INTERVAL,
         mockLogger,
         mockWatcher,
       );
-
       await registryService.initialize();
       getRegistryStub.resetHistory();
-
-      // Simulate watcher callback
-      markDirtyCallback();
-
-      await registryService.getCurrentRegistry();
-
-      expect(getRegistryStub.calledOnce).to.be.true;
     });
 
-    it('should clear flag after refresh', async () => {
-      const fsRegistry = {
-        ...mockRegistry,
-        type: RegistryType.FileSystem,
-        uri: '/test/registry',
-      } as IRegistry;
-      getRegistryStub.resolves(fsRegistry);
-
-      registryService = new RegistryService(
-        getRegistryStub,
-        REFRESH_INTERVAL,
-        mockLogger,
-        mockWatcher,
-      );
-
-      await registryService.initialize();
-      getRegistryStub.resetHistory();
-
-      // Trigger dirty flag
-      markDirtyCallback();
-
-      // First call should refresh
-      await registryService.getCurrentRegistry();
-      expect(getRegistryStub.calledOnce).to.be.true;
-      getRegistryStub.resetHistory();
-
-      // Second call should NOT refresh (flag cleared)
-      await registryService.getCurrentRegistry();
-      expect(getRegistryStub.called).to.be.false;
-    });
-
-    it('should skip time-based refresh when watching', async () => {
+    it('refreshes once per change and ignores the polling interval', async () => {
       clock = sinon.useFakeTimers(Date.now());
-
-      const fsRegistry = {
-        ...mockRegistry,
-        type: RegistryType.FileSystem,
-        uri: '/test/registry',
-      } as IRegistry;
-      getRegistryStub.resolves(fsRegistry);
-
-      registryService = new RegistryService(
-        getRegistryStub,
-        REFRESH_INTERVAL,
-        mockLogger,
-        mockWatcher,
-      );
-
-      await registryService.initialize();
-      getRegistryStub.resetHistory();
-
-      // Time passes but no file change
       clock.tick(REFRESH_INTERVAL + 1);
-
       await registryService.getCurrentRegistry();
+      expect(getRegistryStub.callCount).to.equal(0);
 
-      // Should NOT refresh because we're watching and dirty flag not set
-      expect(getRegistryStub.called).to.be.false;
+      markDirtyCallback();
+      await registryService.getCurrentRegistry();
+      await registryService.getCurrentRegistry();
+      expect(getRegistryStub.callCount).to.equal(1);
+    });
+
+    it('keeps changes received during a refresh', async () => {
+      markDirtyCallback();
+      const first = registryService.getCurrentRegistry();
+      markDirtyCallback();
+      await first;
+      await registryService.getCurrentRegistry();
+      expect(getRegistryStub.callCount).to.equal(2);
+    });
+
+    it('retries a failed refresh without another change', async () => {
+      getRegistryStub.onFirstCall().rejects(new Error('refresh failed'));
+      markDirtyCallback();
+      await expect(registryService.getCurrentRegistry()).to.be.rejectedWith(
+        'refresh failed',
+      );
+      expect(await registryService.getCurrentRegistry()).to.equal(mockRegistry);
+      expect(getRegistryStub.callCount).to.equal(2);
     });
   });
 
