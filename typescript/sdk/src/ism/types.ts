@@ -695,7 +695,6 @@ const ZH256Hex = z
   .string()
   .regex(/^0x[0-9a-fA-F]{64}$/, 'must be a 32-byte (0x + 64 hex chars) hash');
 
-const U64_MAX = 2n ** 64n - 1n;
 const U256_MAX = 2n ** 256n - 1n;
 
 // MultisigMessageId.threshold and Aggregation.threshold are Borsh-encoded
@@ -831,7 +830,7 @@ export const CompositeIsmNodeConfigSchema: z.ZodType<CompositeIsmNodeConfig> =
       }),
       z.object({
         type: z.literal(CompositeIsmNodeType.RATE_LIMITED),
-        maxCapacity: decimalStringBoundedBy(U64_MAX, 'maxCapacity'),
+        maxCapacity: decimalStringBoundedBy(U256_MAX, 'maxCapacity'),
         mailbox: ZSealevelPubkey,
         recipient: ZH256Hex.optional(),
       }),

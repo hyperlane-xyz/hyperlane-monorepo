@@ -223,7 +223,7 @@ fn deploy_live_shaped_composite_ism(
             { "type": "pausable", "paused": false },
             {
                 "type": "rateLimited",
-                "max_capacity": 100_000_000_000_u64,
+                "max_capacity": "100000000000",
                 "mailbox": SEALEVELTEST2_MAILBOX_PROGRAM_ID,
                 "recipient": warp_route_recipient
             },

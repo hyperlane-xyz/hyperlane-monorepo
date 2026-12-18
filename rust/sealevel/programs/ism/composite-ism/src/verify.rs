@@ -21,7 +21,7 @@ use crate::{
         DomainIsmAccount, IsmNode,
     },
     error::Error,
-    metadata::{parse_routing_amount, sub_metadata_at},
+    metadata::{sub_metadata_at, token_message_amount},
     rate_limit::calculate_current_level,
 };
 
@@ -166,7 +166,7 @@ where
             lower,
             upper,
         } => {
-            let amount = parse_routing_amount(&message.body).ok_or(Error::InvalidMessageBody)?;
+            let amount = token_message_amount(&message.body).ok_or(Error::InvalidMessageBody)?;
             let sub_ism: &mut IsmNode = if amount >= *threshold { upper } else { lower };
             verify_node(
                 sub_ism,
@@ -287,27 +287,14 @@ where
                 return Err(Error::ProcessAuthorityNotSigner.into());
             }
 
-            // Warp-route message body layout (TokenMessage): [recipient (32 bytes)][amount (32 bytes, big-endian U256)][metadata].
-            // max_capacity is u64, so we read the amount as the low 8 bytes of the U256
-            // (body[56..64]).  If the high 24 bytes (body[32..56]) are non-zero the amount
-            // doesn't fit in u64 and exceeds any realistic capacity — treat as RateLimitExceeded.
-            // AmountRouting reads the full 32 bytes because it only needs ordering, not arithmetic.
+            // The amount is the full U256 in message units (the remote decimals), as in
+            // RateLimitedIsm.sol.
             //
             // Clock skew: refill speed is proportional to Clock::unix_timestamp elapsed time.
             // Forward skew refills the bucket faster than wallclock; the DURATION_SECS cap
             // bounds the worst case to a single full reset.  Backward skew is clamped to zero.
             // Both are inherent limitations of on-chain clocks without an oracle.
-            if message.body.len() < 64 {
-                return Err(Error::InvalidMessageBody.into());
-            }
-            if message.body[32..56].iter().any(|&b| b != 0) {
-                return Err(Error::RateLimitExceeded.into());
-            }
-            let amount = u64::from_be_bytes(
-                message.body[56..64]
-                    .try_into()
-                    .map_err(|_| Error::InvalidMessageBody)?,
-            );
+            let amount = token_message_amount(&message.body).ok_or(Error::InvalidMessageBody)?;
 
             let now = Clock::get()?.unix_timestamp;
             let adjusted =
@@ -318,7 +305,7 @@ where
             }
 
             // Zero-amount: passes capacity check but must not reset the refill timer.
-            if amount == 0 {
+            if amount.is_zero() {
                 return Ok(());
             }
 
@@ -334,6 +321,7 @@ where
 mod test {
     use super::*;
     use ecdsa_signature::EcdsaSignature;
+    use hyperlane_core::U256;
     use hyperlane_core::{Checkpoint, CheckpointWithMessageId, Encode, H160, H256};
     use std::str::FromStr;
 
@@ -874,9 +862,9 @@ mod test {
         let attacker_program_id = Pubkey::new_unique();
         let warp_route = H256::from([0xAAu8; 32]);
         let mut node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(warp_route),
-            filled_level: 1_000,
+            filled_level: U256::from(1_000u64),
             last_updated: 0,
             mailbox,
         };
@@ -917,9 +905,9 @@ mod test {
         let mailbox = Pubkey::new_unique();
         let warp_route = H256::from([0xAAu8; 32]);
         let mut node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(warp_route),
-            filled_level: 1_000,
+            filled_level: U256::from(1_000u64),
             last_updated: 0,
             mailbox,
         };
@@ -957,9 +945,9 @@ mod test {
         let mailbox = Pubkey::new_unique();
         let warp_route = H256::from([0xAAu8; 32]);
         let mut node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(warp_route),
-            filled_level: 1_000,
+            filled_level: U256::from(1_000u64),
             last_updated: 0,
             mailbox,
         };

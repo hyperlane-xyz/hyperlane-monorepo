@@ -13,7 +13,7 @@ use solana_program::{
 
 use crate::{
     accounts::{derive_domain_pda, derive_process_authority, DomainIsmAccount, IsmNode},
-    metadata::{parse_routing_amount, sub_metadata_at},
+    metadata::{sub_metadata_at, token_message_amount},
 };
 
 /// Returns `true` if the ISM tree contains any `RateLimited` node.
@@ -64,7 +64,7 @@ pub(crate) fn reachable_contains_rate_limited(
             lower,
             upper,
         } => {
-            let Some(amount) = parse_routing_amount(&message.body) else {
+            let Some(amount) = token_message_amount(&message.body) else {
                 return false;
             };
             let sub = if amount >= *threshold { upper } else { lower };
@@ -143,7 +143,7 @@ pub fn required_accounts_for_node(
             lower,
             upper,
         } => {
-            let Some(amount) = parse_routing_amount(&message.body) else {
+            let Some(amount) = token_message_amount(&message.body) else {
                 return Err(crate::error::Error::InvalidMessageBody.into());
             };
             let sub_ism = if amount >= *threshold { upper } else { lower };
@@ -379,6 +379,7 @@ pub fn all_verify_account_metas(
 mod test {
     use super::*;
     use hyperlane_core::H256;
+    use hyperlane_core::U256;
 
     const ORIGIN: u32 = 1234;
 
@@ -503,9 +504,9 @@ mod test {
         let program_id = Pubkey::new_unique();
         let mailbox = Pubkey::new_unique();
         let node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: None,
-            filled_level: 1_000,
+            filled_level: U256::from(1_000u64),
             last_updated: 0,
             mailbox,
         };
@@ -631,9 +632,9 @@ mod test {
     #[test]
     fn test_contains_rate_limited_leaf() {
         let node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: None,
-            filled_level: 1_000,
+            filled_level: U256::from(1_000u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -647,9 +648,9 @@ mod test {
             sub_isms: vec![
                 IsmNode::Test { accept: true },
                 IsmNode::RateLimited {
-                    max_capacity: 1_000,
+                    max_capacity: U256::from(1_000u64),
                     recipient: None,
-                    filled_level: 1_000,
+                    filled_level: U256::from(1_000u64),
                     last_updated: 0,
                     mailbox: Pubkey::new_unique(),
                 },
@@ -670,9 +671,9 @@ mod test {
         let program_id = Pubkey::new_unique();
         let mailbox = Pubkey::new_unique();
         let node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: None,
-            filled_level: 1_000,
+            filled_level: U256::from(1_000u64),
             last_updated: 0,
             mailbox,
         };

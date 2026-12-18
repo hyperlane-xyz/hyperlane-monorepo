@@ -70,11 +70,11 @@ pub enum IsmNode {
     /// succeed when called through `Mailbox.process`.
     RateLimited {
         /// Config: max tokens transferable per 24-hour rolling window.
-        max_capacity: u64,
+        max_capacity: U256,
         /// Config: if `Some`, only messages to this recipient are accepted.
         recipient: Option<H256>,
         /// State: current remaining capacity. Normalized to `max_capacity` on init.
-        filled_level: u64,
+        filled_level: U256,
         /// State: unix timestamp of last deduction. Normalized to `0` on init.
         last_updated: i64,
         /// Config: the mailbox program ID whose process authority PDA must sign.

@@ -581,7 +581,7 @@ async fn test_pausable_in_domain_pda_paused_rejects() {
 async fn read_domain_rate_limited_state(
     banks_client: &mut solana_program_test::BanksClient,
     domain: u32,
-) -> (u64, i64) {
+) -> (U256, i64) {
     let data = banks_client
         .get_account(domain_pda_key(domain))
         .await
@@ -624,9 +624,9 @@ async fn test_rate_limited_in_domain_pda_initializes_full() {
         recent_blockhash,
         ORIGIN,
         IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(rate_limited_recipient()),
-            filled_level: 0, // normalized to max_capacity by SetDomainIsm
+            filled_level: U256::from(0u64), // normalized to max_capacity by SetDomainIsm
             last_updated: 0,
             mailbox: mock_mailbox_id(),
         },
@@ -636,7 +636,7 @@ async fn test_rate_limited_in_domain_pda_initializes_full() {
 
     let (filled_level, last_updated) =
         read_domain_rate_limited_state(&mut banks_client, ORIGIN).await;
-    assert_eq!(filled_level, 1_000);
+    assert_eq!(filled_level, U256::from(1_000));
     assert_eq!(last_updated, 0);
 }
 
@@ -653,9 +653,9 @@ async fn test_rate_limited_in_domain_pda_domain_pda_is_writable() {
         recent_blockhash,
         ORIGIN,
         IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(rate_limited_recipient()),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: mock_mailbox_id(),
         },
@@ -702,9 +702,9 @@ async fn test_rate_limited_in_domain_pda_enforces_limit() {
         recent_blockhash,
         ORIGIN,
         IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(rate_limited_recipient()),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: mock_mailbox_id(),
         },
@@ -733,7 +733,7 @@ async fn test_rate_limited_in_domain_pda_enforces_limit() {
         .unwrap();
 
     let (filled_level, _) = read_domain_rate_limited_state(&mut banks_client, ORIGIN).await;
-    assert_eq!(filled_level, 400);
+    assert_eq!(filled_level, U256::from(400));
 
     // Second transfer: 400 — exactly the remaining capacity, should succeed.
     let ixn2 = build_verify(400);
@@ -745,7 +745,7 @@ async fn test_rate_limited_in_domain_pda_enforces_limit() {
         .unwrap();
 
     let (filled_level2, _) = read_domain_rate_limited_state(&mut banks_client, ORIGIN).await;
-    assert_eq!(filled_level2, 0);
+    assert_eq!(filled_level2, U256::from(0));
 
     // Third transfer: 1 — capacity exhausted, should fail.
     let ixn3 = build_verify(1);
@@ -778,9 +778,9 @@ async fn test_rate_limited_in_domain_pda_readonly_bypass_rejected() {
         recent_blockhash,
         ORIGIN,
         IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(rate_limited_recipient()),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: mock_mailbox_id(),
         },
@@ -851,9 +851,9 @@ async fn test_rate_limited_domain_pda_writable_bit_requires_fixpoint() {
         recent_blockhash,
         ORIGIN,
         IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(rate_limited_recipient()),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: mock_mailbox_id(),
         },
@@ -893,7 +893,8 @@ async fn test_rate_limited_domain_pda_writable_bit_requires_fixpoint() {
 
     let (filled_level, _) = read_domain_rate_limited_state(&mut banks_client, ORIGIN).await;
     assert_eq!(
-        filled_level, 500,
+        filled_level,
+        U256::from(500),
         "capacity should drop by the transferred amount"
     );
 }

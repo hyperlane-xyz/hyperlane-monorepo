@@ -1,4 +1,4 @@
-use hyperlane_core::{Encode, HyperlaneMessage, ModuleType};
+use hyperlane_core::{Encode, HyperlaneMessage, ModuleType, U256};
 use hyperlane_sealevel_interchain_security_module_interface::{
     InterchainSecurityModuleInstruction, MetadataSpecResult, VerifyMetadataSpecInstruction,
     VERIFY_ACCOUNT_METAS_PDA_SEEDS,
@@ -21,7 +21,7 @@ use crate::{
         derive_domain_pda, load_and_validate_domain_ism_storage, DomainIsmStorage, IsmNode,
     },
     error::Error,
-    metadata::parse_routing_amount,
+    metadata::token_message_amount,
     rate_limit::calculate_current_level,
 };
 
@@ -125,7 +125,7 @@ pub(crate) fn spec_and_accounts_for_node(
             lower,
             upper,
         } => {
-            let amount = parse_routing_amount(&message.body).ok_or(Error::InvalidMessageBody)?;
+            let amount = token_message_amount(&message.body).ok_or(Error::InvalidMessageBody)?;
             let sub_ism = if amount >= *threshold { upper } else { lower };
             spec_and_accounts_for_node(sub_ism, message, program_id, extra_accounts)
         }
@@ -388,9 +388,9 @@ pub(crate) fn spec_and_accounts_for_node(
 /// `CannotVerify` on clock failure so the relayer skips the slot conservatively.
 fn rate_limited_spec(
     message: &HyperlaneMessage,
-    max_capacity: u64,
+    max_capacity: U256,
     recipient: Option<hyperlane_core::H256>,
-    filled_level: u64,
+    filled_level: U256,
     last_updated: i64,
 ) -> MetadataSpec {
     if let Some(r) = recipient {
@@ -399,18 +399,10 @@ fn rate_limited_spec(
         }
     }
 
-    if message.body.len() < 64 {
+    // Body too short to hold an amount.
+    let Some(amount) = token_message_amount(&message.body) else {
         return MetadataSpec::CannotVerify;
-    }
-    // High 24 bytes of the 32-byte BE U256 must be zero; otherwise the amount
-    // overflows u64 and certainly exceeds any realistic capacity.
-    if message.body[32..56].iter().any(|&b| b != 0) {
-        return MetadataSpec::CannotVerify;
-    }
-    let amount = u64::from_be_bytes(match message.body[56..64].try_into() {
-        Ok(b) => b,
-        Err(_) => return MetadataSpec::CannotVerify,
-    });
+    };
 
     let now = match Clock::get() {
         Ok(clock) => clock.unix_timestamp,

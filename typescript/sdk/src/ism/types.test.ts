@@ -915,12 +915,25 @@ describe('CompositeIsmConfigSchema', () => {
       .true;
   });
 
-  it('rejects a rateLimited node with maxCapacity above u64::MAX', () => {
+  it('accepts a rateLimited node with maxCapacity above u128::MAX', () => {
+    const valid = {
+      ...sample,
+      root: {
+        type: CompositeIsmNodeType.RATE_LIMITED,
+        maxCapacity: (2n ** 128n).toString(),
+        mailbox: SEALEVEL_ADDRESS,
+        recipient: H256_ADDRESS,
+      },
+    };
+    expect(CompositeIsmConfigSchema.safeParse(valid).success).to.be.true;
+  });
+
+  it('rejects a rateLimited node with maxCapacity above u256::MAX', () => {
     const invalid = {
       ...sample,
       root: {
         type: CompositeIsmNodeType.RATE_LIMITED,
-        maxCapacity: (2n ** 64n).toString(),
+        maxCapacity: (2n ** 256n).toString(),
         mailbox: SEALEVEL_ADDRESS,
         recipient: H256_ADDRESS,
       },

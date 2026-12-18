@@ -12,6 +12,7 @@
 //! - Verify routes to `upper` (accept=false) when amount == threshold (boundary)
 //! - Verify routes to `upper` (accept=false) when amount > threshold
 //! - VerifyAccountMetas and Verify both fail with InvalidMessageBody when body is shorter than 64 bytes
+//! - Verify routes on the full U256 amount for 18-decimal amounts above u64::MAX
 //! - VerifyAccountMetas returns accounts for the `lower` branch when amount < threshold
 //! - VerifyAccountMetas returns accounts for the `upper` branch when amount >= threshold
 
@@ -34,9 +35,9 @@ use common::{
 };
 
 /// Builds an AmountRouting node with `lower = Test{accept:true}`, `upper = Test{accept:false}`.
-fn amount_routing_node(threshold_value: u64) -> IsmNode {
+fn amount_routing_node(threshold_value: impl Into<U256>) -> IsmNode {
     IsmNode::AmountRouting {
-        threshold: U256::from(threshold_value),
+        threshold: threshold_value.into(),
         lower: Box::new(IsmNode::Test { accept: true }),
         upper: Box::new(IsmNode::Test { accept: false }),
     }
@@ -68,6 +69,67 @@ async fn test_initialize() {
 }
 
 // ── VERIFY ───────────────────────────────────────────────────────────────────
+
+/// Simulates `Verify` for a message carrying `amount` against the stored root.
+async fn simulate_amount(
+    banks_client: &mut solana_program_test::BanksClient,
+    payer: &Keypair,
+    recent_blockhash: solana_sdk::hash::Hash,
+    amount: U256,
+) -> solana_banks_interface::BanksTransactionResultWithSimulation {
+    let mut msg = dummy_message();
+    msg.body = token_message_body(amount);
+    let verify_ixn = VerifyInstruction {
+        metadata: vec![],
+        message: msg.to_vec(),
+    };
+    let account_metas =
+        get_verify_account_metas(banks_client, payer, recent_blockhash, verify_ixn.clone()).await;
+    simulate_verify(
+        banks_client,
+        payer,
+        recent_blockhash,
+        verify_ixn,
+        account_metas,
+    )
+    .await
+}
+
+/// Thresholds and amounts above u64::MAX (18-decimal message units) route on the
+/// full U256 amount.
+#[tokio::test]
+async fn test_verify_18_decimal_message_units() {
+    let (mut banks_client, payer, recent_blockhash) = program_test().start().await;
+
+    let threshold = U256::from(100_000) * U256::exp10(18);
+    assert!(threshold > U256::from(u64::MAX));
+    initialize(
+        &mut banks_client,
+        &payer,
+        recent_blockhash,
+        amount_routing_node(threshold),
+    )
+    .await
+    .unwrap();
+
+    let below = simulate_amount(
+        &mut banks_client,
+        &payer,
+        recent_blockhash,
+        threshold - U256::one(),
+    )
+    .await;
+    assert_simulation_ok(&below);
+
+    let at = simulate_amount(&mut banks_client, &payer, recent_blockhash, threshold).await;
+    assert_simulation_error(
+        &at,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(Error::VerifyRejected as u32),
+        ),
+    );
+}
 
 #[tokio::test]
 async fn test_verify_amount_below_threshold_routes_lower() {

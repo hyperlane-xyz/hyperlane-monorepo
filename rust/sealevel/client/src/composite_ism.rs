@@ -75,7 +75,10 @@ pub(crate) enum IsmNodeConfig {
     /// `last_updated`) is omitted — it is managed on-chain and reset on each
     /// `UpdateConfig` / `SetDomainIsm`.
     RateLimited {
-        max_capacity: u64,
+        /// Message units (the remote decimals). Accepts a JSON number (u64) or a
+        /// base-10 string (full U256 range); always written as a string.
+        #[serde(with = "serde_u256_decimal_str")]
+        max_capacity: U256,
         #[serde(with = "crate::serde::serde_pubkey")]
         mailbox: Pubkey,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -544,5 +547,100 @@ fn inject_routing_domains(
             }
         }
         _ => {}
+    }
+}
+
+/// Serde helper: serializes a `U256` as a base-10 string and deserializes it
+/// from either a base-10 string or a JSON number (u64), so configs written
+/// before the U256 widening keep loading.
+mod serde_u256_decimal_str {
+    use hyperlane_core::U256;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RateLimitCapacity {
+        Number(u64),
+        String(String),
+    }
+
+    pub fn serialize<S: Serializer>(value: &U256, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<U256, D::Error> {
+        match RateLimitCapacity::deserialize(de)? {
+            RateLimitCapacity::Number(n) => Ok(U256::from(n)),
+            RateLimitCapacity::String(s) => {
+                U256::from_dec_str(&s).map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limited_config_round_trips_u256_capacity() {
+        // 2^128 + 1: above u128, so only a U256 config can carry it.
+        let capacity = "340282366920938463463374607431768211457";
+        let json = serde_json::json!({
+            "type": "rateLimited",
+            "max_capacity": capacity,
+            "mailbox": Pubkey::new_unique().to_string(),
+            "recipient": format!("0x{}", "11".repeat(32)),
+        });
+        let config: IsmNodeConfig = serde_json::from_value(json).unwrap();
+
+        let node = IsmNode::from(config);
+        let IsmNode::RateLimited {
+            max_capacity,
+            filled_level,
+            ..
+        } = &node
+        else {
+            panic!("expected a RateLimited node");
+        };
+        assert_eq!(*max_capacity, U256::from_dec_str(capacity).unwrap());
+        assert_eq!(filled_level, max_capacity);
+
+        let back = serde_json::to_value(IsmNodeConfig::try_from(node).unwrap()).unwrap();
+        assert_eq!(back["max_capacity"], capacity);
+    }
+
+    #[test]
+    fn rate_limited_config_accepts_number_capacity_and_writes_string() {
+        let json = serde_json::json!({
+            "type": "rateLimited",
+            "max_capacity": 10000,
+            "mailbox": Pubkey::new_unique().to_string(),
+            "recipient": format!("0x{}", "11".repeat(32)),
+        });
+        let config: IsmNodeConfig = serde_json::from_value(json).unwrap();
+        let IsmNodeConfig::RateLimited { max_capacity, .. } = &config else {
+            panic!("expected a RateLimited config");
+        };
+        assert_eq!(*max_capacity, U256::from(10_000));
+        let back = serde_json::to_value(&config).unwrap();
+        assert_eq!(back["max_capacity"], "10000");
+    }
+
+    #[test]
+    fn rate_limited_config_accepts_string_capacity_and_writes_string() {
+        let json = serde_json::json!({
+            "type": "rateLimited",
+            "max_capacity": "10000",
+            "mailbox": Pubkey::new_unique().to_string(),
+            "recipient": format!("0x{}", "11".repeat(32)),
+        });
+        let config: IsmNodeConfig = serde_json::from_value(json).unwrap();
+        let IsmNodeConfig::RateLimited { max_capacity, .. } = &config else {
+            panic!("expected a RateLimited config");
+        };
+        assert_eq!(*max_capacity, U256::from(10_000));
+        let back = serde_json::to_value(&config).unwrap();
+        assert_eq!(back["max_capacity"], "10000");
     }
 }
