@@ -8,7 +8,7 @@ import {
   HyperlaneIgp,
   MultiProvider,
 } from '@hyperlane-xyz/sdk';
-import { addBufferToGasLimit, assert } from '@hyperlane-xyz/utils';
+import { addBufferToGasLimit, assert, timeout } from '@hyperlane-xyz/utils';
 
 import type {
   ChainConfig,
@@ -51,50 +51,44 @@ export class KeyFunder {
       chains.map(async (chain) => this.fundChainWithTimeout(chain)),
     );
 
+    const failedChains: { chain: string; error: string }[] = [];
     results.forEach((result, index) => {
+      const chain = chains[index];
       this.options.metrics?.recordChainFundingSuccess(
-        chains[index],
+        chain,
         result.status === 'fulfilled',
       );
+      if (result.status === 'rejected') {
+        failedChains.push({
+          chain,
+          error: result.reason?.message ?? String(result.reason),
+        });
+      }
     });
 
-    const failures = results
-      .map((r, i) => ({ result: r, chain: chains[i] }))
-      .filter(
-        (entry): entry is { result: PromiseRejectedResult; chain: string } =>
-          entry.result.status === 'rejected',
-      );
-
-    if (failures.length > 0) {
-      const failedChains = failures.map((f) => ({
-        chain: f.chain,
-        error: f.result.reason?.message ?? String(f.result.reason),
-      }));
+    if (failedChains.length > 0) {
       this.options.logger.error(
         { failedChains, totalChains: chains.length },
         'Some chains failed to fund',
       );
-      if (chains.length > 0 && failures.length === chains.length) {
+      if (failedChains.length === chains.length) {
         throw new Error(
-          `${failures.length}/${chains.length} chains failed to fund: ${failedChains.map((f) => f.chain).join(', ')}`,
+          `${failedChains.length}/${chains.length} chains failed to fund: ${failedChains.map((f) => f.chain).join(', ')}`,
         );
       }
     }
   }
 
   private async fundChainWithTimeout(chain: string): Promise<void> {
-    const { promise: timeoutPromise, cleanup } = createTimeoutPromise(
-      CHAIN_FUNDING_TIMEOUT_MS,
-      `Funding timed out for chain ${chain}`,
-    );
-
     try {
-      await Promise.race([this.fundChain(chain), timeoutPromise]);
+      await timeout(
+        this.fundChain(chain),
+        CHAIN_FUNDING_TIMEOUT_MS,
+        `Funding timed out for chain ${chain}`,
+      );
     } catch (error) {
       this.options.logger.error({ chain, error }, 'Chain funding failed');
       throw error;
-    } finally {
-      cleanup();
     }
   }
 
@@ -533,22 +527,4 @@ export function calculateMultipliedBalance(
   multiplier: number,
 ): BigNumber {
   return base.mul(Math.floor(multiplier * 100)).div(100);
-}
-
-function createTimeoutPromise(
-  timeoutMs: number,
-  errorMessage: string,
-): { promise: Promise<never>; cleanup: () => void } {
-  let timeoutId: NodeJS.Timeout;
-  const promise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(new Error(errorMessage));
-    }, timeoutMs);
-  });
-  return {
-    promise,
-    cleanup: () => {
-      clearTimeout(timeoutId);
-    },
-  };
 }
