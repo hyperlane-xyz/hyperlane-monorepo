@@ -240,7 +240,9 @@ export async function getContext({
     : getSignerKeyMap(key);
 
   const chainMetadata = await registry.getMetadata();
-  const multiProvider = new MultiProvider(chainMetadata);
+  // Verification prompts mutate explorer keys. Keep those updates local to
+  // the command metadata, separate from providers derived for signing.
+  const multiProvider = new MultiProvider(structuredClone(chainMetadata));
   const multiProtocolProvider = new MultiProtocolProvider(chainMetadata);
 
   // This mapping gets populated as part of signerMiddleware
