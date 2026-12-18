@@ -5934,6 +5934,7 @@ dependencies = [
  "hyperlane-core",
  "hyperlane-sealevel-interchain-security-module-interface",
  "hyperlane-sealevel-mailbox",
+ "hyperlane-warp-route",
  "multisig-ism",
  "num-derive",
  "num-traits",
