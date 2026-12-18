@@ -869,7 +869,8 @@ impl MessageDbLoader {
             self.destination_iterators[iterator_index].advance(direction, nonce);
             return Ok(true);
         };
-        if message.id() != indexed_message_id || message.destination != destination {
+        let message_id = message.id();
+        if message_id != indexed_message_id || message.destination != destination {
             self.db
                 .delete_pending_message_index_by_nonce(destination, nonce)?;
             self.metrics
@@ -924,7 +925,7 @@ impl MessageDbLoader {
                 "terminal",
             ])
             .inc();
-        if self.db.retrieve_terminally_dropped_message(&message.id())? {
+        if self.db.retrieve_terminally_dropped_message(&message_id)? {
             self.db
                 .delete_pending_message_index_by_nonce(destination, nonce)?;
             self.metrics
@@ -934,7 +935,7 @@ impl MessageDbLoader {
         }
 
         let Some(loaded_message_guard) = LoadedMessageGuard::try_acquire(
-            message.id(),
+            message_id,
             self.destination_iterators[iterator_index]
                 .loaded_messages
                 .clone(),
@@ -992,7 +993,7 @@ impl MessageDbLoader {
         }
         // Passed every list, so log again if it's denied later.
         if let Some(logged) = &self.logged_denials {
-            logged.0.invalidate(&message.id()).await;
+            logged.0.invalidate(&message_id).await;
         }
         let Some(destination_msg_ctx) = self.destination_ctxs.get(&destination) else {
             self.metrics
