@@ -1366,6 +1366,18 @@ describe('HyperlaneIsmFactory', async () => {
               mailboxAddress,
             ),
           ).to.be.true;
+          if (type === IsmType.ROUTING) {
+            expect(
+              await moduleMatchesConfig(
+                chain,
+                ism.address,
+                { ...config, type: IsmType.INCREMENTAL_ROUTING },
+                multiProvider,
+                ismFactory.getContracts(chain),
+                mailboxAddress,
+              ),
+            ).to.be.false;
+          }
         });
       }
 

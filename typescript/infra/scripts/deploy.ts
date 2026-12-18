@@ -24,7 +24,7 @@ import {
   RouterConfig,
   TestRecipientDeployer,
 } from '@hyperlane-xyz/sdk';
-import { inCIMode, objFilter, objMap } from '@hyperlane-xyz/utils';
+import { assert, inCIMode, objFilter, objMap } from '@hyperlane-xyz/utils';
 import { writeYaml } from '@hyperlane-xyz/utils/fs';
 
 import { Contexts } from '../config/contexts.js';
@@ -55,7 +55,26 @@ import {
   withModule,
   withWritePlan,
 } from './agent-utils.js';
+import { coreShadowOption, readCoreShadow } from './core-shadow.js';
 import { getEnvironmentConfig, getHyperlaneCore } from './core-utils.js';
+
+function writeDeploymentPlans(
+  deploymentPlansDir: string,
+  confirmConfig: ChainMap<unknown>,
+) {
+  // Have to print plan per chain because full plan is too big
+  if (!fs.existsSync(deploymentPlansDir)) {
+    fs.mkdirSync(deploymentPlansDir, { recursive: true });
+  }
+
+  Object.entries(confirmConfig).forEach(([chain, chainConfig]) => {
+    const chainDeployPlanPath = path.join(deploymentPlansDir, `${chain}.yaml`);
+    writeYaml(chainDeployPlanPath, chainConfig);
+    console.log(
+      `Deployment Plan for ${chain} written to ${chainDeployPlanPath}`,
+    );
+  });
+}
 
 async function main() {
   const {
@@ -67,14 +86,36 @@ async function main() {
     chains,
     concurrentDeploy,
     writePlan,
+    coreShadow,
   } = await withContext(
     withConcurrentDeploy(
       withWritePlan(
         withChains(withModule(withFork(withBuildArtifactPath(getArgs())))),
       ),
     ),
-  ).argv;
+  ).option('coreShadow', coreShadowOption).argv;
   const envConfig = getEnvironmentConfig(environment);
+
+  if (coreShadow !== undefined) {
+    assert(
+      writePlan && !fork,
+      '--coreShadow requires --writePlan without --fork',
+    );
+    const shadow = readCoreShadow(
+      coreShadow,
+      environment,
+      module,
+      chains,
+      envConfig.core,
+    );
+    const parent = path.join(
+      getModuleDirectory(environment, module, context),
+      'deployment-plans',
+    );
+    fs.mkdirSync(parent, { recursive: true });
+    writeDeploymentPlans(fs.mkdtempSync(path.join(parent, 'shadow-')), shadow);
+    return;
+  }
 
   const providerChains = chains?.length
     ? chains.filter((chain) => !chainsToSkip.includes(chain))
@@ -273,22 +314,10 @@ async function main() {
             )
           : config;
 
-      // Have to print plan per chain because full plan is too big
-      const deploymentPlansDir = path.join(modulePath, 'deployment-plans');
-      if (!fs.existsSync(deploymentPlansDir)) {
-        fs.mkdirSync(deploymentPlansDir, { recursive: true });
-      }
-
-      Object.entries(confirmConfig).forEach(([chain, chainConfig]) => {
-        const chainDeployPlanPath = path.join(
-          deploymentPlansDir,
-          `${chain}.yaml`,
-        );
-        writeYaml(chainDeployPlanPath, chainConfig);
-        console.log(
-          `Deployment Plan for ${chain} written to ${chainDeployPlanPath}`,
-        );
-      });
+      writeDeploymentPlans(
+        path.join(modulePath, 'deployment-plans'),
+        confirmConfig,
+      );
     }
 
     const confirmChainCount =

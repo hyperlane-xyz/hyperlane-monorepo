@@ -44,6 +44,7 @@ import {
   withModule,
   withPushMetrics,
 } from '../agent-utils.js';
+import { coreShadowOption, readCoreShadow } from '../core-shadow.js';
 import { getEnvironmentConfig } from '../core-utils.js';
 import { withRegistryUris } from '../github-utils.js';
 
@@ -70,12 +71,22 @@ export function getCheckDeployArgs() {
       description:
         'ICA router generation to check; governance ICAs always use v2 routers',
     })
+    .option('coreShadow', coreShadowOption)
     .option('transactionsFile', {
       type: 'string',
       description:
         'Write prepared governance calls for review without submitting them',
     })
-    .check(({ govern, transactionsFile }) => {
+    .check(({ govern, transactionsFile, coreShadow, fork, chains }) => {
+      if (
+        coreShadow !== undefined &&
+        (govern || transactionsFile !== undefined)
+      ) {
+        throw new Error('--coreShadow cannot govern or prepare transactions');
+      }
+      if (coreShadow !== undefined && fork && chains?.length) {
+        throw new Error('Select --fork or --chains with --coreShadow');
+      }
       if (govern && transactionsFile) {
         throw new Error('Use either --govern or --transactionsFile, not both');
       }
@@ -166,11 +177,22 @@ export async function getGovernor(
   govern?: boolean,
   multiProvider: MultiProvider | undefined = undefined,
   icaRouterVersion: IcaRouterVersion = IcaRouterVersion.V2,
+  coreShadow?: string,
 ) {
   const envConfig = getEnvironmentConfig(environment);
   const chainAddresses = getEnvAddresses(environment);
   // A fork check operates on its fork target even when --chains is absent.
   const requestedChains = fork ? [fork] : chains;
+  const shadow =
+    coreShadow !== undefined
+      ? readCoreShadow(
+          coreShadow,
+          environment,
+          module,
+          requestedChains,
+          envConfig.core,
+        )
+      : undefined;
   const icaChainAddresses = selectIcaRouterAddresses(
     chainAddresses,
     icaRouterVersion,
@@ -235,11 +257,13 @@ export async function getGovernor(
       : undefined;
 
   if (module === Modules.CORE) {
-    chainsToSkip.forEach((chain) => delete envConfig.core[chain]);
+    // Keep remote configs for validator checks without modifying the cached map.
+    const config = { ...envConfig.core, ...shadow };
+    chainsToSkip.forEach((chain) => delete config[chain]);
     const checker = new HyperlaneCoreChecker(
       multiProvider,
       core,
-      envConfig.core,
+      config,
       ismFactory,
       chainAddresses,
     );

@@ -217,6 +217,24 @@ describe('ism utils', () => {
       },
     };
 
+    it('collects only the selected origin through an incremental router', () => {
+      const router: IsmConfig = {
+        type: IsmType.INCREMENTAL_ROUTING,
+        owner: randomAddress(),
+        domains: {
+          [TestChainName.test2]: {
+            type: IsmType.MESSAGE_ID_MULTISIG,
+            validators: [validatorA, validatorB],
+            threshold: 1,
+          },
+        },
+      };
+      expect([
+        ...collectValidators(TestChainName.test2, router),
+      ]).to.have.members([validatorA, validatorB]);
+      expect(collectValidators(TestChainName.test1, router).size).to.equal(0);
+    });
+
     it('returns the validators of the origin domain for routingMessageIdMultisigIsm', () => {
       expect([
         ...collectValidators(TestChainName.test2, config),

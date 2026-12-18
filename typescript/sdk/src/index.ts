@@ -440,6 +440,7 @@ export {
 } from './ism/types.js';
 export {
   collectValidators,
+  incrementalRouterBytecode,
   isIsmCompatible,
   isStaticDeploymentSupported,
   isStaticIsm,

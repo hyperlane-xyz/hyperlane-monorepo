@@ -18,6 +18,7 @@ async function main() {
     govern,
     icaRouterVersion,
     transactionsFile,
+    coreShadow,
   } = await getCheckDeployArgs().argv;
   assert(module, 'Module is required');
 
@@ -31,6 +32,7 @@ async function main() {
     govern,
     undefined,
     icaRouterVersion,
+    coreShadow,
   );
 
   if (fork) {
