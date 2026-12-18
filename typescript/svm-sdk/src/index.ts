@@ -30,6 +30,12 @@ export { SvmHookArtifactManager as SealevelHookArtifactManager } from './hook/ho
 
 // ISM readers/writers
 export {
+  SvmCompositeIsmWriter as SealevelCompositeIsmWriter,
+  decodeCompositeIsmInstruction,
+} from './ism/composite-ism.js';
+export { CompositeIsmInstructionKind } from './instructions/composite-ism.js';
+export { detectIsmType } from './ism/ism-query.js';
+export {
   SvmRoutingMessageIdMultisigIsmReader as SealevelRoutingMessageIdMultisigIsmReader,
   SvmRoutingMessageIdMultisigIsmWriter as SealevelRoutingMessageIdMultisigIsmWriter,
 } from './ism/multisig-ism.js';

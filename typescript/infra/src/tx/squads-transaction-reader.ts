@@ -5,7 +5,7 @@
  * Similar to govern-transaction-reader.ts but for SVM/Squads multisigs
  */
 import { ComputeBudgetProgram, PublicKey } from '@solana/web3.js';
-import { accounts, getTransactionPda, types } from '@sqds/multisig';
+import { accounts, getTransactionPda, types, utils } from '@sqds/multisig';
 import { deserializeUnchecked } from 'borsh';
 import chalk from 'chalk';
 import fs from 'fs';
@@ -43,10 +43,12 @@ import {
   WarpCoreConfig,
   defaultMultisigConfigs,
 } from '@hyperlane-xyz/sdk';
+import {
+  CompositeIsmInstructionKind,
+  decodeCompositeIsmInstruction,
+} from '@hyperlane-xyz/sealevel-sdk';
 import { ProtocolType, rootLogger } from '@hyperlane-xyz/utils';
 
-import { Contexts } from '../../config/contexts.js';
-import { getDomainId } from '../../config/registry.js';
 import { DeployEnvironment } from '../config/deploy-environment.js';
 import {
   ErrorMessage,
@@ -60,11 +62,10 @@ import {
   SvmMultisigConfigMap,
   WarningMessage,
   diffMultisigIsmConfigs,
-  fetchMultisigIsmState,
+  fetchMultisigIsmStates,
   formatUnknownInstructionWarning,
   formatUnknownProgramWarning,
   loadCoreProgramIds,
-  multisigIsmConfigPath,
 } from '../utils/sealevel.js';
 import {
   SQUADS_ACCOUNT_DISCRIMINATOR_SIZE,
@@ -76,6 +77,14 @@ import {
   isConfigTransaction,
   isVaultTransaction,
 } from '../utils/squads.js';
+
+import {
+  compositeDomainInstructions,
+  getCompositeUpdates,
+  getDefaultIsmType,
+  ismConfigPath,
+  SvmIsmType,
+} from '../utils/svm-ism.js';
 
 import { GovernTransaction } from './govern-transaction-reader.js';
 
@@ -549,16 +558,6 @@ export class SquadsTransactionReader {
   }
 
   /**
-   * Check if instruction is for MultisigIsm program
-   */
-  private isMultisigIsmInstruction(
-    programId: PublicKey,
-    corePrograms: { multisigIsmMessageId: PublicKey },
-  ): boolean {
-    return programId.equals(corePrograms.multisigIsmMessageId);
-  }
-
-  /**
    * Read and parse a MultisigIsm instruction using Borsh schemas
    *
    * Note: MultisigIsm instructions MUST have an 8-byte program discriminator prefix
@@ -743,13 +742,14 @@ export class SquadsTransactionReader {
   private async resolveAddressLookupTables(
     chain: ChainName,
     vaultTransaction: accounts.VaultTransaction,
-  ): Promise<PublicKey[]> {
+  ) {
     const { svmProvider } = await getSquadAndProvider(chain, this.mpp);
     const accountKeys = [...vaultTransaction.message.accountKeys];
+    const writableLookups = new Set<number>();
     const lookups = vaultTransaction.message.addressTableLookups;
 
     if (!lookups || lookups.length === 0) {
-      return accountKeys;
+      return { accountKeys, writableLookups };
     }
 
     for (const lookup of lookups) {
@@ -787,6 +787,7 @@ export class SquadsTransactionReader {
         // Add writable addresses first, then readonly (matching Solana's order)
         for (const idx of lookup.writableIndexes) {
           if (idx < addresses.length) {
+            writableLookups.add(accountKeys.length);
             accountKeys.push(addresses[idx]);
           }
         }
@@ -804,7 +805,7 @@ export class SquadsTransactionReader {
       }
     }
 
-    return accountKeys;
+    return { accountKeys, writableLookups };
   }
 
   /**
@@ -818,20 +819,20 @@ export class SquadsTransactionReader {
     const corePrograms = {
       mailbox: new PublicKey(coreProgramIds.mailbox),
       validatorAnnounce: new PublicKey(coreProgramIds.validator_announce),
-      multisigIsmMessageId: new PublicKey(
-        coreProgramIds.multisig_ism_message_id,
-      ),
+      defaultIsm: new PublicKey(coreProgramIds.default_ism),
       igpProgramId: new PublicKey(coreProgramIds.igp_program_id),
     };
 
+    let ismType: SvmIsmType | undefined;
+    let expectedUpdates:
+      | ReturnType<typeof compositeDomainInstructions>
+      | undefined;
     const parsedInstructions: ParsedInstruction[] = [];
     const warnings: string[] = [];
 
     // Resolve address lookup tables to get complete account keys
-    const accountKeys = await this.resolveAddressLookupTables(
-      chain,
-      vaultTransaction,
-    );
+    const { accountKeys, writableLookups } =
+      await this.resolveAddressLookupTables(chain, vaultTransaction);
     const computeBudgetProgramId = ComputeBudgetProgram.programId;
 
     // Parse all instructions, skipping compute budget setup instructions
@@ -909,9 +910,62 @@ export class SquadsTransactionReader {
           continue;
         }
 
-        if (this.isMultisigIsmInstruction(programId, corePrograms)) {
-          programName = ProgramName.MULTISIG_ISM;
-          parsed = this.readMultisigIsmInstruction(chain, instructionData);
+        if (programId.equals(corePrograms.defaultIsm)) {
+          ismType ??= await getDefaultIsmType(
+            this.mpp,
+            chain,
+            coreProgramIds.default_ism,
+          );
+          if (ismType === SvmIsmType.Composite) {
+            const { kind, args } =
+              decodeCompositeIsmInstruction(instructionData);
+            programName = ProgramName.COMPOSITE_ISM;
+            const name = CompositeIsmInstructionKind[kind];
+            let verified = false;
+            if (
+              kind === CompositeIsmInstructionKind.SetDomainIsm ||
+              kind === CompositeIsmInstructionKind.RemoveDomainIsm
+            ) {
+              expectedUpdates ??= compositeDomainInstructions(
+                await getCompositeUpdates(
+                  this.mpp,
+                  this.environment,
+                  chain,
+                  coreProgramIds.default_ism,
+                ),
+              );
+              const match = expectedUpdates.findIndex(
+                (ix) =>
+                  ix.data.equals(instructionData) &&
+                  ix.keys.length === instruction.accountIndexes.length &&
+                  ix.keys.every(({ pubkey, isSigner, isWritable }, index) => {
+                    const key = instruction.accountIndexes[index];
+                    const { message } = vaultTransaction;
+                    return (
+                      accountKeys[key]?.equals(pubkey) &&
+                      (!isSigner || utils.isSignerIndex(message, key)) &&
+                      (!isWritable ||
+                        utils.isStaticWritableIndex(message, key) ||
+                        writableLookups.has(key))
+                    );
+                  }),
+              );
+              if (match !== -1) {
+                expectedUpdates.splice(match, 1);
+                verified = true;
+              }
+            }
+            parsed = {
+              instructionType: name,
+              data: args,
+              warnings: verified
+                ? []
+                : [`Unexpected composite ISM instruction: ${name}`],
+            };
+          } else {
+            programName = ProgramName.MULTISIG_ISM;
+            parsed = this.readMultisigIsmInstruction(chain, instructionData);
+          }
           parsedInstructions.push({
             programId,
             programName,
@@ -1071,13 +1125,11 @@ export class SquadsTransactionReader {
       ) {
         const errorMsg = `VaultTransaction at ${transactionPda.toBase58()} has incompatible structure (likely different Squads V4 version). This chain may require Squads SDK update.`;
         rootLogger.warn(chalk.yellow(errorMsg));
-        this.errors.push({ chain, transactionIndex, error: errorMsg });
         throw new Error(errorMsg);
       }
 
       const errorMsg = `Failed to fetch VaultTransaction at ${transactionPda.toBase58()}: ${error}`;
       rootLogger.error(chalk.red(errorMsg));
-      this.errors.push({ chain, transactionIndex, error: errorMsg });
       throw new Error(errorMsg);
     }
 
@@ -1150,7 +1202,7 @@ export class SquadsTransactionReader {
       }
 
       // Handle as VaultTransaction
-      return this.readVaultTransaction(
+      return await this.readVaultTransaction(
         chain,
         transactionIndex,
         proposalData,
@@ -1171,10 +1223,10 @@ export class SquadsTransactionReader {
     }
 
     try {
-      const configPath = multisigIsmConfigPath(
+      const configPath = ismConfigPath(
         this.environment,
-        Contexts.Hyperlane,
         chain,
+        SvmIsmType.Multisig,
       );
       if (!fs.existsSync(configPath)) {
         rootLogger.warn(
@@ -1267,13 +1319,37 @@ export class SquadsTransactionReader {
 
   /**
    * Verify the default ISM being set matches expected per-domain config.
-   * Reads on-chain domain data from the ISM program and compares against
-   * expected multisig ISM config files.
+   * Verify the configured program ID, then compare the on-chain ISM to its type-specific config.
    */
   private async verifyDefaultIsm(
     chain: ChainName,
     ismAddress: string,
   ): Promise<{ insight: string; issues: string[] } | null> {
+    const { default_ism } = loadCoreProgramIds(this.environment, chain);
+    if (ismAddress !== default_ism) {
+      return {
+        insight: `Unexpected default ISM ${ismAddress} on ${chain}`,
+        issues: [`Expected ${default_ism}, got ${ismAddress}`],
+      };
+    }
+    const type = await getDefaultIsmType(this.mpp, chain, ismAddress);
+    if (type === SvmIsmType.Composite) {
+      const changes = await getCompositeUpdates(
+        this.mpp,
+        this.environment,
+        chain,
+        ismAddress,
+      );
+      const issues = changes.map(
+        (tx) => tx.annotation ?? 'Unexpected composite ISM configuration',
+      );
+      return {
+        insight: issues.length
+          ? `Composite ISM ${ismAddress} differs from the expected configuration`
+          : `Composite ISM ${ismAddress} matches expected configuration and Squads authorities`,
+        issues,
+      };
+    }
     const expectedConfig = this.loadMultisigConfig(chain);
     if (!expectedConfig) {
       return {
@@ -1282,27 +1358,15 @@ export class SquadsTransactionReader {
       };
     }
 
-    const connection = this.mpp.getSolanaWeb3Provider(chain);
-    const ismProgramId = new PublicKey(ismAddress);
+    const states = await fetchMultisigIsmStates(
+      this.mpp.getSolanaWeb3Provider(chain),
+      new PublicKey(ismAddress),
+      Object.keys(expectedConfig),
+    );
     const issues: string[] = [];
 
     for (const [remoteChainName, expected] of Object.entries(expectedConfig)) {
-      const remoteDomain = getDomainId(remoteChainName);
-
-      const onChainState = await fetchMultisigIsmState(
-        connection,
-        ismProgramId,
-        remoteDomain,
-      );
-
-      const actual = onChainState
-        ? {
-            type: expected.type,
-            validators: onChainState.validators,
-            threshold: onChainState.threshold,
-          }
-        : undefined;
-
+      const actual = states[remoteChainName];
       if (!diffMultisigIsmConfigs(expected, actual)) {
         const actualDesc = actual
           ? `threshold=${actual.threshold}, validators=${actual.validators.length}`
@@ -1422,6 +1486,11 @@ export class SquadsTransactionReader {
       type: inst.instructionType,
       insight,
     };
+
+    if (inst.programName === ProgramName.COMPOSITE_ISM) {
+      tx.args = inst.data;
+      return tx;
+    }
 
     // Add args for important instructions
     switch (inst.instructionType) {

@@ -11,10 +11,17 @@ import chaiAsPromised from 'chai-as-promised';
 chai.use(chaiAsPromised);
 
 import { assert } from '@hyperlane-xyz/utils';
-import type { CompositeIsmArtifactConfig } from '@hyperlane-xyz/provider-sdk/ism';
+import {
+  type CompositeIsmArtifactConfig,
+  CompositeIsmNodeType,
+} from '@hyperlane-xyz/provider-sdk/ism';
 
 import { SYSTEM_PROGRAM_ADDRESS } from '../constants.js';
-import { getSetCompositeIsmDomainInstruction } from '../instructions/composite-ism.js';
+import {
+  CompositeIsmInstructionKind,
+  getSetCompositeIsmDomainInstruction,
+  getUpdateCompositeIsmConfigInstruction,
+} from '../instructions/composite-ism.js';
 
 import {
   SOLANA_MAX_TRANSACTION_SIZE,
@@ -22,7 +29,10 @@ import {
   estimateTransactionWireSize,
 } from '../tx.js';
 
-import { assertCompositeIsmFitsSizeLimit } from './composite-ism.js';
+import {
+  assertCompositeIsmFitsSizeLimit,
+  decodeCompositeIsmInstruction,
+} from './composite-ism.js';
 
 const PROGRAM_ADDRESS: Address = parseAddress(
   'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
@@ -251,5 +261,56 @@ describe('assertCompositeIsmFitsSizeLimit', () => {
     await expect(
       assertCompositeIsmFitsSizeLimit(config, PROGRAM_ADDRESS, owner),
     ).to.be.rejectedWith(/domain 1 instruction/);
+  });
+});
+
+describe('decodeCompositeIsmInstruction', () => {
+  it('distinguishes an update to the pause state from a domain change', async () => {
+    const ix = await getUpdateCompositeIsmConfigInstruction(
+      PROGRAM_ADDRESS,
+      await generateKeyPairSigner(),
+      { kind: CompositeIsmNodeType.PAUSABLE, paused: false },
+    );
+    assert(ix.data, 'Expected instruction data');
+    expect(
+      decodeCompositeIsmInstruction(Uint8Array.from(ix.data)),
+    ).to.deep.equal({
+      kind: CompositeIsmInstructionKind.UpdateConfig,
+      args: { root: { type: CompositeIsmNodeType.PAUSABLE, paused: false } },
+    });
+  });
+
+  it('decodes an administrative domain change including the validator addresses', async () => {
+    const validators = manyValidators(3);
+    const ix = await getSetCompositeIsmDomainInstruction(
+      PROGRAM_ADDRESS,
+      await generateKeyPairSigner(),
+      1,
+      {
+        kind: CompositeIsmNodeType.MULTISIG_MESSAGE_ID,
+        validators: validators.map((v) =>
+          Uint8Array.from(Buffer.from(v.slice(2), 'hex')),
+        ),
+        threshold: 2,
+      },
+    );
+    assert(ix.data, 'Expected instruction data');
+    const data = Uint8Array.from(ix.data);
+    expect(decodeCompositeIsmInstruction(data)).to.deep.equal({
+      kind: CompositeIsmInstructionKind.SetDomainIsm,
+      args: {
+        domain: 1,
+        ism: {
+          type: CompositeIsmNodeType.MULTISIG_MESSAGE_ID,
+          threshold: 2,
+          validators,
+        },
+      },
+    });
+    expect(() => decodeCompositeIsmInstruction(data.slice(1))).to.throw();
+    expect(() => decodeCompositeIsmInstruction(data.slice(0, -1))).to.throw();
+    expect(() =>
+      decodeCompositeIsmInstruction(Buffer.concat([data, Buffer.of(0)])),
+    ).to.throw('Trailing');
   });
 });

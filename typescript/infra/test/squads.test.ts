@@ -1,3 +1,4 @@
+import { rejects } from 'node:assert/strict';
 import {
   AccountInfo,
   Connection,
@@ -12,11 +13,14 @@ import sinon from 'sinon';
 import {
   KeypairSvmTransactionSigner,
   MultiProtocolProvider,
+  SealevelMailboxInstructionType,
   SvmMultiProtocolSignerAdapter,
   testSealevelChain,
 } from '@hyperlane-xyz/sdk';
 
 import { getSquadsKeys } from '../src/config/squads.js';
+import { SquadsTransactionReader } from '../src/tx/squads-transaction-reader.js';
+import { loadCoreProgramIds } from '../src/utils/sealevel.js';
 import { GovernanceType } from '../src/governanceTypes.js';
 import {
   readAttachedTransactionIndexes,
@@ -57,6 +61,69 @@ function buildMultisigAccountInfo(
 }
 
 describe('squads', () => {
+  it('records failed default ISM verification as a fatal proposal error', async () => {
+    const sandbox = sinon.createSandbox();
+    try {
+      const mpp = new MultiProtocolProvider({
+        [CHAIN]: { ...testSealevelChain, name: CHAIN },
+      });
+      const reader = new SquadsTransactionReader('mainnet3', mpp);
+      const { programId, multisigPda } = getSquadsKeys(CHAIN);
+      const { mailbox, default_ism } = loadCoreProgramIds('mainnet3', CHAIN);
+      const account = buildMultisigAccountInfo(programId, 1);
+      const [proposal] = accounts.Proposal.fromArgs({
+        multisig: multisigPda,
+        transactionIndex: 1,
+        status: { __kind: 'Active', timestamp: 0 },
+        bump: 1,
+        approved: [],
+        rejected: [],
+        cancelled: [],
+      }).serialize();
+      const [transaction] = accounts.VaultTransaction.fromArgs({
+        multisig: multisigPda,
+        creator: PublicKey.default,
+        index: 1,
+        bump: 1,
+        vaultIndex: 0,
+        vaultBump: 1,
+        ephemeralSignerBumps: new Uint8Array(),
+        message: {
+          numSigners: 0,
+          numWritableSigners: 0,
+          numWritableNonSigners: 0,
+          accountKeys: [new PublicKey(mailbox)],
+          addressTableLookups: [],
+          instructions: [
+            {
+              programIdIndex: 0,
+              accountIndexes: new Uint8Array(),
+              data: Buffer.from([
+                SealevelMailboxInstructionType.INBOX_SET_DEFAULT_ISM,
+                ...new PublicKey(default_ism).toBytes(),
+              ]),
+            },
+          ],
+        },
+      }).serialize();
+      const fetch = sandbox.stub(Connection.prototype, 'getAccountInfo');
+      fetch.onFirstCall().resolves(account);
+      fetch.onSecondCall().resolves({ ...account, data: proposal });
+      fetch.resolves({ ...account, data: transaction });
+      sandbox.stub(mpp, 'getRpcUrl').throws(new Error('ISM RPC unavailable'));
+      await rejects(reader.read(CHAIN, 1), /ISM RPC unavailable/);
+      expect(reader.errors).to.deep.equal([
+        {
+          chain: CHAIN,
+          transactionIndex: 1,
+          error: 'Error: ISM RPC unavailable',
+        },
+      ]);
+    } finally {
+      sandbox.restore();
+    }
+  });
+
   describe('getSquadsKeys', () => {
     it('returns regular Squads keys by default', () => {
       const { multisigPda, vault } = getSquadsKeys('solanamainnet');
