@@ -167,6 +167,7 @@ export {
   deriveMailboxInboxPda,
   deriveMailboxOutboxPda,
   deriveAtaPayerPda,
+  deriveSyntheticMintPda,
   deriveIgpProgramDataPda,
   deriveIgpAccountPda,
   deriveIgpQuoteAuthorityPda,
