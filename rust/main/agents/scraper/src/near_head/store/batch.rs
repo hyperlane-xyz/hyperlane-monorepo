@@ -188,17 +188,18 @@ pub(super) fn event_row(
 pub(super) async fn insert_batch<C: ConnectionTrait>(
     db: &C,
     table: Table,
-    rows: &[Vec<SimpleExpr>],
+    rows: Vec<Vec<SimpleExpr>>,
 ) -> Result<()> {
     let (name, columns) = table.schema();
     // At most 14,000 parameters, below PostgreSQL's 65,535 limit.
-    for chunk in rows.chunks(1000) {
+    let mut rows = rows.into_iter();
+    while !rows.as_slice().is_empty() {
         let mut query = Query::insert();
         query
             .into_table(Alias::new(name))
             .columns(columns.iter().map(|column| Alias::new(*column)));
-        for row in chunk {
-            query.values(row.clone())?;
+        for row in rows.by_ref().take(1000) {
+            query.values(row)?;
         }
         if table == Table::Block {
             query.on_conflict(
