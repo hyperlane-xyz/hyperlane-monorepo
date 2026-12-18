@@ -546,7 +546,8 @@ jobs:
 
   rust-e2e-tests:
     needs: [change-detection]
-    if: always()
+    # Report detection failures but allow newer commits to cancel the matrix.
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/test-rust-e2e.yml
     secrets: inherit
     with:
