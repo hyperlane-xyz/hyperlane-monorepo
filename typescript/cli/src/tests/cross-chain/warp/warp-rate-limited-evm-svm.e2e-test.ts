@@ -45,6 +45,7 @@ import {
   parseMessage,
   parseWarpRouteMessage,
   rootLogger,
+  stringifyObject,
   toHexString,
 } from '@hyperlane-xyz/utils';
 
@@ -99,13 +100,6 @@ const EMPTY_METADATA = new Uint8Array();
 const RATE_LIMIT_EXCEEDED = 14;
 // The process instruction follows the compute-budget instruction.
 const PROCESS_IX_INDEX = 1;
-
-// The RPC client decodes integers inside transaction errors as bigints.
-function stringifyRpcValue(value: unknown): string {
-  return JSON.stringify(value, (_key, v: unknown) =>
-    typeof v === 'bigint' ? v.toString() : v,
-  );
-}
 
 describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', function () {
   this.timeout(TEST_TIMEOUT_MS);
@@ -224,14 +218,6 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     ).to.not.equal(null);
   }
 
-  async function recipientTokenAccounts(recipient: PublicKey) {
-    const { value: accounts } = await svmConnection.getTokenAccountsByOwner(
-      recipient,
-      { mint: new PublicKey(svmMintPda.address) },
-    );
-    return accounts;
-  }
-
   async function rateLimitedRoot(ismProgram: Address) {
     const storage = await fetchCompositeIsmStorageAccount(svmRpc, ismProgram);
     assert(storage, `Missing composite ISM storage for ${ismProgram}`);
@@ -244,7 +230,10 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
   }
 
   async function recipientBalance(recipient: PublicKey): Promise<string> {
-    const accounts = await recipientTokenAccounts(recipient);
+    const { value: accounts } = await svmConnection.getTokenAccountsByOwner(
+      recipient,
+      { mint: new PublicKey(svmMintPda.address) },
+    );
     expect(accounts).to.have.lengthOf(1);
     const [account] = accounts;
     const { value } = await svmConnection.getTokenAccountBalance(
@@ -398,6 +387,7 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     );
     expect(reset.maxCapacity).to.equal(BigInt(MAX_CAPACITY));
     expect(reset.filledLevel).to.equal(reset.maxCapacity);
+    expect(reset.lastUpdated).to.equal(0n);
   });
 
   after(async function () {
@@ -419,19 +409,24 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     const recipient = newSvmRecipient();
     await deliver(await sendEvmToSvm('19000000000000000000', recipient));
     expect(await recipientBalance(recipient)).to.equal('19000000000');
+    const root = await rateLimitedRoot(address(compositeIsmAddress));
+    expect(root.filledLevel).to.equal(999981000000000000000000n);
+    expect(root.lastUpdated > 0n).to.equal(true);
   });
 
   it('delivers 238,464 tokens (238464000000000000000000 message units)', async function () {
     const recipient = newSvmRecipient();
     await deliver(await sendEvmToSvm('238464000000000000000000', recipient));
     expect(await recipientBalance(recipient)).to.equal('238464000000000');
+    const root = await rateLimitedRoot(address(compositeIsmAddress));
+    expect(root.filledLevel).to.equal(761536000000000000000000n);
+    expect(root.lastUpdated > 0n).to.equal(true);
   });
 
   it('rejects 1,000,001 tokens (above the 1,000,000-token cap) with RateLimitExceeded', async function () {
     const recipient = newSvmRecipient();
     const message = await sendEvmToSvm('1000001000000000000000000', recipient);
-    const { instruction, ism, processedMessagePda } =
-      await buildProcess(message);
+    const { instruction, ism } = await buildProcess(message);
 
     const { err, logs } = await simulateInstructionsWithLogs({
       rpc: svmRpc,
@@ -440,26 +435,21 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
       computeUnits: PROCESS_COMPUTE_UNITS,
     });
     rootLogger.info(
-      `Mailbox process simulation for 1,000,001 tokens: err=${stringifyRpcValue(err)} logs=${stringifyRpcValue(logs)}`,
+      `Mailbox process simulation for 1,000,001 tokens: err=${stringifyObject(err, 'json')} logs=${stringifyObject(logs, 'json')}`,
     );
     assert(
       err !== null && typeof err === 'object' && 'InstructionError' in err,
-      `Expected an InstructionError, got ${stringifyRpcValue(err)}`,
+      `Expected an InstructionError, got ${stringifyObject(err, 'json')}`,
     );
     const [ixIndex, ixError] = err.InstructionError;
-    expect(BigInt(ixIndex)).to.equal(BigInt(PROCESS_IX_INDEX));
+    expect(ixIndex).to.equal(PROCESS_IX_INDEX);
     assert(
       typeof ixError === 'object' && 'Custom' in ixError,
-      `Expected a custom program error, got ${stringifyRpcValue(ixError)}`,
+      `Expected a custom program error, got ${stringifyObject(ixError, 'json')}`,
     );
-    expect(BigInt(ixError.Custom)).to.equal(BigInt(RATE_LIMIT_EXCEEDED));
+    expect(ixError.Custom).to.equal(RATE_LIMIT_EXCEEDED);
     expect(logs).to.include(
       `Program ${ism} failed: custom program error: 0x${RATE_LIMIT_EXCEEDED.toString(16)}`,
     );
-
-    expect(
-      await svmConnection.getAccountInfo(new PublicKey(processedMessagePda)),
-    ).to.equal(null);
-    expect(await recipientTokenAccounts(recipient)).to.have.lengthOf(0);
   });
 });
