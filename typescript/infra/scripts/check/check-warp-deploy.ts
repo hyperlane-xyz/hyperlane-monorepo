@@ -15,18 +15,16 @@ import {
   checkWarpRouteDeployConfig,
   resolveWarpDeployConfigRouterKeys,
 } from '@hyperlane-xyz/sdk';
-import { assert, objFilter } from '@hyperlane-xyz/utils';
+import { assert, objFilter, runWithTimeout } from '@hyperlane-xyz/utils';
 
-import { WarpRouteIds } from '../../config/environments/mainnet3/warp/warpIds.js';
 import { DEFAULT_REGISTRY_URI } from '../../config/registry.js';
 import {
+  type WarpConfigGetterInputs,
   getWarpConfig,
   getWarpConfigGetterInputs,
-  getWarpDeployConfigFromMergedRegistry,
   getWarpConfigMapFromMergedRegistry,
   warpConfigGetterMap,
 } from '../../config/warp.js';
-import { type EnvironmentConfig } from '../../src/config/environment.js';
 import { getEnvironmentConfig } from '../core-utils.js';
 
 import {
@@ -42,77 +40,7 @@ import {
 import { isContractVerificationViolation } from './contract-verification-skip.js';
 import { resolveAcceptedInactiveOwners } from './governance-ica-owners.js';
 import { isSkippedOwnerStatusViolation } from './owner-status-skip.js';
-
-const ROUTE_SEGMENT_SEPARATOR_REGEX = /[-/]/;
-
-const ROUTES_TO_SKIP: string[] = [
-  'EDGEN/bsc-edgenchain-ethereum',
-  'INJ/inevm-injective',
-  'USDC/ethereum-inevm',
-  'USDT/ethereum-inevm',
-  'WBTC/ethereum-form',
-  'WSTETH/ethereum-form',
-  'USDT/ethereum-form',
-  'USDC/ethereum-form',
-  'AIXBT/base-form',
-  'FORM/ethereum-form',
-  'GAME/base-form',
-  // On-chain router set diverges from the registry config (misconfigured
-  // enrollment); excluded from checking until the route is reconciled.
-  'SMOL/arbitrum-abstract-ethereum-solanamainnet-base',
-  // Skip until Paradex executes hyperevm upgrade on their side
-  WarpRouteIds.ParadexUSDC,
-  // Staging route: not auto-skipped by isStagingOrTestRoute since the STAGE
-  // marker is in the symbol before the first `/`, not a chain segment.
-  WarpRouteIds.EclipseUSDCSTAGE,
-  // Standard xERC20 routes: registry config omits warpRouteLimits, so the
-  // post-#9329 reader flags a false ConfigMismatch on the real on-chain
-  // limits. Excluded until ENG-4414 lands (backfill limits or ignore missing).
-  WarpRouteIds.BaseEthereumREZ,
-  // Retired route on the old `nesa` chain (domain 41443). The `nesa` RPC now
-  // serves nesachain (chainId 41444), so the legacy router has no code there and
-  // the read fails with "chain unknown". The route stays in the registry only
-  // so the relayer blacklist can match its routers and avoid delivering
-  // messages that originated from it (registry#1696), not to be checked.
-  WarpRouteIds.NesaLegacyNES,
-  // Route on sei, a chain scheduled for deprecation on 2026-09-30 whose
-  // Elixir fastUSD route is dormant (last message 2026-06-03). Reading it fails
-  // for two reasons that would both need fixing to re-enable it:
-  // - The sei registry explorer (Seitrace) is down and is marked as an Etherscan
-  //   explorer, so the SDK sends its API key to the Etherscan V2 API, which
-  //   rejects it. Etherscan V2 itself serves sei (chain id 1329).
-  // - The xERC20 token never emits BridgeLimitsSet/ConfigurationChanged (its
-  //   limits are unlimited), so the explorer answers with no bridges, the SDK
-  //   treats that as an explorer failure and re-reads over the RPC, and every
-  //   sei RPC prunes the 2024 history that read needs.
-  WarpRouteIds.EthereumSeiFastUSD,
-];
-
-// Name segments that mark a warp route as a non-production (staging/test)
-// deployment. Matched against the `-`/`/`-delimited segments of the route
-// name so `USDC/moonpay-staging` is skipped but names like `attestation` are
-// not. These routes are excluded from check-warp-deploy so they don't produce
-// violations on mainnet.
-const STAGING_ROUTE_MARKERS = ['staging', 'test'];
-
-// Token-symbol suffixes that mark a route as staging, e.g. `USDCSTAGE`,
-// `HYPERSTAGE`, `REZSTAGING`. The staging marker is fused onto the symbol
-// (before the first `/`) rather than living in its own chain segment, so it is
-// not caught by STAGING_ROUTE_MARKERS above.
-const STAGING_SYMBOL_SUFFIXES = ['stage', 'staging'];
-
-function isStagingOrTestRoute(warpRouteId: string): boolean {
-  const [symbol = '', ...rest] = warpRouteId.split('/');
-  const lowerSymbol = symbol.toLowerCase();
-  if (STAGING_SYMBOL_SUFFIXES.some((suffix) => lowerSymbol.endsWith(suffix))) {
-    return true;
-  }
-  const segments = rest
-    .join('/')
-    .toLowerCase()
-    .split(ROUTE_SEGMENT_SEPARATOR_REGEX);
-  return segments.some((segment) => STAGING_ROUTE_MARKERS.includes(segment));
-}
+import { ROUTES_TO_SKIP, getWarpIdsToCheck } from './warp-route-selection.js';
 
 // Upper bound on how long a single warp route check may run before it is
 // abandoned. A hung/unresponsive RPC leg on one route would otherwise stall the
@@ -122,50 +50,34 @@ const perRouteTimeoutMs = Number(
   process.env.WARP_CHECK_PER_ROUTE_TIMEOUT_MS ?? DEFAULT_PER_ROUTE_TIMEOUT_MS,
 );
 
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  onTimeoutMessage: string,
-): Promise<T> {
-  let timeoutHandle: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timeoutHandle = setTimeout(
-      () => reject(new Error(onTimeoutMessage)),
-      timeoutMs,
-    );
-  });
-  try {
-    return await Promise.race([promise, timeout]);
-  } finally {
-    clearTimeout(timeoutHandle);
-  }
-}
-
 async function main() {
   const { environment, chains, pushMetrics } =
     await getCheckWarpDeployArgs().argv;
 
   const failedWarpRoutesChecks: string[] = [];
 
-  const registries = [DEFAULT_REGISTRY_URI];
   const registry = getRegistry({
-    registryUris: registries,
+    registryUris: [DEFAULT_REGISTRY_URI],
     enableProxy: true,
   });
 
-  const registryWarpDeployConfigMap =
-    await getWarpConfigMapFromMergedRegistry(registries);
+  const addresses = await registry.getAddresses();
+  const registryWarpDeployConfigMap = await getWarpConfigMapFromMergedRegistry(
+    registry,
+    addresses,
+  );
 
   console.log(chalk.yellow('Skipping the following warp routes:'));
   ROUTES_TO_SKIP.forEach((route) => console.log(chalk.yellow(`- ${route}`)));
 
   const envConfig = getEnvironmentConfig(environment);
+  const supportedChains = new Set(envConfig.supportedChainNames);
   const {
     routesWithUnsupportedChains: registryRoutesWithUnsupportedChains,
     warpIdsToCheck: candidateWarpIdsToCheck,
   } = await getWarpIdsToCheck({
     environment,
-    envConfig,
+    supportedChains,
     registry,
     registryWarpDeployConfigMap,
   });
@@ -181,14 +93,14 @@ async function main() {
   );
   const {
     routesWithUnsupportedChains: getterRoutesWithUnsupportedChains,
-    warpCoreConfigMap,
-    warpDeployConfigMap,
+    routes,
+    warpConfigChains,
     failedWarpRouteConfigLoads,
   } = await getWarpConfigsToCheck({
     envConfig,
     getterInputsMultiProvider,
+    supportedChains,
     registry,
-    registryUris: registries,
     registryWarpDeployConfigMap,
     warpConfigGetterInputs,
     warpRouteIds: candidateWarpIdsToCheck,
@@ -201,12 +113,7 @@ async function main() {
   ];
   logUnsupportedRoutes(routesWithUnsupportedChains);
 
-  const warpIdsToCheck = Object.keys(warpDeployConfigMap);
-  const warpConfigChains = getWarpConfigChains({
-    warpCoreConfigMap,
-    warpDeployConfigMap,
-    warpRouteIds: warpIdsToCheck,
-  });
+  const warpIdsToCheck = routes.map(({ warpRouteId }) => warpRouteId);
 
   console.log(
     `Checking ${warpIdsToCheck.length} routes across chains: ${Array.from(warpConfigChains).join(', ')}`,
@@ -231,7 +138,7 @@ async function main() {
   // throws on any chain the provider doesn't know, so filter to the scoped
   // chains first.
   const scopedAddresses = objFilter(
-    await registry.getAddresses(),
+    addresses,
     (chain, _addrs): _addrs is Record<string, string> =>
       multiProvider.hasChain(chain),
   );
@@ -241,25 +148,19 @@ async function main() {
   );
 
   // TODO: consider retrying this if check throws an error
-  for (const warpRouteId of warpIdsToCheck) {
+  for (const route of routes) {
+    const { warpRouteId } = route;
     console.log(`\nChecking warp route ${warpRouteId}...`);
 
     try {
-      const warpDeployConfig = warpDeployConfigMap[warpRouteId];
-      const result = await withTimeout(
-        runWarpRouteCheckFromRegistry({
+      const result = await runWithTimeout(perRouteTimeoutMs, () =>
+        runWarpRouteCheck({
           chains,
           chainMetadataMultiProvider: getterInputsMultiProvider,
           multiProvider,
-          registry,
-          registryUris: registries,
-          warpRouteId,
-          warpCoreConfig: warpCoreConfigMap[warpRouteId],
-          warpDeployConfig,
+          ...route,
           interchainAccount: interchainAccountApp,
         }),
-        perRouteTimeoutMs,
-        `Timed out checking warp route ${warpRouteId} after ${perRouteTimeoutMs}ms`,
       );
 
       result.violations = result.violations.filter(
@@ -336,67 +237,51 @@ async function main() {
   process.exit(exitCode);
 }
 
-main()
-  .then()
-  .catch((e) => {
-    console.error(e);
-    process.exit(1);
-  });
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
 
-async function runWarpRouteCheckFromRegistry({
+type WarpRouteToCheck = {
+  warpRouteId: string;
+  warpCoreConfig: WarpCoreConfig;
+  warpDeployConfig: WarpRouteDeployConfigMailboxRequired;
+};
+
+async function runWarpRouteCheck({
   multiProvider,
   chainMetadataMultiProvider,
   warpRouteId,
-  registryUris,
-  registry,
   chains,
   warpCoreConfig,
   warpDeployConfig,
   interchainAccount,
-}: {
+}: WarpRouteToCheck & {
   chains?: string[];
-  multiProvider: Awaited<ReturnType<EnvironmentConfig['getMultiProvider']>>;
+  multiProvider: MultiProvider;
   chainMetadataMultiProvider: MultiProvider;
-  registry?: ReturnType<typeof getRegistry>;
-  registryUris: string[];
-  warpCoreConfig?: WarpCoreConfig;
-  warpDeployConfig?: WarpRouteDeployConfigMailboxRequired;
-  warpRouteId: string;
-  interchainAccount?: InterchainAccount;
+  interchainAccount: InterchainAccount;
 }): Promise<WarpRouteCheckResult> {
-  const loadedConfigs = await loadWarpConfigsFromRegistry({
-    registry,
-    registryUris,
-    warpRouteId,
-    warpCoreConfig,
-    warpDeployConfig,
-  });
-
-  loadedConfigs.warpDeployConfig = resolveWarpDeployConfigRouterKeys(
-    chainMetadataMultiProvider,
-    loadedConfigs.warpDeployConfig,
-  );
-
   const filteredConfigs = filterWarpConfigsByChains({
     chains,
-    warpCoreConfig: loadedConfigs.warpCoreConfig,
-    warpDeployConfig: loadedConfigs.warpDeployConfig,
+    warpCoreConfig,
+    warpDeployConfig: resolveWarpDeployConfigRouterKeys(
+      chainMetadataMultiProvider,
+      warpDeployConfig,
+    ),
   });
 
   // Derive + verify the governance ICA owners this route accepts in an Inactive
   // state. The declaration is the source of intent; derivation/Safe checks are
-  // fail-closed (see governance-ica-owners.ts). Without an ICA app we can't
-  // derive, so nothing is accepted and the ownerStatus check runs unchanged.
+  // fail-closed (see governance-ica-owners.ts).
   // Scope resolution to the (possibly --chains-filtered) destinations so an
   // excluded leaf chain's ICA derivation + Safe RPC are never attempted.
-  const acceptedInactiveOwners = interchainAccount
-    ? await resolveAcceptedInactiveOwners({
-        warpRouteId,
-        interchainAccount,
-        multiProvider,
-        destinations: Object.keys(filteredConfigs.warpDeployConfig),
-      })
-    : undefined;
+  const acceptedInactiveOwners = await resolveAcceptedInactiveOwners({
+    warpRouteId,
+    interchainAccount,
+    multiProvider,
+    destinations: Object.keys(filteredConfigs.warpDeployConfig),
+  });
 
   return checkWarpRouteDeployConfig({
     multiProvider,
@@ -428,50 +313,6 @@ function logWarpRouteCheckResult(result: WarpRouteCheckResult) {
   }
 }
 
-async function loadWarpConfigsFromRegistry({
-  registry,
-  registryUris,
-  warpRouteId,
-  warpCoreConfig,
-  warpDeployConfig,
-}: {
-  registry?: ReturnType<typeof getRegistry>;
-  registryUris: string[];
-  warpRouteId: string;
-  warpCoreConfig?: WarpCoreConfig;
-  warpDeployConfig?: WarpRouteDeployConfigMailboxRequired;
-}): Promise<{
-  warpCoreConfig: WarpCoreConfig;
-  warpDeployConfig: WarpRouteDeployConfigMailboxRequired;
-}> {
-  const resolvedWarpCoreConfig =
-    warpCoreConfig ??
-    (await (
-      registry ??
-      getRegistry({
-        registryUris,
-        enableProxy: true,
-      })
-    ).getWarpRoute(warpRouteId));
-  const resolvedWarpDeployConfig =
-    warpDeployConfig ??
-    (await getWarpDeployConfigFromMergedRegistry(warpRouteId, registryUris));
-
-  assert(
-    resolvedWarpCoreConfig,
-    `Warp route config not found for ${warpRouteId}`,
-  );
-  assert(
-    resolvedWarpDeployConfig,
-    `Warp route deploy config not found for ${warpRouteId}`,
-  );
-
-  return {
-    warpCoreConfig: resolvedWarpCoreConfig,
-    warpDeployConfig: resolvedWarpDeployConfig,
-  };
-}
-
 function filterWarpConfigsByChains({
   chains,
   warpCoreConfig,
@@ -491,12 +332,8 @@ function filterWarpConfigsByChains({
     (chain, _config): _config is WarpRouteDeployConfigMailboxRequired[string] =>
       requestedChains.has(chain),
   );
-  const matchingWarpCoreTokens = warpCoreConfig.tokens.filter((token) =>
-    requestedChains.has(token.chainName),
-  );
-
   assert(
-    matchingWarpCoreTokens.length > 0,
+    warpCoreConfig.tokens.some((token) => requestedChains.has(token.chainName)),
     `None of the requested chains are present in the warp core config: ${chains.join(', ')}`,
   );
   assert(
@@ -509,60 +346,6 @@ function filterWarpConfigsByChains({
     // for the selected route members.
     warpCoreConfig,
     warpDeployConfig: filteredWarpDeployConfig,
-  };
-}
-
-async function getWarpIdsToCheck({
-  environment,
-  envConfig,
-  registry,
-  registryWarpDeployConfigMap,
-}: {
-  environment: string;
-  envConfig: ReturnType<typeof getEnvironmentConfig>;
-  registry: ReturnType<typeof getRegistry>;
-  registryWarpDeployConfigMap: Record<
-    string,
-    WarpRouteDeployConfigMailboxRequired
-  >;
-}) {
-  const warpRouteIds = Object.keys(registryWarpDeployConfigMap);
-  const routesWithUnsupportedChains: string[] = [];
-
-  const filterResults = await Promise.all(
-    warpRouteIds.map(async (warpRouteId) => {
-      const warpRouteConfig = registryWarpDeployConfigMap[warpRouteId];
-      const isTestnet = await isTestnetRoute(registry, warpRouteConfig);
-      const shouldCheck =
-        (environment === 'mainnet3' && !isTestnet) ||
-        (environment === 'testnet4' && isTestnet);
-
-      if (
-        !shouldCheck ||
-        ROUTES_TO_SKIP.includes(warpRouteId) ||
-        isStagingOrTestRoute(warpRouteId)
-      ) {
-        return false;
-      }
-
-      const routeChains = Object.keys(warpRouteConfig);
-      const unsupportedChains = routeChains.filter(
-        (chain) => !envConfig.supportedChainNames.includes(chain),
-      );
-      if (unsupportedChains.length > 0) {
-        routesWithUnsupportedChains.push(
-          `${warpRouteId} (${unsupportedChains.join(', ')})`,
-        );
-        return false;
-      }
-
-      return true;
-    }),
-  );
-
-  return {
-    routesWithUnsupportedChains,
-    warpIdsToCheck: warpRouteIds.filter((_, index) => filterResults[index]),
   };
 }
 
@@ -581,46 +364,24 @@ function logUnsupportedRoutes(routesWithUnsupportedChains: string[]) {
   );
 }
 
-function getWarpConfigChains({
-  warpCoreConfigMap,
-  warpDeployConfigMap,
-  warpRouteIds,
-}: {
-  warpCoreConfigMap: Record<string, WarpCoreConfig>;
-  warpDeployConfigMap: Record<string, WarpRouteDeployConfigMailboxRequired>;
-  warpRouteIds: string[];
-}) {
-  const warpConfigChains = new Set<ChainName>();
-  warpRouteIds.forEach((warpRouteId) => {
-    const warpDeployConfig = warpDeployConfigMap[warpRouteId];
-    Object.keys(warpDeployConfig).forEach((chain) =>
-      warpConfigChains.add(chain),
-    );
-    warpCoreConfigMap[warpRouteId].tokens.forEach((token) =>
-      warpConfigChains.add(token.chainName),
-    );
-  });
-  return warpConfigChains;
-}
-
 async function getWarpConfigsToCheck({
   envConfig,
   getterInputsMultiProvider,
+  supportedChains,
   registry,
-  registryUris,
   registryWarpDeployConfigMap,
   warpConfigGetterInputs,
   warpRouteIds,
 }: {
   envConfig: ReturnType<typeof getEnvironmentConfig>;
   getterInputsMultiProvider: MultiProvider;
+  supportedChains: ReadonlySet<string>;
   registry: ReturnType<typeof getRegistry>;
-  registryUris: string[];
   registryWarpDeployConfigMap: Record<
     string,
     WarpRouteDeployConfigMailboxRequired
   >;
-  warpConfigGetterInputs: Awaited<ReturnType<typeof getWarpConfigGetterInputs>>;
+  warpConfigGetterInputs: WarpConfigGetterInputs;
   warpRouteIds: string[];
 }) {
   const loadResults = await Promise.all(
@@ -644,7 +405,7 @@ async function getWarpConfigsToCheck({
                   getterInputsMultiProvider,
                   envConfig,
                   warpRouteId,
-                  registryUris,
+                  [DEFAULT_REGISTRY_URI],
                   false,
                   warpConfigGetterInputs,
                 )
@@ -656,10 +417,11 @@ async function getWarpConfigsToCheck({
           ...warpCoreConfig.tokens.map((token) => token.chainName),
         ]);
         const unsupportedChains = Array.from(requiredChains).filter(
-          (chain) => !envConfig.supportedChainNames.includes(chain),
+          (chain) => !supportedChains.has(chain),
         );
 
         return {
+          requiredChains,
           unsupportedChains,
           warpCoreConfig,
           warpDeployConfig,
@@ -676,11 +438,8 @@ async function getWarpConfigsToCheck({
 
   const routesWithUnsupportedChains: string[] = [];
   const failedWarpRouteConfigLoads: string[] = [];
-  const warpDeployConfigMap: Record<
-    string,
-    WarpRouteDeployConfigMailboxRequired
-  > = {};
-  const warpCoreConfigMap: Record<string, WarpCoreConfig> = {};
+  const routes: WarpRouteToCheck[] = [];
+  const warpConfigChains = new Set<ChainName>();
 
   for (const result of loadResults) {
     if ('error' in result) {
@@ -700,29 +459,16 @@ async function getWarpConfigsToCheck({
       continue;
     }
 
-    warpDeployConfigMap[result.warpRouteId] = result.warpDeployConfig;
-    warpCoreConfigMap[result.warpRouteId] = result.warpCoreConfig;
+    routes.push(result);
+    for (const chain of result.requiredChains) warpConfigChains.add(chain);
   }
 
   return {
     failedWarpRouteConfigLoads,
     routesWithUnsupportedChains,
-    warpCoreConfigMap,
-    warpDeployConfigMap,
+    routes,
+    warpConfigChains,
   };
-}
-
-async function isTestnetRoute(
-  registry: ReturnType<typeof getRegistry>,
-  warpRouteConfig: WarpRouteDeployConfigMailboxRequired,
-) {
-  for (const chain of Object.keys(warpRouteConfig)) {
-    const chainMetadata = await registry.getChainMetadata(chain);
-    if (chainMetadata?.isTestnet) {
-      return true;
-    }
-  }
-  return false;
 }
 
 // Pushes 1/0 per attempted route, each in its own route_key group, so it

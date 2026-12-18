@@ -1,4 +1,4 @@
-import { IRegistry } from '@hyperlane-xyz/registry';
+import type { ChainAddresses, IRegistry } from '@hyperlane-xyz/registry';
 import { getRegistry } from '@hyperlane-xyz/registry/fs';
 import {
   ChainMap,
@@ -212,48 +212,31 @@ export async function getWarpDeployConfigFromMergedRegistry(
   const warpRoute = await registry.getWarpDeployConfig(warpRouteId);
   assert(warpRoute, `Warp route Config not found for ${warpRouteId}`);
 
-  return populateWarpRouteMailboxAddresses(warpRoute, registry);
+  return populateWarpRouteMailboxAddresses(warpRoute, (chain) =>
+    registry.getChainAddresses(chain),
+  );
 }
 
-/**
- * Retrieves all Warp configurations for the specified Warp route ID by fetching it from the MergedRegistry
- * Also, populates their mailbox
- * Will return in the form { [warRouteId]: { ...config } }
- */
+// The checker already loads all addresses for its ICA app. Resolving each
+// missing mailbox through MergedRegistry would merge the full map per leg.
 export async function getWarpConfigMapFromMergedRegistry(
-  registryUris: string[],
+  registry: IRegistry,
+  addresses: ChainMap<ChainAddresses>,
 ): Promise<Record<string, WarpRouteDeployConfigMailboxRequired>> {
-  const registry = getRegistry({
-    registryUris,
-    enableProxy: true,
-  });
-  const warpRouteMap = await registry.getWarpDeployConfigs();
-  assert(
-    warpRouteMap,
-    `Warp route Configs not found for registry URIs: ${registryUris.join(
-      ', ',
-    )}`,
-  );
   return promiseObjAll(
-    objMap(warpRouteMap, async (_, warpRouteConfig) =>
-      populateWarpRouteMailboxAddresses(warpRouteConfig, registry),
+    objMap(await registry.getWarpDeployConfigs(), (_, config) =>
+      populateWarpRouteMailboxAddresses(config, (chain) => addresses[chain]),
     ),
   );
 }
 
-/**
- * Populates warp route configuration by filling in mailbox addresses for each chain entry
- * @param warpRoute The warp route configuration
- * @param registry The registry to fetch chain addresses from if needed
- * @returns Populated configuration with mailbox addresses for all chains
- */
 async function populateWarpRouteMailboxAddresses(
   warpRoute: WarpRouteDeployConfig,
-  registry: IRegistry,
+  getChainAddresses: IRegistry['getChainAddresses'],
 ): Promise<WarpRouteDeployConfigMailboxRequired> {
   const mailboxPromises = objMap(warpRoute, async (chainName, config) => {
     const mailbox =
-      config.mailbox || (await registry.getChainAddresses(chainName))?.mailbox;
+      config.mailbox || (await getChainAddresses(chainName))?.mailbox;
 
     assert(mailbox, `Mailbox not found for ${chainName}`);
 
