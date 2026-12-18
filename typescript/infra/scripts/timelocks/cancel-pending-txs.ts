@@ -27,6 +27,7 @@ async function main() {
     process.exit(1);
   }
 
+  const timelocks = getGovernanceTimelocks(governanceType, purpose, chains);
   const envConfig = getEnvironmentConfig('mainnet3');
   const multiProvider = await envConfig.getMultiProvider(
     Contexts.Hyperlane,
@@ -35,11 +36,7 @@ async function main() {
     chains,
   );
 
-  await cancelAllTimelockTxs(
-    chains,
-    getGovernanceTimelocks(governanceType, purpose),
-    multiProvider,
-  );
+  await cancelAllTimelockTxs(chains, timelocks, multiProvider);
 }
 
 main()

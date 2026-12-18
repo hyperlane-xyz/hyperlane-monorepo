@@ -38,14 +38,6 @@ async function main() {
     process.exit(1);
   }
 
-  const envConfig = getEnvironmentConfig('mainnet3');
-  const multiProvider = await envConfig.getMultiProvider(
-    Contexts.Hyperlane,
-    Role.Deployer,
-    true,
-    [chain],
-  );
-
   const timelocks = getGovernanceTimelocks(governanceType, purpose);
 
   const currentChainTimelock = timelocks[chain];
@@ -54,7 +46,21 @@ async function main() {
     process.exit(1);
   }
 
-  await deleteTimelockTx(chain, currentChainTimelock, tx, multiProvider);
+  const envConfig = getEnvironmentConfig('mainnet3');
+  const multiProvider = await envConfig.getMultiProvider(
+    Contexts.Hyperlane,
+    Role.Deployer,
+    true,
+    [chain],
+  );
+
+  const cancelled = await deleteTimelockTx(
+    chain,
+    currentChainTimelock,
+    tx,
+    multiProvider,
+  );
+  if (!cancelled) throw new Error(`Operation ${tx} is not pending on ${chain}`);
 }
 
 main()

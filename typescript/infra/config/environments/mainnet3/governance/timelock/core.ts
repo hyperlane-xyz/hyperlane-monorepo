@@ -5,6 +5,7 @@ import {
   Address,
   assert,
   eqAddressEvm,
+  isAddressEvm,
   isEmptyAddress,
   isValidAddressEvm,
 } from '@hyperlane-xyz/utils';
@@ -24,7 +25,7 @@ export enum TimelockPurpose {
 
 const address = z
   .string()
-  .refine((a) => isValidAddressEvm(a) && !isEmptyAddress(a));
+  .refine((a) => isAddressEvm(a) && isValidAddressEvm(a) && !isEmptyAddress(a));
 
 // Deployed controller facts shared with Heimdall. Importing a controller
 // does not assign it any targets or change a chain's current owners.

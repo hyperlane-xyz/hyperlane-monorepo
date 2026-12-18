@@ -1,5 +1,5 @@
 import { ChainMap, ChainName } from '@hyperlane-xyz/sdk';
-import { Address } from '@hyperlane-xyz/utils';
+import { Address, assert } from '@hyperlane-xyz/utils';
 
 import { GovernanceType } from '../../../../src/governanceTypes.js';
 
@@ -35,9 +35,10 @@ import { regularTimelocks } from './timelock/regular.js';
 export function getGovernanceTimelocks(
   governanceType: GovernanceType,
   purpose = TimelockPurpose.Governance,
+  requestedChains: ChainName[] = [],
 ): ChainMap<Address> {
   if (purpose !== TimelockPurpose.Governance) {
-    return Object.fromEntries(
+    const controllers = Object.fromEntries(
       coreTimelocks
         .filter(
           (entry) =>
@@ -46,6 +47,13 @@ export function getGovernanceTimelocks(
         )
         .map(({ chain, address }) => [chain, address]),
     );
+    for (const chain of requestedChains) {
+      assert(
+        controllers[chain],
+        `No ${governanceType} ${purpose} timelock on ${chain}`,
+      );
+    }
+    return controllers;
   }
   switch (governanceType) {
     case GovernanceType.Regular:

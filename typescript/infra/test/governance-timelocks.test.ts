@@ -1,5 +1,8 @@
 import { expect } from 'chai';
-import { constants } from 'ethers';
+import { constants, providers, Wallet, utils } from 'ethers';
+import sinon from 'sinon';
+import { EvmTimelockReader, MultiProvider } from '@hyperlane-xyz/sdk';
+import { cancelAllTimelockTxs } from '../src/utils/timelock.js';
 import yargs from 'yargs';
 
 import {
@@ -52,6 +55,22 @@ describe('core controller selection', () => {
     ).not.to.have.property('arbitrum');
   });
 
+  it('rejects an incomplete explicit selection before acting on any chain', () => {
+    expect(() =>
+      getGovernanceTimelocks(
+        GovernanceType.Regular,
+        TimelockPurpose.CoreUpgrade,
+        ['arbitrum'],
+      ),
+    ).to.throw('arbitrum');
+    expect(() =>
+      getGovernanceTimelocks(aw, TimelockPurpose.CoreUpgrade, [
+        'arbitrum',
+        'base',
+      ]),
+    ).to.throw('base');
+  });
+
   it('looks up controllers by destination and address', async () => {
     expect(findCoreTimelock('base', upgrade)).to.equal(undefined);
     expect(findCoreTimelock('arbitrum', upgrade.toLowerCase())).to.include({
@@ -79,6 +98,9 @@ describe('core controller selection', () => {
     };
     expect(parseCoreTimelocks([first, second])).to.have.length(2);
     expect(() =>
+      parseCoreTimelocks([first, { ...second, address: upgrade.slice(2) }]),
+    ).to.throw();
+    expect(() =>
       parseCoreTimelocks([
         first,
         { ...second, address: upgrade.toLowerCase() },
@@ -96,5 +118,41 @@ describe('core controller selection', () => {
     expect(() =>
       parseCoreTimelocks([{ ...second, proposers: [constants.AddressZero] }]),
     ).to.throw();
+  });
+});
+
+describe('bulk cancellation', () => {
+  afterEach(() => sinon.restore());
+  it('rechecks all discovered IDs even if the first is inactive, without execution reads', async () => {
+    const provider = new providers.JsonRpcProvider();
+    const mp = MultiProvider.createTestMultiProvider({
+      provider,
+      signer: Wallet.createRandom().connect(provider),
+    });
+    const address = '0x1111111111111111111111111111111111111111';
+    const ids = [utils.id('first'), utils.id('second')];
+    const scheduled: Awaited<
+      ReturnType<EvmTimelockReader['getPendingScheduledOperations']>
+    > = {};
+    for (const id of ids)
+      scheduled[id] = {
+        id,
+        delay: 1,
+        predecessor: constants.HashZero,
+        salt: id,
+        data: [{ to: address, data: '0x' }],
+      };
+    sinon
+      .stub(EvmTimelockReader.prototype, 'getPendingScheduledOperations')
+      .resolves(scheduled);
+    const ready = sinon
+      .stub(EvmTimelockReader.prototype, 'getReadyOperationIds')
+      .resolves(new Set());
+    const calls = sinon.stub(provider, 'call').resolves(constants.HashZero);
+    await cancelAllTimelockTxs(['test1'], { test1: address }, mp);
+    expect(ready.called).to.equal(false);
+    expect(
+      calls.getCalls().map((c) => String(c.args[0].data).slice(-64)),
+    ).to.deep.equal(ids.map((id) => id.slice(2)));
   });
 });

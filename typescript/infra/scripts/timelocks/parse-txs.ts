@@ -29,10 +29,8 @@ async function main() {
     withChains(yargs(process.argv.slice(2))),
   ).argv;
 
-  const timelocks = getGovernanceTimelocks(governanceType, purpose);
-  const timelockChains = Object.keys(timelocks);
-
-  const chainsToCheck = chains || timelockChains;
+  const timelocks = getGovernanceTimelocks(governanceType, purpose, chains);
+  const chainsToCheck = chains ?? Object.keys(timelocks);
   if (chainsToCheck.length === 0) {
     rootLogger.error('No chains provided');
     process.exit(1);
