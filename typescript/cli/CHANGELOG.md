@@ -1,5 +1,13 @@
 # @hyperlane-xyz/cli
 
+## 46.1.0
+
+### Patch Changes
+
+- a4ca589: Loaded chain metadata once per command so both providers used the same registry snapshot.
+- 9841950: Removed redundant registry lookups when loading a warp route by its full ID.
+- 88daf77: Resolved a warp route once during `warp check` and reused its core and deployment configs for chain selection.
+
 ## 46.0.0
 
 ### Minor Changes
