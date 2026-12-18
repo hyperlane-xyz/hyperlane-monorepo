@@ -13,6 +13,7 @@ pub use payload::{
 pub use transaction::{DropReason as TransactionDropReason, TransactionStatus, TransactionUuid};
 
 mod adapter;
+pub mod attempt_snapshot;
 mod dispatcher;
 mod error;
 mod payload;
