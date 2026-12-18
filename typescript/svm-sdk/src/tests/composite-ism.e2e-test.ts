@@ -1109,8 +1109,8 @@ describe('SVM Composite ISM E2E Tests', function () {
     // 100,000 tokens at 18 decimals, above u64::MAX (~1.8e19).
     const THRESHOLD = '100000000000000000000000';
     const VERIFY_COMPUTE_UNITS = 200_000;
-    const VERIFY_IX_INDEX = 1n;
-    const VERIFY_REJECTED = 11n;
+    const VERIFY_IX_INDEX = 1;
+    const VERIFY_REJECTED = 11;
 
     let amountRoutingProgramId: Address;
 
@@ -1205,12 +1205,12 @@ describe('SVM Composite ISM E2E Tests', function () {
         `Expected an InstructionError, got ${stringifyObject(err, 'json')}`,
       );
       const [ixIndex, ixError] = err.InstructionError;
-      expect(BigInt(ixIndex)).to.equal(VERIFY_IX_INDEX);
+      expect(ixIndex).to.equal(VERIFY_IX_INDEX);
       assert(
         typeof ixError === 'object' && 'Custom' in ixError,
         `Expected a custom program error, got ${stringifyObject(ixError, 'json')}`,
       );
-      expect(BigInt(ixError.Custom)).to.equal(VERIFY_REJECTED);
+      expect(ixError.Custom).to.equal(VERIFY_REJECTED);
       expect(logs).to.include(
         `Program ${amountRoutingProgramId} failed: custom program error: 0xb`,
       );
