@@ -403,6 +403,25 @@ fn generic_events_are_deduplicated_without_rewriting_log_positions() -> Result<(
         vec![0, 0, 0]
     );
 
+    let dispatch = |byte| Event {
+        data: EventData::Dispatch(HyperlaneMessage {
+            body: vec![byte],
+            ..Default::default()
+        }),
+        ..event(7, 0)
+    };
+    let mut tied: Vec<_> = (0..16).map(dispatch).collect();
+    GenericSource::normalize_events(&mut tied);
+    let ids: Vec<_> = tied
+        .iter()
+        .filter_map(|event| match &event.data {
+            EventData::Dispatch(message) => Some(message.id()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 16);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+
     let delivery = |sequence, tx_index| Event {
         block_number: 9,
         block_hash: EthersH256::zero(),
