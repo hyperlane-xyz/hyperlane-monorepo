@@ -1601,3 +1601,30 @@ fn process_validator_announce_cmd(ctx: Context, cmd: ValidatorAnnounceCmd) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{EnvironmentArgs, Parser};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: EnvironmentArgs,
+    }
+
+    #[test]
+    fn environment_argument_rejects_legacy_devnet() {
+        let parse = |value: &str| {
+            TestCli::try_parse_from(["client", "--environment", value, "--environments-dir", "."])
+        };
+        for value in ["devnet", "DeVnEt"] {
+            let error = parse(value).err().expect("devnet should be rejected");
+            assert!(error
+                .to_string()
+                .contains("use --environment testnet4 for solanadevnet"));
+        }
+        for value in ["testnet4", "mainnet3", "local-e2e"] {
+            assert_eq!(parse(value).unwrap().args.environment, value);
+        }
+    }
+}
