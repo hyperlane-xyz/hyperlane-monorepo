@@ -18,7 +18,7 @@
       ]
     },
     "test:ci": {
-      "dependsOn": ["build", "^test:ci"]
+      "dependsOn": ["build", "^build"]
     },
     "test": {
       "dependsOn": ["build"]
