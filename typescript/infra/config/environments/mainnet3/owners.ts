@@ -1,5 +1,7 @@
 import { ChainMap, OwnableConfig } from '@hyperlane-xyz/sdk';
-import { Address } from '@hyperlane-xyz/utils';
+import { Address, mustGet } from '@hyperlane-xyz/utils';
+
+import { GovernanceType } from '../../../src/governanceTypes.js';
 
 import { ethereumChainNames } from './chains.js';
 import { awIcasLegacy } from './governance/ica/_awLegacy.js';
@@ -7,9 +9,18 @@ import { regularIcasLegacy } from './governance/ica/_regularLegacy.js';
 import { regularIcas } from './governance/ica/regular.js';
 import { awSafes } from './governance/safe/aw.js';
 import { regularSafes } from './governance/safe/regular.js';
+import { TimelockPurpose } from './governance/timelock/core.js';
+import { getGovernanceTimelocks } from './governance/utils.js';
 
+// Explicit activation. Predeploying another controller must not change ownership.
 export const upgradeTimelocks: ChainMap<Address | undefined> = {
-  arbitrum: '0xAC98b0cD1B64EA4fe133C6D2EDaf842cE5cF4b01',
+  arbitrum: mustGet(
+    getGovernanceTimelocks(
+      GovernanceType.AbacusWorks,
+      TimelockPurpose.CoreUpgrade,
+    ),
+    'arbitrum',
+  ),
 };
 
 export const timelocks: ChainMap<Address> = {

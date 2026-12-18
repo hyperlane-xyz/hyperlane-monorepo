@@ -10,7 +10,7 @@ import {
 } from '@hyperlane-xyz/utils';
 
 import { getGovernanceTimelocks } from '../../config/environments/mainnet3/governance/utils.js';
-import { withGovernanceType } from '../../src/governance.js';
+import { withTimelockPurpose } from '../../src/governance.js';
 import {
   GovernTransaction,
   GovernTransactionReader,
@@ -25,14 +25,12 @@ const environment = 'mainnet3';
 
 async function main() {
   configureRootLogger(LogFormat.Pretty, LogLevel.Info);
-  const { chains, governanceType } = await withGovernanceType(
+  const { chains, governanceType, purpose } = await withTimelockPurpose(
     withChains(yargs(process.argv.slice(2))),
   ).argv;
 
-  const timelocks = getGovernanceTimelocks(governanceType);
-  const timelockChains = Object.keys(timelocks);
-
-  const chainsToCheck = chains || timelockChains;
+  const timelocks = getGovernanceTimelocks(governanceType, purpose, chains);
+  const chainsToCheck = chains ?? Object.keys(timelocks);
   if (chainsToCheck.length === 0) {
     rootLogger.error('No chains provided');
     process.exit(1);
@@ -49,18 +47,20 @@ async function main() {
   );
 
   // Get the pending transactions for the relevant chains, for the chosen governance type
-  const pendingTxs = await getPendingTimelockTxs(
+  const { transactions: pendingTxs, failures } = await getPendingTimelockTxs(
     chainsToCheck,
     multiProvider,
     timelocks,
   );
   if (pendingTxs.length === 0) {
+    if (failures.length) throw new Error(failures.join('\n'));
     rootLogger.info(chalk.green('No pending transactions found!'));
     process.exit(0);
   }
 
   logTable(pendingTxs, [
     'chain',
+    'timelockAddress',
     'id',
     'predecessorId',
     'salt',
@@ -99,7 +99,7 @@ async function main() {
 
   processGovernorReaderResult(
     chainResultEntries,
-    reader.errors,
+    [...reader.errors, ...failures],
     'timelock-tx-parse-result',
   );
 }

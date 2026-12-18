@@ -4,6 +4,10 @@ import { ChainName } from '@hyperlane-xyz/sdk';
 import { Address, eqAddressEvm } from '@hyperlane-xyz/utils';
 
 import {
+  findCoreTimelock,
+  TimelockPurpose,
+} from '../config/environments/mainnet3/governance/timelock/core.js';
+import {
   getGovernanceIcas,
   getGovernanceSafes,
   getGovernanceTimelocks,
@@ -36,6 +40,14 @@ export function withGovernanceType<T>(args: Argv<T>) {
   });
 }
 
+export function withTimelockPurpose<T>(args: Argv<T>) {
+  return withGovernanceType(args).option('purpose', {
+    choices: Object.values(TimelockPurpose),
+    default: TimelockPurpose.Governance,
+    description: 'Select one controller per chain for this governance identity',
+  });
+}
+
 export async function determineGovernanceType(
   chain: ChainName,
   address: Address,
@@ -51,6 +63,10 @@ export async function determineGovernanceType(
       governanceType: GovernanceType.AbacusWorks,
     };
   }
+
+  const core = findCoreTimelock(chain, address);
+  if (core)
+    return { ownerType: Owner.TIMELOCK, governanceType: core.governanceType };
 
   for (const governanceType of Object.values(GovernanceType)) {
     const icas = getGovernanceIcas(governanceType);
