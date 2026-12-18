@@ -24,8 +24,8 @@ export const HYPERLANE_SVM_PROGRAM_METADATA = {
     sha256: 'ec963b4f0128deb0209f35dbf42d330dd86c12550e45d2520a2dc49671d8ec9f',
   },
   compositeIsm: {
-    byteLength: 278592,
-    sha256: '5a18c17595cae079f7084726ec2654a9d219ded06ab723b296a8a8420c7a6d86',
+    byteLength: 278472,
+    sha256: '1ada30acbff5a808b4518959612f744ae1ec46f35caf5b10a3001a819d8781fb',
   },
   validatorAnnounce: {
     byteLength: 130008,
