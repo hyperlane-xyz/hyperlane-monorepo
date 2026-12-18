@@ -113,7 +113,7 @@ fn opt_in_body_matching_preserves_nested_ica_payout_coverage_and_removal() {
             .position(|bytes| bytes == &listed.as_bytes()[12..]),
         Some(337)
     );
-    let old = AddressBlacklist::new(vec![listed.as_bytes()[12..].to_vec()]);
+    let old = AddressBlacklist::new(vec![listed.as_bytes()[12..].to_vec()]).unwrap();
     assert!(old.find_blacklisted_address(&msg).is_some());
 
     let address_only = json!([address_rule(EVM_ADDRESS)]);

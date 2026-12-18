@@ -1022,7 +1022,7 @@ async fn destination_outcomes_attribute_loader_decisions_once() {
         address_blacklisted.body = b"blocked".to_vec();
         add_db_entry(&db, &address_blacklisted, 0);
         loader.filters.address_blacklist =
-            Arc::new(AddressBlacklist::new(vec![b"blocked".to_vec()]));
+            Arc::new(AddressBlacklist::new(vec![b"blocked".to_vec()]).unwrap());
         point_destination_scan_at(&mut loader, nonce);
         assert!(loader.try_load_destination(0).await.unwrap());
         loader.filters.address_blacklist = Arc::new(AddressBlacklist::default());
