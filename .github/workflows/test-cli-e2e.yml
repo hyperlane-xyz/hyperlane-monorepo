@@ -433,6 +433,7 @@ jobs:
           - warp-cc-evm-svm-1
           - warp-cc-evm-svm-2
           - warp-deploy
+          - warp-rate-limited-evm-svm
           - warp-send
           - warp-send-evm-svm
     steps:

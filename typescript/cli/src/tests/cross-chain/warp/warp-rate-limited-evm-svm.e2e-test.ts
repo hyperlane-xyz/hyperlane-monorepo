@@ -3,12 +3,11 @@
 // (rust/sealevel/programs/ism/composite-ism/src/verify.rs): an 18-decimal EVM
 // collateral <-> 9-decimal SVM synthetic route (scale 1e9) delivers amounts
 // above u64::MAX message units, and the capacity is still enforced.
-// Intentionally NOT in the CI matrix.
 import fs from 'fs';
 import path from 'path';
 
 import { Connection, Keypair, PublicKey } from '@solana/web3.js';
-import { address } from '@solana/kit';
+import { type Address, address } from '@solana/kit';
 import { expect } from 'chai';
 import { Wallet, providers } from 'ethers';
 import { type StartedTestContainer } from 'testcontainers';
@@ -19,6 +18,8 @@ import {
   SealevelSigner,
   createRpc,
   deriveSyntheticMintPda,
+  fetchCompositeIsmStorageAccount,
+  getUpdateCompositeIsmConfigInstruction,
 } from '@hyperlane-xyz/sealevel-sdk';
 import {
   type SolanaTestValidator,
@@ -88,8 +89,8 @@ const TEST_TIMEOUT_MS = 600_000;
 
 // 1,000,000 tokens in 18-decimal message units.
 const MAX_CAPACITY = '1000000000000000000000000';
-// Covers 19 + 238,464 + 800,000 tokens on top of deployToken's initial supply.
-const EXTRA_COLLATERAL = '1100000000000000000000000';
+// Covers 19 + 238,464 + 1,000,001 tokens on top of deployToken's initial supply.
+const EXTRA_COLLATERAL = '1300000000000000000000000';
 const SVM_SCALE = 1_000_000_000;
 const PROCESS_COMPUTE_UNITS = 1_400_000;
 const EMPTY_METADATA = new Uint8Array();
@@ -119,9 +120,6 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
   let svmRouter: string;
   let svmMintPda: Awaited<ReturnType<typeof deriveSyntheticMintPda>>;
   let compositeIsmAddress: string;
-  // Must differ from the process-tx payer: dynamic handle account metas may
-  // not alias the payer (mirrors the relayer's sanitize_dynamic_accounts).
-  const svmRecipient = Keypair.generate().publicKey;
 
   const svmRpc = createRpc(SVM_METADATA.rpcUrl);
   const svmConnection = new Connection(SVM_METADATA.rpcUrl, 'confirmed');
@@ -153,15 +151,24 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     SVM_KEY,
   ];
 
+  // Must differ from the process-tx payer: dynamic handle account metas may
+  // not alias the payer (mirrors the relayer's sanitize_dynamic_accounts).
+  function newSvmRecipient(): PublicKey {
+    return Keypair.generate().publicKey;
+  }
+
   /** Sends via `hyperlane warp send` and returns the dispatched message bytes. */
-  async function sendEvmToSvm(amount: string): Promise<Uint8Array> {
+  async function sendEvmToSvm(
+    amount: string,
+    recipient: PublicKey,
+  ): Promise<Uint8Array> {
     const output = await warpCommands
       .sendRaw({
         origin: EVM_CHAIN,
         destination: SVM_CHAIN,
         warpRouteId: WARP_ROUTE_ID,
         amount,
-        recipient: svmRecipient.toBase58(),
+        recipient: recipient.toBase58(),
         quick: true,
         skipValidation: true,
         extraArgs: bothKeys,
@@ -217,11 +224,27 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     ).to.not.equal(null);
   }
 
-  async function recipientBalance(): Promise<string> {
+  async function recipientTokenAccounts(recipient: PublicKey) {
     const { value: accounts } = await svmConnection.getTokenAccountsByOwner(
-      svmRecipient,
+      recipient,
       { mint: new PublicKey(svmMintPda.address) },
     );
+    return accounts;
+  }
+
+  async function rateLimitedRoot(ismProgram: Address) {
+    const storage = await fetchCompositeIsmStorageAccount(svmRpc, ismProgram);
+    assert(storage, `Missing composite ISM storage for ${ismProgram}`);
+    const { root } = storage;
+    assert(
+      root?.kind === 'rateLimited',
+      `Expected a rateLimited root in composite ISM ${ismProgram}`,
+    );
+    return root;
+  }
+
+  async function recipientBalance(recipient: PublicKey): Promise<string> {
+    const accounts = await recipientTokenAccounts(recipient);
     expect(accounts).to.have.lengthOf(1);
     const [account] = accounts;
     const { value } = await svmConnection.getTokenAccountBalance(
@@ -234,10 +257,14 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     const { programs, cleanup } = getPreloadedPrograms([]);
     svmProgramCleanup = cleanup;
 
-    [evmNode, svmNode] = await Promise.all([
+    const [evmResult, svmResult] = await Promise.allSettled([
       runEvmNode(EVM_METADATA),
       runSolanaNode(SVM_METADATA, programs),
     ]);
+    if (evmResult.status === 'fulfilled') evmNode = evmResult.value;
+    if (svmResult.status === 'fulfilled') svmNode = svmResult.value;
+    if (evmResult.status === 'rejected') throw evmResult.reason;
+    if (svmResult.status === 'rejected') throw svmResult.reason;
 
     svmSigner = await SealevelSigner.connectWithSigner(SVM_METADATA, SVM_KEY);
     await airdropSol(svmRpc, svmSigner.getSignerAddress(), 50_000_000_000n);
@@ -249,10 +276,10 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     svmCore.setCoreInputPath(
       CORE_READ_CONFIG_PATH_BY_PROTOCOL.sealevel.CHAIN_NAME_1,
     );
-    [evmCoreAddresses] = await Promise.all([
-      evmCore.deployOrUseExistingCore(EVM_KEY),
-      svmCore.deploy(SVM_KEY),
-    ]);
+    await Promise.all([evmCore.deploy(EVM_KEY), svmCore.deploy(SVM_KEY)]);
+    evmCoreAddresses = readYamlOrJson<ChainAddresses>(
+      CORE_ADDRESSES_PATH_BY_PROTOCOL.ethereum.CHAIN_NAME_2,
+    );
     svmCoreAddresses = readYamlOrJson<ChainAddresses>(
       CORE_ADDRESSES_PATH_BY_PROTOCOL.sealevel.CHAIN_NAME_1,
     );
@@ -343,30 +370,66 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     );
   });
 
-  beforeEach(function () {
+  beforeEach(async function () {
     fs.cpSync(WARP_ROUTE_SNAPSHOT_DIR, WARP_ROUTE_REGISTRY_DIR, {
       recursive: true,
     });
+
+    // UpdateConfig normalizes rateLimited nodes to a full bucket
+    // (filled_level = max_capacity, last_updated = 0), so re-sending the
+    // stored root resets the limiter without changing the config.
+    const ismProgram = address(compositeIsmAddress);
+    const root = await rateLimitedRoot(ismProgram);
+    rootLogger.info(
+      `Composite ISM filledLevel before reset: ${root.filledLevel}`,
+    );
+    await svmSigner.send({
+      instructions: [
+        await getUpdateCompositeIsmConfigInstruction(
+          ismProgram,
+          svmSigner.signer,
+          root,
+        ),
+      ],
+    });
+    const reset = await rateLimitedRoot(ismProgram);
+    rootLogger.info(
+      `Composite ISM filledLevel after reset: ${reset.filledLevel}`,
+    );
+    expect(reset.maxCapacity).to.equal(BigInt(MAX_CAPACITY));
+    expect(reset.filledLevel).to.equal(reset.maxCapacity);
   });
 
   after(async function () {
-    await Promise.all([evmNode?.stop(), svmNode?.stop()]);
-    svmProgramCleanup?.();
-    fs.rmSync(WARP_ROUTE_SNAPSHOT_DIR, { recursive: true, force: true });
+    try {
+      const stops = await Promise.allSettled([
+        evmNode?.stop(),
+        svmNode?.stop(),
+      ]);
+      for (const stop of stops) {
+        if (stop.status === 'rejected') throw stop.reason;
+      }
+    } finally {
+      svmProgramCleanup?.();
+      fs.rmSync(WARP_ROUTE_SNAPSHOT_DIR, { recursive: true, force: true });
+    }
   });
 
   it('delivers 19 tokens (19000000000000000000 message units, above u64::MAX)', async function () {
-    await deliver(await sendEvmToSvm('19000000000000000000'));
-    expect(await recipientBalance()).to.equal('19000000000');
+    const recipient = newSvmRecipient();
+    await deliver(await sendEvmToSvm('19000000000000000000', recipient));
+    expect(await recipientBalance(recipient)).to.equal('19000000000');
   });
 
   it('delivers 238,464 tokens (238464000000000000000000 message units)', async function () {
-    await deliver(await sendEvmToSvm('238464000000000000000000'));
-    expect(await recipientBalance()).to.equal('238483000000000');
+    const recipient = newSvmRecipient();
+    await deliver(await sendEvmToSvm('238464000000000000000000', recipient));
+    expect(await recipientBalance(recipient)).to.equal('238464000000000');
   });
 
-  it('rejects 800,000 tokens over the remaining capacity with RateLimitExceeded', async function () {
-    const message = await sendEvmToSvm('800000000000000000000000');
+  it('rejects 1,000,001 tokens (above the 1,000,000-token cap) with RateLimitExceeded', async function () {
+    const recipient = newSvmRecipient();
+    const message = await sendEvmToSvm('1000001000000000000000000', recipient);
     const { instruction, ism, processedMessagePda } =
       await buildProcess(message);
 
@@ -377,7 +440,7 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
       computeUnits: PROCESS_COMPUTE_UNITS,
     });
     rootLogger.info(
-      `Mailbox process simulation for 800,000 tokens: err=${stringifyRpcValue(err)} logs=${stringifyRpcValue(logs)}`,
+      `Mailbox process simulation for 1,000,001 tokens: err=${stringifyRpcValue(err)} logs=${stringifyRpcValue(logs)}`,
     );
     assert(
       err !== null && typeof err === 'object' && 'InstructionError' in err,
@@ -397,6 +460,6 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
     expect(
       await svmConnection.getAccountInfo(new PublicKey(processedMessagePda)),
     ).to.equal(null);
-    expect(await recipientBalance()).to.equal('238483000000000');
+    expect(await recipientTokenAccounts(recipient)).to.have.lengthOf(0);
   });
 });
