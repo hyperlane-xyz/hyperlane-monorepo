@@ -11,9 +11,9 @@ import { parseMessage } from '@hyperlane-xyz/utils';
 
 import type { CcipApp } from '../http.js';
 import {
-  ABI_ROUTE_OPTIONS,
-  type AbiRoute,
   createAbiHandler,
+  registerAbiRoutes,
+  originTxHint,
 } from '../utils/abiHandler.js';
 import {
   PrometheusMetrics,
@@ -74,36 +74,15 @@ class CCTPService extends BaseService {
   }
 
   registerRoutes(app: CcipApp, prefix: string): void {
-    // CCIP-read spec: GET /getCCTPAttestation/:sender/:callData.json
-    app.get<AbiRoute>(
-      `${prefix}/getCctpAttestation/:sender/:callData.json`,
-      ABI_ROUTE_OPTIONS,
+    registerAbiRoutes(
+      app,
+      `${prefix}/getCctpAttestation`,
       createAbiHandler(
         CctpService__factory,
         'getCCTPAttestation',
-        (message: string, logger: Logger) =>
-          this.getCCTPAttestation(message, undefined, logger),
+        (message, logger, request) =>
+          this.getCCTPAttestation(message, originTxHint(request), logger),
       ),
-    );
-
-    // CCIP-read spec: POST /getCctpAttestation
-    app.post<AbiRoute>(
-      `${prefix}/getCctpAttestation`,
-      ABI_ROUTE_OPTIONS,
-      async (request, reply) => {
-        const rawTxHash = request.body?.origin_tx_hash;
-        const originTxHash =
-          typeof rawTxHash === 'string' &&
-          ethers.utils.isHexString(rawTxHash, 32)
-            ? rawTxHash
-            : undefined;
-        return createAbiHandler(
-          CctpService__factory,
-          'getCCTPAttestation',
-          (message: string, logger: Logger) =>
-            this.getCCTPAttestation(message, originTxHash, logger),
-        )(request, reply);
-      },
     );
   }
 

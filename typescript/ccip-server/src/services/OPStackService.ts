@@ -7,11 +7,7 @@ import { z } from 'zod';
 import { OpL2toL1Service__factory } from '@hyperlane-xyz/core';
 
 import type { CcipApp } from '../http.js';
-import {
-  ABI_ROUTE_OPTIONS,
-  type AbiRoute,
-  createAbiHandler,
-} from '../utils/abiHandler.js';
+import { createAbiHandler, registerAbiRoutes } from '../utils/abiHandler.js';
 
 import { BaseService, ServiceConfig } from './BaseService.js';
 import { HyperlaneService } from './HyperlaneService.js';
@@ -88,43 +84,18 @@ export class OPStackService extends BaseService {
   }
 
   registerRoutes(app: CcipApp, prefix: string): void {
-    // CCIP-read spec: GET /getWithdrawalProof/:sender/:callData.json
-    app.get<AbiRoute>(
-      `${prefix}/getWithdrawalProof/:sender/:callData.json`,
-      ABI_ROUTE_OPTIONS,
-      createAbiHandler(
-        OpL2toL1Service__factory,
-        'getWithdrawalProof',
-        this.getWithdrawalProof.bind(this),
-      ),
-    );
-
-    // CCIP-read spec: POST /getWithdrawalProof
-    app.post<AbiRoute>(
+    registerAbiRoutes(
+      app,
       `${prefix}/getWithdrawalProof`,
-      ABI_ROUTE_OPTIONS,
       createAbiHandler(
         OpL2toL1Service__factory,
         'getWithdrawalProof',
         this.getWithdrawalProof.bind(this),
       ),
     );
-
-    // CCIP-read spec: GET /getFinalizeWithdrawalTx/:sender/:callData.json
-    app.get<AbiRoute>(
-      `${prefix}/getFinalizeWithdrawalTx/:sender/:callData.json`,
-      ABI_ROUTE_OPTIONS,
-      createAbiHandler(
-        OpL2toL1Service__factory,
-        'getFinalizeWithdrawalTx',
-        this.getFinalizeWithdrawalTx.bind(this),
-      ),
-    );
-
-    // CCIP-read spec: POST /getFinalizeWithdrawalTx
-    app.post<AbiRoute>(
+    registerAbiRoutes(
+      app,
       `${prefix}/getFinalizeWithdrawalTx`,
-      ABI_ROUTE_OPTIONS,
       createAbiHandler(
         OpL2toL1Service__factory,
         'getFinalizeWithdrawalTx',
@@ -180,7 +151,7 @@ export class OPStackService extends BaseService {
    * @param logger Logger for request context
    * @returns The encoded
    */
-  async getWithdrawalProof([message]: ethers.utils.Result, logger: Logger) {
+  async getWithdrawalProof(message: string, logger: Logger) {
     const log = this.addLoggerServiceContext(logger);
     log.info('getWithdrawalProof');
     const [withdrawal, proof] = await this.getWithdrawalAndProofFromMessage(
@@ -216,10 +187,7 @@ export class OPStackService extends BaseService {
    * @param logger Logger for request context
    * @returns The encoded
    */
-  async getFinalizeWithdrawalTx(
-    [message]: ethers.utils.Result,
-    logger: Logger,
-  ) {
+  async getFinalizeWithdrawalTx(message: string, logger: Logger) {
     const log = this.addLoggerServiceContext(logger);
     log.info('getFinalizeWithdrawalTx');
     const [withdrawal] = await this.getWithdrawalAndProofFromMessage(
