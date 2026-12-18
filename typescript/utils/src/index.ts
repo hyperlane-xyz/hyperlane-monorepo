@@ -271,3 +271,5 @@ export {
   type TransactionSubmissionOptions,
   type TransactionSubmissionState,
 } from './transactionSubmission.js';
+
+export { reviewPackedMessage, type MessageReviewPolicy } from './messageReview.js';
