@@ -3,6 +3,7 @@ import chaiAsPromised from 'chai-as-promised';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { PassThrough } from 'stream';
 import sinon from 'sinon';
 
 import { TokenStandard, TokenType, TxSubmitterType } from '@hyperlane-xyz/sdk';
@@ -239,6 +240,11 @@ describe('warp check chain resolution', () => {
 
   function args(deployment: unknown) {
     const registry = {
+      listRegistryContent: sinon.stub().resolves({
+        deployments: {
+          warpRoutes: { 'ETH/arbitrum-ethereum': {}, [warpRouteId]: {} },
+        },
+      }),
       getWarpRoute: sinon.stub().resolves({ tokens }),
       getWarpDeployConfig: sinon.stub().resolves(deployment),
     };
@@ -258,6 +264,34 @@ describe('warp check chain resolution', () => {
       registry.getWarpDeployConfig.calledOnceWithExactly(warpRouteId),
     ).to.equal(true);
     expect(argv.context).to.have.property('resolvedWarpRouteId', warpRouteId);
+  });
+
+  it('prompts once for an ambiguous symbol and reads both configs for the selected route', async () => {
+    const argv = args({
+      base: { type: TokenType.native, mailbox: address, owner: address },
+    });
+    argv.warpRouteId = 'ETH';
+    const { registry } = argv.context;
+    const sandbox = sinon.createSandbox();
+    const selectSecond = sinon.spy(() => {
+      const input = new PassThrough();
+      // Give Inquirer one turn to load the choices, then press Down and Enter.
+      setImmediate(() => input.write('\x1b[B\r'));
+      return input;
+    });
+    try {
+      sandbox.stub(process, 'stdin').get(selectSecond);
+      sandbox.stub(process, 'stdout').value(new PassThrough());
+      await resolveChains(argv);
+    } finally {
+      sandbox.restore();
+    }
+    sinon.assert.calledOnce(selectSecond);
+    sinon.assert.calledOnceWithExactly(registry.getWarpRoute, warpRouteId);
+    sinon.assert.calledOnceWithExactly(
+      registry.getWarpDeployConfig,
+      warpRouteId,
+    );
   });
 
   it('uses unique core chains only for checks without a deployment', async () => {
