@@ -1,8 +1,8 @@
 warpRouteId: USDC/radix
 
 deployment:
-  imageTag: f18b00f-20261117-125013
-  imageDigest: sha256:df310dadc204b6cddbd4dff591fbcc6450bfd306e030d1c12b7315bd8083022b
+  imageTag: c5aca7e-20261218-162132
+  imageDigest: sha256:50b1b64df0146957af4a56808e9986c165f11ed8a36b6eba94ad1cdef2f5d8b5
   registryCommit: d36ac66ef726bdce6691d4ce4be8ab3dab39cb29
   swapsXyzApiKeySecret: mainnet3-swapsxyz-api-key
 

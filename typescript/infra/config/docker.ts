@@ -51,13 +51,13 @@ export const mainnetDockerTags: MainnetDockerTags = {
   validatorFastPath: '6fff9eb-20261218-153747',
   scraper: '6fff9eb-20261218-153747',
   // monorepo services
-  checkWarpDeploy: 'main',
-  validatorMonitor: '957cb09-20261021-152517',
+  checkWarpDeploy: 'c5aca7e-20261218-162111',
+  validatorMonitor: 'c5aca7e-20261218-162111',
   // standalone services
-  keyFunder: 'fa8c137-20261120-114705',
-  warpMonitor: '957cb09-20261021-152528',
-  rebalancer: '957cb09-20261021-152528',
-  scraperProxy: 'be87c48-20261218-114341',
+  keyFunder: 'c5aca7e-20261218-162132',
+  warpMonitor: 'c5aca7e-20261218-162132',
+  rebalancer: 'c5aca7e-20261218-162132',
+  scraperProxy: 'c5aca7e-20261218-162132',
   feeQuoting: '12d899d-20260325-184337',
 };
 
@@ -71,6 +71,6 @@ export const testnetDockerTags: BaseDockerTags = {
   validatorFastPath: '6fff9eb-20261218-153747',
   scraper: '6fff9eb-20261218-153747',
   // standalone services
-  keyFunder: '957cb09-20261021-152528',
-  scraperProxy: 'be87c48-20261218-114341',
+  keyFunder: 'c5aca7e-20261218-162132',
+  scraperProxy: 'c5aca7e-20261218-162132',
 };
