@@ -1,3 +1,22 @@
+## [4.1.0] - 2026-12-18
+
+* feat(scraper): persist confirmed Merkle tree frontiers (#10151)
+* feat(scraper): wake indexing on finalized Solana events (#10120)
+* fix(agents): address validator and scraper post-merge findings (#10210)
+* fix(agents): share one fallback client across ISM handles per destination (#10249)
+* fix(scraper): bound reconciliation scans and database concurrency (#10084)
+* fix(scraper): hold reconciliation permits through statement completion (#10091)
+* fix(scraper): index on the first wake-up per block (#10122)
+* fix(scraper): recover pruned checkpoints from finalized event history (#10208)
+* fix(scraper): retain checkpoints for custom confirmation windows (#10070)
+* fix(scraper): retry sequence gaps behind the indexed cursor (#10207)
+* fix(scraper): tighten confirmed Merkle reads and pagination (#10156)
+* fix: Coalesce removed log wakes by block hash (#10139)
+* perf(scraper): consume dispatch reconciliation pages in place (#10306)
+* perf(scraper): hash dispatches only to break event sort ties (#10303)
+* perf(scraper): move owned rows into near-head inserts (#10304)
+* refactor(agents): delete dead code and share relayer message filters (#10243)
+
 ## [4.0.0] - 2026-11-17
 
 * feat(scraper): add WebSocket event and confirmation wake-ups (#9975)
