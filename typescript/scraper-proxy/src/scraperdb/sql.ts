@@ -34,12 +34,13 @@ export interface SelectArgs {
   where?: BoolExp | null;
 }
 
+export const MAX_SELECT_LIMIT = 500;
+
 const MAX = {
   boolDepth: 8,
   boolPredicates: 100,
   distinctColumns: 3,
   inItems: 200,
-  limit: 500,
   offset: 5_000,
   orderColumns: 3,
 };
@@ -56,7 +57,7 @@ export function buildSelect(
     cursorWhere(cursor, values),
   ].filter(Boolean);
   return {
-    sql: `SELECT ${distinct(table, args.distinct_on)}${columns(table, args.columns)} FROM ${relation(table, source?.relation)}${filters.length ? ` WHERE ${filters.join(' AND ')}` : ''}${orderBy(table, orders, cursor)}${limit(args.limit ?? MAX.limit, values)}${offset(args.offset, values)}`,
+    sql: `SELECT ${distinct(table, args.distinct_on)}${columns(table, args.columns)} FROM ${relation(table, source?.relation)}${filters.length ? ` WHERE ${filters.join(' AND ')}` : ''}${orderBy(table, orders, cursor)}${limit(args.limit ?? MAX_SELECT_LIMIT, values)}${offset(args.offset, values)}`,
     values,
   };
 }
@@ -261,7 +262,7 @@ function bind(value: unknown, values: unknown[]): string {
 }
 
 function validate(table: TableName, args: SelectArgs) {
-  boundedInteger(args.limit, 'limit', MAX.limit);
+  boundedInteger(args.limit, 'limit', MAX_SELECT_LIMIT);
   boundedInteger(args.offset, 'offset', MAX.offset);
   boundedColumns(args.distinct_on?.length, 'distinct_on', MAX.distinctColumns);
   const orders = Array.isArray(args.order_by)
