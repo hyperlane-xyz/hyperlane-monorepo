@@ -320,28 +320,29 @@ export class HyperlaneRelayer {
   }
 
   protected async flushBacklog(): Promise<void> {
-    while (this.stopRelayingHandler) {
+    const handler = this.stopRelayingHandler;
+    while (handler && this.stopRelayingHandler === handler) {
       this.observer.onEvent?.({
         type: 'backlog',
         size: this.backlog.length,
       });
 
-      const backlogMsg = this.backlog.shift();
-
-      if (!backlogMsg) {
-        this.logger.trace('Backlog empty, waiting 1s');
-        await sleep(1000);
+      // Keep the usual 1s poll bound for new dispatches, but wake sooner
+      // for a due retry. Rotating delayed messages here starves the event loop.
+      const now = Date.now();
+      let waitMs = 1000;
+      const index = this.backlog.findIndex(({ lastAttempt, attempts }) => {
+        const remaining = lastAttempt + attempts * this.retryTimeout - now;
+        if (remaining <= 0) return true;
+        waitMs = Math.min(waitMs, remaining);
+        return false;
+      });
+      if (index === -1) {
+        await sleep(waitMs);
         continue;
       }
 
-      // linear backoff (attempts * retryTimeout)
-      const backoffTime =
-        backlogMsg.lastAttempt + backlogMsg.attempts * this.retryTimeout;
-      if (Date.now() < backoffTime) {
-        this.backlog.push(backlogMsg);
-        continue;
-      }
-
+      const [backlogMsg] = this.backlog.splice(index, 1);
       const { message, dispatchTx, attempts } = backlogMsg;
       const id = messageId(message);
       const parsed = parseMessage(message);
