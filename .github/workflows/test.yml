@@ -384,7 +384,8 @@ jobs:
         uses: ./.github/actions/checkout-registry
 
       - name: Unit Tests
-        run: pnpm run test:ci
+        # Bound CPU and memory use when many suites miss the cache together.
+        run: pnpm run test:ci --concurrency=3
         env:
           # Registry reads in infra tests use the authenticated GitHub API
           # rate limit instead of the shared unauthenticated one.

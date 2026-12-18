@@ -82,13 +82,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -qq -y libudev-dev pkg-config protobuf-compiler
 
-      # cargo-build-sbf keeps its pinned toolchain outside Cargo's target cache.
-      - name: Cache SBF platform tools
+      - name: Setup SBF platform tools
         if: startsWith(matrix.e2e-type, 'sealevel')
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/solana
-          key: sbf-platform-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/main/utils/run-locally/src/sealevel/solana.rs') }}
+        uses: ./.github/actions/setup-sbf
 
       # The harness reuses these dirs when populated and fills them on a miss.
       - name: Resolve Solana download versions
