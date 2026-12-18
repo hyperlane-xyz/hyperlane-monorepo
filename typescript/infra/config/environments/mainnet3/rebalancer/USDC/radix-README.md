@@ -25,6 +25,6 @@ refreshes their configuration and blocked message IDs every 10 minutes.
 It does not coordinate inventory reservations or recover external bridge orders.
 Denylist a rebalancer-owned message only after its funds settled another way.
 
-The image is pinned by digest to merged main at `f18b00f`. This config defaults
+The image is pinned by digest to merged main at `c5aca7e`. This config defaults
 to execution; force monitor-only explicitly for local validation. Local
 monitoring checks startup and proposals, not quotes, funding or settlement.
