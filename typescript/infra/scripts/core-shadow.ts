@@ -69,7 +69,8 @@ export function projectCoreShadow(
     const [routing, pausable] = defaultIsm.modules;
     assert(
       typeof routing !== 'string' &&
-        routing.type === IsmType.ROUTING &&
+        (routing.type === IsmType.ROUTING ||
+          routing.type === IsmType.INCREMENTAL_ROUTING) &&
         typeof pausable !== 'string' &&
         pausable.type === IsmType.PAUSABLE,
       `Expected routing and pausable ISMs on ${chain}`,

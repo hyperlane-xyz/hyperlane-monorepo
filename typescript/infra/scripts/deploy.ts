@@ -55,6 +55,8 @@ import {
   withModule,
   withWritePlan,
 } from './agent-utils.js';
+import { runCoreIsms } from './core-ism.js';
+import { coreSetupOption } from './keys/core-setup.js';
 import { coreShadowOption, readCoreShadow } from './core-shadow.js';
 import { getEnvironmentConfig, getHyperlaneCore } from './core-utils.js';
 
@@ -87,13 +89,23 @@ async function main() {
     concurrentDeploy,
     writePlan,
     coreShadow,
+    coreSetup,
   } = await withContext(
     withConcurrentDeploy(
       withWritePlan(
         withChains(withModule(withFork(withBuildArtifactPath(getArgs())))),
       ),
     ),
-  ).option('coreShadow', coreShadowOption).argv;
+  )
+    .option('coreShadow', coreShadowOption)
+    .option('coreSetup', coreSetupOption).argv;
+  if (coreSetup !== undefined) {
+    assert(!writePlan, 'Use --coreShadow for --writePlan');
+    return runCoreIsms(
+      { environment, module, chains, fork, coreSetup, coreShadow },
+      'stage',
+    );
+  }
   const envConfig = getEnvironmentConfig(environment);
 
   if (coreShadow !== undefined) {

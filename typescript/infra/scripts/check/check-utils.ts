@@ -44,6 +44,7 @@ import {
   withModule,
   withPushMetrics,
 } from '../agent-utils.js';
+import { coreSetupOption } from '../keys/core-setup.js';
 import { coreShadowOption, readCoreShadow } from '../core-shadow.js';
 import { getEnvironmentConfig } from '../core-utils.js';
 import { withRegistryUris } from '../github-utils.js';
@@ -72,26 +73,35 @@ export function getCheckDeployArgs() {
         'ICA router generation to check; governance ICAs always use v2 routers',
     })
     .option('coreShadow', coreShadowOption)
+    .option('coreSetup', coreSetupOption)
     .option('transactionsFile', {
       type: 'string',
       description:
         'Write prepared governance calls for review without submitting them',
     })
-    .check(({ govern, transactionsFile, coreShadow, fork, chains }) => {
-      if (
-        coreShadow !== undefined &&
-        (govern || transactionsFile !== undefined)
-      ) {
-        throw new Error('--coreShadow cannot govern or prepare transactions');
-      }
-      if (coreShadow !== undefined && fork && chains?.length) {
-        throw new Error('Select --fork or --chains with --coreShadow');
-      }
-      if (govern && transactionsFile) {
-        throw new Error('Use either --govern or --transactionsFile, not both');
-      }
-      return true;
-    });
+    .check(
+      ({ govern, transactionsFile, coreShadow, coreSetup, fork, chains }) => {
+        if (coreSetup !== undefined && (govern || coreShadow !== undefined))
+          throw new Error(
+            '--coreSetup only checks or exports calls. Do not combine with --govern or --coreShadow',
+          );
+        if (
+          coreShadow !== undefined &&
+          (govern || transactionsFile !== undefined)
+        ) {
+          throw new Error('--coreShadow cannot govern or prepare transactions');
+        }
+        if (coreShadow !== undefined && fork && chains?.length) {
+          throw new Error('Select --fork or --chains with --coreShadow');
+        }
+        if (govern && transactionsFile) {
+          throw new Error(
+            'Use either --govern or --transactionsFile, not both',
+          );
+        }
+        return true;
+      },
+    );
 }
 
 const ICA_ENABLED_MODULES = [Modules.INTERCHAIN_ACCOUNTS, Modules.HAAS];
