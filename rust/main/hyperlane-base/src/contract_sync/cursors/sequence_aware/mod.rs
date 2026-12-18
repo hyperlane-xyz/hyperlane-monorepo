@@ -1,12 +1,18 @@
-use std::ops::RangeInclusive;
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt::Debug,
+    ops::{RangeBounds, RangeInclusive},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use eyre::Result;
 
 use hyperlane_core::{
-    ChainCommunicationError, ContractSyncCursor, CursorAction, HyperlaneDomain,
-    HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta, SequenceAwareIndexer,
+    indexed_to_sequence_indexed_array, ChainCommunicationError, ContractSyncCursor, CursorAction,
+    HyperlaneDomain, HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta,
+    SequenceAwareIndexer, SequenceIndexed,
 };
 
 mod backward;
@@ -18,6 +24,30 @@ pub(crate) use forward::ForwardSequenceAwareSyncCursor;
 use crate::cursors::sequence_aware::backward::BackwardSequenceAwareSyncCursorParams;
 
 use super::{CursorMetrics, Indexable};
+
+/// Both cursors keep the first log for each in-range sequence.
+fn sorted_sequence_logs<T>(
+    logs: Vec<(Indexed<T>, LogMeta)>,
+    range: impl RangeBounds<u32>,
+) -> Result<Vec<(SequenceIndexed<T>, LogMeta)>> {
+    let mut logs = indexed_to_sequence_indexed_array(logs)?;
+    let mut seen = HashSet::new();
+    logs.retain(|(log, _)| range.contains(&log.sequence) && seen.insert(log.sequence));
+    logs.sort_unstable_by_key(|(log, _)| log.sequence);
+    Ok(logs)
+}
+
+/// The logs are sorted and unique. Only gaps need sets for diagnostics and retry tracking.
+fn sequence_mismatch<T>(
+    logs: &[(SequenceIndexed<T>, LogMeta)],
+    expected: impl Iterator<Item = u32> + Clone,
+) -> Option<(HashSet<u32>, HashSet<u32>)> {
+    let actual = logs.iter().map(|(log, _)| log.sequence);
+    if actual.clone().eq(expected.clone()) {
+        return None;
+    }
+    Some((actual.collect(), expected.collect()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LastIndexedSnapshot {
@@ -210,6 +240,20 @@ mod tests {
     };
 
     use crate::cursors::{CursorMetrics, ForwardBackwardSequenceAwareSyncCursor, Indexable};
+
+    #[test]
+    fn sequence_logs_keep_first_duplicate_and_compare_the_whole_range() {
+        let logs = [4, 3, 2, 3, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, sequence)| (Indexed::new(i).with_sequence(sequence), LogMeta::default()))
+            .collect();
+        let logs = super::sorted_sequence_logs(logs, 2..=3).unwrap();
+        assert_eq!(logs[1].0, hyperlane_core::SequenceIndexed::new(1, 3));
+        assert!(super::sequence_mismatch(&logs, 2..=3).is_none());
+        assert!(super::sequence_mismatch(&logs, 2..=4).is_some());
+        assert!(super::sequence_mismatch(&logs, 2..=2).is_some());
+    }
 
     mockall::mock! {
         pub Db<T: Indexable + Send + Sync> {}
