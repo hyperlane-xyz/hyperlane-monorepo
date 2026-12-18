@@ -35,6 +35,7 @@ const TESTS_WITHOUT_RADIX_SETUP = new Set([
   'warp-cc-evm-svm-1',
   'warp-cc-evm-svm-2',
   'warp-send-evm-svm',
+  'warp-rate-limited-evm-svm',
 ]);
 
 before(async function () {

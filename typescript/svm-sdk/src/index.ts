@@ -97,7 +97,11 @@ export {
   buildClaimProtocolFeesInstruction,
   buildSetDefaultIsmInstruction,
 } from './core/mailbox-tx.js';
-export { fetchMultisigIsmAccessControl } from './ism/ism-query.js';
+export {
+  fetchCompositeIsmStorageAccount,
+  fetchMultisigIsmAccessControl,
+} from './ism/ism-query.js';
+export { getUpdateCompositeIsmConfigInstruction } from './instructions/composite-ism.js';
 export { getProgramUpgradeAuthority } from './deploy/program-deployer.js';
 export {
   SvmTestIsmReader as SealevelTestIsmReader,
@@ -167,6 +171,7 @@ export {
   deriveMailboxInboxPda,
   deriveMailboxOutboxPda,
   deriveAtaPayerPda,
+  deriveSyntheticMintPda,
   deriveIgpProgramDataPda,
   deriveIgpAccountPda,
   deriveIgpQuoteAuthorityPda,

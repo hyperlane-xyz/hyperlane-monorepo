@@ -76,10 +76,46 @@ export async function deriveTestIsmStoragePda(
 export async function deriveCompositeIsmStoragePda(
   programAddress: Address,
 ): Promise<PdaWithBump> {
-  return derive(programAddress, [
+  return deriveIsmVerifyAccountMetasPda(programAddress);
+}
+
+// Seeds mirror `VERIFY_ACCOUNT_METAS_PDA_SEEDS` in
+// rust/sealevel/libraries/interchain-security-module-interface/src/lib.rs.
+export async function deriveIsmVerifyAccountMetasPda(
+  ismProgramAddress: Address,
+): Promise<PdaWithBump> {
+  return derive(ismProgramAddress, [
     utf8.encode('hyperlane_ism'),
     utf8.encode('-'),
     utf8.encode('verify'),
+    utf8.encode('-'),
+    utf8.encode('account_metas'),
+  ]);
+}
+
+// Seeds mirror `INTERCHAIN_SECURITY_MODULE_ACCOUNT_METAS_PDA_SEEDS` in
+// rust/sealevel/libraries/message-recipient-interface/src/lib.rs.
+export async function deriveRecipientIsmAccountMetasPda(
+  recipientProgramAddress: Address,
+): Promise<PdaWithBump> {
+  return derive(recipientProgramAddress, [
+    utf8.encode('hyperlane_message_recipient'),
+    utf8.encode('-'),
+    utf8.encode('interchain_security_module'),
+    utf8.encode('-'),
+    utf8.encode('account_metas'),
+  ]);
+}
+
+// Seeds mirror `HANDLE_ACCOUNT_METAS_PDA_SEEDS` in
+// rust/sealevel/libraries/message-recipient-interface/src/lib.rs.
+export async function deriveRecipientHandleAccountMetasPda(
+  recipientProgramAddress: Address,
+): Promise<PdaWithBump> {
+  return derive(recipientProgramAddress, [
+    utf8.encode('hyperlane_message_recipient'),
+    utf8.encode('-'),
+    utf8.encode('handle'),
     utf8.encode('-'),
     utf8.encode('account_metas'),
   ]);
@@ -182,6 +218,25 @@ export async function deriveMailboxDispatchedMessagePda(
     utf8.encode('dispatched_message'),
     utf8.encode('-'),
     addressEncoder.encode(uniqueMessageAccount),
+  ]);
+}
+
+// Seeds mirror `mailbox_processed_message_pda_seeds!` in
+// rust/sealevel/programs/mailbox/src/pda_seeds.rs.
+export async function deriveMailboxProcessedMessagePda(
+  mailboxProgramAddress: Address,
+  messageId: ReadonlyUint8Array,
+): Promise<PdaWithBump> {
+  assert(
+    messageId.length === 32,
+    `Expected a 32-byte message id, got ${messageId.length} bytes`,
+  );
+  return derive(mailboxProgramAddress, [
+    utf8.encode('hyperlane'),
+    utf8.encode('-'),
+    utf8.encode('processed_message'),
+    utf8.encode('-'),
+    messageId,
   ]);
 }
 
