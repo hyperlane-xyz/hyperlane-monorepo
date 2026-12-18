@@ -47,6 +47,8 @@ import {
 import { getComputeBudgetInstructions } from '../tx.js';
 import type { SvmRpc } from '../types.js';
 
+import { normalizeTransactionError } from './transaction-error.js';
+
 // Mirrors MAX_VAM_ITERATIONS in rust/main/chains/hyperlane-sealevel/src/provider.rs.
 const MAX_VERIFY_ACCOUNT_METAS_ITERATIONS = 10;
 
@@ -70,7 +72,6 @@ export interface BuiltMailboxProcess {
 }
 
 export interface InstructionsSimulation {
-  /** Integers inside (instruction index, `Custom` code) arrive as bigints at runtime despite the `number` typing. */
   err: TransactionError | null;
   logs: readonly string[];
 }
@@ -90,10 +91,13 @@ function accountMetasEqual(a: AccountMeta[], b: AccountMeta[]): boolean {
 }
 
 /**
- * Mirrors the relayer's `sanitize_dynamic_accounts`: dynamically returned
- * accounts are never signers of the outer transaction (the mailbox re-signs
- * its per-ISM process authority inside the Verify CPI), and must not alias
- * the payer.
+ * Mirrors the relayer's `sanitize_dynamic_accounts` for a payer-only relayer:
+ * dynamically returned accounts are downgraded to non-signers (the mailbox
+ * re-signs its per-ISM process authority inside the Verify CPI) and must not
+ * alias the payer. Unlike the relayer, no separate identity signer is kept on
+ * the Verify accounts (`get_ism_verify_account_metas` in
+ * rust/main/chains/hyperlane-sealevel/src/mailbox.rs), so ISMs that require
+ * the relayer identity to sign are not supported.
  */
 function sanitizeDynamicAccounts(
   metas: AccountMeta[],
@@ -138,9 +142,14 @@ async function resolveIsmVerifyAccountMetas(args: {
 }
 
 /**
- * Builds a mailbox InboxProcess instruction for `message` the way the relayer
- * does: resolves the recipient's ISM-getter accounts, the recipient's ISM, the
- * ISM's Verify accounts and the recipient's Handle accounts via simulation.
+ * Builds a mailbox InboxProcess instruction for `message` the way a payer-only
+ * relayer does: resolves the recipient's ISM-getter accounts, the recipient's
+ * ISM, the ISM's Verify accounts and the recipient's Handle accounts via
+ * simulation. Every dynamic account is stripped of signer status, including on
+ * the Verify accounts where the relayer preserves a separate identity signer,
+ * so ISM trees that require the relayer identity to sign (e.g. a
+ * `trustedRelayer` node, which then fails with `RelayerNotSigner`) cannot be
+ * delivered with this helper.
  */
 export async function buildMailboxProcessInstruction(
   args: BuildMailboxProcessArgs,
@@ -238,8 +247,9 @@ export async function buildMailboxProcessInstruction(
 
 /**
  * Simulates `[setComputeUnitLimit(computeUnits), ...instructions]` without
- * signature verification and returns the raw error and program logs, so
- * callers can assert on the exact failure.
+ * signature verification and returns the error, with its integers normalized
+ * to numbers, and the program logs, so callers can assert on the exact
+ * failure.
  */
 export async function simulateInstructionsWithLogs(args: {
   rpc: SvmRpc;
@@ -266,5 +276,8 @@ export async function simulateInstructionsWithLogs(args: {
       replaceRecentBlockhash: true,
     })
     .send();
-  return { err: value.err, logs: value.logs ?? [] };
+  return {
+    err: value.err === null ? null : normalizeTransactionError(value.err),
+    logs: value.logs ?? [],
+  };
 }

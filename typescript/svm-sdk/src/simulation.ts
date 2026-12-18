@@ -13,7 +13,7 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
 } from '@solana/kit';
 
-import { assert } from '@hyperlane-xyz/utils';
+import { assert, stringifyObject } from '@hyperlane-xyz/utils';
 
 import { decodeSimulatedAccountMetas } from './codecs/simulated-account-meta.js';
 import type { SvmRpc } from './types.js';
@@ -72,7 +72,9 @@ export async function simulateInstructionForReturnData(args: {
     .send();
 
   if (result.err) {
-    throw new Error(`simulation failed: ${JSON.stringify(result.err)}`);
+    throw new Error(
+      `simulation failed: ${stringifyObject(result.err, 'json')}`,
+    );
   }
   const returnData = result.returnData?.data?.[0];
   assert(returnData, 'simulation returned no return_data');
