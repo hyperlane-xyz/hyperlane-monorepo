@@ -12,7 +12,6 @@ import fs from 'fs';
 
 import {
   ChainName,
-  IsmType,
   MultiProtocolProvider,
   SealevelEnrollRemoteRouterInstruction,
   SealevelEnrollRemoteRouterInstructionSchema,
@@ -825,7 +824,7 @@ export class SquadsTransactionReader {
       igpProgramId: new PublicKey(coreProgramIds.igp_program_id),
     };
 
-    let ismType: IsmType | undefined;
+    let ismType: SvmIsmType | undefined;
     let expectedUpdates:
       | ReturnType<typeof compositeDomainInstructions>
       | undefined;
@@ -918,7 +917,7 @@ export class SquadsTransactionReader {
             chain,
             coreProgramIds.default_ism,
           );
-          if (ismType === IsmType.COMPOSITE) {
+          if (ismType === SvmIsmType.Composite) {
             const { kind, args } =
               decodeCompositeIsmInstruction(instructionData);
             programName = ProgramName.COMPOSITE_ISM;
@@ -1127,13 +1126,11 @@ export class SquadsTransactionReader {
       ) {
         const errorMsg = `VaultTransaction at ${transactionPda.toBase58()} has incompatible structure (likely different Squads V4 version). This chain may require Squads SDK update.`;
         rootLogger.warn(chalk.yellow(errorMsg));
-        this.errors.push({ chain, transactionIndex, error: errorMsg });
         throw new Error(errorMsg);
       }
 
       const errorMsg = `Failed to fetch VaultTransaction at ${transactionPda.toBase58()}: ${error}`;
       rootLogger.error(chalk.red(errorMsg));
-      this.errors.push({ chain, transactionIndex, error: errorMsg });
       throw new Error(errorMsg);
     }
 
@@ -1206,7 +1203,7 @@ export class SquadsTransactionReader {
       }
 
       // Handle as VaultTransaction
-      return this.readVaultTransaction(
+      return await this.readVaultTransaction(
         chain,
         transactionIndex,
         proposalData,
@@ -1337,7 +1334,7 @@ export class SquadsTransactionReader {
       };
     }
     const type = await getDefaultIsmType(this.mpp, chain, ismAddress);
-    if (type === IsmType.COMPOSITE) {
+    if (type === SvmIsmType.Composite) {
       const changes = await getCompositeUpdates(
         this.mpp,
         this.environment,

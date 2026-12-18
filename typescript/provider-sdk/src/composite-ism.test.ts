@@ -1011,7 +1011,26 @@ describe('compositeIsm rateLimited recipient resolution', () => {
       });
     }
 
-    it('accepts a composite tree without a rateLimited node', () => {
+    it('rejects amountRouting nested under a domain even with mailbox-safe branches', () => {
+      expect(() => {
+        assertIsmSupportedAsMailboxDefault(
+          {
+            artifactState: ArtifactState.NEW,
+            config: domainRoutingIsm(
+              compositeIsm({
+                type: CompositeIsmNodeType.AMOUNT_ROUTING,
+                threshold: '1',
+                lower: { type: CompositeIsmNodeType.TEST, accept: true },
+                upper: { type: CompositeIsmNodeType.TEST, accept: false },
+              }),
+            ),
+          },
+          CONTEXT,
+        );
+      }).to.throw('amountRouting');
+    });
+
+    it('accepts a mailbox-compatible composite tree', () => {
       expect(() => {
         assertIsmSupportedAsMailboxDefault(
           {

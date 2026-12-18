@@ -535,7 +535,7 @@ async function processChain(
   );
 
   const changes =
-    type === IsmType.COMPOSITE
+    type === SvmIsmType.Composite
       ? await getCompositeUpdates(mpp, environment, chain, programId, context)
       : undefined;
 

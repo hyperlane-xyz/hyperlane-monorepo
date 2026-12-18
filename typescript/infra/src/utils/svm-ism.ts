@@ -120,7 +120,9 @@ export async function getDefaultIsmType(
     type === IsmType.COMPOSITE || type === IsmType.ROUTING_MESSAGE_ID_MULTISIG,
     `Unsupported default ISM ${programId} on ${chain}: ${type}`,
   );
-  return type;
+  return type === IsmType.COMPOSITE
+    ? SvmIsmType.Composite
+    : SvmIsmType.Multisig;
 }
 
 // Build unsigned instructions using the vault as the on-chain owner. The

@@ -1,4 +1,5 @@
 import {
+  ChainMetadataManager,
   type CompositeIsmConfig,
   CompositeIsmConfigSchema,
   IsmType,
@@ -7,13 +8,15 @@ import { readJson } from '@hyperlane-xyz/utils/fs';
 
 import { Contexts } from '../../config/contexts.js';
 import { multisigIsms } from '../../config/multisigIsm.js';
-import { getChains } from '../../config/registry.js';
+import { getChainMetadata, getChains } from '../../config/registry.js';
 import {
+  getDefaultIsmType,
   LEGACY_MULTISIG_MAX_THRESHOLD,
   getMultisigRoutingNode,
   ismConfigPath,
   SvmIsmType,
 } from '../../src/utils/svm-ism.js';
+import { loadCoreProgramIds } from '../../src/utils/sealevel.js';
 import { writeAndFormatJsonAtPath } from '../../src/utils/utils.js';
 import { getArgs, withWrite } from '../agent-utils.js';
 
@@ -26,13 +29,12 @@ async function main() {
     local,
     context = Contexts.Hyperlane,
     write,
-    type,
+    type: requestedType,
   } = await withWrite(getArgs())
     .option('type', {
       choices: Object.values(SvmIsmType),
-      default: SvmIsmType.Multisig,
       describe:
-        'Refresh validator sets in a multisig or existing composite ISM config',
+        'Override the ISM type detected from the configured default_ism',
     })
     .describe('context', 'write multisig ISM config to context')
     .choices('context', [Contexts.Hyperlane, Contexts.ReleaseCandidate])
@@ -40,6 +42,14 @@ async function main() {
     .describe('local', 'local chain')
     .choices('local', getChains())
     .demandOption('local').argv;
+
+  const type =
+    requestedType ??
+    (await getDefaultIsmType(
+      new ChainMetadataManager(getChainMetadata()),
+      local,
+      loadCoreProgramIds(environment, local).default_ism,
+    ));
 
   const config = multisigIsms(
     environment,
