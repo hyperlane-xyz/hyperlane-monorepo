@@ -27,6 +27,7 @@ import {
   withChains,
   withWarpRouteId,
 } from '../agent-utils.js';
+import { coreSetupOption, runCoreSetup } from './core-setup.js';
 import { getEnvironmentConfig, getHyperlaneCore } from '../core-utils.js';
 
 async function getGovernanceOwnerFromWarpConfig(
@@ -50,6 +51,7 @@ async function getGovernanceOwnerFromWarpConfig(
 
 function getArgs() {
   return withGovernanceType(withChains(withWarpRouteId(getEnvArgs())))
+    .option('coreSetup', coreSetupOption)
     .option('ownerChain', {
       type: 'string',
       description: 'Origin chain where the governing owner lives',
@@ -73,6 +75,7 @@ function getArgs() {
 async function main() {
   configureRootLogger(LogFormat.Pretty, LogLevel.Info);
 
+  const args = await getArgs();
   const {
     environment,
     ownerChain,
@@ -81,7 +84,10 @@ async function main() {
     owner: ownerOverride,
     governanceType,
     warpRouteId,
-  } = await getArgs();
+  } = args;
+  if (args.coreSetup !== undefined) {
+    return runCoreSetup(args.coreSetup, 'accounts', args);
+  }
   const config = getEnvironmentConfig(environment);
   const multiProvider = await config.getMultiProvider();
 
