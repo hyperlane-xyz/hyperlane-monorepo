@@ -1,5 +1,30 @@
 # @hyperlane-xyz/widgets
 
+## 46.1.0
+
+### Patch Changes
+
+- Updated dependencies [5ae28be]
+- Updated dependencies [384d90e]
+- Updated dependencies [825ce9b]
+- Updated dependencies [9dac66d]
+- Updated dependencies [d4c9095]
+- Updated dependencies [b71af7e]
+- Updated dependencies [c1c04ce]
+- Updated dependencies [e3a8e29]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [a0c7cb8]
+- Updated dependencies [c3235bc]
+- Updated dependencies [369b16b]
+  - @hyperlane-xyz/utils@46.1.0
+  - @hyperlane-xyz/sdk@46.1.0
+  - @hyperlane-xyz/aleo-sdk@46.1.0
+  - @hyperlane-xyz/provider-sdk@12.0.0
+  - @hyperlane-xyz/cosmos-sdk@46.1.0
+  - @hyperlane-xyz/radix-sdk@46.1.0
+  - @hyperlane-xyz/tron-sdk@26.2.0
+
 ## 46.0.0
 
 ### Patch Changes
