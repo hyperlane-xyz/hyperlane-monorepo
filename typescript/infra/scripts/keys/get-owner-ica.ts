@@ -85,11 +85,11 @@ async function main() {
     governanceType,
     warpRouteId,
   } = args;
+  if (args.coreSetup !== undefined) {
+    return runCoreSetup(args.coreSetup, 'accounts', args);
+  }
   const config = getEnvironmentConfig(environment);
   const multiProvider = await config.getMultiProvider();
-  if (args.coreSetup !== undefined) {
-    return runCoreSetup(args.coreSetup, 'accounts', multiProvider, args);
-  }
 
   // If warpRouteId is provided, get the governanceOwner from the warp config and ownerChain
   // or the safe owner for the given governance type

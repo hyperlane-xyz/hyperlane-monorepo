@@ -72,11 +72,11 @@ async function main() {
     );
   }
 
+  if (args.coreSetup !== undefined) {
+    return runCoreSetup(args.coreSetup, 'controllers', args);
+  }
   const config = getEnvironmentConfig(environment);
   const multiProvider = await config.getMultiProvider();
-  if (args.coreSetup !== undefined) {
-    return runCoreSetup(args.coreSetup, 'controllers', multiProvider, args);
-  }
 
   // Get the safe owner for the given governance type
   const governanceSafes = getGovernanceSafes(governanceType);
