@@ -42,17 +42,21 @@ for (const exclusiveBytes of [0, 1]) {
       { messages: 3, bytes: 128, totalBytes: 64 },
     );
     const shared = Buffer.alloc(64 - exclusiveBytes);
-    for (const peer of peers) {
-      queue.enqueue(peer, [Buffer.alloc(1)]);
-      queue.enqueue(peer, [shared]);
-    }
+    for (const peer of peers) assert(queue.enqueue(peer, [Buffer.alloc(1)]));
+    for (const peer of peers) assert(queue.enqueue(peer, [shared, shared]));
     if (exclusiveBytes) queue.enqueue(peers[0], [Buffer.alloc(exclusiveBytes)]);
     assert.equal(queue.metrics().bytes, 64);
+    assert.equal(queue.metrics().maxBytes, 128 - exclusiveBytes);
+    assert.deepEqual(stopped, []);
 
     const frame = Buffer.alloc(2);
-    assert(queue.enqueue(healthy, [frame]));
+    const next = Buffer.alloc(3);
+    assert(queue.enqueue(healthy, [frame, next]));
     assert.deepEqual(stopped, peers);
     assert.deepEqual(sent, [frame]);
+    assert.equal(queue.metrics().bytes, next.length);
+    await Promise.resolve();
+    assert.deepEqual(sent, [frame, next]);
     assert.equal(queue.metrics().bytes, 0);
   });
 }
