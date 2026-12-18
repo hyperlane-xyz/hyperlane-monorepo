@@ -43,8 +43,10 @@ pub fn sub_metadata_at(metadata: &[u8], index: usize) -> Result<Option<&[u8]>, P
 /// Reads the TokenMessage amount, in message units, from a warp-route message body.
 ///
 /// Returns `None` if the body does not decode as a `TokenMessage` (shorter than 64 bytes).
+/// Only the recipient and amount (`body[..64]`) are decoded, so the trailing metadata is
+/// not copied onto the SVM heap.
 pub(crate) fn token_message_amount(body: &[u8]) -> Option<U256> {
-    TokenMessage::read_from(&mut &body[..])
+    TokenMessage::read_from(&mut body.get(..64)?)
         .ok()
         .map(|message| message.amount())
 }
