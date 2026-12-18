@@ -22,7 +22,7 @@
 
 mod common;
 
-use hyperlane_core::Encode;
+use hyperlane_core::{Encode, U256};
 use hyperlane_sealevel_composite_ism::{
     accounts::{derive_domain_pda, derive_process_authority, CompositeIsmAccount, IsmNode},
     error::Error,
@@ -959,9 +959,9 @@ async fn test_rate_limited_in_fallback_ism_requires_unsignable_authority() {
         &payer,
         recent_blockhash,
         IsmNode::RateLimited {
-            max_capacity: 1_000_000,
+            max_capacity: U256::from(1_000_000u64),
             recipient: Some(rate_limited_recipient()),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: mock_mailbox_id(),
         },
