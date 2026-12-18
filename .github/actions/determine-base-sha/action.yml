@@ -21,7 +21,12 @@ runs:
           echo "base_sha=${{ github.event.merge_group.base_sha }}" >> $GITHUB_OUTPUT
           echo "current_sha=${{ github.event.merge_group.head_sha }}" >> $GITHUB_OUTPUT
         elif [ "${{ github.event_name }}" == "push" ]; then
-          echo "base_sha=${{ github.event.before }}" >> $GITHUB_OUTPUT
+          base_sha="${{ github.event.before }}"
+          if [ "${{ github.event.created }}" == "true" ]; then
+            # New audit branches have no previous tip. Include every commit since branching.
+            base_sha=$(git merge-base refs/remotes/origin/main "${{ github.event.after }}")
+          fi
+          echo "base_sha=$base_sha" >> $GITHUB_OUTPUT
           echo "current_sha=${{ github.event.after }}" >> $GITHUB_OUTPUT
         else
           echo "base_sha=$(git rev-parse HEAD^)" >> $GITHUB_OUTPUT
