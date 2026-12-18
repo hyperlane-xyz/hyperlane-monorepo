@@ -113,9 +113,11 @@ jobs:
           fi
         working-directory: ./rust/main
 
-      # Codecov can't parse llvm-cov's raw JSON export; reuse the run for an lcov report.
-      - name: Generate lcov report
-        run: cargo llvm-cov report --package lander --lcov --output-path lcov.info
+      # Lander links both crates. Include their tests in Codecov after checking Lander alone.
+      - name: Add shared Rust library tests to the Lander coverage report
+        run: |
+          cargo llvm-cov --no-clean --lib -p hyperlane-core -p hyperlane-base \
+            --features aleo --lcov --output-path lcov.info
         working-directory: ./rust/main
 
       - name: Upload coverage to Codecov
