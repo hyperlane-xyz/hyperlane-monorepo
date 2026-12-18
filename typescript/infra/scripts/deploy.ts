@@ -108,14 +108,12 @@ async function main() {
       chains,
       envConfig.core,
     );
-    writeDeploymentPlans(
-      path.join(
-        getModuleDirectory(environment, module, context),
-        'deployment-plans',
-        'shadow',
-      ),
-      shadow,
+    const parent = path.join(
+      getModuleDirectory(environment, module, context),
+      'deployment-plans',
     );
+    fs.mkdirSync(parent, { recursive: true });
+    writeDeploymentPlans(fs.mkdtempSync(path.join(parent, 'shadow-')), shadow);
     return;
   }
 

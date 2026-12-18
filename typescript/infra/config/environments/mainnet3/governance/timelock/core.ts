@@ -23,7 +23,7 @@ export enum TimelockPurpose {
   CoreConfig = 'coreConfig',
 }
 
-const address = z
+export const coreAddress = z
   .string()
   .refine((a) => isAddressEvm(a) && isValidAddressEvm(a) && !isEmptyAddress(a));
 
@@ -32,14 +32,14 @@ const address = z
 const coreTimelock = TimelockConfigSchema.pick({ minimumDelay: true })
   .extend({
     chain: ZChainName,
-    address,
+    address: coreAddress,
     governanceType: z.enum([
       GovernanceType.Regular,
       GovernanceType.AbacusWorks,
     ]),
     purpose: z.enum([TimelockPurpose.CoreConfig, TimelockPurpose.CoreUpgrade]),
     originChain: ZChainName,
-    proposers: z.array(address).min(1),
+    proposers: z.array(coreAddress).min(1),
     openExecutor: z.boolean(),
   })
   .strict();

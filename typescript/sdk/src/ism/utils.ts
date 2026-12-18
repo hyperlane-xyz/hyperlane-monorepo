@@ -39,10 +39,13 @@ import { OnchainHookType } from '../hook/types.js';
 import { ChainTechnicalStack } from '../metadata/chainMetadataTypes.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import { ChainName } from '../types.js';
-import { throwIfNotMissingSelector } from '../utils/contract.js';
+import {
+  contractHasString,
+  throwIfNotMissingSelector,
+} from '../utils/contract.js';
 import { canonicalizeRemoteIsms, normalizeConfig } from '../utils/ism.js';
 
-import { EvmIsmReader } from './EvmIsmReader.js';
+import { EvmIsmReader, INCREMENTAL_REVERT_STRING } from './EvmIsmReader.js';
 import { normalizeBlacklistedIds, readBlacklistedIds } from './blacklist.js';
 import { readDelayedFlowEnrollments } from './delayedFlow.js';
 import {
@@ -263,6 +266,19 @@ export async function moduleCanCertainlyVerify(
   }
 }
 
+// EIP-1167 runtime for the clone produced by the registered factory.
+export async function incrementalRouterBytecode(
+  contracts: HyperlaneContracts<ProxyFactoryFactories>,
+) {
+  const implementation =
+    await contracts.incrementalDomainRoutingIsmFactory.implementation();
+  return utils.hexConcat([
+    '0x363d3d373d3d3d363d73',
+    implementation,
+    '0x5af43d82803e903d91602b57fd5bf3',
+  ]);
+}
+
 export async function moduleMatchesConfig(
   chain: ChainName,
   moduleAddress: Address,
@@ -372,6 +388,34 @@ export async function moduleMatchesConfig(
     case IsmType.FALLBACK_ROUTING:
     case IsmType.INCREMENTAL_ROUTING:
     case IsmType.ROUTING: {
+      if (config.type === IsmType.INCREMENTAL_ROUTING) {
+        // zkSync deploys the router directly instead of using a clone.
+        if (
+          multiProvider.getChainMetadata(chain).technicalStack ===
+          ChainTechnicalStack.ZkSync
+        ) {
+          if (
+            !(await contractHasString(
+              provider,
+              moduleAddress,
+              INCREMENTAL_REVERT_STRING,
+            ))
+          )
+            return false;
+        } else {
+          const factory = contracts.incrementalDomainRoutingIsmFactory;
+          if (
+            !factory ||
+            eqAddress(factory.address, ethers.constants.AddressZero)
+          )
+            return false;
+          const [actual, expected] = await Promise.all([
+            provider.getCode(moduleAddress),
+            incrementalRouterBytecode(contracts),
+          ]);
+          if (actual !== expected) return false;
+        }
+      }
       // A RoutingIsm matches if:
       //   1. The set of domains in the config equals those on-chain
       //   2. The modules for each domain match the config

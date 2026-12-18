@@ -1,14 +1,13 @@
 import { z } from 'zod';
 
 import { ChainMap, CoreConfig, IsmType, ZChainName } from '@hyperlane-xyz/sdk';
-import {
-  assert,
-  isEmptyAddress,
-  isValidAddressEvm,
-} from '@hyperlane-xyz/utils';
+import { assert } from '@hyperlane-xyz/utils';
 import { readJson } from '@hyperlane-xyz/utils/fs';
 
-import { TimelockPurpose } from '../config/environments/mainnet3/governance/timelock/core.js';
+import {
+  coreAddress as address,
+  TimelockPurpose,
+} from '../config/environments/mainnet3/governance/timelock/core.js';
 import { chainsToSkip } from '../src/config/chain.js';
 
 import { Modules } from './agent-utils.js';
@@ -20,9 +19,6 @@ export const coreShadowOption = {
     'Preview mainnet3 core with proposed coreConfig, coreUpgrade and awIca addresses from JSON',
 } as const;
 
-const address = z
-  .string()
-  .refine((value) => isValidAddressEvm(value) && !isEmptyAddress(value));
 const targets = z.record(
   ZChainName,
   z

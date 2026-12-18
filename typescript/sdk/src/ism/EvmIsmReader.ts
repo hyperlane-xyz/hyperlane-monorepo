@@ -76,7 +76,7 @@ import {
 } from './blacklist.js';
 import { deriveDelayedFlowRemoteIsms } from './delayedFlow.js';
 
-const INCREMENTAL_REVERT_STRING =
+export const INCREMENTAL_REVERT_STRING =
   'IncrementalDomainRoutingIsm: removal not supported';
 
 export interface IsmReader {
