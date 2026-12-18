@@ -16,19 +16,20 @@
 //! - Verify fails with RecipientMismatch when recipient does not match the configured one
 //! - Initialize fails when recipient is None (RateLimited requires a warp-route address)
 //! - Verify fails with InvalidMessageBody when message body is shorter than 64 bytes
-//! - Verify fails with RateLimitExceeded when message amount overflows u64 (high bytes non-zero)
+//! - Verify fails with RateLimitExceeded when message amount has its high bytes set (far above capacity)
+//! - Verify and VerifyMetadataSpec accept 18-decimal amounts above u64::MAX within capacity
 //! - VerifyAccountMetas returns the storage PDA as writable (state is mutated on Verify)
 //! - UpdateConfig resets rate limit state to full capacity
 
 mod common;
 
-use hyperlane_core::{Encode, H256};
+use hyperlane_core::{Encode, H256, U256};
 use hyperlane_sealevel_composite_ism::{
     accounts::{CompositeIsmAccount, IsmNode},
     error::Error,
     instruction::update_config_instruction,
 };
-use hyperlane_sealevel_interchain_security_module_interface::VerifyInstruction;
+use hyperlane_sealevel_interchain_security_module_interface::{MetadataSpec, VerifyInstruction};
 use solana_program_test::{BanksClient, BanksClientError};
 use solana_sdk::{
     clock::Clock,
@@ -40,26 +41,26 @@ use solana_sdk::{
 };
 
 use common::{
-    assert_simulation_error, composite_ism_id, dummy_message, get_verify_account_metas, initialize,
-    mock_mailbox_id, process_verify_via_mailbox, program_test, simulate_verify, storage_pda_key,
-    token_message_body,
+    assert_simulation_error, composite_ism_id, dummy_message, get_metadata_spec,
+    get_verify_account_metas, initialize, mock_mailbox_id, process_verify_via_mailbox,
+    program_test, simulate_verify, storage_pda_key, token_message_body,
 };
 
 const MAX_CAPACITY: u64 = 1_000;
 // A fixed warp-route contract address used as the configured recipient in tests.
 const WARP_ROUTE: H256 = H256([0x11u8; 32]);
 
-fn rate_limited_node(max_capacity: u64) -> IsmNode {
+fn rate_limited_node(max_capacity: impl Into<U256>) -> IsmNode {
     IsmNode::RateLimited {
-        max_capacity,
+        max_capacity: max_capacity.into(),
         recipient: Some(WARP_ROUTE),
-        filled_level: 0, // normalized to max_capacity on initialize
+        filled_level: U256::from(0u64), // normalized to max_capacity on initialize
         last_updated: 0,
         mailbox: mock_mailbox_id(),
     }
 }
 
-fn verify_ixn(amount: u64) -> VerifyInstruction {
+fn verify_ixn(amount: impl Into<U256>) -> VerifyInstruction {
     let mut msg = dummy_message();
     msg.recipient = WARP_ROUTE;
     msg.body = token_message_body(amount);
@@ -69,7 +70,7 @@ fn verify_ixn(amount: u64) -> VerifyInstruction {
     }
 }
 
-async fn read_rate_limited_state(banks_client: &mut BanksClient) -> (u64, i64) {
+async fn read_rate_limited_state(banks_client: &mut BanksClient) -> (U256, i64) {
     let data = banks_client
         .get_account(storage_pda_key())
         .await
@@ -133,7 +134,7 @@ async fn test_initialize() {
     let (filled_level, last_updated) = read_rate_limited_state(&mut banks_client).await;
 
     // normalize_node sets filled_level = max_capacity and last_updated = 0.
-    assert_eq!(filled_level, MAX_CAPACITY);
+    assert_eq!(filled_level, U256::from(MAX_CAPACITY));
     assert_eq!(last_updated, 0);
 }
 
@@ -160,7 +161,7 @@ async fn test_verify_below_capacity() {
         .unwrap();
 
     let (filled_level, _) = read_rate_limited_state(&mut banks_client).await;
-    assert_eq!(filled_level, MAX_CAPACITY - 500);
+    assert_eq!(filled_level, U256::from(MAX_CAPACITY - 500));
 }
 
 #[tokio::test]
@@ -184,7 +185,7 @@ async fn test_verify_exact_capacity() {
         .unwrap();
 
     let (filled_level, _) = read_rate_limited_state(&mut banks_client).await;
-    assert_eq!(filled_level, 0);
+    assert_eq!(filled_level, U256::from(0));
 }
 
 #[tokio::test]
@@ -243,7 +244,7 @@ async fn test_verify_sequential_deductions() {
         .unwrap();
 
     let (filled_level, _) = read_rate_limited_state(&mut banks_client).await;
-    assert_eq!(filled_level, 400);
+    assert_eq!(filled_level, U256::from(400));
 
     // Second deduction: 400 (empties remaining capacity)
     let recent_blockhash2 = banks_client.get_latest_blockhash().await.unwrap();
@@ -255,7 +256,7 @@ async fn test_verify_sequential_deductions() {
         .unwrap();
 
     let (filled_level, _) = read_rate_limited_state(&mut banks_client).await;
-    assert_eq!(filled_level, 0);
+    assert_eq!(filled_level, U256::from(0));
 
     // Any further amount now fails
     let recent_blockhash3 = banks_client.get_latest_blockhash().await.unwrap();
@@ -310,7 +311,7 @@ async fn test_verify_partial_refill() {
         .unwrap();
 
     let (filled_level, last_updated) = read_rate_limited_state(&mut ctx.banks_client).await;
-    assert_eq!(filled_level, 0);
+    assert_eq!(filled_level, U256::from(0));
     assert_eq!(last_updated, 0);
 
     // Advance to slot 3 and set clock to half a day (43200 s).
@@ -329,7 +330,7 @@ async fn test_verify_partial_refill() {
         .unwrap();
 
     let (filled_level, last_updated) = read_rate_limited_state(&mut ctx.banks_client).await;
-    assert_eq!(filled_level, 0);
+    assert_eq!(filled_level, U256::from(0));
     assert_eq!(last_updated, 43200);
 
     // Any further amount at the same clock should fail — capacity exhausted.
@@ -378,7 +379,7 @@ async fn test_verify_full_reset_after_24h() {
         .unwrap();
 
     let (filled_level, last_updated) = read_rate_limited_state(&mut ctx.banks_client).await;
-    assert_eq!(filled_level, 0);
+    assert_eq!(filled_level, U256::from(0));
     assert_eq!(last_updated, 0);
 
     // Advance to slot 3 and set clock past full 24-hour window → full capacity restored.
@@ -395,7 +396,7 @@ async fn test_verify_full_reset_after_24h() {
         .unwrap();
 
     let (filled_level, last_updated) = read_rate_limited_state(&mut ctx.banks_client).await;
-    assert_eq!(filled_level, 0);
+    assert_eq!(filled_level, U256::from(0));
     assert_eq!(last_updated, 86_401);
 
     // Capacity exhausted again — any further verify fails.
@@ -424,9 +425,9 @@ async fn test_verify_wrong_recipient() {
         &payer,
         recent_blockhash,
         IsmNode::RateLimited {
-            max_capacity: MAX_CAPACITY,
+            max_capacity: U256::from(MAX_CAPACITY),
             recipient: Some(configured_recipient),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: mock_mailbox_id(),
         },
@@ -466,9 +467,9 @@ async fn test_initialize_no_recipient_rejected() {
     let (mut banks_client, payer, recent_blockhash) = program_test().start().await;
 
     let node = IsmNode::RateLimited {
-        max_capacity: MAX_CAPACITY,
+        max_capacity: U256::from(MAX_CAPACITY),
         recipient: None,
-        filled_level: 0,
+        filled_level: U256::from(0u64),
         last_updated: 0,
         mailbox: mock_mailbox_id(),
     };
@@ -484,9 +485,9 @@ async fn test_initialize_zero_recipient_rejected() {
     let (mut banks_client, payer, recent_blockhash) = program_test().start().await;
 
     let node = IsmNode::RateLimited {
-        max_capacity: MAX_CAPACITY,
+        max_capacity: U256::from(MAX_CAPACITY),
         recipient: Some(H256::zero()),
-        filled_level: 0,
+        filled_level: U256::from(0u64),
         last_updated: 0,
         mailbox: mock_mailbox_id(),
     };
@@ -550,7 +551,7 @@ async fn test_verify_amount_overflow() {
     .await
     .unwrap();
 
-    // body[32..56] non-zero → amount exceeds u64::MAX
+    // body[32] non-zero → amount far above any test capacity
     let mut body = vec![0u8; 64];
     body[32] = 1; // high byte of the 32-byte amount field
     let mut msg = dummy_message();
@@ -578,6 +579,94 @@ async fn test_verify_amount_overflow() {
             InstructionError::Custom(Error::RateLimitExceeded as u32),
         ),
     );
+}
+
+/// Warp routes with 18-decimal message units exceed u64::MAX for any transfer
+/// above ~18.45 tokens, so the amount and capacity are read as U256.
+#[tokio::test]
+async fn test_verify_18_decimal_message_units() {
+    let token = U256::exp10(18);
+    let max_capacity = U256::from(1_000_000) * token;
+    let (mut banks_client, payer, recent_blockhash) = program_test().start().await;
+
+    initialize(
+        &mut banks_client,
+        &payer,
+        recent_blockhash,
+        rate_limited_node(max_capacity),
+    )
+    .await
+    .unwrap();
+
+    let amount = U256::from(238_464) * token;
+    assert!(amount > U256::from(u64::MAX));
+    let ixn = verify_ixn(amount);
+    let account_metas =
+        get_verify_account_metas(&mut banks_client, &payer, recent_blockhash, ixn.clone()).await;
+    process_verify_via_mailbox(&mut banks_client, &payer, ixn, account_metas)
+        .await
+        .unwrap();
+
+    let (filled_level, _) = read_rate_limited_state(&mut banks_client).await;
+    assert_eq!(filled_level, max_capacity - amount);
+
+    // One unit more than the remaining capacity is still rejected.
+    let ixn = verify_ixn(filled_level + U256::one());
+    let account_metas =
+        get_verify_account_metas(&mut banks_client, &payer, recent_blockhash, ixn.clone()).await;
+    let result = simulate_verify(
+        &mut banks_client,
+        &payer,
+        recent_blockhash,
+        ixn,
+        account_metas,
+    )
+    .await;
+
+    assert_simulation_error(
+        &result,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(Error::RateLimitExceeded as u32),
+        ),
+    );
+}
+
+/// The relayer's pre-check (`VerifyMetadataSpec`) must accept the same
+/// 18-decimal amounts as `Verify`, and still refuse amounts over capacity.
+#[tokio::test]
+async fn test_metadata_spec_18_decimal_message_units() {
+    let token = U256::exp10(18);
+    let max_capacity = U256::from(1_000_000) * token;
+    let (mut banks_client, payer, recent_blockhash) = program_test().start().await;
+
+    initialize(
+        &mut banks_client,
+        &payer,
+        recent_blockhash,
+        rate_limited_node(max_capacity),
+    )
+    .await
+    .unwrap();
+
+    let spec_for = |amount: U256| {
+        let mut msg = dummy_message();
+        msg.recipient = WARP_ROUTE;
+        msg.body = token_message_body(amount);
+        msg
+    };
+
+    let within = spec_for(U256::from(238_464) * token);
+    let result = get_metadata_spec(&mut banks_client, &payer, recent_blockhash, &within)
+        .await
+        .expect("VerifyMetadataSpec did not converge");
+    assert!(matches!(result.spec, Some(MetadataSpec::Null)));
+
+    let over = spec_for(max_capacity + U256::one());
+    let result = get_metadata_spec(&mut banks_client, &payer, recent_blockhash, &over)
+        .await
+        .expect("VerifyMetadataSpec did not converge");
+    assert!(matches!(result.spec, Some(MetadataSpec::CannotVerify)));
 }
 
 #[tokio::test]
@@ -634,7 +723,7 @@ async fn test_update_config_resets_state() {
         .unwrap();
 
     let (filled_level, _) = read_rate_limited_state(&mut banks_client).await;
-    assert_eq!(filled_level, 500);
+    assert_eq!(filled_level, U256::from(500));
 
     // Update config with a new max_capacity — state must reset to new maximum.
     let new_max = 2_000u64;
@@ -649,7 +738,7 @@ async fn test_update_config_resets_state() {
     .unwrap();
 
     let (filled_level, last_updated) = read_rate_limited_state(&mut banks_client).await;
-    assert_eq!(filled_level, new_max);
+    assert_eq!(filled_level, U256::from(new_max));
     assert_eq!(last_updated, 0);
 }
 
@@ -690,7 +779,7 @@ async fn test_verify_zero_amount_does_not_update_state() {
         .unwrap();
 
     let (filled_level, last_updated) = read_rate_limited_state(&mut ctx.banks_client).await;
-    assert_eq!(filled_level, 0);
+    assert_eq!(filled_level, U256::from(0));
     assert_eq!(last_updated, 0);
 
     // Advance clock to 1 second and send a zero-amount message.
@@ -710,7 +799,7 @@ async fn test_verify_zero_amount_does_not_update_state() {
     // Without the fix it would have been updated to 1, deferring the refill timer.
     let (filled_level_after, last_updated_after) =
         read_rate_limited_state(&mut ctx.banks_client).await;
-    assert_eq!(filled_level_after, 0);
+    assert_eq!(filled_level_after, U256::from(0));
     assert_eq!(
         last_updated_after, 0,
         "zero-amount must not update last_updated"

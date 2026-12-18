@@ -19,7 +19,6 @@ import {
   option,
   u256le,
   u32le,
-  u64le,
   u8,
   vec,
 } from '../codecs/binary.js';
@@ -119,9 +118,9 @@ export function encodeIsmNode(node: IsmNode): ReadonlyUint8Array {
     case 'rateLimited':
       return concatBytes(
         u8(IsmNodeKind.RateLimited),
-        u64le(node.maxCapacity),
+        u256le(node.maxCapacity),
         option(node.recipient, encodeH256),
-        u64le(node.filledLevel),
+        u256le(node.filledLevel),
         i64le(node.lastUpdated),
         ADDRESS_CODEC.encode(node.mailbox),
       );
@@ -165,9 +164,9 @@ export function decodeIsmNode(cursor: ByteCursor): IsmNode {
       return { kind: 'amountRouting', threshold, lower, upper };
     }
     case IsmNodeKind.RateLimited: {
-      const maxCapacity = cursor.readU64LE();
+      const maxCapacity = cursor.readU256LE();
       const recipient = readOption(cursor, decodeH256);
-      const filledLevel = cursor.readU64LE();
+      const filledLevel = cursor.readU256LE();
       const lastUpdated = cursor.readI64LE();
       const mailbox = readAddress(cursor);
       return {

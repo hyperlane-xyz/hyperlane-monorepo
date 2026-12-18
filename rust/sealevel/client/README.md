@@ -94,11 +94,11 @@ The config file is a JSON file representing the root `IsmNode`. The `"type"` fie
 { "type": "pausable", "paused": false }
 ```
 
-**`rateLimited`** — token-bucket rate limiter. Rejects messages once the bucket is empty; the bucket refills over time up to `max_capacity`. `recipient` is an optional H256 address used to restrict which message recipient this node applies to.
+**`rateLimited`** — token-bucket rate limiter. Rejects messages once the bucket is empty; the bucket refills over time up to `max_capacity`. `max_capacity` is a base-10 string (U256, in message units). `recipient` is an optional H256 address used to restrict which message recipient this node applies to.
 ```json
 {
   "type": "rateLimited",
-  "max_capacity": 10000,
+  "max_capacity": "10000",
   "recipient": "0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 }
 ```

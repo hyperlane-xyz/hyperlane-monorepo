@@ -282,7 +282,6 @@ function containsFallbackRoutingNode(
   }
 }
 
-const ARTIFACT_U64_MAX = 2n ** 64n - 1n;
 const ARTIFACT_U256_MAX = 2n ** 256n - 1n;
 
 function isValidDecimalStringBoundedBy(value: string, max: bigint): boolean {
@@ -402,9 +401,9 @@ function assertValidCompositeIsmArtifactNode(
       break;
     case CompositeIsmNodeType.RATE_LIMITED:
       assert(
-        isValidDecimalStringBoundedBy(node.maxCapacity, ARTIFACT_U64_MAX) &&
+        isValidDecimalStringBoundedBy(node.maxCapacity, ARTIFACT_U256_MAX) &&
           BigInt(node.maxCapacity) > 0n,
-        `rateLimited.maxCapacity (${node.maxCapacity}) must be a non-zero base-10 integer string not exceeding u64::MAX`,
+        `rateLimited.maxCapacity (${node.maxCapacity}) must be a non-zero base-10 integer string not exceeding u256::MAX`,
       );
       assert(
         isAddress(node.mailbox) && !isEmptyAddress(node.mailbox),

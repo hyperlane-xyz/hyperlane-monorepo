@@ -588,7 +588,7 @@ fn validate_config_inner(
             mailbox,
             ..
         } => {
-            if *max_capacity == 0 || *mailbox == Pubkey::default() {
+            if max_capacity.is_zero() || *mailbox == Pubkey::default() {
                 return Err(Error::InvalidConfig.into());
             }
             // Require a specific warp-route address: RateLimited parses a token
@@ -637,7 +637,7 @@ fn validate_domain_ism(node: &IsmNode) -> ProgramResult {
             mailbox,
             ..
         } => {
-            if *max_capacity == 0 || *mailbox == Pubkey::default() {
+            if max_capacity.is_zero() || *mailbox == Pubkey::default() {
                 return Err(Error::InvalidConfig.into());
             }
             if recipient.is_none_or(|r| r == H256::zero()) {
@@ -789,6 +789,7 @@ mod test {
     use super::*;
     use account_utils::DiscriminatorEncode;
     use ecdsa_signature::EcdsaSignature;
+    use hyperlane_core::U256;
     use hyperlane_core::{Checkpoint, CheckpointWithMessageId, Encode, H160, H256};
     use hyperlane_sealevel_interchain_security_module_interface::{
         InterchainSecurityModuleInstruction, VerifyInstruction,
@@ -959,9 +960,9 @@ mod test {
     #[test]
     fn test_validate_config_rate_limited_zero_capacity() {
         let node = IsmNode::RateLimited {
-            max_capacity: 0,
+            max_capacity: U256::from(0u64),
             recipient: Some(H256::from([1u8; 32])),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -974,9 +975,9 @@ mod test {
     #[test]
     fn test_validate_config_rate_limited_default_mailbox_rejected() {
         let node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(H256::from([1u8; 32])),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: Pubkey::default(),
         };
@@ -989,9 +990,9 @@ mod test {
     #[test]
     fn test_validate_config_rate_limited_no_recipient_rejected() {
         let node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: None,
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -1004,9 +1005,9 @@ mod test {
     #[test]
     fn test_validate_config_rate_limited_zero_recipient_rejected() {
         let node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient: Some(H256::zero()),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -1151,9 +1152,9 @@ mod test {
     #[test]
     fn test_validate_domain_ism_rate_limited_ok() {
         let node = IsmNode::RateLimited {
-            max_capacity: 100,
+            max_capacity: U256::from(100u64),
             recipient: Some(H256::from([1u8; 32])),
-            filled_level: 100,
+            filled_level: U256::from(100u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -1163,9 +1164,9 @@ mod test {
     #[test]
     fn test_validate_domain_ism_rate_limited_no_recipient_rejected() {
         let node = IsmNode::RateLimited {
-            max_capacity: 100,
+            max_capacity: U256::from(100u64),
             recipient: None,
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -1178,9 +1179,9 @@ mod test {
     #[test]
     fn test_validate_domain_ism_rate_limited_zero_recipient_rejected() {
         let node = IsmNode::RateLimited {
-            max_capacity: 100,
+            max_capacity: U256::from(100u64),
             recipient: Some(H256::zero()),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -1193,9 +1194,9 @@ mod test {
     #[test]
     fn test_validate_domain_ism_rate_limited_zero_capacity() {
         let node = IsmNode::RateLimited {
-            max_capacity: 0,
+            max_capacity: U256::from(0u64),
             recipient: Some(H256::from([1u8; 32])),
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 0,
             mailbox: Pubkey::new_unique(),
         };
@@ -1210,9 +1211,9 @@ mod test {
         let mailbox = Pubkey::new_unique();
         let recipient = Some(H256::from([1u8; 32]));
         let mut node = IsmNode::RateLimited {
-            max_capacity: 1_000,
+            max_capacity: U256::from(1_000u64),
             recipient,
-            filled_level: 0,
+            filled_level: U256::from(0u64),
             last_updated: 999,
             mailbox,
         };
@@ -1220,9 +1221,9 @@ mod test {
         assert_eq!(
             node,
             IsmNode::RateLimited {
-                max_capacity: 1_000,
+                max_capacity: U256::from(1_000u64),
                 recipient,
-                filled_level: 1_000,
+                filled_level: U256::from(1_000u64),
                 last_updated: 0,
                 mailbox,
             }
@@ -1236,9 +1237,9 @@ mod test {
         let mut node = IsmNode::Aggregation {
             threshold: 1,
             sub_isms: vec![IsmNode::RateLimited {
-                max_capacity: 500,
+                max_capacity: U256::from(500u64),
                 recipient,
-                filled_level: 0,
+                filled_level: U256::from(0u64),
                 last_updated: 42,
                 mailbox,
             }],
@@ -1248,9 +1249,9 @@ mod test {
             assert_eq!(
                 sub_isms[0],
                 IsmNode::RateLimited {
-                    max_capacity: 500,
+                    max_capacity: U256::from(500u64),
                     recipient,
-                    filled_level: 500,
+                    filled_level: U256::from(500u64),
                     last_updated: 0,
                     mailbox,
                 }

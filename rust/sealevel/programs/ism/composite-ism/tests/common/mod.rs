@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use borsh::BorshDeserialize;
-use hyperlane_core::{Encode, HyperlaneMessage, ModuleType, H256};
+use hyperlane_core::{Encode, HyperlaneMessage, ModuleType, H256, U256};
 use hyperlane_sealevel_composite_ism::{
     accounts::{
         derive_domain_pda, derive_process_authority, CompositeIsmAccount, CompositeIsmStorage,
@@ -18,6 +18,7 @@ use hyperlane_sealevel_interchain_security_module_interface::{
     InterchainSecurityModuleInstruction, MetadataSpecResult, VerifyInstruction,
     VERIFY_ACCOUNT_METAS_PDA_SEEDS,
 };
+use hyperlane_warp_route::TokenMessage;
 use serializable_account_meta::{SerializableAccountMeta, SimulationReturnData};
 use solana_banks_interface::BanksTransactionResultWithSimulation;
 use solana_program::{account_info::AccountInfo, instruction::AccountMeta, pubkey, pubkey::Pubkey};
@@ -197,11 +198,9 @@ pub fn rate_limited_recipient() -> H256 {
     H256::from([0xAAu8; 32])
 }
 
-/// Builds a TokenMessage body with a given amount (big-endian u256 at bytes 32..64).
-pub fn token_message_body(amount: u64) -> Vec<u8> {
-    let mut body = vec![0u8; 64];
-    body[56..64].copy_from_slice(&amount.to_be_bytes()); // last 8 bytes of 32-byte amount field
-    body
+/// Builds a TokenMessage body (zero recipient, no metadata) for `amount` in message units.
+pub fn token_message_body(amount: impl Into<U256>) -> Vec<u8> {
+    TokenMessage::new(H256::zero(), amount.into(), vec![]).to_vec()
 }
 
 pub async fn new_funded_keypair(

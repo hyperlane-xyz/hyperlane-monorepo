@@ -205,12 +205,25 @@ describe('assertValidCompositeIsmArtifact', () => {
     ).to.throw(/mailbox/);
   });
 
-  it('rejects a rateLimited maxCapacity above u64::MAX', () => {
+  it('accepts a rateLimited maxCapacity above u128::MAX', () => {
     expect(() =>
       assertValidCompositeIsmArtifact(
         config({
           type: 'rateLimited',
-          maxCapacity: (2n ** 64n).toString(),
+          maxCapacity: (2n ** 128n).toString(),
+          mailbox: OWNER,
+          recipient: RECIPIENT,
+        }),
+      ),
+    ).to.not.throw();
+  });
+
+  it('rejects a rateLimited maxCapacity above u256::MAX', () => {
+    expect(() =>
+      assertValidCompositeIsmArtifact(
+        config({
+          type: 'rateLimited',
+          maxCapacity: (2n ** 256n).toString(),
           mailbox: OWNER,
           recipient: RECIPIENT,
         }),
