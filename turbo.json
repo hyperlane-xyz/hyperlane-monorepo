@@ -20,6 +20,9 @@
     "test:ci": {
       "dependsOn": ["build", "^build"]
     },
+    "@hyperlane-xyz/relayer#test:ci": {
+      "dependsOn": ["build", "^build", "@hyperlane-xyz/core#test:ci"]
+    },
     "test": {
       "dependsOn": ["build"]
     },
