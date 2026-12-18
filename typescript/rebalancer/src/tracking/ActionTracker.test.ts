@@ -796,6 +796,56 @@ describe('ActionTracker', () => {
   });
 
   describe('syncRebalanceIntents', () => {
+    it('reads action history once per batch and isolates each intent', async () => {
+      const now = Date.now();
+      for (let i = 0; i < 8; i++) {
+        const fields = {
+          origin: 1,
+          destination: 2,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await rebalanceIntentStore.save({
+          ...fields,
+          id: String(i),
+          status: 'in_progress',
+          executionMethod: 'inventory',
+          amount: 8n,
+        });
+        await rebalanceActionStore.save({
+          ...fields,
+          id: `deposit-${i}`,
+          intentId: String(i),
+          type: 'inventory_deposit',
+          status: 'complete',
+          amount: BigInt(i + 1),
+        });
+      }
+
+      const reads = Sinon.spy(rebalanceActionStore, 'getAll');
+      const partial = await tracker.getPartiallyFulfilledInventoryIntents();
+      const inventoryReads = reads.callCount;
+      expect(partial.map(({ remaining }) => remaining)).to.deep.equal([
+        7n,
+        6n,
+        5n,
+        4n,
+        3n,
+        2n,
+        1n,
+      ]);
+
+      await tracker.syncRebalanceIntents();
+      expect(
+        (await rebalanceIntentStore.getByStatus('complete')).map(
+          ({ id }) => id,
+        ),
+      ).to.deep.equal(['7']);
+      expect([inventoryReads, reads.callCount - inventoryReads]).to.deep.equal([
+        1, 1,
+      ]);
+    });
+
     it('should mark intents as complete when fully fulfilled', async () => {
       // Intent derives completion from action states, so we need a complete action
       const intent: RebalanceIntent = {
