@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { address, createNoopSigner } from '@solana/kit';
+import { Connection, PublicKey } from '@solana/web3.js';
 import { expect } from 'chai';
 import sinon from 'sinon';
 
@@ -35,6 +36,7 @@ import {
 } from '../src/utils/svm-ism.js';
 import {
   CoreProgramIdsSchema,
+  fetchMultisigIsmStates,
   loadCoreProgramIds,
 } from '../src/utils/sealevel.js';
 import { squadsConfigs } from '../src/config/squads.js';
@@ -257,6 +259,53 @@ describe('SVM ISM deployment', () => {
       fetch.restore();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('SVM multisig domain reads', () => {
+  const program = new PublicKey(
+    loadCoreProgramIds('mainnet3', 'solanamainnet').default_ism,
+  );
+  const connection = new Connection('http://localhost:8899');
+  const account = { owner: program, executable: false, lamports: 1 };
+
+  afterEach(() => sinon.restore());
+
+  it('keeps missing accounts aligned across the 100-address RPC limit', async () => {
+    const read = sinon.stub(connection, 'getMultipleAccountsInfo');
+    read.onFirstCall().resolves(Array(100).fill(null));
+    // Initialized, bump, one H160 validator, threshold.
+    read.onSecondCall().resolves([
+      { ...account, data: Buffer.from([0]) },
+      {
+        ...account,
+        data: Buffer.from([1, 1, 1, 0, 0, 0, ...Buffer.alloc(20, 2), 1]),
+      },
+    ]);
+    const states = await fetchMultisigIsmStates(connection, program, [
+      ...Array<string>(100).fill('ethereum'),
+      'base',
+      'arbitrum',
+    ]);
+    expect(read.args.map(([keys]) => keys.length)).to.deep.equal([100, 2]);
+    expect(states).to.deep.equal({
+      arbitrum: {
+        type: IsmType.MESSAGE_ID_MULTISIG,
+        validators: ['0x' + '02'.repeat(20)],
+        threshold: 1,
+      },
+    });
+  });
+
+  it('stops on incomplete RPC results or malformed initialized data', async () => {
+    const read = sinon.stub(connection, 'getMultipleAccountsInfo');
+    read.onFirstCall().resolves([]);
+    read.onSecondCall().resolves([{ ...account, data: Buffer.from([1]) }]);
+    const fetch = () =>
+      fetchMultisigIsmStates(connection, program, ['ethereum']);
+    await rejects(fetch(), /Incomplete multisig ISM/);
+    await rejects(fetch(), /end of buffer/);
+    expect(read.callCount).to.equal(2);
   });
 });
 

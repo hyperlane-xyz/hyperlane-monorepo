@@ -29,9 +29,10 @@ import {
   SealevelRemoteGasData,
   SvmMultiProtocolSignerAdapter,
 } from '@hyperlane-xyz/sdk';
-import { rootLogger } from '@hyperlane-xyz/utils';
+import { assert, chunk, rootLogger } from '@hyperlane-xyz/utils';
 import { readJson } from '@hyperlane-xyz/utils/fs';
 
+import { getDomainId } from '../../config/registry.js';
 import { DeployEnvironment } from '../config/deploy-environment.js';
 
 import { getValidatorAlias } from './consts.js';
@@ -580,90 +581,49 @@ export function serializeGasOracleDifference(
   return `Exchange rate: ${exchangeRate.toFixed(10)} (${exchangeRateDiff}), Gas price: ${gasPriceLamports.toLocaleString()} (${gasPriceDiff}), Product diff: ${productDiff}`;
 }
 
-/**
- * MultisigIsm Utility Functions
- */
+// Solana getMultipleAccounts accepts at most 100 addresses per request.
+const MAX_MULTIPLE_ACCOUNTS = 100;
 
-/**
- * Type for MultisigIsm on-chain state
- */
-export interface MultisigIsmOnChainState {
-  domain: number;
-  validators: string[]; // Hex strings (0x-prefixed)
-  threshold: number;
-}
-
-/**
- * Fetch on-chain MultisigIsm state for a specific domain
- * @param connection - Solana connection
- * @param multisigIsmProgramId - MultisigIsm program ID
- * @param domain - Remote domain to fetch config for
- * @returns On-chain validator config or null if not set
- */
-export async function fetchMultisigIsmState(
+export async function fetchMultisigIsmStates(
   connection: Connection,
-  multisigIsmProgramId: PublicKey,
-  domain: number,
-): Promise<MultisigIsmOnChainState | null> {
-  // Derive the domain data PDA
-  const domainDataPda = SealevelMultisigAdapter.deriveDomainDataPda(
-    multisigIsmProgramId,
-    domain,
-  );
-
-  // Fetch the account
-  const accountInfo = await connection.getAccountInfo(domainDataPda);
-  if (!accountInfo || !accountInfo.data) {
-    rootLogger.debug(
-      `Domain ${domain} PDA ${domainDataPda.toBase58()} does not exist on-chain`,
+  programId: PublicKey,
+  origins: ChainName[],
+): Promise<SvmMultisigConfigMap> {
+  const states: SvmMultisigConfigMap = {};
+  for (const batch of chunk(origins, MAX_MULTIPLE_ACCOUNTS)) {
+    const pdas = batch.map((origin) =>
+      SealevelMultisigAdapter.deriveDomainDataPda(
+        programId,
+        getDomainId(origin),
+      ),
     );
-    return null;
-  }
-
-  rootLogger.debug(
-    `Domain ${domain} PDA ${domainDataPda.toBase58()} found, data length: ${accountInfo.data.length} bytes`,
-  );
-
-  // Deserialize using Borsh
-  // The on-chain AccountData wrapper adds a 1-byte `initialized` boolean flag before the actual data
-  // See: rust/sealevel/libraries/account-utils/src/lib.rs AccountData::fetch_data()
-  try {
-    // Skip the first byte (initialized flag)
-    const initialized = accountInfo.data[0] === 1;
-    if (!initialized) {
-      rootLogger.debug(
-        `Domain ${domain} PDA exists but is not initialized (initialized flag = ${accountInfo.data[0]})`,
+    const accounts = await connection.getMultipleAccountsInfo(pdas);
+    assert(
+      accounts.length === batch.length,
+      'Incomplete multisig ISM account response',
+    );
+    for (const [index, account] of accounts.entries()) {
+      // Missing and uninitialized domains have no validator set. A malformed
+      // initialized account must stop the proposal instead of appearing absent.
+      if (!account || account.data[0] === 0) continue;
+      const origin = batch[index];
+      assert(
+        account.data[0] === 1,
+        `Invalid multisig ISM account for ${origin}`,
       );
-      return null;
+      const { validatorsAndThreshold } = deserializeUnchecked(
+        SealevelDomainDataSchema,
+        SealevelDomainData,
+        account.data.subarray(1),
+      );
+      states[origin] = {
+        type: IsmType.MESSAGE_ID_MULTISIG,
+        validators: validatorsAndThreshold.validatorAddresses,
+        threshold: validatorsAndThreshold.threshold,
+      };
     }
-
-    // Deserialize the SealevelDomainData struct starting from byte 1
-    const domainData = deserializeUnchecked(
-      SealevelDomainDataSchema,
-      SealevelDomainData,
-      accountInfo.data.slice(1),
-    ) as SealevelDomainData;
-
-    rootLogger.debug(
-      `Domain ${domain} deserialized: ${domainData.validatorsAndThreshold.validators.length} validators, threshold ${domainData.validatorsAndThreshold.threshold}`,
-    );
-
-    return {
-      domain,
-      validators: domainData.validatorsAndThreshold.validatorAddresses,
-      threshold: domainData.validatorsAndThreshold.threshold,
-    };
-  } catch (error) {
-    // Log deserialization errors with account data for debugging
-    rootLogger.info(
-      `Failed to deserialize domain ${domain} (PDA: ${domainDataPda.toBase58()}): ${error}`,
-    );
-    rootLogger.info(
-      `Account data (hex): ${accountInfo.data.toString('hex').slice(0, 200)}...`,
-    );
-    // Return null if deserialization fails (account may be uninitialized or corrupted)
-    return null;
   }
+  return states;
 }
 
 /**

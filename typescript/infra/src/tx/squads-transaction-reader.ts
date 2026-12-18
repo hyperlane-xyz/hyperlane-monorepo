@@ -49,7 +49,6 @@ import {
 } from '@hyperlane-xyz/sealevel-sdk';
 import { ProtocolType, rootLogger } from '@hyperlane-xyz/utils';
 
-import { getDomainId } from '../../config/registry.js';
 import { DeployEnvironment } from '../config/deploy-environment.js';
 import {
   ErrorMessage,
@@ -63,7 +62,7 @@ import {
   SvmMultisigConfigMap,
   WarningMessage,
   diffMultisigIsmConfigs,
-  fetchMultisigIsmState,
+  fetchMultisigIsmStates,
   formatUnknownInstructionWarning,
   formatUnknownProgramWarning,
   loadCoreProgramIds,
@@ -1359,27 +1358,15 @@ export class SquadsTransactionReader {
       };
     }
 
-    const connection = this.mpp.getSolanaWeb3Provider(chain);
-    const ismProgramId = new PublicKey(ismAddress);
+    const states = await fetchMultisigIsmStates(
+      this.mpp.getSolanaWeb3Provider(chain),
+      new PublicKey(ismAddress),
+      Object.keys(expectedConfig),
+    );
     const issues: string[] = [];
 
     for (const [remoteChainName, expected] of Object.entries(expectedConfig)) {
-      const remoteDomain = getDomainId(remoteChainName);
-
-      const onChainState = await fetchMultisigIsmState(
-        connection,
-        ismProgramId,
-        remoteDomain,
-      );
-
-      const actual = onChainState
-        ? {
-            type: expected.type,
-            validators: onChainState.validators,
-            threshold: onChainState.threshold,
-          }
-        : undefined;
-
+      const actual = states[remoteChainName];
       if (!diffMultisigIsmConfigs(expected, actual)) {
         const actualDesc = actual
           ? `threshold=${actual.threshold}, validators=${actual.validators.length}`

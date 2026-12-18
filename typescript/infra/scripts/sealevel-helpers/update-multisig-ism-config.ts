@@ -9,7 +9,6 @@ import chalk from 'chalk';
 
 import {
   ChainName,
-  IsmType,
   MultiProtocolProvider,
   SealevelCoreAdapter,
   SvmMultiProtocolSignerAdapter,
@@ -25,7 +24,6 @@ import { readJson } from '@hyperlane-xyz/utils/fs';
 import { address } from '@solana/kit';
 
 import { Contexts } from '../../config/contexts.js';
-import { getChain } from '../../config/registry.js';
 import { chainsToSkip } from '../../src/config/chain.js';
 import { DeployEnvironment } from '../../src/config/deploy-environment.js';
 import { squadsConfigs } from '../../src/config/squads.js';
@@ -37,7 +35,7 @@ import {
   batchInstructionsBySize,
   buildMultisigIsmInstructions,
   diffMultisigIsmConfigs,
-  fetchMultisigIsmState,
+  fetchMultisigIsmStates,
   isComputeBudgetInstruction,
   loadCoreProgramIds,
   serializeMultisigIsmDifference,
@@ -54,40 +52,6 @@ import { getTurnkeySealevelDeployerSigner } from '../../src/utils/turnkey.js';
 import { chainIsProtocol } from '../../src/utils/utils.js';
 import { getArgs, withChains } from '../agent-utils.js';
 import { getEnvironmentConfig } from '../core-utils.js';
-
-/**
- * Fetch on-chain MultisigIsm state for all configured domains
- */
-async function fetchAllMultisigIsmStates(
-  mpp: MultiProtocolProvider,
-  chain: ChainName,
-  multisigIsmProgramId: PublicKey,
-  config: SvmMultisigConfigMap,
-): Promise<SvmMultisigConfigMap> {
-  const connection = mpp.getSolanaWeb3Provider(chain);
-  const states: SvmMultisigConfigMap = {};
-
-  for (const [remoteChainName] of Object.entries(config)) {
-    const remoteMeta = getChain(remoteChainName);
-    const remoteDomain = remoteMeta.domainId;
-
-    const state = await fetchMultisigIsmState(
-      connection,
-      multisigIsmProgramId,
-      remoteDomain,
-    );
-    if (state) {
-      // Convert MultisigIsmOnChainState to SvmMultisigConfig
-      states[remoteChainName] = {
-        type: IsmType.MESSAGE_ID_MULTISIG,
-        validators: state.validators,
-        threshold: state.threshold,
-      };
-    }
-  }
-
-  return states;
-}
 
 /**
  * Compare expected vs actual configs and collect updates needed
@@ -589,11 +553,10 @@ async function processChain(
   );
 
   // Fetch all on-chain states
-  const onChainStates = await fetchAllMultisigIsmStates(
-    mpp,
-    chain,
+  const onChainStates = await fetchMultisigIsmStates(
+    mpp.getSolanaWeb3Provider(chain),
     multisigIsmProgramId,
-    config,
+    Object.keys(config),
   );
 
   // Analyze differences
