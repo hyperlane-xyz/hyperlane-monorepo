@@ -20,10 +20,11 @@ runs:
         elif [ "${{ github.event_name }}" == "merge_group" ]; then
           echo "base_sha=${{ github.event.merge_group.base_sha }}" >> $GITHUB_OUTPUT
           echo "current_sha=${{ github.event.merge_group.head_sha }}" >> $GITHUB_OUTPUT
-        elif [ "${{ github.event_name }}" == "push" ]; then
+        elif [ "${{ github.event_name }}" == "push" ] && [ "${{ github.event.created }}" != "true" ]; then
           echo "base_sha=${{ github.event.before }}" >> $GITHUB_OUTPUT
           echo "current_sha=${{ github.event.after }}" >> $GITHUB_OUTPUT
         else
+          # New branches have an all-zero before SHA. Compare with HEAD^ as for manual runs.
           echo "base_sha=$(git rev-parse HEAD^)" >> $GITHUB_OUTPUT
           echo "current_sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
         fi
