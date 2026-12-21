@@ -1,3 +1,5 @@
+import { diff } from 'node:util';
+
 import { ChainMap } from '@hyperlane-xyz/sdk';
 import { inCIMode, rootLogger } from '@hyperlane-xyz/utils';
 
@@ -12,6 +14,43 @@ import {
 import { fetchGCPSecret } from '../../utils/gcloud.js';
 
 export const logger = rootLogger.child({ module: 'grafana' });
+
+// Grafana's expression stages can also contain an expr field left by older
+// writers. Only the Prometheus stage owns the wallet balance query.
+function balanceQuery(rule: ProvisionedAlertRule) {
+  const sources = rule.data.filter(
+    (stage) => stage.datasourceUid !== '__expr__',
+  );
+  if (
+    sources.length !== 1 ||
+    !sources[0].model.expr?.includes('hyperlane_wallet_balance')
+  ) {
+    throw new Error(`Expected one wallet balance query for ${rule.uid}`);
+  }
+  return sources[0];
+}
+
+export function withBalanceQuery(
+  rule: ProvisionedAlertRule,
+  query: string,
+): ProvisionedAlertRule {
+  const source = balanceQuery(rule);
+  return {
+    ...rule,
+    data: rule.data.map((stage) =>
+      stage === source
+        ? { ...stage, model: { ...stage.model, expr: query } }
+        : stage,
+    ),
+  };
+}
+
+export function balanceQueryDiff(current: string, proposed: string): string {
+  return diff(current.split('\n'), proposed.split('\n'))
+    .filter(([op]) => op !== 0)
+    .map(([op, line]) => `${op === 1 ? '-' : '+'} ${line}`)
+    .join('\n');
+}
 
 export async function fetchGrafanaAlert(alertType: AlertType, saToken: string) {
   const response = await fetch(
@@ -30,7 +69,7 @@ export async function fetchGrafanaAlert(alertType: AlertType, saToken: string) {
 
   const data = (await response.json()) as ProvisionedAlertRule;
 
-  const queries = data.data.map((d) => d.model.expr);
+  const queries = [balanceQuery(data).model.expr];
 
   return {
     title: data.title,
@@ -96,17 +135,7 @@ export async function updateGrafanaAlert(
   newQuery: string,
   saToken: string,
 ) {
-  // Create the updated rule based on the existing one
-  const updatedRule: ProvisionedAlertRule = {
-    ...existingAlert,
-    data: existingAlert.data.map((d) => ({
-      ...d,
-      model: {
-        ...d.model,
-        expr: newQuery,
-      },
-    })),
-  };
+  const updatedRule = withBalanceQuery(existingAlert, newQuery);
 
   const response = await fetch(
     `${GRAFANA_URL}/api/v1/provisioning/alert-rules/${alertUid}`,
