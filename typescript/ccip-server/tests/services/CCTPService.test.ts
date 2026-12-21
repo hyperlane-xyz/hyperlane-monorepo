@@ -1,13 +1,19 @@
 import { expect } from 'chai';
 import { ethers } from 'ethers';
-import pino from 'pino';
+import Fastify from 'fastify';
+import { pino } from 'pino';
 import { Registry } from 'prom-client';
 import sinon from 'sinon';
 
-import { IMessageTransmitter__factory } from '@hyperlane-xyz/core';
+import {
+  CctpService__factory,
+  IMessageTransmitter__factory,
+} from '@hyperlane-xyz/core';
 import { MultiProvider } from '@hyperlane-xyz/sdk';
 import { formatMessage } from '@hyperlane-xyz/utils';
 
+import { type CcipApp, CCIP_ROUTER_OPTIONS } from '../../src/http.js';
+import { captureLogger } from '../utils/abiHandler.js';
 import { CCTPService } from '../../src/services/CCTPService.js';
 import { initializeMetrics } from '../../src/utils/prometheus.js';
 
@@ -73,6 +79,52 @@ describe('CCTPService receipt decoding', () => {
     });
   });
   afterEach(() => sinon.restore());
+
+  it('shares one ABI interface while keeping POST hints local to each request', async () => {
+    const { logger, lines } = captureLogger();
+    const app: CcipApp = Fastify({
+      loggerInstance: logger,
+      routerOptions: CCIP_ROUTER_OPTIONS,
+    });
+    const abi = CctpService__factory.createInterface();
+    const name = 'getCCTPAttestation';
+    const data = abi.encodeFunctionData(name, ['0x1122']);
+    const result = ['0x3344', '0x5566'];
+    const encoded = abi.encodeFunctionResult(name, result);
+    const create = sinon.spy(CctpService__factory, 'createInterface');
+    const lookup = sinon.stub(service, 'getCCTPAttestation').resolves(result);
+    service.registerRoutes(app, '');
+    const url = '/getCctpAttestation';
+    try {
+      const responses = await Promise.all([
+        app.inject({
+          method: 'POST',
+          url,
+          payload: { data, origin_tx_hash: hash },
+        }),
+        app.inject({
+          method: 'POST',
+          url,
+          payload: { data, origin_tx_hash: '0x12' },
+        }),
+        app.inject({ method: 'GET', url: `${url}/${address}/${data}.json` }),
+      ]);
+      expect(create.callCount).to.equal(1);
+      expect(lookup.getCalls().map(({ args }) => args[1])).to.have.members([
+        hash,
+        undefined,
+        undefined,
+      ]);
+      for (const response of responses)
+        expect(response.json()).to.deep.equal({ data: encoded });
+      const handlerLogs = lines.filter((line) => line.includes(name)).join('');
+      expect(handlerLogs).to.include('Processing ABI handler request');
+      expect(handlerLogs).not.to.include(data);
+      expect(handlerLogs).not.to.include(encoded);
+    } finally {
+      await app.close();
+    }
+  });
 
   it('decodes only MessageSent events in a receipt with unrelated and anonymous logs', async () => {
     const parse = sinon.spy(ethers.utils.Interface.prototype, 'parseLog');

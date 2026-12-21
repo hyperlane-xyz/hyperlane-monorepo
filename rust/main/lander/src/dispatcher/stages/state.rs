@@ -18,7 +18,7 @@ use tracing::{error, info, instrument, instrument::Instrumented, warn};
 use hyperlane_base::{
     db::{HyperlaneRocksDB, DB},
     metrics,
-    settings::{ChainConf, RawChainConf},
+    settings::ChainConf,
 };
 use hyperlane_core::HyperlaneDomain;
 
@@ -143,7 +143,6 @@ impl DispatcherState {
         let rocksdb = Arc::new(HyperlaneRocksDB::new(&settings.domain, db));
         let adapter = AdapterFactory::build(
             &settings.chain_conf,
-            &settings.raw_chain_conf,
             rocksdb.clone(),
             &settings.metrics,
             metrics.clone(),

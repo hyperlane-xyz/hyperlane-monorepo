@@ -1,12 +1,18 @@
-use std::ops::RangeInclusive;
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt::Debug,
+    ops::{RangeBounds, RangeInclusive},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use eyre::Result;
 
 use hyperlane_core::{
-    ChainCommunicationError, ContractSyncCursor, CursorAction, HyperlaneDomain,
-    HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta, SequenceAwareIndexer,
+    indexed_to_sequence_indexed_array, ChainCommunicationError, ContractSyncCursor, CursorAction,
+    HyperlaneDomain, HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta,
+    SequenceAwareIndexer, SequenceIndexed,
 };
 
 mod backward;
@@ -18,6 +24,30 @@ pub(crate) use forward::ForwardSequenceAwareSyncCursor;
 use crate::cursors::sequence_aware::backward::BackwardSequenceAwareSyncCursorParams;
 
 use super::{CursorMetrics, Indexable};
+
+/// Both cursors keep the first log for each in-range sequence.
+fn sorted_sequence_logs<T>(
+    logs: Vec<(Indexed<T>, LogMeta)>,
+    range: impl RangeBounds<u32>,
+) -> Result<Vec<(SequenceIndexed<T>, LogMeta)>> {
+    let mut logs = indexed_to_sequence_indexed_array(logs)?;
+    let mut seen = HashSet::new();
+    logs.retain(|(log, _)| range.contains(&log.sequence) && seen.insert(log.sequence));
+    logs.sort_unstable_by_key(|(log, _)| log.sequence);
+    Ok(logs)
+}
+
+/// The logs are sorted and unique. Only gaps need sets for diagnostics and retry tracking.
+fn sequence_mismatch<T>(
+    logs: &[(SequenceIndexed<T>, LogMeta)],
+    expected: impl Iterator<Item = u32> + Clone,
+) -> Option<(HashSet<u32>, HashSet<u32>)> {
+    let actual = logs.iter().map(|(log, _)| log.sequence);
+    if actual.clone().eq(expected.clone()) {
+        return None;
+    }
+    Some((actual.collect(), expected.collect()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LastIndexedSnapshot {
@@ -86,6 +116,11 @@ pub(crate) struct ForwardBackwardSequenceAwareSyncCursor<T> {
 impl<T: Debug + Indexable + Clone + Sync + Send + 'static>
     ForwardBackwardSequenceAwareSyncCursor<T>
 {
+    pub(crate) fn with_sequence_floor(mut self, first: u32) -> Self {
+        self.backward.sequence_floor = first;
+        self
+    }
+
     /// Construct a new contract sync helper.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -205,6 +240,20 @@ mod tests {
     };
 
     use crate::cursors::{CursorMetrics, ForwardBackwardSequenceAwareSyncCursor, Indexable};
+
+    #[test]
+    fn sequence_logs_keep_first_duplicate_and_compare_the_whole_range() {
+        let logs = [4, 3, 2, 3, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, sequence)| (Indexed::new(i).with_sequence(sequence), LogMeta::default()))
+            .collect();
+        let logs = super::sorted_sequence_logs(logs, 2..=3).unwrap();
+        assert_eq!(logs[1].0, hyperlane_core::SequenceIndexed::new(1, 3));
+        assert!(super::sequence_mismatch(&logs, 2..=3).is_none());
+        assert!(super::sequence_mismatch(&logs, 2..=4).is_some());
+        assert!(super::sequence_mismatch(&logs, 2..=2).is_some());
+    }
 
     mockall::mock! {
         pub Db<T: Indexable + Send + Sync> {}
@@ -431,6 +480,57 @@ mod tests {
             .unwrap();
             assert_eq!(cursor.backward.get_next_range().await.unwrap(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn block_cursor_stops_before_unpublished_snapshot_history() {
+        let mut indexer = MockSequenceAwareIndexerMock::<H256>::new();
+        indexer
+            .expect_latest_sequence_count_and_tip()
+            .returning(|| Ok((Some(101), 300)));
+        let mut store = MockDb::new();
+        store
+            .expect_retrieve_sequence_coverage()
+            .return_once(|| Ok(None));
+        store
+            .expect_retrieve_backward_cursors()
+            .return_once(|| Ok(vec![]));
+        store
+            .expect_retrieve_by_sequence()
+            .with(mockall::predicate::eq(100))
+            .once()
+            .returning(|_| Ok(Some(H256::zero())));
+        store
+            .expect_retrieve_log_block_number_by_sequence()
+            .with(mockall::predicate::eq(100))
+            .returning(|_| Ok(Some(250)));
+        store
+            .expect_store_sequence_coverage()
+            .withf(|range| range.first == 100 && range.last == 100)
+            .once()
+            .returning(|_| Ok(()));
+        let mut cursor = ForwardBackwardSequenceAwareSyncCursor::new(
+            &HyperlaneDomain::new_test_domain("snapshot"),
+            Arc::new(mock_cursor_metrics()),
+            Arc::new(indexer),
+            Arc::new(store),
+            20,
+            0,
+            IndexMode::Block,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("block cursor")
+        .with_sequence_floor(100);
+        assert_eq!(
+            cursor
+                .backward
+                .get_next_range()
+                .await
+                .expect("completed floor"),
+            None
+        );
+        assert!(cursor.backward.is_caught_up());
     }
 
     #[tokio::test]

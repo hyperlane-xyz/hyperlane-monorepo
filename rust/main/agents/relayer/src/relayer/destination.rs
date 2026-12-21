@@ -168,7 +168,6 @@ impl DestinationFactory {
 
         let dispatcher_settings = DispatcherSettings {
             chain_conf,
-            raw_chain_conf: Default::default(),
             domain: domain.clone(),
             db: DatabaseOrPath::Database(self.db.clone()),
             metrics: self.core_metrics.clone(),

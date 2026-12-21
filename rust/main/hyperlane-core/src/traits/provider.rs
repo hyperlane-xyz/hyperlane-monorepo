@@ -27,6 +27,18 @@ pub trait HyperlaneProvider: HyperlaneChain + Send + Sync + Debug {
         false
     }
 
+    /// Return a complete finalized observation only after independently establishing
+    /// that this provider no longer retains the requested checkpoint.
+    async fn finalized_state_after_pruning(
+        &self,
+        _checkpoint: u64,
+        _mailbox: H256,
+        _hook: H256,
+        _paymaster: H256,
+    ) -> ChainResult<Option<crate::FinalizedEventState>> {
+        Ok(None)
+    }
+
     /// Get txn info for a given txn hash
     async fn get_txn_by_hash(&self, hash: &H512) -> ChainResult<TxnInfo>;
 

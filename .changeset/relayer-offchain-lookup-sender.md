@@ -2,4 +2,4 @@
 '@hyperlane-xyz/relayer': patch
 ---
 
-The CCIP-read metadata builder rejects an offchain lookup whose sender is not the queried ISM, before signing or sending any request.
+Offchain lookups whose sender was not the queried ISM were rejected by the CCIP-read metadata builder before any request was signed or sent.

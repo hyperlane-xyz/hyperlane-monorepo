@@ -24,9 +24,11 @@ import {
 } from '../../src/funding/alerts.js';
 import { validateThresholds } from '../../src/funding/balances.js';
 import {
+  balanceQueryDiff,
   fetchGrafanaAlert,
   fetchGrafanaServiceAccountToken,
   generateQuery,
+  regenerateBalanceTemplate,
   updateGrafanaAlert,
 } from '../../src/infrastructure/monitoring/grafana.js';
 import {
@@ -50,12 +52,21 @@ interface RegressionError {
 }
 
 async function main() {
-  const { dryRun } = await withDryRun(yargs(process.argv.slice(2))).argv;
+  const { dryRun, templateOnly } = await withDryRun(
+    yargs(process.argv.slice(2)),
+  ).option('templateOnly', {
+    type: 'boolean',
+    default: false,
+    describe:
+      'Update the query templates while retaining deployed per-chain thresholds',
+  }).argv;
 
-  const confirmed = await confirm({
-    message:
-      'Before proceeding, please ensure that any threshold changes have been committed and reviewed in a PR, have all changes been reviewed?',
-  });
+  const confirmed =
+    dryRun ||
+    (await confirm({
+      message:
+        'Before proceeding, please ensure that any threshold changes have been committed and reviewed in a PR, have all changes been reviewed?',
+    }));
 
   if (!confirmed) {
     rootLogger.info('Exiting without updating any alerts');
@@ -89,15 +100,9 @@ async function main() {
       // fetch alertRule config from Grafana via the Grafana API
       const alertRule = await fetchGrafanaAlert(alert, saToken);
 
-      // read the proposed thresholds from the config file
-      let proposedThresholds: ChainMap<number> = {};
-      proposedThresholds = readJson(
-        `${THRESHOLD_CONFIG_PATH}/${alertConfigMapping[alert].configFileName}`,
-      );
-
       // parse the current thresholds from the existing query
       const existingQuery = alertRule.queries[0];
-      let currentThresholds = parseBalancesPromQLQuery(
+      const currentThresholds = parseBalancesPromQLQuery(
         existingQuery,
         alertConfigMapping[alert].walletName,
       );
@@ -105,9 +110,16 @@ async function main() {
       // Drop disabled / decommissioned / known-down chains from the proposed
       // thresholds so they're stripped from the regenerated query. We leave
       // currentThresholds intact so the diff still surfaces the removal.
-      proposedThresholds = filterAlertChains(proposedThresholds, noAlertChains);
-      const droppedChains = Object.keys(currentThresholds).filter((chain) =>
-        noAlertChains.has(chain),
+      const proposedThresholds = templateOnly
+        ? currentThresholds
+        : filterAlertChains(
+            readJson<ChainMap<number>>(
+              `${THRESHOLD_CONFIG_PATH}/${alertConfigMapping[alert].configFileName}`,
+            ),
+            noAlertChains,
+          );
+      const droppedChains = Object.keys(currentThresholds).filter(
+        (chain) => noAlertChains.has(chain) && !(chain in proposedThresholds),
       );
       if (droppedChains.length > 0) {
         rootLogger.info(
@@ -119,7 +131,7 @@ async function main() {
       // this is to ensure that we don't introduce a regression where a chain is no longer being monitored
       // (skip the check for chains we deliberately stopped alerting on)
       const missingChains = Object.keys(currentThresholds).filter(
-        (chain) => !proposedThresholds[chain] && !noAlertChains.has(chain),
+        (chain) => !(chain in proposedThresholds) && !noAlertChains.has(chain),
       );
       if (missingChains.length > 0) {
         missingChainErrors.push({
@@ -128,7 +140,16 @@ async function main() {
         });
       }
 
-      // generate a table of the differences in the thresholds, prompt the user to confirm the changes
+      // The per-chain parser excludes special wallets in the query footer.
+      const query = templateOnly
+        ? regenerateBalanceTemplate(alert, existingQuery)
+        : generateQuery(alert, proposedThresholds);
+      const queryDiff = balanceQueryDiff(existingQuery, query);
+      if (!queryDiff) {
+        rootLogger.info(`No query changes for ${alert}, skipping`);
+        continue;
+      }
+      rootLogger.info(`PromQL changes for ${alert}:\n${queryDiff}`);
       const diffTable = generateDiffTable(
         currentThresholds,
         proposedThresholds,
@@ -136,9 +157,11 @@ async function main() {
       if (diffTable.length > 0) {
         rootLogger.info(`Differences in ${alert} thresholds:`);
         console.table(diffTable);
+      }
 
+      if (!dryRun) {
         const confirmed = await confirm({
-          message: `Do you want to update thresholds for ${alert}?`,
+          message: `Do you want to update the query for ${alert}?`,
         });
 
         if (!confirmed) {
@@ -148,22 +171,10 @@ async function main() {
           cleanUp(portForwardProcess);
           process.exit(0);
         }
-      } else {
-        rootLogger.info(
-          `Proposed thresholds for ${alert} are the same as existing thresholds, skipping`,
-        );
-        continue;
       }
 
       // prompt the user to confirm that they are ok with the alert firing for chains after the update
-      const query = generateQuery(alert, proposedThresholds);
-      await confirmFiringAlerts(
-        alert,
-        query,
-        currentThresholds,
-        proposedThresholds,
-        portForwardProcess,
-      );
+      await confirmFiringAlerts(alert, query, portForwardProcess, dryRun);
 
       alertUpdateInfo.push({
         alertType: alert,
@@ -174,7 +185,7 @@ async function main() {
     }
 
     // abort if there are any missing thresholds in the config to avoid introducing a regression
-    await handleMissingChainErrors(missingChainErrors);
+    if (!dryRun) await handleMissingChainErrors(missingChainErrors);
 
     if (!dryRun) {
       // update the alerts with the new thresholds via the Grafana API
@@ -206,16 +217,21 @@ async function validateBalanceThresholdConfigs() {
   validateThresholds(balanceThresholdConfigs);
 }
 
-async function fetchFiringThresholdAlert(query: string): Promise<string[]> {
+async function fetchFiringThresholdAlert(query: string) {
   const results = await fetchPrometheusInstantExpression(LOCAL_PROM_URL, query);
 
-  const alertingChains: string[] = [];
+  const alertingWallets = [];
 
   for (const series of results) {
     const chain = series.metric.chain;
 
     if (series.value && parseFloat(series.value[1]) < 0) {
-      alertingChains.push(chain);
+      alertingWallets.push({
+        chain,
+        wallet: series.metric.wallet_name,
+        address: series.metric.wallet_address,
+        shortfall: -parseFloat(series.value[1]),
+      });
     } else if (series.histogram) {
       rootLogger.warn(
         `Unexpected histogram data found for "${chain} in Prometheus, skipping.`,
@@ -223,7 +239,7 @@ async function fetchFiringThresholdAlert(query: string): Promise<string[]> {
     }
   }
 
-  return alertingChains;
+  return alertingWallets;
 }
 
 async function updateAlerts(
@@ -327,24 +343,16 @@ async function handleMissingChainErrors(missingChainErrors: RegressionError[]) {
 async function confirmFiringAlerts(
   alert: AlertType,
   query: string,
-  currentThresholds: ChainMap<number>,
-  proposedThresholds: ChainMap<number>,
   portForwardProcess: ChildProcess,
+  dryRun: boolean,
 ) {
-  const alertingChains = await fetchFiringThresholdAlert(query);
-  if (alertingChains.length === 0) return;
+  const alertingWallets = await fetchFiringThresholdAlert(query);
+  if (alertingWallets.length === 0) return;
 
-  rootLogger.warn(
-    `updating ${alert} alert will result in alerting for the following chains`,
-  );
-  console.table(
-    alertingChains.map((chain) => ({
-      chain,
-      current: currentThresholds[chain],
-      proposed: proposedThresholds[chain],
-    })),
-  );
+  rootLogger.warn(`The proposed ${alert} query would alert for these wallets`);
+  console.table(alertingWallets);
 
+  if (dryRun) return;
   const confirmed = await confirm({
     message: `Do you want to proceed with updating the alert thresholds for ${alert}?`,
   });

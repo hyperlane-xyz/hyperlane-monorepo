@@ -228,7 +228,10 @@ export class MultiProviderAdapter<
   override extendChainMetadata<NewExt = {}>(
     additionalMetadata: ChainMap<NewExt>,
   ): MultiProviderAdapter<MetaExt & NewExt> {
-    const newMetadata = super.extendChainMetadata(additionalMetadata).metadata;
+    const newMetadata = MultiProviderAdapter.getExtendedMetadata(
+      this.metadata,
+      additionalMetadata,
+    );
     return new MultiProviderAdapter(newMetadata, {
       ...this.options,
       providers: this.providers,
@@ -244,10 +247,14 @@ export class MultiProviderAdapter<
     intersection: ChainName[];
     result: MultiProviderAdapter<MetaExt>;
   } {
-    const { intersection, result } = super.intersect(chains, throwIfNotSubset);
+    const { intersection, metadata } = MultiProviderAdapter.intersectMetadata(
+      this,
+      chains,
+      throwIfNotSubset,
+    );
     return {
       intersection,
-      result: new MultiProviderAdapter(result.metadata, {
+      result: new MultiProviderAdapter(metadata, {
         ...this.options,
         providers: pick(this.providers, intersection),
         providerBuilders: this.providerBuilders,

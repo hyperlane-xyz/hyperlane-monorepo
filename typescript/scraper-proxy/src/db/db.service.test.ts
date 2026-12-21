@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { Socket } from 'node:net';
 import { it } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 
 import pg from 'pg';
+import type { Gauge } from 'prom-client';
 import { rootLogger } from '@hyperlane-xyz/utils';
 
 process.env.DATABASE_URL ??= 'postgresql://scraper-proxy-test';
@@ -62,7 +65,9 @@ void it('keeps replica health from gating primary live queries', async (context)
     },
   );
   const { DbService } = await import('./db.service.js');
-  const db = new DbService(logger);
+  const child = context.mock.method(rootLogger, 'child', () => logger);
+  const db = new DbService();
+  child.mock.restore();
   context.after(() => db.close());
 
   await db.start();
@@ -114,6 +119,45 @@ void it('keeps replica health from gating primary live queries', async (context)
   assert.match(metrics, /database_rows_total\{role="graphql_replica"\} 2/);
 });
 
+void it('names only allowlisted live SQL, never GraphQL SQL', async (context) => {
+  const sent: { name?: string; text: string }[] = [];
+  context.mock.method(
+    pg.Pool.prototype,
+    'query',
+    (query: string | pg.QueryConfig) => {
+      sent.push(
+        typeof query === 'string'
+          ? { text: query }
+          : { name: query.name, text: query.text },
+      );
+      return Promise.resolve({ rowCount: 0, rows: [] });
+    },
+  );
+  const { DbService } = await import('./db.service.js');
+  const { PREPARED_LIVE_QUERIES } = await import('../live/event-store.js');
+  const { EVENT_TYPES } = await import('../live/protocol.js');
+  const { LIVE_MESSAGE_FACTS_QUERY } =
+    await import('../live/provisional-message.js');
+  const db = new DbService();
+  context.after(() => db.close());
+
+  await db.queryLive(LIVE_MESSAGE_FACTS_QUERY, [[]]);
+  await db.queryValidator(LIVE_MESSAGE_FACTS_QUERY, [[]]);
+  await db.queryLive('SELECT 1');
+  await db.query(LIVE_MESSAGE_FACTS_QUERY);
+  assert.deepEqual(
+    sent.map(({ name }) => name),
+    ['live_message_facts', 'live_message_facts', undefined, undefined],
+  );
+  // node-pg rejects one name with two texts; Postgres truncates names at 63 bytes.
+  const names = [...PREPARED_LIVE_QUERIES.values()];
+  assert.equal(new Set(names).size, names.length);
+  // The map is keyed by text, so two builders yielding one text would drop a
+  // name: 4 fixed queries plus notified, head and confirmation per event type.
+  assert.equal(names.length, 4 + 3 * EVENT_TYPES.length);
+  for (const name of names) assert(Buffer.byteLength(name) <= 63, name);
+});
+
 void it('times out stalled replica connections', async (context) => {
   context.mock.method(Socket.prototype, 'connect', function () {
     return this;
@@ -138,14 +182,13 @@ void it('bounds unfinished GraphQL database work independently of HTTP clients',
     await held;
     return { rowCount: 0, rows: [] };
   });
-  const { config } = await import('../config.js');
-  const { DbService } = await import('./db.service.js');
+  const { DbService, MAX_PENDING_GRAPHQL_QUERIES } =
+    await import('./db.service.js');
   const db = new DbService();
   context.after(() => db.close());
 
-  const pending = Array.from(
-    { length: config.DATABASE_MAX_PENDING_GRAPHQL_QUERIES },
-    () => db.query('SELECT 1'),
+  const pending = Array.from({ length: MAX_PENDING_GRAPHQL_QUERIES }, () =>
+    db.query('SELECT 1'),
   );
   await assert.rejects(
     db.query('SELECT rejected'),
@@ -161,16 +204,49 @@ void it('bounds the validator pool and times out queued acquisition independentl
     return this;
   });
   const { DbService } = await import('./db.service.js');
+  const { databaseGauges } = await import('../metrics.js');
   const db = new DbService();
   context.after(() => db.close());
   const queries = Array.from({ length: 6 }, () =>
     db.queryValidator('SELECT 1'),
   );
-  const snapshot = db.metricsSnapshot();
-  assert.equal(snapshot.pools.validator.limit, 5);
-  assert.equal(snapshot.pools.validator.total, 5);
-  assert.equal(snapshot.pools.validator.waiting, 1);
-  assert.equal(snapshot.pools.live.total, 0);
+  db.collectMetrics();
+  const value = async (
+    gauge: Gauge<string>,
+    labels: Record<string, string>,
+  ): Promise<number> => {
+    const sample = (await gauge.get()).values.find((candidate) =>
+      isDeepStrictEqual(candidate.labels, labels),
+    );
+    assert(sample, JSON.stringify(labels));
+    return sample.value;
+  };
+  const total = async (pool: string) =>
+    (await value(databaseGauges.poolConnections, { pool, state: 'active' })) +
+    (await value(databaseGauges.poolConnections, { pool, state: 'idle' }));
+  assert.equal(
+    await value(databaseGauges.poolConnectionLimit, { pool: 'validator' }),
+    5,
+  );
+  assert.equal(
+    await value(databaseGauges.poolConnections, {
+      pool: 'validator',
+      state: 'active',
+    }),
+    5,
+  );
+  assert.equal(
+    await value(databaseGauges.poolConnections, {
+      pool: 'validator',
+      state: 'idle',
+    }),
+    0,
+  );
+  assert.equal(
+    await value(databaseGauges.poolWaitingRequests, { pool: 'validator' }),
+    1,
+  );
+  assert.equal(await total('live'), 0);
   const results = await Promise.allSettled(queries);
   for (const result of results) {
     assert(result.status === 'rejected');
@@ -225,4 +301,123 @@ void it('closes both pools even when listener shutdown throws', async (context) 
     process.env.DATABASE_URL,
     process.env.DATABASE_READ_REPLICA_URL,
   ]);
+});
+
+void it('issues LISTEN statements one at a time on the listener client', async (context) => {
+  const queries: string[] = [];
+  let active = 0;
+  let maxActive = 0;
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(pg.Client.prototype, 'query', async (sql: string) => {
+    queries.push(sql);
+    maxActive = Math.max(maxActive, ++active);
+    await setImmediate();
+    active--;
+    return { rows: [] };
+  });
+  context.mock.method(pg.Client.prototype, 'end', async () => {});
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const stop = await db.listen(['a', 'b', 'c'], () => {}, assert.fail);
+  assert.deepEqual(queries, ['LISTEN "a"', 'LISTEN "b"', 'LISTEN "c"']);
+  assert.equal(maxActive, 1);
+  await stop();
+});
+
+void it('drops a listener whose connection stops answering', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const queries: string[] = [];
+  let ended = 0;
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(pg.Client.prototype, 'query', async (sql: string) => {
+    queries.push(sql);
+    if (sql === 'SELECT 1') throw new Error('Query read timeout');
+    return { rows: [] };
+  });
+  context.mock.method(pg.Client.prototype, 'end', async () => {
+    ended++;
+  });
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const disconnects: unknown[] = [];
+  await db.listen(
+    ['a'],
+    () => {},
+    (error) => disconnects.push(error),
+  );
+  context.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.deepEqual(queries, ['LISTEN "a"', 'SELECT 1']);
+  assert.equal(disconnects.length, 1);
+  assert.match(String(disconnects[0]), /Query read timeout/);
+  assert.equal(ended, 1);
+  // A dropped listener is not probed again.
+  context.mock.timers.tick(60_000);
+  await setImmediate();
+  assert.equal(queries.length, 2);
+});
+
+void it('rejects a listener whose connection fails during setup', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const queries: string[] = [];
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(
+    pg.Client.prototype,
+    'query',
+    async function (this: pg.Client, sql: string) {
+      queries.push(sql);
+      // The error lands with the last LISTEN's response.
+      this.emit('error', new Error('terminating connection'));
+      return { rows: [] };
+    },
+  );
+  context.mock.method(pg.Client.prototype, 'end', async () => {});
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const disconnects: unknown[] = [];
+  await assert.rejects(
+    db.listen(
+      ['a'],
+      () => {},
+      (error) => disconnects.push(error),
+    ),
+    /Listener disconnected during setup/,
+  );
+  assert.equal(disconnects.length, 1);
+  context.mock.timers.tick(60_000);
+  await setImmediate();
+  assert.deepEqual(queries, ['LISTEN "a"']);
+});
+
+void it('drops a listener whose probe never returns', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const queries: string[] = [];
+  let ended = 0;
+  context.mock.method(pg.Client.prototype, 'connect', async () => {});
+  context.mock.method(pg.Client.prototype, 'query', (sql: string) => {
+    queries.push(sql);
+    return sql === 'SELECT 1'
+      ? new Promise(() => {})
+      : Promise.resolve({ rows: [] });
+  });
+  context.mock.method(pg.Client.prototype, 'end', async () => {
+    ended++;
+  });
+  const { DbService } = await import('./db.service.js');
+  const db = new DbService();
+  const disconnects: unknown[] = [];
+  await db.listen(
+    ['a'],
+    () => {},
+    (error) => disconnects.push(error),
+  );
+  context.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.equal(disconnects.length, 0);
+  context.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.deepEqual(queries, ['LISTEN "a"', 'SELECT 1']);
+  assert.equal(disconnects.length, 1);
+  assert.match(String(disconnects[0]), /probe timed out/);
+  assert.equal(ended, 1);
 });

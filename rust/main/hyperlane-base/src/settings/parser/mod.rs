@@ -785,11 +785,10 @@ mod test {
         value["aws_secret_access_key"] = serde_json::json!("DUMMY_AWS_SECRET");
         value["aws_session_token"] = serde_json::json!("DUMMY_AWS_SESSION");
         let raw: RawAgentConf = serde_json::from_value(value.clone()).unwrap();
-        let raw_chain = crate::settings::RawChainConf::from(value.clone());
         let parser = ValueParser::new(Default::default(), &value);
         let parsed = parse_chain(parser.clone(), "solanamainnet", "fallback").unwrap();
         let error = parser.parse_u64().unwrap_err();
-        let output = format!("{raw:?} {raw_chain:#?} {parser:?} {parsed:#?} {error:?} {error}");
+        let output = format!("{raw:?} {parser:?} {parsed:#?} {error:?} {error}");
         for secret in [
             "deadbeef",
             "private-",

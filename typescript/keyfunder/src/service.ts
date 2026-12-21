@@ -12,6 +12,7 @@ import {
   applyRpcUrlOverridesFromEnv,
   assert,
   createServiceLogger,
+  pick,
   rootLogger,
 } from '@hyperlane-xyz/utils';
 
@@ -58,10 +59,8 @@ async function main(): Promise<void> {
     });
     logger.info({ registryUri }, 'Initialized registry');
 
-    const chainMetadata = await registry.getMetadata();
-    const overriddenChains = applyRpcUrlOverridesFromEnv(chainMetadata, {
-      chainNames: configuredChains,
-    });
+    const chainMetadata = pick(await registry.getMetadata(), configuredChains);
+    const overriddenChains = applyRpcUrlOverridesFromEnv(chainMetadata);
     if (overriddenChains.length > 0) {
       logger.info(
         { chains: overriddenChains, count: overriddenChains.length },

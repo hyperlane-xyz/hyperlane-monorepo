@@ -12,14 +12,16 @@ use maplit::hashmap;
 use tracing::{debug, instrument, warn};
 
 use hyperlane_core::{
-    indexed_to_sequence_indexed_array, ContractSyncCursor, CursorAction, HyperlaneDomain,
-    HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta, SequenceAwareIndexer,
-    SequenceIndexed,
+    ContractSyncCursor, CursorAction, HyperlaneDomain, HyperlaneSequenceAwareIndexerStore,
+    IndexMode, Indexed, LogMeta, SequenceAwareIndexer, SequenceIndexed,
 };
 
 use crate::cursors::Indexable;
 
-use super::{CursorMetrics, LastIndexedSnapshot, MetricsData, TargetSnapshot};
+use super::{
+    sequence_mismatch, sorted_sequence_logs, CursorMetrics, LastIndexedSnapshot, MetricsData,
+    TargetSnapshot,
+};
 
 /// A sequence-aware cursor that syncs forwards in perpetuity.
 pub(crate) struct ForwardSequenceAwareSyncCursor<T> {
@@ -283,29 +285,21 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ForwardSequenceAwareS
     fn update_block_range(
         &mut self,
         logs: Vec<(SequenceIndexed<T>, LogMeta)>,
-        all_log_sequences: &HashSet<u32>,
         range: RangeInclusive<u32>,
     ) -> Result<()> {
         // We require no sequence gaps and to build upon the last snapshot.
         // A non-inclusive range is used to allow updates without any logs.
-        let expected_sequences = (self.current_indexing_snapshot.sequence
-            ..(self
-                .current_indexing_snapshot
-                .sequence
-                .saturating_add(logs.len() as u32)))
-            .collect::<HashSet<_>>();
-        if all_log_sequences != &expected_sequences {
+        let start = self.current_indexing_snapshot.sequence;
+        let end = start.saturating_add(logs.len() as u32);
+        if let Some((actual, expected)) = sequence_mismatch(&logs, start..end) {
             // If there are any missing sequences, rewind to just after the last snapshot.
-            self.rewind_due_to_sequence_gaps(&logs, all_log_sequences, &expected_sequences, &range);
+            self.rewind_due_to_sequence_gaps(&logs, &actual, &expected, &range);
             return Ok(());
         }
 
         // Update the current indexing snapshot forward.
         self.current_indexing_snapshot = TargetSnapshot {
-            sequence: self
-                .current_indexing_snapshot
-                .sequence
-                .saturating_add(logs.len() as u32),
+            sequence: end,
             at_block: *range.end(),
         };
 
@@ -362,7 +356,6 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ForwardSequenceAwareS
     fn update_sequence_range(
         &mut self,
         logs: Vec<(SequenceIndexed<T>, LogMeta)>,
-        all_log_sequences: &HashSet<u32>,
         range: RangeInclusive<u32>,
     ) -> Result<()> {
         // We require that the range starts at the current sequence.
@@ -381,10 +374,9 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ForwardSequenceAwareS
         }
 
         // We require that we've gotten all sequences in the range.
-        let expected_sequences = range.clone().collect::<HashSet<_>>();
-        if all_log_sequences != &expected_sequences {
+        if let Some((actual, expected)) = sequence_mismatch(&logs, range.clone()) {
             // If there are any missing sequences, rewind to just after the last snapshot.
-            self.rewind_due_to_sequence_gaps(&logs, all_log_sequences, &expected_sequences, &range);
+            self.rewind_due_to_sequence_gaps(&logs, &actual, &expected, &range);
             return Ok(());
         }
 
@@ -514,23 +506,10 @@ impl<T: Send + Sync + Clone + Debug + Indexable + 'static> ContractSyncCursor<T>
         logs: Vec<(Indexed<T>, LogMeta)>,
         range: RangeInclusive<u32>,
     ) -> Result<()> {
-        // Remove any sequence duplicates, filter out any logs preceding our current snapshot,
-        // and sort in ascending order.
-        let logs = indexed_to_sequence_indexed_array(logs)?
-            .into_iter()
-            .unique_by(|(log, _)| log.sequence)
-            .filter(|(log, _)| log.sequence >= self.current_indexing_snapshot.sequence)
-            .sorted_by(|(log_a, _), (log_b, _)| log_a.sequence.cmp(&log_b.sequence))
-            .collect::<Vec<_>>();
-
-        let all_log_sequences = logs
-            .iter()
-            .map(|(log, _)| log.sequence)
-            .collect::<HashSet<_>>();
-
+        let logs = sorted_sequence_logs(logs, self.current_indexing_snapshot.sequence..)?;
         match &self.index_mode {
-            IndexMode::Block => self.update_block_range(logs, &all_log_sequences, range)?,
-            IndexMode::Sequence => self.update_sequence_range(logs, &all_log_sequences, range)?,
+            IndexMode::Block => self.update_block_range(logs, range)?,
+            IndexMode::Sequence => self.update_sequence_range(logs, range)?,
         };
         Ok(())
     }

@@ -19,7 +19,7 @@ use hyperlane_base::{
     db::HyperlaneRocksDB,
     settings::{
         parser::h_eth::{BuildableWithProvider, ConnectionConf},
-        ChainConf, RawChainConf,
+        ChainConf,
     },
     CoreMetrics,
 };
@@ -37,7 +37,7 @@ use crate::adapter::chains::ethereum::metrics::{
 };
 use crate::AdaptsChainAction;
 use crate::{
-    adapter::{core::TxBuildingResult, AdaptsChain, GasLimit},
+    adapter::{core::TxBuildingResult, AdaptsChain},
     dispatcher::{PayloadDb, PostInclusionMetricsSource, TransactionDb},
     payload::{FullPayload, PayloadDetails},
     transaction::{Transaction, TransactionStatus, TransactionUuid, VmSpecificTxData},
@@ -92,7 +92,6 @@ impl EthereumAdapter {
     pub async fn new(
         conf: ChainConf,
         connection_conf: ConnectionConf,
-        _raw_conf: RawChainConf,
         db: Arc<HyperlaneRocksDB>,
         metrics: &CoreMetrics,
         dispatcher_metrics: DispatcherMetrics,
@@ -124,6 +123,8 @@ impl EthereumAdapter {
                         urls: config.rpc_urls.clone(),
                     };
                 protected_conf.mev_submission = None;
+                // Different URLs: never reuse the shared client built for the ordinary RPCs.
+                protected_conf.shared_fallback_client = Default::default();
                 let protected_provider = conf
                     .build_ethereum(
                         &protected_conf,
@@ -177,6 +178,7 @@ impl EthereumAdapter {
         Ok(adapter)
     }
 
+    #[cfg(test)]
     async fn calculate_nonce(&self, tx: &Transaction) -> Result<U256, LanderError> {
         self.nonce_manager.calculate_next_nonce(tx).await
     }
@@ -413,17 +415,153 @@ impl EthereumAdapter {
     pub fn metrics(&self) -> &EthereumAdapterMetrics {
         &self.metrics
     }
+
+    /// Rebuilds `tx` as the transaction `build_transactions` produces for
+    /// `payloads`. The transaction keeps its uuid; its payloads and precursor
+    /// are replaced.
+    async fn rebuild_with_payloads(
+        &self,
+        tx: &mut Transaction,
+        payloads: &[FullPayload],
+    ) -> Result<(), LanderError> {
+        // Batch construction only fetches the Multicall code; calldata is encoded locally.
+        let tx_building_results = self.build_transactions(payloads).await;
+        let [tx_building_result] = tx_building_results.as_slice() else {
+            error!(
+                ?payloads,
+                "Batch rebuild did not produce a single transaction"
+            );
+            return Err(LanderError::SimulationFailed(vec![
+                "Batch rebuild did not produce a single transaction".into(),
+            ]));
+        };
+
+        let Some(transaction) = tx_building_result.maybe_tx.clone() else {
+            error!(
+                ?payloads,
+                "Failed to build transaction for payloads, transaction was not built"
+            );
+            return Err(LanderError::SimulationFailed(vec![
+                "transaction was not built".to_string(),
+            ]));
+        };
+
+        info!(rebuilt_transaction = ?transaction, "rebuilt transaction");
+
+        tx.payload_details = transaction.payload_details;
+        tx.vm_specific_data = transaction.vm_specific_data;
+
+        info!(?tx, "updated transaction after rebuild");
+        Ok(())
+    }
+
+    /// Estimates the gas limit of a transaction with a single payload, applying
+    /// the gas limit buffer, overrides, caps and the payload's gas floor.
+    async fn estimate_single_payload_tx(
+        &self,
+        tx: &mut Transaction,
+        provider: &Arc<dyn EvmProviderForLander>,
+        protected: bool,
+    ) -> Result<(), LanderError> {
+        let unsent = tx.tx_hashes.is_empty();
+        let precursor = tx.precursor_mut();
+        mev_submission::preflight(
+            protected,
+            gas_limit_estimator::estimate_gas_limit(
+                provider.clone(),
+                precursor,
+                &self.transaction_overrides,
+                &self.domain,
+                true,
+            )
+            .map_err(|err| {
+                if let Some(reason) = unprotected_revert_reason(protected, &err) {
+                    return reverted_estimate_error(reason);
+                }
+                match &err {
+                    LanderError::ChainCommunicationError(
+                        ChainCommunicationError::SimulationFailed(reason),
+                    ) if protected
+                        && unsent
+                        && reason == hyperlane_ethereum::MAILBOX_ALREADY_DELIVERED =>
+                    {
+                        LanderError::NonRetryableError(reason.clone())
+                    }
+                    _ => err,
+                }
+            }),
+        )
+        .await
+    }
+
+    /// Removes the batch members whose own gas estimate reverted and rebuilds
+    /// `tx` from the remaining payloads. Returns the remaining payloads with
+    /// their already estimated precursors, in batch order.
+    ///
+    /// The removed payloads leave `tx.payload_details`; the inclusion stage marks
+    /// them dropped, so the relayer re-prepares their messages. Members are only
+    /// removed before the transaction is first broadcast. If the transaction has
+    /// been broadcast, or every member reverted, the whole transaction fails with
+    /// a non-retryable error instead.
+    async fn exclude_reverted_members(
+        &self,
+        tx: &mut Transaction,
+        payloads: Vec<FullPayload>,
+        precursors: Vec<EthereumTxPrecursor>,
+        reverted: Vec<(usize, String)>,
+    ) -> Result<(Vec<FullPayload>, Vec<EthereumTxPrecursor>), LanderError> {
+        if !tx.tx_hashes.is_empty() || reverted.len() >= payloads.len() {
+            let reasons = reverted
+                .iter()
+                .map(|(_, reason)| reason.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(reverted_estimate_error(&reasons));
+        }
+        let (remaining, excluded): (Vec<_>, Vec<_>) = payloads
+            .into_iter()
+            .zip(precursors)
+            .enumerate()
+            .partition(|(index, _)| !reverted.iter().any(|(reverted, _)| reverted == index));
+        warn!(
+            ?tx,
+            excluded = ?excluded.iter().map(|(_, (payload, _))| &payload.details).collect::<Vec<_>>(),
+            ?reverted,
+            "Removing batch members whose gas estimate reverted"
+        );
+        let (payloads, precursors): (Vec<_>, Vec<_>) =
+            remaining.into_iter().map(|(_, member)| member).unzip();
+        self.rebuild_with_payloads(tx, &payloads).await?;
+        Ok((payloads, precursors))
+    }
+}
+
+/// Returns the revert reason when an unprotected estimate failed because the
+/// destination contracts reverted.
+///
+/// Their state decides whether the call reverts and the message recipient
+/// chooses the reason, so the text must not be matched against transient node
+/// errors. Protected estimates return `None`: their preflight failures keep
+/// deferring instead.
+fn unprotected_revert_reason(protected: bool, err: &LanderError) -> Option<&str> {
+    match err {
+        LanderError::ChainCommunicationError(ChainCommunicationError::SimulationFailed(reason))
+            if !protected =>
+        {
+            Some(reason)
+        }
+        _ => None,
+    }
+}
+
+/// A non-retryable error for a reverted estimate. The transaction is dropped
+/// instead of being retried in place, and the relayer re-prepares its messages.
+fn reverted_estimate_error(reason: &str) -> LanderError {
+    LanderError::NonRetryableError(format!("execution reverted: {reason}"))
 }
 
 #[async_trait]
 impl AdaptsChain for EthereumAdapter {
-    async fn estimate_gas_limit(
-        &self,
-        _payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError> {
-        todo!()
-    }
-
     async fn tx_ready_for_resubmission(&self, tx: &Transaction) -> bool {
         let estimated_block_time = self.estimated_block_time();
         let ready_time = estimated_block_time.max(&self.minimum_time_between_resubmissions);
@@ -590,39 +728,7 @@ impl AdaptsChain for EthereumAdapter {
             return Err(LanderError::SimulationFailed(reasons));
         }
 
-        // Batch construction only fetches the Multicall code; calldata is encoded locally.
-        let tx_building_results = self.build_transactions(&payloads_successful).await;
-        let [tx_building_result] = tx_building_results.as_slice() else {
-            error!(
-                ?payloads_successful,
-                ?payloads_details_failed,
-                "Batch rebuild did not produce a single transaction"
-            );
-            return Err(LanderError::SimulationFailed(vec![
-                "Batch rebuild did not produce a single transaction".into(),
-            ]));
-        };
-
-        let Some(transaction) = tx_building_result.maybe_tx.clone() else {
-            error!(
-                ?payloads_successful,
-                ?payloads_details_failed,
-                "Failed to build transaction for payloads, transaction was not built"
-            );
-            return Err(LanderError::SimulationFailed(vec![
-                "transaction was not built".to_string(),
-            ]));
-        };
-
-        info!(
-            rebuilt_transaction = ?transaction,
-            "rebuilt transaction after simulation"
-        );
-
-        tx.payload_details = transaction.payload_details;
-        tx.vm_specific_data = transaction.vm_specific_data;
-
-        info!(?tx, "updated transaction after simulation");
+        self.rebuild_with_payloads(tx, &payloads_successful).await?;
 
         Ok(payloads_details_failed)
     }
@@ -636,41 +742,30 @@ impl AdaptsChain for EthereumAdapter {
         let provider = self.submission_provider(tx).await?;
         let protected = self.is_protected_provider(provider);
         if tx.payload_details.len() == 1 {
-            // No batching, estimate gas limit for the single payload
-            let unsent = tx.tx_hashes.is_empty();
-            let precursor = tx.precursor_mut();
-            return mev_submission::preflight(
-                protected,
-                gas_limit_estimator::estimate_gas_limit(
-                    provider.clone(),
-                    precursor,
-                    &self.transaction_overrides,
-                    &self.domain,
-                    true,
-                )
-                .map_err(|err| match &err {
-                    LanderError::ChainCommunicationError(
-                        ChainCommunicationError::SimulationFailed(reason),
-                    ) if protected
-                        && unsent
-                        && reason == hyperlane_ethereum::MAILBOX_ALREADY_DELIVERED =>
-                    {
-                        LanderError::NonRetryableError(reason.clone())
-                    }
-                    _ => err,
-                }),
-            )
-            .await;
+            // No batching, estimate gas limit for the single payload. A deferred,
+            // never-broadcast transaction is estimated again: start from the payload's
+            // gas budget, as `from_payload` does, since the stored limit already
+            // includes the buffer.
+            let payloads = self.load_payloads(tx).await?;
+            let gas_floor = payloads.iter().fold(U256::zero(), |sum, payload| {
+                sum.saturating_add(payload.gas_limit)
+            });
+            *tx.precursor_mut().tx.gas_mut() = (!gas_floor.is_zero()).then(|| gas_floor.into());
+            return self
+                .estimate_single_payload_tx(tx, provider, protected)
+                .await;
         }
 
         // Batching case, estimate batch
-        let payloads = self.load_payloads(tx).await?;
+        let mut payloads = self.load_payloads(tx).await?;
         let mut precursors = self.create_precursors(&payloads);
 
+        // A member whose own estimate reverted yields its revert reason, so it can
+        // be removed from the batch. Any other error fails the whole transaction.
         let payload_estimate_futures = precursors
             .iter_mut()
             .map(|p| async move {
-                mev_submission::preflight(
+                let estimate = mev_submission::preflight(
                     protected,
                     gas_limit_estimator::estimate_gas_limit(
                         provider.clone(),
@@ -680,10 +775,32 @@ impl AdaptsChain for EthereumAdapter {
                         false,
                     ),
                 )
-                .await
+                .await;
+                match estimate {
+                    Ok(()) => Ok(None),
+                    Err(err) => match unprotected_revert_reason(protected, &err) {
+                        Some(reason) => Ok(Some(reason.to_owned())),
+                        None => Err(err),
+                    },
+                }
             })
             .collect::<Vec<_>>();
-        future::try_join_all(payload_estimate_futures).await?;
+        let reverted = future::try_join_all(payload_estimate_futures)
+            .await?
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, reason)| reason.map(|reason| (index, reason)))
+            .collect::<Vec<_>>();
+        if !reverted.is_empty() {
+            (payloads, precursors) = self
+                .exclude_reverted_members(tx, payloads, precursors, reverted)
+                .await?;
+            if tx.payload_details.len() == 1 {
+                return self
+                    .estimate_single_payload_tx(tx, provider, protected)
+                    .await;
+            }
+        }
 
         let mut multi_precursor = tx.precursor().clone();
         let gas_floor = Self::batch_gas_floor(&payloads);
@@ -728,15 +845,20 @@ impl AdaptsChain for EthereumAdapter {
         let provider = self.submission_provider(tx).await?;
 
         // Fee estimation can defer indefinitely. Do not reserve a fresh nonce
-        // until it succeeds, or later transactions could queue behind a gap.
+        // until it succeeds, or later transactions could queue behind a gap. A
+        // transaction whose earlier send failed keeps its nonce while it defers.
         let gas_price = gas_price::estimate_gas_price(
             &self.provider,
             tx.precursor(),
             &self.transaction_overrides,
             &self.domain,
+            !tx.tx_hashes.is_empty(),
         )
         .await?;
-        let nonce = self.calculate_nonce(tx).await?;
+        let (nonce, nonce_assigned) = self
+            .nonce_manager
+            .calculate_next_nonce_with_assignment(tx)
+            .await?;
         let gas_price_unchanged =
             gas_price != GasPrice::None && tx.precursor().extract_gas_price() == gas_price;
 
@@ -780,6 +902,14 @@ impl AdaptsChain for EthereumAdapter {
                     // Signing cannot broadcast. Restore nonce and fees so a failed
                     // attempt cannot pin an unsent transaction above a later cap.
                     tx.precursor_mut().tx = previous_request;
+                    // A nonce assigned in this call was never signed for this
+                    // transaction. Release it so later transactions do not wait
+                    // behind it while this one keeps deferring.
+                    if nonce_assigned && nonce_changed {
+                        if let Err(release_err) = self.nonce_manager.release_nonce(&tx.uuid).await {
+                            warn!(?release_err, ?nonce, "Failed to release unsigned nonce");
+                        }
+                    }
                     return Err(err);
                 }
             };

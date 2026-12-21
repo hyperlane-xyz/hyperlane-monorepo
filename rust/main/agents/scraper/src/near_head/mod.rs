@@ -179,13 +179,18 @@ async fn prepare<'a>(
     period: &ReorgPeriod,
 ) -> Result<()> {
     let anchor = anchor.into();
-    // Fail before persisting a first-time cutover if required RPC methods fail.
+    // A native sequence source can recover from a pruned or unavailable head in
+    // the polling loop. Preserve capability checks for cutover and block indexers.
+    let probe_head =
+        anchor.is_some() || !source.indexes_by_sequence() || source.has_historical_counts();
     if let ReorgPeriod::Tag(tag) = period {
         ensure!(
             matches!(tag.as_str(), "safe" | "finalized" | "latest"),
             "Unsupported reorgPeriod tag"
         );
-        source.header(tag_selector(tag)?).await?;
+        if probe_head {
+            source.header(tag_selector(tag)?).await?;
+        }
     }
     // Capability checks must not require an RPC that is caught up to our saved
     // indexed height. The observation loop waits for lagging providers and
@@ -199,8 +204,10 @@ async fn prepare<'a>(
             anchor.ok_or_else(|| eyre::eyre!("Missing first-start anchor"))?;
         }
     }
-    let current = source.header(BlockSelector::Latest).await?;
-    source.counts(current.hash).await?;
+    if probe_head {
+        let current = source.header(BlockSelector::Latest).await?;
+        source.counts(current.hash).await?;
+    }
     if let Some(anchor) = anchor {
         store.initialize(anchor, contracts).await
     } else {

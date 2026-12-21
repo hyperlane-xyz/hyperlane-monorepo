@@ -1,0 +1,36 @@
+name: Setup SBF platform tools
+description: Cache Agave's pinned Linux x86_64 toolchain without a GitHub release API lookup
+runs:
+  using: composite
+  steps:
+    - name: Read the program build toolchain
+      id: tools
+      shell: bash
+      run: |
+        source rust/sealevel/programs/toolchain.env
+        echo "version=$SBF_TOOLS_VERSION" >> "$GITHUB_OUTPUT"
+
+    - name: Cache SBF platform tools
+      id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/solana/${{ steps.tools.outputs.version }}/platform-tools
+        key: sbf-platform-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.version }}-${{ hashFiles('.github/actions/setup-sbf/action.yml') }}
+
+    # cargo-build-sbf --install-only uses the GitHub API on a cold cache.
+    # Both the program build and the E2E harness reuse this directory.
+    - name: Install SBF platform tools
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ steps.tools.outputs.version }}
+        SHA512: eec6be35df476c1487104aca44206cc71bc3b4e46d3e1f6162596ea91ece52c58f240f958710279e0fdc1d31f713a85c445d508eba4ec093ab4248e265dc7fae
+      run: |
+        dir="$HOME/.cache/solana/$VERSION/platform-tools"
+        archive="$RUNNER_TEMP/platform-tools.tar.bz2"
+        curl -fsSL --retry 3 --retry-all-errors -o "$archive" \
+          "https://github.com/anza-xyz/platform-tools/releases/download/$VERSION/platform-tools-linux-x86_64.tar.bz2"
+        echo "$SHA512  $archive" | sha512sum -c -
+        mkdir -p "$dir"
+        tar -xjf "$archive" -C "$dir"
+        rm "$archive"

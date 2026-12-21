@@ -1,7 +1,13 @@
 import rateLimit, { normalizeIP } from '@fastify/rate-limit';
+import { z } from 'zod';
 
 import type { CcipApp } from '../http.js';
-import { INTERNAL_SERVER_ERROR } from './errors.js';
+import {
+  BAD_REQUEST,
+  INTERNAL_SERVER_ERROR,
+  PAYLOAD_TOO_LARGE,
+  UNSUPPORTED_MEDIA_TYPE,
+} from './errors.js';
 import {
   PrometheusMetrics,
   RateLimitedMethod,
@@ -36,6 +42,13 @@ export async function registerRateLimiting(app: CcipApp): Promise<void> {
     if (error instanceof RateLimitExceededError) {
       return reply.code(429).send({ error: 'Too many requests' });
     }
+    const clientError = ClientErrorSchema.safeParse(error);
+    if (clientError.success) {
+      const { statusCode } = clientError.data;
+      return reply
+        .code(statusCode)
+        .send({ error: clientErrorMessage(statusCode) });
+    }
     request.log.error({ err: error }, 'Unhandled request error');
     return reply.code(500).send({ error: INTERNAL_SERVER_ERROR });
   });
@@ -59,6 +72,16 @@ export function createRateLimitHook(
 
 class RateLimitExceededError extends Error {
   readonly statusCode = 429;
+}
+
+const ClientErrorSchema = z.object({
+  statusCode: z.number().int().min(400).max(499),
+});
+
+function clientErrorMessage(statusCode: number): string {
+  if (statusCode === 413) return PAYLOAD_TOO_LARGE;
+  if (statusCode === 415) return UNSUPPORTED_MEDIA_TYPE;
+  return BAD_REQUEST;
 }
 
 function toRateLimitedMethod(method: string): RateLimitedMethod {

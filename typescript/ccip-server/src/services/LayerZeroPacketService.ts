@@ -15,9 +15,9 @@ import { assert, parseMessage, redactErrorMessage } from '@hyperlane-xyz/utils';
 
 import type { CcipApp } from '../http.js';
 import {
-  ABI_ROUTE_OPTIONS,
-  type AbiRoute,
   createAbiHandler,
+  registerAbiRoutes,
+  originTxHint,
 } from '../utils/abiHandler.js';
 import {
   PrometheusMetrics,
@@ -91,48 +91,20 @@ export class LayerZeroPacketService extends BaseService {
   }
 
   registerRoutes(app: CcipApp, prefix: string): void {
-    // CCIP-read spec: GET /getLayerZeroPacket/:sender/:callData.json
-    app.get<AbiRoute>(
-      `${prefix}/getLayerZeroPacket/:sender/:callData.json`,
-      ABI_ROUTE_OPTIONS,
-      async (request, reply) =>
-        createAbiHandler(
-          ILayerZeroPacketService__factory,
-          'getLayerZeroPacket',
-          (message: string, logger: Logger) =>
-            this.getLayerZeroPacket(
-              message,
-              request.params.sender,
-              undefined,
-              logger,
-            ),
-        )(request, reply),
-    );
-
-    // CCIP-read spec: POST /getLayerZeroPacket
-    app.post<AbiRoute>(
+    registerAbiRoutes(
+      app,
       `${prefix}/getLayerZeroPacket`,
-      ABI_ROUTE_OPTIONS,
-      async (request, reply) => {
-        const rawTxHash = request.body?.origin_tx_hash;
-        const originTxHash =
-          typeof rawTxHash === 'string' &&
-          ethers.utils.isHexString(rawTxHash, 32)
-            ? rawTxHash
-            : undefined;
-        const requestRouter = request.body?.sender;
-        return createAbiHandler(
-          ILayerZeroPacketService__factory,
-          'getLayerZeroPacket',
-          (message: string, logger: Logger) =>
-            this.getLayerZeroPacket(
-              message,
-              requestRouter,
-              originTxHash,
-              logger,
-            ),
-        )(request, reply);
-      },
+      createAbiHandler(
+        ILayerZeroPacketService__factory,
+        'getLayerZeroPacket',
+        (message, logger, request) =>
+          this.getLayerZeroPacket(
+            message,
+            request.params.sender ?? request.body?.sender,
+            originTxHint(request),
+            logger,
+          ),
+      ),
     );
   }
 

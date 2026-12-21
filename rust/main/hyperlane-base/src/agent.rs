@@ -88,9 +88,6 @@ pub async fn agent_main<A: BaseAgent>() -> Result<()> {
         crate::oneline_eyre::install()?;
         #[cfg(not(feature = "oneline-errors"))]
         panic!("The oneline errors feature was not included");
-    } else {
-        #[cfg(feature = "color_eyre")]
-        color_eyre::install()?;
     }
 
     // Logging is not initialised at this point, so, using `println!`

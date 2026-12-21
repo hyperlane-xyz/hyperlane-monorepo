@@ -48,7 +48,8 @@ import type { Checkpoint } from '@hyperlane-xyz/utils';
 import { getChainAddresses } from '../../config/registry.js';
 import { isEthereumProtocolChain } from '../../src/utils/utils.js';
 import {
-  MonitoredValidator,
+  type MonitoredValidator,
+  type MonitoredValidatorSet,
   ValidatorSetName,
   getMonitoredValidatorSets,
 } from '../../src/validators/monitorConfig.js';
@@ -83,15 +84,8 @@ export type CheckpointStatus = 'ok' | 'none' | 'unreachable' | 'unverified';
 
 type CheckpointRead = { status: CheckpointStatus; index: number };
 
-type ValidatorReading = {
-  set: ValidatorSetName;
-  chain: string;
-  address: string;
-  alias: string;
-  status: CheckpointStatus;
-  // Latest metadata-validated checkpoint index (-1 unless status is 'ok').
-  index: number;
-};
+type ValidatorMember = MonitoredValidator & { set: ValidatorSetName };
+type ValidatorReading = ValidatorMember & CheckpointRead & { chain: string };
 
 export type ValidatorRow = ValidatorReading & {
   onchainCount: number | undefined;
@@ -118,8 +112,69 @@ export function checkpointMatchesExpected(
   );
 }
 
-// Resolve a validator's announced storage location, read its unsigned latest
-// pointer, then fetch the signed checkpoint it references. Signer/domain/hook/
+export async function readChainCheckpoints(
+  chain: string,
+  sets: MonitoredValidatorSet[],
+  multiProvider: MultiProvider,
+  addresses: Record<string, string>,
+): Promise<ValidatorReading[]> {
+  // A validator can appear in multiple sets with different aliases and peers.
+  const members = new Map<string, ValidatorMember[]>();
+  for (const set of sets) {
+    for (const validator of set.validators[chain] ?? []) {
+      const key = validator.address.toLowerCase();
+      const group = members.get(key) ?? [];
+      group.push({ ...validator, set: set.name });
+      members.set(key, group);
+    }
+  }
+  if (!members.size) return [];
+
+  async function readLocations(
+    validators: string[],
+  ): Promise<(string | undefined)[]> {
+    try {
+      const announce = ValidatorAnnounce__factory.connect(
+        addresses.validatorAnnounce,
+        multiProvider.getProvider(chain),
+      );
+      const locations = await announce.getAnnouncedStorageLocations(validators);
+      assert(
+        locations.length === validators.length,
+        'Incomplete validator announcements',
+      );
+      return locations.map((history) => history.at(-1));
+    } catch (error) {
+      rootLogger.debug(
+        `[${chain}] Announcement lookup failed for ${validators.join(', ')}: ${error}`,
+      );
+      if (validators.length === 1) return [undefined];
+      // Isolate a rejected batch so one bad entry cannot hide healthy peers.
+      const individual = await Promise.all(
+        validators.map((v) => readLocations([v])),
+      );
+      return individual.flat();
+    }
+  }
+
+  const groups = [...members.values()];
+  const locations = await readLocations(groups.map(([first]) => first.address));
+  const readings = await Promise.all(
+    groups.map(async (group, i) => {
+      const checkpoint = await readAndVerifyCheckpoint(
+        chain,
+        group[0].address,
+        locations[i],
+        multiProvider,
+        addresses,
+      );
+      return group.map((member) => ({ ...member, chain, ...checkpoint }));
+    }),
+  );
+  return readings.flat();
+}
+
+// Read the latest pointer, then fetch the signed checkpoint. Signer/domain/hook/
 // index checks are cheap defense-in-depth against malformed liveness inputs.
 // They do not validate the signed root against the canonical Merkle tree or
 // detect reorgs; doing that would require root consensus or tree reconstruction.
@@ -128,18 +183,11 @@ export function checkpointMatchesExpected(
 async function readAndVerifyCheckpoint(
   chain: string,
   address: string,
+  location: string | undefined,
   multiProvider: MultiProvider,
   addresses: Record<string, string>,
 ): Promise<CheckpointRead> {
   try {
-    const validatorAnnounce = ValidatorAnnounce__factory.connect(
-      addresses.validatorAnnounce,
-      multiProvider.getProvider(chain),
-    );
-    const [locations] = await validatorAnnounce.getAnnouncedStorageLocations([
-      address,
-    ]);
-    const location = locations?.[locations.length - 1];
     if (!location) {
       return { status: 'unreachable', index: -1 };
     }
@@ -241,7 +289,7 @@ async function main() {
   // fails, in which case we still report reachability but omit the on-chain lag
   // so a chain-wide RPC hiccup can't masquerade as "caught up".
   const onchainCounts: Record<string, number | undefined> = {};
-  await Promise.all(
+  const chainReadings = await Promise.all(
     targetChains.map(async (chain) => {
       try {
         const merkleTreeHook = MerkleTreeHook__factory.connect(
@@ -255,50 +303,15 @@ async function main() {
         );
         onchainCounts[chain] = undefined;
       }
-    }),
-  );
-
-  // Resolve, read, and validate each validator's latest checkpoint once per
-  // (chain, address); a validator may appear in more than one set.
-  const readingCache = new Map<string, Promise<CheckpointRead>>();
-  const readCheckpoint = (chain: string, address: string) => {
-    const key = `${chain}:${address.toLowerCase()}`;
-    let cached = readingCache.get(key);
-    if (!cached) {
-      cached = readAndVerifyCheckpoint(
+      return readChainCheckpoints(
         chain,
-        address,
+        sets,
         multiProvider,
         chainAddresses[chain],
       );
-      readingCache.set(key, cached);
-    }
-    return cached;
-  };
-
-  const readings: ValidatorReading[] = [];
-  await Promise.all(
-    sets.flatMap((s) =>
-      targetChains
-        .filter((chain) => s.validators[chain]?.length)
-        .flatMap((chain) =>
-          s.validators[chain].map(async (validator: MonitoredValidator) => {
-            const { status, index } = await readCheckpoint(
-              chain,
-              validator.address,
-            );
-            readings.push({
-              set: s.name,
-              chain,
-              address: validator.address,
-              alias: validator.alias,
-              status,
-              index,
-            });
-          }),
-        ),
-    ),
+    }),
   );
+  const readings = chainReadings.flat();
 
   // Furthest-ahead metadata-validated peer per (set, chain) for relative lag.
   const peerMax = new Map<string, number>();

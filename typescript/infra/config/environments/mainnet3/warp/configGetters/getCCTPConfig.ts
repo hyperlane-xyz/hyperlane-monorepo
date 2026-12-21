@@ -62,7 +62,7 @@ type CctpEnvironment = 'production' | 'staging';
 // deployed route; a chain joins a route only when it is listed here.
 const CCTP_V1_CHAINS = Object.keys(tokenMessengerV1Addresses);
 
-const CCTP_V2_CHAINS = [
+export const CCTP_V2_CHAINS = [
   'ethereum',
   'avalanche',
   'optimism',
@@ -71,7 +71,6 @@ const CCTP_V2_CHAINS = [
   'polygon',
   'unichain',
   'linea',
-  'sonic',
   'worldchain',
   'sei',
   'hyperevm',
@@ -81,7 +80,7 @@ const CCTP_V2_CHAINS = [
 
 // The production standard V2 route adds monad and drops sei (deprecated in
 // #9765). The fast and staging routes keep CCTP_V2_CHAINS.
-const CCTP_V2_STANDARD_PRODUCTION_CHAINS: ReadonlyArray<
+export const CCTP_V2_STANDARD_PRODUCTION_CHAINS: ReadonlyArray<
   keyof typeof tokenMessengerV2Addresses
 > = [...CCTP_V2_CHAINS.filter((chain) => chain !== 'sei'), 'monad'];
 
@@ -111,7 +110,6 @@ const v2Owners: Record<ChainName, string> = {
   polygon: awIcas['polygon'],
   unichain: awIcas['unichain'],
   linea: awIcas['linea'],
-  sonic: awIcas['sonic'],
   worldchain: awIcas['worldchain'],
   sei: awIcas['sei'],
   hyperevm: awIcas['hyperevm'],

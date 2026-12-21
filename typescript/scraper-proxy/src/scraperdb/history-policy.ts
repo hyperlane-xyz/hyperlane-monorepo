@@ -1,23 +1,20 @@
 import { assert } from '@hyperlane-xyz/utils/validation';
 
+import { isRecord } from '../live/protocol.js';
 import type { MessageSelectArgs } from './scraperdb.service.js';
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value != null && typeof value === 'object' && !Array.isArray(value);
-}
+const IDENTIFIERS = ['id', 'msg_id', 'origin_tx_hash', 'destination_tx_hash'];
 
 // Only unconditional conjuncts establish a bound. An OR branch cannot widen it.
-export function validateHistoryRequest(
-  args: MessageSelectArgs,
-  aggregate = false,
-): void {
+function inspect(where: unknown) {
   let identified = false;
+  let lookup = false;
   let provisional = false;
   let filtersDelivery = false;
   let predicates = 0;
 
   function visit(where: unknown, required: boolean, depth: number): void {
-    if (!record(where)) return;
+    if (!isRecord(where)) return;
     assert(depth <= 8, 'History filter is nested too deeply');
     for (const [key, value] of Object.entries(where)) {
       assert(++predicates <= 100, 'Too many history predicates');
@@ -29,14 +26,13 @@ export function validateHistoryRequest(
         }
         continue;
       }
-      if (!record(value)) continue;
-      if (
-        required &&
-        ['id', 'msg_id', 'origin_tx_hash', 'destination_tx_hash'].includes(key)
-      ) {
+      if (!isRecord(value)) continue;
+      if (required && IDENTIFIERS.includes(key)) {
+        const exact =
+          typeof value._eq === 'string' || typeof value._eq === 'number';
+        lookup ||= exact;
         identified ||=
-          typeof value._eq === 'string' ||
-          typeof value._eq === 'number' ||
+          exact ||
           (Array.isArray(value._in) &&
             value._in.length > 0 &&
             value._in.every((id) => typeof id === 'string'));
@@ -51,8 +47,22 @@ export function validateHistoryRequest(
         );
     }
   }
-  visit(args.where, true, 0);
+  visit(where, true, 0);
+  return { identified, lookup, provisional, filtersDelivery };
+}
 
+// An unconditional _eq on an identifier reaches one message or transaction
+// through an index whatever its value or the other filters. Lists keep
+// estimates: the planner may scan the id index for them instead.
+export function isHistoryLookup(where: unknown): boolean {
+  return inspect(where).lookup;
+}
+
+export function validateHistoryRequest(
+  args: MessageSelectArgs,
+  aggregate = false,
+): void {
+  const { identified, provisional, filtersDelivery } = inspect(args.where);
   const overlay = args.confirmations === 0 && provisional;
   assert(
     !aggregate || identified,

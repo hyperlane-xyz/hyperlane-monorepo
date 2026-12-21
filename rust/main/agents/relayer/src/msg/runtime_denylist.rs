@@ -46,8 +46,6 @@ use tokio::io::AsyncReadExt;
 use tracing::{error, info, warn};
 use url::Url;
 
-use crate::settings::matching_list::{MatchInfo, MatchingList};
-
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 const TRON_ADDRESS_PREFIX: u8 = 0x41;
 const ORIGIN_SIGNER_CACHE_CAPACITY: u64 = 100_000;
@@ -67,7 +65,7 @@ pub struct RuntimeDenylistConf {
 
 #[derive(Debug, Clone)]
 struct MessageRule {
-    list: MatchingList,
+    element: ListElement,
     reason: String,
     expires_at: Option<DateTime<Utc>>,
     /// The rule's JSON, for change detection.
@@ -93,8 +91,6 @@ fn expired(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
 #[derive(Debug, Default, Clone)]
 struct ActiveRules {
     messages: Vec<MessageRule>,
-    /// All `messages` rules in one list, so a miss costs one pass.
-    all_messages: MatchingList,
     addresses: Vec<AddressRule>,
     /// Canonical form of the active rules, used to detect changes.
     fingerprint: Vec<String>,
@@ -108,15 +104,8 @@ impl ActiveRules {
             .chain(addresses.iter().map(|rule| rule.canonical.clone()))
             .collect();
         fingerprint.sort_unstable();
-        let elements: Vec<_> = messages
-            .iter()
-            .filter_map(|rule| rule.list.0.as_ref())
-            .flatten()
-            .cloned()
-            .collect();
         Self {
             messages,
-            all_messages: MatchingList(Some(elements).filter(|e| !e.is_empty())),
             addresses,
             fingerprint,
         }
@@ -152,18 +141,13 @@ impl ActiveRules {
 
     fn find(
         &self,
-        info: MatchInfo,
+        matches: impl Fn(&ListElement) -> bool,
         sender: &H256,
         recipient: &H256,
         body: &[u8],
     ) -> Option<String> {
-        if self.all_messages.matches(info.clone(), false) {
-            // Only on a hit: find which rule matched, for its reason.
-            return self
-                .messages
-                .iter()
-                .find(|rule| rule.list.matches(info.clone(), false))
-                .map(|rule| rule.reason.clone());
+        if let Some(rule) = self.messages.iter().find(|rule| matches(&rule.element)) {
+            return Some(rule.reason.clone());
         }
         // Warp transfer bodies start with the 32-byte token recipient.
         let warp_recipient = body.get(..32).map(H256::from_slice);
@@ -264,7 +248,7 @@ fn parse_rule(rule: RawRule, canonical: String) -> Result<ParsedRule> {
     };
     Ok(match (rule.match_, rule.address) {
         (Some(match_), None) => ParsedRule::Message(MessageRule {
-            list: parse_match(match_)?,
+            element: parse_match(match_)?,
             reason,
             expires_at,
             canonical,
@@ -280,7 +264,7 @@ fn parse_rule(rule: RawRule, canonical: String) -> Result<ParsedRule> {
     })
 }
 
-fn parse_match(match_: Map<String, Value>) -> Result<MatchingList> {
+fn parse_match(match_: Map<String, Value>) -> Result<ListElement> {
     verify_match_tron_addresses(&match_)?;
     // Runtime feeds and their caches historically accepted any key casing.
     // Normalize keys only; addresses and regexes can be case-sensitive.
@@ -309,7 +293,7 @@ fn parse_match(match_: Map<String, Value>) -> Result<MatchingList> {
         element.constrains_exact_field(),
         "`match` must set messageId, originDomain, senderAddress, destinationDomain or recipientAddress; otherwise it can block every message"
     );
-    Ok(MatchingList(Some(vec![element])))
+    Ok(element)
 }
 
 fn parse_address(address: &str) -> Result<H256> {
@@ -496,17 +480,20 @@ impl RuntimeDenylist {
     pub async fn deny_reason_for_queued_op(&self, op: &dyn PendingOperation) -> Option<String> {
         match self.deny_reason_for_op(op) {
             Some(reason) => Some(reason),
-            None => self.deny_reason_for_cached_signers(&op.id()).await,
+            None => self.deny_reason_for_cached_signers(|| op.id()).await,
         }
     }
 
     /// Returns the reason if an already looked-up origin tx signer of the
     /// message is denied. Never makes an RPC call.
-    pub async fn deny_reason_for_cached_signers(&self, message_id: &H256) -> Option<String> {
+    pub async fn deny_reason_for_cached_signers(
+        &self,
+        message_id: impl FnOnce() -> H256,
+    ) -> Option<String> {
         if !self.has_address_rules() {
             return None;
         }
-        let signers = self.origin_signers.0.get(message_id).await?;
+        let signers = self.origin_signers.0.get(&message_id()).await?;
         signers
             .iter()
             .find_map(|signer| self.deny_reason_for_address(signer))
@@ -538,7 +525,7 @@ impl RuntimeDenylist {
             return None;
         }
         rules.find(
-            MatchInfo::from(message),
+            ListElement::message_matcher(message),
             &message.sender,
             &message.recipient,
             &message.body,
@@ -551,15 +538,12 @@ impl RuntimeDenylist {
         if rules.is_empty() {
             return None;
         }
-        let info = MatchInfo {
-            src_msg_id: op.id(),
-            src_domain: op.origin_domain_id(),
-            src_addr: op.sender_address(),
-            dst_domain: op.destination_domain().id(),
-            dst_addr: op.recipient_address(),
-            body: hex::encode(op.body()),
-        };
-        rules.find(info, op.sender_address(), op.recipient_address(), op.body())
+        rules.find(
+            ListElement::operation_matcher(op),
+            op.sender_address(),
+            op.recipient_address(),
+            op.body(),
+        )
     }
 
     /// Record that a queued operation was dropped because it is denied.
@@ -832,7 +816,7 @@ impl OriginSenderCheck {
     /// denied. Never makes an RPC call.
     pub async fn cached_deny_reason(&self, message: &HyperlaneMessage) -> Option<String> {
         self.denylist
-            .deny_reason_for_cached_signers(&message.id())
+            .deny_reason_for_cached_signers(|| message.id())
             .await
     }
 

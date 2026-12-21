@@ -209,14 +209,12 @@ impl GenericSource {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        events.sort_by_key(|event| {
-            let (stream, sequence, id) = match &event.data {
-                EventData::Dispatch(message) => (0, message.nonce, message.id()),
-                EventData::Delivery(id) => (1, event.sequence.unwrap_or(u32::MAX), *id),
-                EventData::Gas { message_id, .. } => {
-                    (2, event.sequence.unwrap_or(u32::MAX), *message_id)
-                }
-                EventData::Insertion { message_id, index } => (3, *index, *message_id),
+        let position = |event: &Event| {
+            let (stream, sequence) = match &event.data {
+                EventData::Dispatch(message) => (0, message.nonce),
+                EventData::Delivery(_) => (1, event.sequence.unwrap_or(u32::MAX)),
+                EventData::Gas { .. } => (2, event.sequence.unwrap_or(u32::MAX)),
+                EventData::Insertion { index, .. } => (3, *index),
             };
             (
                 event.block_number,
@@ -224,8 +222,20 @@ impl GenericSource {
                 sequence,
                 event.tx_index,
                 event.log_index,
-                id,
             )
+        };
+        // Computing a dispatch ID hashes the entire message. Only ties need it.
+        let id = |event: &Event| match &event.data {
+            EventData::Dispatch(message) => message.id(),
+            EventData::Delivery(id) => *id,
+            EventData::Gas { message_id, .. } | EventData::Insertion { message_id, .. } => {
+                *message_id
+            }
+        };
+        events.sort_by(|a, b| {
+            position(a)
+                .cmp(&position(b))
+                .then_with(|| id(a).cmp(&id(b)))
         });
     }
 
@@ -322,6 +332,29 @@ impl Source for GenericSource {
     async fn header(&self, selector: BlockSelector) -> Result<Header> {
         let height = self.selected_height(selector).await?;
         Ok(self.header_at(height).await?)
+    }
+
+    async fn pruned_checkpoint(
+        &self,
+        height: u64,
+    ) -> Result<Option<hyperlane_core::FinalizedEventState>> {
+        if !self.sequence_mode {
+            return Ok(None);
+        }
+        let proof = self
+            .provider
+            .finalized_state_after_pruning(
+                height,
+                self.contracts.mailbox,
+                self.contracts.hook,
+                self.contracts.paymaster,
+            )
+            .await?;
+        if let Some(state) = &proof {
+            let tip = u32::try_from(state.block.number)?;
+            *self.streams.write().await = Some(state.counts.map(|count| (Some(count), tip)));
+        }
+        Ok(proof)
     }
 
     async fn fresh_header(&self, selector: BlockSelector) -> Result<Header> {

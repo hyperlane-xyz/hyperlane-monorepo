@@ -50,11 +50,6 @@ export interface MetricAppContext {
   matchingList: MatchingList;
 }
 
-export interface RelayerMixingConfig {
-  enabled: boolean;
-  salt?: number;
-}
-
 export interface RelayerCacheConfig {
   enabled: boolean;
   defaultExpirationSeconds?: number;
@@ -137,8 +132,6 @@ export interface BaseRelayerConfig {
   ismCacheConfigs?: Array<IsmCacheConfig>;
   processAltOverrides?: ChainMap<AddressLookupTableOverride[]>;
   dbBootstrap?: boolean;
-  mixing?: RelayerMixingConfig;
-  environmentVariableEndpointEnabled?: boolean;
   cache?: RelayerCacheConfig;
   batch?: RelayerBatchConfig;
   txIdIndexingEnabled?: boolean;
@@ -205,10 +198,6 @@ export interface HelmRelayerValues extends HelmStatefulSetValues {
   configMapConfig?: RelayerConfigMapConfig;
   // Config for setting up the database
   dbBootstrap?: RelayerDbBootstrapConfig;
-  // Config for setting up the mixing service
-  mixing?: RelayerMixingConfig;
-  // Config for the environment variable endpoint
-  environmentVariableEndpointEnabled?: boolean;
   // Config for the cache
   cacheDefaultExpirationSeconds?: number;
   // Config for the relay API

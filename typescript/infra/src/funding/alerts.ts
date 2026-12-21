@@ -16,16 +16,8 @@ const KEY_FUNDER_BALANCE_REGEX =
 const RELAYER_BALANCE_REGEX =
   /wallet_name="relayer", chain="([^"]+)", hyperlane_context="hyperlane"[^-]+ - ([0-9.]+)/g;
 
-// Chains we should not generate Grafana balance alerts for, in addition to
-// any chain marked as disabled in the registry. Mirrors the alert-relevant
-// subset of `chainsToSkip` in src/config/chain.ts.
-const ADDITIONAL_NO_ALERT_CHAINS: ChainName[] = [
-  // no active warp route yet
-  'mocachain',
-];
-
 export function getNoAlertChains(): Set<ChainName> {
-  return new Set([...getDisabledChains(), ...ADDITIONAL_NO_ALERT_CHAINS]);
+  return new Set(getDisabledChains());
 }
 
 export function filterAlertChains<T>(

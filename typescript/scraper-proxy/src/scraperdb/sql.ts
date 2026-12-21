@@ -1,5 +1,6 @@
 import { assert } from '@hyperlane-xyz/utils/validation';
 
+import { isRecord } from '../live/protocol.js';
 import {
   assertColumn,
   quoteIdentifier as q,
@@ -21,12 +22,6 @@ type Cursor = {
 };
 type BoolExp = Record<string, unknown>;
 type Sql = { sql: string; values: unknown[] };
-type SelectSource = { relation: string; values: unknown[] };
-
-export interface CountArgs {
-  columns?: string[] | null;
-  distinct?: boolean | null;
-}
 
 export interface SelectArgs {
   columns?: string[];
@@ -38,66 +33,68 @@ export interface SelectArgs {
   where?: BoolExp | null;
 }
 
+export const MAX_SELECT_LIMIT = 500;
+
 const MAX = {
   boolDepth: 8,
   boolPredicates: 100,
   distinctColumns: 3,
   inItems: 200,
-  limit: 500,
   offset: 5_000,
   orderColumns: 3,
 };
 
-export function buildSelect(
-  table: TableName,
-  args: SelectArgs = {},
-  source?: SelectSource,
-): Sql {
+export function buildSelect(table: TableName, args: SelectArgs = {}): Sql {
+  const values: unknown[] = [];
+  const { select, tail } = selectClauses(table, args, values);
+  return {
+    sql: `${select}${columns(table, args.columns)} FROM ${relation(table)}${tail}`,
+    values,
+  };
+}
+
+export function buildProvisionalSelect(args: SelectArgs): Sql {
+  // Reserve $1-$3 for the confirmation snapshot before binding filters once.
+  const values = Array.from({ length: 3 });
+  const { select, tail } = selectClauses('message_view', args, values);
+  // Both branches must expose every column used by outer filters and ordering.
+  const branch = `${select}${columns('message_view')}`;
+  return {
+    sql: `provisional_message_view AS (
+        (${branch} FROM "canonical_message_view"${tail}) UNION ALL (${branch} FROM "affected_projection"${tail})
+      ) ${select}${columns('message_view', args.columns)} FROM "provisional_message_view"${tail}`,
+    values: values.slice(3),
+  };
+}
+
+function selectClauses(table: TableName, args: SelectArgs, values: unknown[]) {
   const { cursor, orders } = validate(table, args);
-  const values: unknown[] = [...(source?.values ?? [])];
   const filters = [
     where(table, args.where, values),
     cursorWhere(cursor, values),
   ].filter(Boolean);
-  return {
-    sql: `SELECT ${distinct(table, args.distinct_on)}${columns(table, args.columns)} FROM ${relation(table, source?.relation)}${filters.length ? ` WHERE ${filters.join(' AND ')}` : ''}${orderBy(table, orders, cursor)}${limit(args.limit ?? MAX.limit, values)}${offset(args.offset, values)}`,
-    values,
-  };
+  const select = `SELECT ${distinct(table, args.distinct_on)}`;
+  const tail = `${filters.length ? ` WHERE ${filters.join(' AND ')}` : ''}${orderBy(table, orders, cursor)}${limit(args.limit ?? MAX_SELECT_LIMIT, values)}${offset(args.offset, values)}`;
+  return { select, tail };
 }
 
 export function buildCount(
   table: TableName,
-  args: SelectArgs = {},
-  count: CountArgs = {},
+  args: Pick<SelectArgs, 'limit' | 'order_by' | 'where'> = {},
 ): Sql {
-  const { cursor, orders } = validate(table, args);
-  const countColumns = [...new Set(count.columns ?? [])];
-  countColumns.forEach((column) => assertColumn(table, column));
+  // Ordering is validated but not applied: a limited count is min(rows, limit)
+  // in any order.
+  validate(table, args);
   const values: unknown[] = [];
-  const distinctClause = distinct(table, args.distinct_on);
-  const filters = [
-    where(table, args.where, values),
-    cursorWhere(cursor, values),
-  ].filter(Boolean);
-  const whereClause = filters.length ? ` WHERE ${filters.join(' AND ')}` : '';
+  const filter = where(table, args.where, values);
+  const source = `${relation(table)}${filter ? ` WHERE ${filter}` : ''}`;
   const limitClause = limit(args.limit, values);
-  const offsetClause = offset(args.offset, values);
-  const source = `${relation(table)}${whereClause}`;
-  const expression = countExpression(countColumns, count.distinct ?? false);
   return {
-    sql:
-      distinctClause || limitClause || offsetClause
-        ? `SELECT ${expression}::int AS count FROM (SELECT ${distinctClause}${countColumns.length ? countColumns.map(q).join(', ') : '1'} FROM ${source}${orderBy(table, orders)}${limitClause}${offsetClause}) AS rows`
-        : `SELECT ${expression}::int AS count FROM ${source}`,
+    sql: limitClause
+      ? `SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM ${source}${limitClause}) AS rows`
+      : `SELECT COUNT(*)::int AS count FROM ${source}`,
     values,
   };
-}
-
-function countExpression(columns: string[], distinct = false): string {
-  if (!columns.length) return 'COUNT(*)';
-  const value =
-    columns.length === 1 ? q(columns[0]) : `(${columns.map(q).join(', ')})`;
-  return `COUNT(${distinct ? 'DISTINCT ' : ''}${value})`;
 }
 
 export function buildByPk(
@@ -126,8 +123,7 @@ function columns(table: TableName, selected = tables[table].columns): string {
     .join(', ');
 }
 
-function relation(table: TableName, custom?: string): string {
-  if (custom) return q(custom);
+function relation(table: TableName): string {
   // Provisional state is query metadata, not a stored message_view column.
   if (table === 'message_view') {
     return '(SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view"';
@@ -242,10 +238,6 @@ function boolExpression(value: unknown): BoolExp | undefined {
   return isRecord(value) ? value : undefined;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function cursorWhere(cursor: Cursor | undefined, values: unknown[]): string {
   return cursor
     ? `("id" ${cursor.ordering === 'DESC' ? '<' : '>'} ${bind(cursor.initial_value.id, values)})`
@@ -285,7 +277,7 @@ function bind(value: unknown, values: unknown[]): string {
 }
 
 function validate(table: TableName, args: SelectArgs) {
-  boundedInteger(args.limit, 'limit', MAX.limit);
+  boundedInteger(args.limit, 'limit', MAX_SELECT_LIMIT);
   boundedInteger(args.offset, 'offset', MAX.offset);
   boundedColumns(args.distinct_on?.length, 'distinct_on', MAX.distinctColumns);
   const orders = Array.isArray(args.order_by)

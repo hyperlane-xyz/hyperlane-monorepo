@@ -9,6 +9,7 @@ import {
   SOLANA_ERROR__INSTRUCTION_ERROR__BORSH_IO_ERROR,
   SOLANA_ERROR__INSTRUCTION_ERROR__INVALID_INSTRUCTION_DATA,
   SOLANA_ERROR__INSTRUCTION_ERROR__PROGRAM_FAILED_TO_COMPLETE,
+  type SolanaError,
   getSolanaErrorFromTransactionError,
   isSolanaError,
 } from '@solana/errors';
@@ -28,7 +29,7 @@ import {
 
 import { compareVersions as compareSemver } from 'compare-versions';
 
-import { assert, rootLogger } from '@hyperlane-xyz/utils';
+import { assert, eqAddressSol, rootLogger } from '@hyperlane-xyz/utils';
 
 import { ByteCursor } from '../codecs/binary.js';
 import { buildGetProgramVersionInstruction } from '../instructions/version.js';
@@ -49,22 +50,37 @@ export const FALLBACK_SIMULATION_PAYER = parseAddress(
   '9bRSUPjfS3xS6n5EfkJzHFTRDa4AHLda8BU2pP4HoWnf',
 );
 
+const ProgramVersionProbeKind = {
+  Version: 'version',
+  SimulationFailed: 'simulationFailed',
+} as const;
+
+interface ProgramVersionProbeVersion {
+  kind: typeof ProgramVersionProbeKind.Version;
+  /** null for pre-PackageVersioned programs. */
+  version: string | null;
+}
+
+interface ProgramVersionProbeSimulationFailed {
+  kind: typeof ProgramVersionProbeKind.SimulationFailed;
+  error: SolanaError;
+}
+
+type ProgramVersionProbeResult =
+  | ProgramVersionProbeVersion
+  | ProgramVersionProbeSimulationFailed;
+
 /**
- * Queries the on-chain version of a deployed Hyperlane SVM program.
- *
- * Uses transaction simulation (no on-chain state change) to call the
- * GetProgramVersion instruction and parse the return data.
- *
- * @returns The version string (e.g. "1.0.0") or null if the program
- *          does not support versioning (pre-PackageVersioned programs).
- * @throws On RPC/network failures — only returns null for programs that
- *         reject the instruction (InvalidInstructionData).
+ * Simulates GetProgramVersion with `payer` as fee payer. A simulation that
+ * ran but failed for a reason other than a pre-versioned program rejecting
+ * the instruction is returned as `SimulationFailed`; RPC/transport failures
+ * throw.
  */
-export async function queryProgramVersion(
+async function probeProgramVersion(
   rpc: SvmRpc,
   programAddress: Address,
   payer: Address,
-): Promise<string | null> {
+): Promise<ProgramVersionProbeResult> {
   const ix = buildGetProgramVersionInstruction(programAddress);
 
   // Build a minimal v0 message for simulation. The fee payer must be an
@@ -132,20 +148,51 @@ export async function queryProgramVersion(
         SOLANA_ERROR__INSTRUCTION_ERROR__PROGRAM_FAILED_TO_COMPLETE,
       )
     ) {
-      logger.debug('Pre-versioned program rejected GetProgramVersion', {
-        programAddress,
-        err: result.err,
-      });
-      return null;
+      logger.debug(
+        { programAddress, err: result.err },
+        'Pre-versioned program rejected GetProgramVersion',
+      );
+      return { kind: ProgramVersionProbeKind.Version, version: null };
     }
-    throw solanaError;
+    return {
+      kind: ProgramVersionProbeKind.SimulationFailed,
+      error: solanaError,
+    };
   }
 
   const returnData = result.returnData;
-  if (!returnData?.data?.[0]) return null;
+  if (!returnData?.data?.[0]) {
+    return { kind: ProgramVersionProbeKind.Version, version: null };
+  }
 
   const raw = Buffer.from(returnData.data[0], 'base64');
-  return decodeSimulationReturnDataString(raw);
+  return {
+    kind: ProgramVersionProbeKind.Version,
+    version: decodeSimulationReturnDataString(raw),
+  };
+}
+
+/**
+ * Queries the on-chain version of a deployed Hyperlane SVM program.
+ *
+ * Uses transaction simulation (no on-chain state change) to call the
+ * GetProgramVersion instruction and parse the return data.
+ *
+ * @returns The version string (e.g. "1.0.0") or null if the program
+ *          does not support versioning (pre-PackageVersioned programs).
+ * @throws On RPC/network failures — only returns null for programs that
+ *         reject the instruction (InvalidInstructionData).
+ */
+export async function queryProgramVersion(
+  rpc: SvmRpc,
+  programAddress: Address,
+  payer: Address,
+): Promise<string | null> {
+  const probe = await probeProgramVersion(rpc, programAddress, payer);
+  if (probe.kind === ProgramVersionProbeKind.SimulationFailed) {
+    throw probe.error;
+  }
+  return probe.version;
 }
 
 /**
@@ -170,14 +217,18 @@ function decodeSimulationReturnDataString(raw: Uint8Array): string {
 /**
  * Queries the on-chain program version using the supplied owner as the
  * simulation fee payer when present, falling back to a known-funded
- * mainnet address if the owner is null or its simulation fails (e.g.
+ * mainnet address if the owner is null, is the program itself (an invoked
+ * program can't pay its own fee), or the owner-paid simulation fails (e.g.
  * production owners — multisigs, governance — often don't hold SOL).
  *
- * By default throws on infra failure of the fallback path so real RPC errors
- * are not masked as pre-versioning programs (which `queryProgramVersion`
- * already classifies and returns `null` for via the simulation error code).
- * Pass `allowFailure` to instead return `null` on fallback infra failure, for
- * best-effort read paths that must never break.
+ * Only a simulation-level failure of the owner-paid probe triggers the
+ * fallback; RPC/transport failures are not retried with another payer.
+ *
+ * By default throws on infra failure so real RPC errors are not masked as
+ * pre-versioning programs (which `queryProgramVersion` already classifies
+ * and returns `null` for via the simulation error code). Pass `allowFailure`
+ * to instead return `null` on infra failure, for best-effort read paths that
+ * must never break.
  */
 export async function queryProgramVersionWithOwnerFallback(
   rpc: SvmRpc,
@@ -185,24 +236,37 @@ export async function queryProgramVersionWithOwnerFallback(
   owner: Address | null,
   { allowFailure = false }: { allowFailure?: boolean } = {},
 ): Promise<string | null> {
-  if (owner) {
+  // An invoked program can't pay its own fee, so a program that owns itself is
+  // probed with the fallback payer directly, like an ownerless one.
+  if (owner && !eqAddressSol(owner, programId)) {
+    let ownerProbe: ProgramVersionProbeResult;
     try {
-      return await queryProgramVersion(rpc, programId, owner);
+      ownerProbe = await probeProgramVersion(rpc, programId, owner);
     } catch (err) {
       logger.debug(
-        'Owner-as-payer simulation failed; retrying with fallback payer',
-        { programId, owner, err },
+        { programId, owner, allowFailure, err },
+        'Owner-as-payer version query failed',
       );
+
+      if (!allowFailure) throw err;
+
+      return null;
     }
+    if (ownerProbe.kind === ProgramVersionProbeKind.Version) {
+      return ownerProbe.version;
+    }
+    logger.debug(
+      { programId, owner, err: ownerProbe.error },
+      'Owner-as-payer simulation failed; retrying with fallback payer',
+    );
   }
   try {
     return await queryProgramVersion(rpc, programId, FALLBACK_SIMULATION_PAYER);
   } catch (err) {
-    logger.debug('Fallback-payer simulation failed', {
-      programId,
-      allowFailure,
-      err,
-    });
+    logger.debug(
+      { programId, allowFailure, err },
+      'Fallback-payer simulation failed',
+    );
 
     if (!allowFailure) throw err;
 

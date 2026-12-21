@@ -1,0 +1,6 @@
+{
+  "import": ["tsx"],
+  "spec": ["./tests/e2e/**/*.e2e-test.ts"],
+  "timeout": 180000,
+  "exit": true
+}

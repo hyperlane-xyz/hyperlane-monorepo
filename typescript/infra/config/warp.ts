@@ -1,4 +1,4 @@
-import { IRegistry } from '@hyperlane-xyz/registry';
+import type { ChainAddresses, IRegistry } from '@hyperlane-xyz/registry';
 import { getRegistry } from '@hyperlane-xyz/registry/fs';
 import {
   ChainMap,
@@ -15,6 +15,14 @@ import { getRouterConfigsForAllVms } from '../scripts/core-utils.js';
 import { EnvironmentConfig } from '../src/config/environment.js';
 import { RouterConfigWithoutOwner } from '../src/config/warp.js';
 
+import {
+  getAevoUSDCStagingWarpConfig,
+  getAevoUSDCWarpConfig,
+} from './environments/mainnet3/warp/configGetters/getAevoUSDCWarpConfig.js';
+import {
+  getAevoWETHStagingWarpConfig,
+  getAevoWETHWarpConfig,
+} from './environments/mainnet3/warp/configGetters/getAevoWETHWarpConfig.js';
 import { getAleoUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getAleoUSDCWarpConfig.js';
 
 import {
@@ -57,6 +65,7 @@ import {
 import { getEthereumInkUSDCConfig } from './environments/mainnet3/warp/configGetters/getEthereumInkUSDCWarpConfig.js';
 import { getEthereumVictionUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getEthereumVictionUSDCWarpConfig.js';
 import { getEthereumVictionUSDTWarpConfig } from './environments/mainnet3/warp/configGetters/getEthereumVictionUSDTWarpConfig.js';
+import { getMantraUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getMantraUSDCWarpConfig.js';
 import { getMitosisMITOWarpConfig } from './environments/mainnet3/warp/configGetters/getMitosisMITOWarpConfig.js';
 import { getETHStageWarpConfig } from './environments/mainnet3/warp/configGetters/getETHStageWarpConfig.js';
 import { getParadexUSDCWarpConfig } from './environments/mainnet3/warp/configGetters/getParadexUSDCWarpConfig.js';
@@ -79,6 +88,7 @@ import {
   getoXAUTTokenProductionWarpConfig,
 } from './environments/mainnet3/warp/configGetters/getoXAUTTokenWarpConfig.js';
 import {
+  getoUSDTStrategyConfig,
   getoUSDTTokenProductionWarpConfig,
   getoUSDTTokenStagingWarpConfig,
 } from './environments/mainnet3/warp/configGetters/getoUSDTTokenWarpConfig.js';
@@ -135,6 +145,7 @@ export const warpConfigGetterMap: Record<string, WarpConfigGetter> = {
   [WarpRouteIds.RadixUSDC]: getRadixUSDCWarpConfig,
   [WarpRouteIds.ElectroneumUSDC]: getElectroneumUSDCWarpConfig,
   [WarpRouteIds.IgraUSDC]: getIgraUSDCWarpConfig,
+  [WarpRouteIds.MantraUSDC]: getMantraUSDCWarpConfig,
   [WarpRouteIds.EniETH]: getEniEthWarpConfig,
   [WarpRouteIds.EniWBTC]: getEniWbtcWarpConfig,
   [WarpRouteIds.EniUSDC]: getEniUsdcWarpConfig,
@@ -154,6 +165,10 @@ export const warpConfigGetterMap: Record<string, WarpConfigGetter> = {
     getUSDTCitreaMoonpayStagingWarpConfig,
   [WarpRouteIds.CROSSMoonpayLocalBridgeUSDT]:
     getCrossMoonpayLocalBridgeWarpConfig,
+  [WarpRouteIds.USDCAevo]: getAevoUSDCWarpConfig,
+  [WarpRouteIds.WETHAevo]: getAevoWETHWarpConfig,
+  [WarpRouteIds.USDCAevoSTAGING]: getAevoUSDCStagingWarpConfig,
+  [WarpRouteIds.WETHAevoSTAGING]: getAevoWETHStagingWarpConfig,
 };
 
 type StrategyConfigGetter = () => ChainSubmissionStrategy;
@@ -170,6 +185,7 @@ export const strategyConfigGetterMap: Record<string, StrategyConfigGetter> = {
   [WarpRouteIds.MainnetCCTPV2Fast]: getCCTPV2StrategyConfig,
   [WarpRouteIds.MainnetCCTPV2Standard]: getCCTPV2StrategyConfig,
   [WarpRouteIds.oXAUT]: getoXAUTGnosisSafeSubmitterStrategyConfig,
+  [WarpRouteIds.oUSDT]: getoUSDTStrategyConfig,
   [WarpRouteIds.VictionETH]: getVictionETHStrategyConfig,
 };
 
@@ -196,48 +212,31 @@ export async function getWarpDeployConfigFromMergedRegistry(
   const warpRoute = await registry.getWarpDeployConfig(warpRouteId);
   assert(warpRoute, `Warp route Config not found for ${warpRouteId}`);
 
-  return populateWarpRouteMailboxAddresses(warpRoute, registry);
+  return populateWarpRouteMailboxAddresses(warpRoute, (chain) =>
+    registry.getChainAddresses(chain),
+  );
 }
 
-/**
- * Retrieves all Warp configurations for the specified Warp route ID by fetching it from the MergedRegistry
- * Also, populates their mailbox
- * Will return in the form { [warRouteId]: { ...config } }
- */
+// The checker already loads all addresses for its ICA app. Resolving each
+// missing mailbox through MergedRegistry would merge the full map per leg.
 export async function getWarpConfigMapFromMergedRegistry(
-  registryUris: string[],
+  registry: IRegistry,
+  addresses: ChainMap<ChainAddresses>,
 ): Promise<Record<string, WarpRouteDeployConfigMailboxRequired>> {
-  const registry = getRegistry({
-    registryUris,
-    enableProxy: true,
-  });
-  const warpRouteMap = await registry.getWarpDeployConfigs();
-  assert(
-    warpRouteMap,
-    `Warp route Configs not found for registry URIs: ${registryUris.join(
-      ', ',
-    )}`,
-  );
   return promiseObjAll(
-    objMap(warpRouteMap, async (_, warpRouteConfig) =>
-      populateWarpRouteMailboxAddresses(warpRouteConfig, registry),
+    objMap(await registry.getWarpDeployConfigs(), (_, config) =>
+      populateWarpRouteMailboxAddresses(config, (chain) => addresses[chain]),
     ),
   );
 }
 
-/**
- * Populates warp route configuration by filling in mailbox addresses for each chain entry
- * @param warpRoute The warp route configuration
- * @param registry The registry to fetch chain addresses from if needed
- * @returns Populated configuration with mailbox addresses for all chains
- */
 async function populateWarpRouteMailboxAddresses(
   warpRoute: WarpRouteDeployConfig,
-  registry: IRegistry,
+  getChainAddresses: IRegistry['getChainAddresses'],
 ): Promise<WarpRouteDeployConfigMailboxRequired> {
   const mailboxPromises = objMap(warpRoute, async (chainName, config) => {
     const mailbox =
-      config.mailbox || (await registry.getChainAddresses(chainName))?.mailbox;
+      config.mailbox || (await getChainAddresses(chainName))?.mailbox;
 
     assert(mailbox, `Mailbox not found for ${chainName}`);
 

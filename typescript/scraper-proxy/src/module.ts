@@ -1,15 +1,13 @@
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance } from 'fastify';
 
-import { metricsRegistry } from './metrics.js';
+import { metricsRegistry, renderMetrics } from './metrics.js';
 import type { ScraperDbDatabase } from './scraperdb/database.js';
 import {
   MAX_REQUEST_BYTES,
   registerGraphqlRoute,
   type ScraperProxyAppOptions,
 } from './scraperdb/graphql.js';
-
-export type { ScraperProxyAppOptions } from './scraperdb/graphql.js';
 
 export async function createScraperProxyApp(
   db: ScraperDbDatabase,
@@ -33,6 +31,6 @@ export async function createScraperProxyApp(
 export function registerMetricsRoute(app: FastifyInstance): void {
   app.get('/metrics', async (_request, reply) => {
     reply.type(metricsRegistry.contentType);
-    return metricsRegistry.metrics();
+    return renderMetrics();
   });
 }

@@ -159,7 +159,10 @@ export class MultiProvider<MetaExt = {}> extends ChainMetadataManager<MetaExt> {
   override extendChainMetadata<NewExt = {}>(
     additionalMetadata: ChainMap<NewExt>,
   ): MultiProvider<MetaExt & NewExt> {
-    const newMetadata = super.extendChainMetadata(additionalMetadata).metadata;
+    const newMetadata = MultiProvider.getExtendedMetadata(
+      this.metadata,
+      additionalMetadata,
+    );
     return new MultiProvider(newMetadata, this.options);
   }
 
@@ -394,8 +397,12 @@ export class MultiProvider<MetaExt = {}> extends ChainMetadataManager<MetaExt> {
     intersection: ChainName[];
     result: MultiProvider<MetaExt>;
   } {
-    const { intersection, result } = super.intersect(chains, throwIfNotSubset);
-    const multiProvider = new MultiProvider(result.metadata, {
+    const { intersection, metadata } = MultiProvider.intersectMetadata(
+      this,
+      chains,
+      throwIfNotSubset,
+    );
+    const multiProvider = new MultiProvider(metadata, {
       ...this.options,
       providers: pick(this.providers, intersection),
       signers: pick(this.signers, intersection),

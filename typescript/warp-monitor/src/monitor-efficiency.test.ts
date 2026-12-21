@@ -173,6 +173,19 @@ describe('delegated shared balance collection', () => {
     ).to.equal(true);
   });
 
+  it('skips delegated supply without an Explorer but keeps zero deficits and inventory', async () => {
+    const { ctx, route, supplyReads, inventoryReads } = fixture();
+    route.pendingTransfersClient = undefined;
+    await runRouteCycle(ctx, route);
+    const expected = await monitorOnlyMetrics();
+    expect(expected).to.have.length(9);
+    route.skipSharedBalanceMetrics = true;
+    await runRouteCycle(ctx, route);
+    expect(await monitorOnlyMetrics()).to.deep.equal(expected);
+    expect(inventoryReads.map((read) => read.callCount)).to.deep.equal([2, 2]);
+    expect(supplyReads.map((read) => read.callCount)).to.deep.equal([1, 1]);
+  });
+
   it('prefetches prices only for routes that emit USD metrics, retaining shared IDs', () => {
     const { route } = fixture();
     const delegated = { ...route, skipSharedBalanceMetrics: true };
@@ -231,6 +244,10 @@ describe('delegated shared balance collection', () => {
       ),
     ).to.equal(true);
     expect(supplyReads.map((read) => read.callCount)).to.deep.equal([3, 3]);
-    expect(inventoryReads.map((read) => read.callCount)).to.deep.equal([3, 3]);
+    route.skipSharedBalanceMetrics = true;
+    await runRouteCycle(ctx, route);
+    expect(await monitorOnlyMetrics()).to.deep.equal(remaining);
+    expect(inventoryReads.map((read) => read.callCount)).to.deep.equal([4, 4]);
+    expect(supplyReads.map((read) => read.callCount)).to.deep.equal([3, 3]);
   });
 });

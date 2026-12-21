@@ -1,6 +1,11 @@
 import { type Address, fetchEncodedAccount } from '@solana/kit';
 
-import { assert, fromHexString, toHexString } from '@hyperlane-xyz/utils';
+import {
+  assert,
+  fromHexString,
+  isNullish,
+  toHexString,
+} from '@hyperlane-xyz/utils';
 
 import {
   COLLATERAL_PLUGIN_SIZE,
@@ -16,6 +21,7 @@ import {
   deriveSyntheticMintPda,
   deriveEscrowPda,
 } from '../pda.js';
+import { fetchAccountDataRawBatch } from '../rpc.js';
 import type { SvmRpc } from '../types.js';
 import { queryProgramVersionWithOwnerFallback } from '../version/version-query.js';
 
@@ -93,23 +99,34 @@ export async function detectWarpTokenType(
     deriveCrossCollateralStatePda(programId),
   ]);
 
-  const [nativeAccount, syntheticAccount, collateralAccount, ccStateAccount] =
-    await Promise.all([
-      fetchEncodedAccount(rpc, nativeCollateralPda),
-      fetchEncodedAccount(rpc, syntheticMintPda),
-      fetchEncodedAccount(rpc, escrowPda),
-      fetchEncodedAccount(rpc, ccStatePda),
-    ]);
+  // Existence is non-null data, not non-empty data: the native collateral
+  // PDA is a 0-byte system account.
+  const typePdas = [
+    nativeCollateralPda,
+    syntheticMintPda,
+    escrowPda,
+    ccStatePda,
+  ];
+  const accountData = await fetchAccountDataRawBatch(rpc, typePdas);
+  assert(
+    accountData.length === typePdas.length,
+    `Expected ${typePdas.length} account results for program ${programId}, got ${accountData.length}`,
+  );
+  const [nativeData, syntheticData, collateralData, ccStateData] = accountData;
+  const nativeExists = !isNullish(nativeData);
+  const syntheticExists = !isNullish(syntheticData);
+  const collateralExists = !isNullish(collateralData);
+  const ccStateExists = !isNullish(ccStateData);
 
   // CC has both escrow + CC state; check CC first to disambiguate from collateral
-  if (collateralAccount.exists && ccStateAccount.exists) {
+  if (collateralExists && ccStateExists) {
     return SvmWarpTokenType.CrossCollateral;
   }
 
   const matches: SvmWarpTokenType[] = [];
-  if (nativeAccount.exists) matches.push(SvmWarpTokenType.Native);
-  if (syntheticAccount.exists) matches.push(SvmWarpTokenType.Synthetic);
-  if (collateralAccount.exists) matches.push(SvmWarpTokenType.Collateral);
+  if (nativeExists) matches.push(SvmWarpTokenType.Native);
+  if (syntheticExists) matches.push(SvmWarpTokenType.Synthetic);
+  if (collateralExists) matches.push(SvmWarpTokenType.Collateral);
 
   assert(
     matches.length === 1,

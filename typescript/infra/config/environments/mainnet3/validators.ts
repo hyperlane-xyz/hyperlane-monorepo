@@ -317,17 +317,6 @@ export const validatorChainConfig = (
         'lukso',
       ),
     },
-    metis: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('metis'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-          [Contexts.ReleaseCandidate]: [''],
-        },
-        'metis',
-      ),
-    },
     apechain: {
       interval: 5,
       reorgPeriod: getReorgPeriod('apechain'),
@@ -376,26 +365,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'soneium',
-      ),
-    },
-    sonic: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('sonic'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'sonic',
-      ),
-    },
-    abstract: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('abstract'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'abstract',
       ),
     },
     sonicsvm: {
@@ -580,16 +549,6 @@ export const validatorChainConfig = (
         'monad',
       ),
     },
-    lazai: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('lazai'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'lazai',
-      ),
-    },
     stable: {
       interval: 5,
       reorgPeriod: getReorgPeriod('stable'),
@@ -669,16 +628,6 @@ export const validatorChainConfig = (
           [Contexts.Hyperlane]: [AW_VALIDATOR],
         },
         'tron',
-      ),
-    },
-    mocachain: {
-      interval: 5,
-      reorgPeriod: getReorgPeriod('mocachain'),
-      validators: validatorsConfig(
-        {
-          [Contexts.Hyperlane]: [AW_VALIDATOR],
-        },
-        'mocachain',
       ),
     },
     fluent: {

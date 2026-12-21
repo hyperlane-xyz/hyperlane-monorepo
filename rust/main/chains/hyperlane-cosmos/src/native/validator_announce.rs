@@ -1,5 +1,3 @@
-use std::ops::Mul;
-
 use async_trait::async_trait;
 use cosmrs::Any;
 use hex::ToHex;

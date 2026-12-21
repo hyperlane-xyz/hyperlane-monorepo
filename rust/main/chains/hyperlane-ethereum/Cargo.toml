@@ -39,7 +39,7 @@ tracing-futures.workspace = true
 tracing.workspace = true
 url.workspace = true
 
-ethers-prometheus = { path = "../../ethers-prometheus", features = ["serde"] }
+ethers-prometheus = { path = "../../ethers-prometheus" }
 hyperlane-core = { path = "../../hyperlane-core", features = ["async"] }
 hyperlane-metric = { path = "../../hyperlane-metric" }
 hyperlane-operation-verifier = { path = "../../applications/hyperlane-operation-verifier" }

@@ -124,46 +124,42 @@ export class WarpCore {
     multiProvider: MultiProviderAdapter<{ mailbox?: Address }>,
     config: unknown,
   ): WarpCore {
-    const parsedConfig = WarpCoreConfigSchema.parse(config);
-    const tokens = parsedConfig.tokens.map(
-      (token) =>
-        new Token(
-          {
-            ...token,
-            addressOrDenom: token.addressOrDenom ?? '',
-            connections: undefined,
-          },
-          parsedConfig.options,
-        ),
+    const { tokens: configs, options } = WarpCoreConfigSchema.parse(config);
+    const tokens = configs.map(
+      (token) => new Token({ ...token, connections: undefined }, options),
     );
 
-    parsedConfig.tokens.forEach((config, i) => {
-      for (const connection of config.connections || []) {
-        const token1 = tokens[i];
-        assert(token1, `Token config missing at index ${i}`);
+    const byChain = new Map<ChainName, Token[]>();
+    for (const token of tokens) {
+      const group = byChain.get(token.chainName);
+      if (group) group.push(token);
+      else byChain.set(token.chainName, [token]);
+    }
+
+    configs.forEach(({ connections, warpRouteId }, i) => {
+      if (!connections?.length) return;
+      tokens[i].connections = connections.map((connection) => {
         const { chainName, addressOrDenom } = parseTokenConnectionId(
           connection.token,
         );
-        // If token1 has a warpRouteId, token2 must share it — disambiguates
-        // tokens at the same address (e.g. M0 Portal: mUSD, wM, USDSC)
-        const token2 = tokens.find(
-          (token) =>
-            token.chainName === chainName &&
-            tokenIdentifiersEqual(token.addressOrDenom, addressOrDenom) &&
-            (!token1.warpRouteId || token.warpRouteId === token1.warpRouteId),
-        );
+        // Shared portals can host multiple routes at the same address.
+        // Exclude unrelated routes before normalizing addresses.
+        const token = byChain
+          .get(chainName)
+          ?.find(
+            (candidate) =>
+              (!warpRouteId || candidate.warpRouteId === warpRouteId) &&
+              tokenIdentifiersEqual(candidate.addressOrDenom, addressOrDenom),
+          );
         assert(
-          token2,
+          token,
           `Connected token not found: ${chainName} ${addressOrDenom}`,
         );
-        token1.addConnection({
-          ...connection,
-          token: token2,
-        });
-      }
+        return { ...connection, token };
+      });
     });
 
-    return new WarpCore(multiProvider, tokens, parsedConfig.options);
+    return new WarpCore(multiProvider, tokens, options);
   }
 
   /**

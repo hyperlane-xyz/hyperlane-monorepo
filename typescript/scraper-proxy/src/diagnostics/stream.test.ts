@@ -69,7 +69,7 @@ void it('coalesces notifications and reads only affected watched messages', asyn
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0);
+  const stream = new DiagnosticsStream(service);
   t.after(() => stream.stop());
   stream.start();
   await setImmediate();
@@ -95,6 +95,42 @@ void it('coalesces notifications and reads only affected watched messages', asyn
   assert.equal(frames.length, 2); // Initial snapshots only; unchanged update suppressed.
 });
 
+void it('drops queued IDs only when the last watcher leaves and routes shared snapshots once', async (t) => {
+  const reads: string[][] = [];
+  const stream = new DiagnosticsStream(
+    new DiagnosticsService({
+      query: async (_sql, values) => {
+        reads.push(requestedIds(values));
+        return [];
+      },
+    }),
+  );
+  t.after(() => stream.stop());
+  const [a, b, c, d] = [messageId(1), messageId(2), messageId(3), messageId(4)];
+  const leave = stream.subscribe('127.0.0.1', [a, b], () =>
+    assert.fail('unsubscribed'),
+  );
+  const received: string[][] = [[], []];
+  for (const [index, ids] of [
+    [b, c],
+    [c, d],
+  ].entries()) {
+    stream.subscribe('127.0.0.2', ids, (frame, complete) => {
+      assert.equal(frame.type, 'diagnostics');
+      received[index].push(frame.data.message_id);
+      complete(true);
+      return true;
+    });
+  }
+  leave();
+  await stream.flush();
+  assert.deepEqual(reads, [[b, c, d].map((id) => id.slice(2))]);
+  assert.deepEqual(received, [
+    [b, c],
+    [c, d],
+  ]);
+});
+
 void it('rotates changing snapshots fairly and shares encoded frame inputs', async (t) => {
   let generation = 0;
   const watched = [messageId(1), messageId(2)];
@@ -114,7 +150,7 @@ void it('rotates changing snapshots fairly and shares encoded frame inputs', asy
       }));
     },
   });
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   const received = Array.from({ length: 3 }, () => new Set<string>());
   const firstFrames: DiagnosticsFrame[] = [];
@@ -169,7 +205,7 @@ void it('marks disconnects unavailable, reconnects, and repairs missed wakeups',
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   const frames: DiagnosticsFrame[] = [];
   stream.subscribe('127.0.0.1', [messageId(1)], (frame, complete) => {
@@ -206,7 +242,7 @@ void it('reconnects when a listener disconnects before setup settles', async (t)
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   stream.start();
   await setImmediate();
@@ -225,7 +261,7 @@ void it('lets healthy recovery supersede a delayed unavailable frame', async (t)
       return async () => undefined;
     },
   );
-  const stream = new DiagnosticsStream(service, 0, 1);
+  const stream = new DiagnosticsStream(service, 1);
   t.after(() => stream.stop());
   const frames: DiagnosticsFrame[] = [];
   let completeUnavailable = (_sent: boolean) => {};
@@ -291,7 +327,6 @@ void it('retries affected snapshots and outages until their writes succeed', asy
         return async () => undefined;
       },
     ),
-    0,
     1,
   );
   t.after(() => stream.stop());

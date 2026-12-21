@@ -52,4 +52,5 @@ mod tx_submitter;
 mod tx_type;
 mod universal_router_reveal;
 mod utils;
+mod v1;
 mod validator_announce;

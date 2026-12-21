@@ -1,13 +1,18 @@
-import { expect } from 'chai';
+import chai, { expect } from 'chai';
+import chaiAsPromised from 'chai-as-promised';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { PassThrough } from 'stream';
+import sinon from 'sinon';
 
-import { TxSubmitterType } from '@hyperlane-xyz/sdk';
+import { TokenStandard, TokenType, TxSubmitterType } from '@hyperlane-xyz/sdk';
 
 import { type ExtendedSubmissionStrategy } from '../../../submitters/types.js';
 
 import { getSubmitterChains, resolveChains } from './chainResolver.js';
+
+chai.use(chaiAsPromised);
 
 type Submitter = ExtendedSubmissionStrategy['submitter'];
 
@@ -218,5 +223,92 @@ describe('resolveChains — HOOK_APPLY command', () => {
     expect(
       await resolveChains({ _: ['hook', 'apply'], chain: 'arbitrum' }),
     ).to.deep.equal(['arbitrum']);
+  });
+});
+
+describe('warp check chain resolution', () => {
+  const address = '0x1111111111111111111111111111111111111111';
+  const warpRouteId = 'ETH/base-form';
+  const tokens = ['base', 'form', 'base'].map((chainName) => ({
+    chainName,
+    name: 'Ether',
+    symbol: 'ETH',
+    decimals: 18,
+    standard: TokenStandard.EvmHypNative,
+    addressOrDenom: address,
+  }));
+
+  function args(deployment: unknown) {
+    const registry = {
+      listRegistryContent: sinon.stub().resolves({
+        deployments: {
+          warpRoutes: { 'ETH/arbitrum-ethereum': {}, [warpRouteId]: {} },
+        },
+      }),
+      getWarpRoute: sinon.stub().resolves({ tokens }),
+      getWarpDeployConfig: sinon.stub().resolves(deployment),
+    };
+    return { _: ['warp', 'check'], context: { registry }, warpRouteId };
+  }
+
+  it('reads each config once and uses deployment chains when present', async () => {
+    const argv = args({
+      base: { type: TokenType.native, mailbox: address, owner: address },
+    });
+    const { registry } = argv.context;
+    expect(await resolveChains(argv)).to.deep.equal(['base']);
+    expect(registry.getWarpRoute.calledOnceWithExactly(warpRouteId)).to.equal(
+      true,
+    );
+    expect(
+      registry.getWarpDeployConfig.calledOnceWithExactly(warpRouteId),
+    ).to.equal(true);
+    expect(argv.context).to.have.property('resolvedWarpRouteId', warpRouteId);
+  });
+
+  it('prompts once for an ambiguous symbol and reads both configs for the selected route', async () => {
+    const argv = args({
+      base: { type: TokenType.native, mailbox: address, owner: address },
+    });
+    argv.warpRouteId = 'ETH';
+    const { registry } = argv.context;
+    const sandbox = sinon.createSandbox();
+    const selectSecond = sinon.spy(() => {
+      const input = new PassThrough();
+      // Give Inquirer one turn to load the choices, then press Down and Enter.
+      setImmediate(() => input.write('\x1b[B\r'));
+      return input;
+    });
+    try {
+      sandbox.stub(process, 'stdin').get(selectSecond);
+      sandbox.stub(process, 'stdout').value(new PassThrough());
+      await resolveChains(argv);
+    } finally {
+      sandbox.restore();
+    }
+    sinon.assert.calledOnce(selectSecond);
+    sinon.assert.calledOnceWithExactly(registry.getWarpRoute, warpRouteId);
+    sinon.assert.calledOnceWithExactly(
+      registry.getWarpDeployConfig,
+      warpRouteId,
+    );
+  });
+
+  it('uses unique core chains only for checks without a deployment', async () => {
+    const argv = args(null);
+    expect(await resolveChains(argv)).to.deep.equal(['base', 'form']);
+    expect(argv.context.registry.getWarpRoute.calledOnce).to.equal(true);
+    await expect(
+      resolveChains({ ...args(null), _: ['warp', 'apply'] }),
+    ).to.be.rejectedWith('No warp route deploy config found');
+  });
+
+  it('rejects malformed deployments instead of falling back to core chains', async () => {
+    const error = await expect(
+      resolveChains(
+        args({ base: { type: 'invalid', mailbox: address, owner: address } }),
+      ),
+    ).to.be.rejected;
+    expect(error).to.have.property('name', 'ZodError');
   });
 });

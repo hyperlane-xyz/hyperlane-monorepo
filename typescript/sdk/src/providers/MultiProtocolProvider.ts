@@ -56,7 +56,10 @@ export class MultiProtocolProvider<
   override extendChainMetadata<NewExt = {}>(
     additionalMetadata: ChainMap<NewExt>,
   ): MultiProtocolProvider<MetaExt & NewExt> {
-    const newMetadata = super.extendChainMetadata(additionalMetadata).metadata;
+    const newMetadata = MultiProtocolProvider.getExtendedMetadata(
+      this.metadata,
+      additionalMetadata,
+    );
     return new MultiProtocolProvider(newMetadata, {
       ...this.options,
       providers: this.providers,
@@ -72,10 +75,14 @@ export class MultiProtocolProvider<
     intersection: ChainName[];
     result: MultiProtocolProvider<MetaExt>;
   } {
-    const { intersection, result } = super.intersect(chains, throwIfNotSubset);
+    const { intersection, metadata } = MultiProtocolProvider.intersectMetadata(
+      this,
+      chains,
+      throwIfNotSubset,
+    );
     return {
       intersection,
-      result: new MultiProtocolProvider(result.metadata, {
+      result: new MultiProtocolProvider(metadata, {
         ...this.options,
         providers: pick(this.providers, intersection),
         providerBuilders: this.providerBuilders,
