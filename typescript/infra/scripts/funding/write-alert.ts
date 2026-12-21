@@ -28,6 +28,7 @@ import {
   fetchGrafanaAlert,
   fetchGrafanaServiceAccountToken,
   generateQuery,
+  regenerateBalanceTemplate,
   updateGrafanaAlert,
 } from '../../src/infrastructure/monitoring/grafana.js';
 import {
@@ -140,7 +141,9 @@ async function main() {
       }
 
       // The per-chain parser excludes special wallets in the query footer.
-      const query = generateQuery(alert, proposedThresholds);
+      const query = templateOnly
+        ? regenerateBalanceTemplate(alert, existingQuery)
+        : generateQuery(alert, proposedThresholds);
       const queryDiff = balanceQueryDiff(existingQuery, query);
       if (!queryDiff) {
         rootLogger.info(`No query changes for ${alert}, skipping`);

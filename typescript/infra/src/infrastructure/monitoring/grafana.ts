@@ -160,6 +160,31 @@ export async function updateGrafanaAlert(
   return response.json();
 }
 
+// The threshold parser only recognizes canonical label ordering. Keep the
+// deployed mainnet block byte-for-byte, including unknown or reordered clauses.
+export function regenerateBalanceTemplate(
+  alertType: AlertType,
+  existingQuery: string,
+): string {
+  const { header, footer } = alertConfigMapping[alertType].queryTemplate;
+  const mainnets = '\n    # Mainnets\n';
+  const boundary = '\n\n' + footer.split('\n', 1)[0] + '\n';
+  const start = existingQuery.indexOf(mainnets);
+  const end = existingQuery.indexOf(boundary);
+  if (
+    start < 0 ||
+    end <= start + mainnets.length ||
+    start !== existingQuery.lastIndexOf(mainnets) ||
+    end !== existingQuery.lastIndexOf(boundary)
+  ) {
+    throw new Error(
+      `Cannot uniquely identify deployed mainnet clauses for ${alertType}`,
+    );
+  }
+  const deployed = existingQuery.slice(start + mainnets.length, end);
+  return `${header}\n${deployed}\n\n${footer}\n)`;
+}
+
 export function generateQuery(
   alertType: AlertType,
   thresholds: ChainMap<number>,
