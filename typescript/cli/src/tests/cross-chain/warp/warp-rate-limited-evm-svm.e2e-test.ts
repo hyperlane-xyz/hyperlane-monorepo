@@ -376,7 +376,7 @@ describe('hyperlane warp composite ISM rateLimited U256 amounts (EVM -> SVM)', f
       instructions: [
         await getUpdateCompositeIsmConfigInstruction(
           ismProgram,
-          svmSigner.signer,
+          svmSigner.signer.address,
           root,
         ),
       ],
