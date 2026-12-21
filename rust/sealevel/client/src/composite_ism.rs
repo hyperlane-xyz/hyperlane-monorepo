@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, fs::File, path::Path};
 
 use serde::{Deserialize, Serialize};
-use solana_program::pubkey::Pubkey;
+use solana_program::{instruction::Instruction, pubkey::Pubkey};
 
 use crate::{
     artifacts::{write_json, SingularProgramIdArtifact},
     cmd_utils::{create_new_directory, deploy_program},
+    context::TransactionTooLarge,
     core::adjust_gas_price_if_needed,
     CompositeIsmCmd, CompositeIsmSubCmd, Context,
 };
@@ -281,6 +282,13 @@ pub(crate) fn process_composite_ism_cmd(mut ctx: Context, cmd: CompositeIsmCmd) 
             let instruction =
                 update_config_instruction(update.program_id, ctx.payer_pubkey, root.into())
                     .unwrap();
+            check_composite_ism_txns_fit(
+                &ctx,
+                update.program_id,
+                instruction.clone(),
+                &domain_isms,
+            )
+            .unwrap_or_else(|err| panic!("Composite ISM config is too large to update: {err}"));
             ctx.new_txn()
                 .add_with_description(instruction, "Update composite ISM config".to_string())
                 .send_with_payer();
@@ -357,9 +365,132 @@ pub(crate) fn process_composite_ism_cmd(mut ctx: Context, cmd: CompositeIsmCmd) 
     }
 }
 
+/// Cap on the validators of a `multisigMessageId` node, the same as the svm-sdk's
+/// `MAX_ROUTING_MESSAGE_ID_MULTISIG_VALIDATORS_PER_DOMAIN`: well below what fits in one
+/// transaction, so composite ISM setup transactions stay small.
+const MAX_MULTISIG_VALIDATORS: usize = 24;
+
+/// Cap on the threshold of a `multisigMessageId` node, the same as the svm-sdk's
+/// `MAX_ROUTING_MESSAGE_ID_MULTISIG_THRESHOLD`.
+const MAX_MULTISIG_THRESHOLD: u8 = 8;
+
+/// Checks the validator and threshold caps on every `multisigMessageId` node of the
+/// tree, including nested and per-domain ISMs.
+fn validate_multisig_caps(config: &IsmNodeConfig) -> Result<(), String> {
+    match config {
+        IsmNodeConfig::MultisigMessageId {
+            validators,
+            threshold,
+        } => {
+            if validators.len() > MAX_MULTISIG_VALIDATORS {
+                return Err(format!(
+                    "multisigMessageId has {} validators, above the cap of {MAX_MULTISIG_VALIDATORS}",
+                    validators.len()
+                ));
+            }
+            if *threshold > MAX_MULTISIG_THRESHOLD {
+                return Err(format!(
+                    "multisigMessageId threshold ({threshold}) is above the cap of {MAX_MULTISIG_THRESHOLD}"
+                ));
+            }
+            Ok(())
+        }
+        IsmNodeConfig::Aggregation { sub_isms, .. } => {
+            sub_isms.iter().enumerate().try_for_each(|(index, ism)| {
+                validate_multisig_caps(ism)
+                    .map_err(|err| format!("aggregation sub-ISM {index}: {err}"))
+            })
+        }
+        IsmNodeConfig::AmountRouting { lower, upper, .. } => {
+            validate_multisig_caps(lower).map_err(|err| format!("amountRouting lower: {err}"))?;
+            validate_multisig_caps(upper).map_err(|err| format!("amountRouting upper: {err}"))
+        }
+        IsmNodeConfig::Routing { domains, .. } | IsmNodeConfig::FallbackRouting { domains, .. } => {
+            domains.iter().try_for_each(|(domain, ism)| {
+                validate_multisig_caps(ism).map_err(|err| format!("domain {domain}: {err}"))
+            })
+        }
+        IsmNodeConfig::TrustedRelayer { .. }
+        | IsmNodeConfig::Test { .. }
+        | IsmNodeConfig::Pausable { .. }
+        | IsmNodeConfig::RateLimited { .. } => Ok(()),
+    }
+}
+
 pub(crate) fn load_config(config_file: &Path) -> IsmNodeConfig {
     let file = File::open(config_file).expect("Failed to open config file");
-    serde_json::from_reader(file).expect("Failed to parse config file as IsmNodeConfig")
+    let config: IsmNodeConfig =
+        serde_json::from_reader(file).expect("Failed to parse config file as IsmNodeConfig");
+    validate_multisig_caps(&config)
+        .unwrap_or_else(|err| panic!("Invalid composite ISM config: {err}"));
+    config
+}
+
+/// A composite ISM setup transaction: the root config, or one origin domain's ISM.
+#[derive(Debug)]
+pub(crate) enum CompositeIsmTxn {
+    Root,
+    Domain(u32),
+}
+
+/// A composite ISM setup transaction that is too large to send.
+#[derive(Debug)]
+pub(crate) struct CompositeIsmTxnTooLarge {
+    pub txn: CompositeIsmTxn,
+    pub source: TransactionTooLarge,
+}
+
+impl std::fmt::Display for CompositeIsmTxnTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.txn {
+            CompositeIsmTxn::Root => write!(f, "root config {}", self.source),
+            CompositeIsmTxn::Domain(domain) => {
+                write!(f, "domain {domain} ISM {}", self.source)
+            }
+        }
+    }
+}
+
+impl std::error::Error for CompositeIsmTxnTooLarge {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Size-checks the transactions that set up a composite ISM: the root instruction,
+/// which goes first and so carries the context's initial instructions, then one
+/// `SetDomainIsm` per domain. Run before anything is deployed or sent, so an oversized
+/// tree can't leave a deployed program uninitialized or apply partially.
+fn check_composite_ism_txns_fit(
+    ctx: &Context,
+    program_id: Pubkey,
+    root_instruction: Instruction,
+    domain_isms: &[(u32, IsmNodeConfig)],
+) -> Result<(), CompositeIsmTxnTooLarge> {
+    ctx.preview_txn()
+        .add(root_instruction)
+        .check_size_limit()
+        .map_err(|source| CompositeIsmTxnTooLarge {
+            txn: CompositeIsmTxn::Root,
+            source,
+        })?;
+    for (domain, ism_config) in domain_isms {
+        let instruction = set_domain_ism_instruction(
+            program_id,
+            ctx.payer_pubkey,
+            *domain,
+            ism_config.clone().into(),
+        )
+        .unwrap();
+        ctx.preview_txn_without_initial_instructions()
+            .add(instruction)
+            .check_size_limit()
+            .map_err(|source| CompositeIsmTxnTooLarge {
+                txn: CompositeIsmTxn::Domain(*domain),
+                source,
+            })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn deploy_composite_ism(
@@ -369,6 +500,22 @@ pub(crate) fn deploy_composite_ism(
     local_domain: u32,
     root: IsmNodeConfig,
 ) -> Pubkey {
+    // Check sizes before paying for the program deployment. Pubkeys have a fixed
+    // width, so a placeholder program ID gives the same transaction sizes.
+    let placeholder_program_id = Pubkey::new_unique();
+    check_composite_ism_txns_fit(
+        ctx,
+        placeholder_program_id,
+        initialize_instruction(
+            placeholder_program_id,
+            ctx.payer_pubkey,
+            root.clone().into(),
+        )
+        .unwrap(),
+        &collect_domain_isms(&root),
+    )
+    .unwrap_or_else(|err| panic!("Composite ISM config is too large to initialize: {err}"));
+
     let program_id = deploy_program(
         ctx.payer_keypair_path(),
         key_dir,
@@ -580,7 +727,198 @@ mod serde_u256_decimal_str {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use solana_client::rpc_client::RpcClient;
+    use solana_commitment_config::CommitmentConfig;
+
+    use solana_sdk::signature::{Keypair, Signer};
+
     use super::*;
+    use crate::context::{InstructionWithDescription, PayerKeypair, MAX_TRANSACTION_SIZE};
+
+    fn multisig_and_limiter_root(validator_count: usize) -> IsmNode {
+        IsmNode::Aggregation {
+            threshold: 2,
+            sub_isms: vec![
+                IsmNode::MultisigMessageId {
+                    validators: (0..validator_count)
+                        .map(|i| H160::from_low_u64_be(i as u64 + 1))
+                        .collect(),
+                    threshold: 3,
+                },
+                IsmNode::RateLimited {
+                    max_capacity: U256::exp10(24),
+                    recipient: Some(H256::repeat_byte(0x11)),
+                    filled_level: U256::exp10(24),
+                    last_updated: 0,
+                    mailbox: Pubkey::new_unique(),
+                },
+            ],
+        }
+    }
+
+    fn test_context(payer: Option<Keypair>, initial_instructions: Vec<Instruction>) -> Context {
+        let payer_pubkey = payer
+            .as_ref()
+            .map_or_else(Pubkey::new_unique, |keypair| keypair.pubkey());
+        Context::new(
+            RpcClient::new("http://127.0.0.1:0".to_string()),
+            payer_pubkey,
+            payer.map(|keypair| PayerKeypair {
+                keypair,
+                keypair_path: String::new(),
+            }),
+            CommitmentConfig::confirmed(),
+            RefCell::new(
+                initial_instructions
+                    .into_iter()
+                    .map(|instruction| InstructionWithDescription {
+                        instruction,
+                        description: None,
+                    })
+                    .collect(),
+            ),
+            false,
+            false,
+        )
+    }
+
+    fn initialize(ctx: &Context, program_id: Pubkey, validator_count: usize) -> Instruction {
+        initialize_instruction(
+            program_id,
+            ctx.payer_pubkey,
+            multisig_and_limiter_root(validator_count),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_root_with_a_limiter_fits_up_to_40_multisig_validators() {
+        let ctx = test_context(Some(Keypair::new()), Vec::new());
+        let program_id = Pubkey::new_unique();
+        assert!(check_composite_ism_txns_fit(
+            &ctx,
+            program_id,
+            initialize(&ctx, program_id, 40),
+            &[]
+        )
+        .is_ok());
+
+        let err =
+            check_composite_ism_txns_fit(&ctx, program_id, initialize(&ctx, program_id, 41), &[])
+                .expect_err("a 3-of-41 multisig plus a U256 limiter should not fit");
+        assert!(matches!(err.txn, CompositeIsmTxn::Root));
+        assert!(err.source.size > MAX_TRANSACTION_SIZE);
+    }
+
+    #[test]
+    fn an_oversized_domain_ism_is_reported_with_its_domain() {
+        let ctx = test_context(Some(Keypair::new()), Vec::new());
+        let program_id = Pubkey::new_unique();
+        let root = initialize_instruction(
+            program_id,
+            ctx.payer_pubkey,
+            IsmNode::Pausable { paused: false },
+        )
+        .unwrap();
+        let domain_isms = vec![(
+            1_399_811_149,
+            IsmNodeConfig::MultisigMessageId {
+                validators: (0..60).map(|i| H160::from_low_u64_be(i + 1)).collect(),
+                threshold: 3,
+            },
+        )];
+
+        let err = check_composite_ism_txns_fit(&ctx, program_id, root, &domain_isms)
+            .expect_err("a 3-of-60 domain multisig should not fit");
+        assert!(matches!(err.txn, CompositeIsmTxn::Domain(1_399_811_149)));
+        assert!(err
+            .to_string()
+            .starts_with("domain 1399811149 ISM transaction is"));
+    }
+
+    fn multisig(validator_count: u64, threshold: u8) -> IsmNodeConfig {
+        IsmNodeConfig::MultisigMessageId {
+            validators: (0..validator_count)
+                .map(|i| H160::from_low_u64_be(i + 1))
+                .collect(),
+            threshold,
+        }
+    }
+
+    #[test]
+    fn multisig_caps_accept_24_validators_and_threshold_8() {
+        assert!(validate_multisig_caps(&multisig(24, 8)).is_ok());
+    }
+
+    #[test]
+    fn multisig_caps_reject_too_many_validators_or_too_high_a_threshold() {
+        assert!(validate_multisig_caps(&multisig(25, 3))
+            .unwrap_err()
+            .contains("25 validators"));
+        assert!(validate_multisig_caps(&multisig(24, 9))
+            .unwrap_err()
+            .contains("threshold (9)"));
+    }
+
+    #[test]
+    fn multisig_caps_apply_to_nested_and_domain_isms() {
+        let nested = IsmNodeConfig::Aggregation {
+            threshold: 1,
+            sub_isms: vec![IsmNodeConfig::Pausable { paused: false }, multisig(25, 3)],
+        };
+        assert!(validate_multisig_caps(&nested)
+            .unwrap_err()
+            .starts_with("aggregation sub-ISM 1:"));
+
+        let amount_routing = |lower, upper| IsmNodeConfig::AmountRouting {
+            threshold: [0u8; 32],
+            lower: Box::new(lower),
+            upper: Box::new(upper),
+        };
+        assert!(
+            validate_multisig_caps(&amount_routing(multisig(25, 3), multisig(3, 2)))
+                .unwrap_err()
+                .starts_with("amountRouting lower:")
+        );
+        assert!(
+            validate_multisig_caps(&amount_routing(multisig(3, 2), multisig(25, 3)))
+                .unwrap_err()
+                .starts_with("amountRouting upper:")
+        );
+
+        let routing = IsmNodeConfig::Routing {
+            domains: BTreeMap::from([("1399811149".to_string(), multisig(25, 3))]),
+        };
+        assert!(validate_multisig_caps(&routing)
+            .unwrap_err()
+            .starts_with("domain 1399811149:"));
+    }
+
+    #[test]
+    fn preview_txn_counts_the_initial_instructions_without_taking_them() {
+        let ctx = test_context(
+            Some(Keypair::new()),
+            vec![Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[0; 64],
+                vec![],
+            )],
+        );
+        let instruction = Instruction::new_with_bytes(Pubkey::new_unique(), &[1; 8], vec![]);
+        let with_initial = ctx.preview_txn().add(instruction.clone()).serialized_size();
+        let without_initial = ctx
+            .preview_txn_without_initial_instructions()
+            .add(instruction.clone())
+            .serialized_size();
+        assert!(with_initial > without_initial);
+        // The initial instructions are still there for the real first transaction.
+        assert_eq!(
+            ctx.new_txn().add(instruction).serialized_size(),
+            with_initial
+        );
+    }
 
     #[test]
     fn rate_limited_config_round_trips_u256_capacity() {

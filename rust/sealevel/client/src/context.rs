@@ -71,6 +71,27 @@ where
     }
 }
 
+/// Solana's maximum serialized transaction size (`solana_packet::PACKET_DATA_SIZE`).
+pub(crate) const MAX_TRANSACTION_SIZE: usize = 1280 - 40 - 8;
+
+/// A transaction that would exceed Solana's transaction size limit.
+#[derive(Debug)]
+pub(crate) struct TransactionTooLarge {
+    pub size: usize,
+}
+
+impl std::fmt::Display for TransactionTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "transaction is {} bytes, above Solana's {MAX_TRANSACTION_SIZE}-byte limit",
+            self.size
+        )
+    }
+}
+
+impl Error for TransactionTooLarge {}
+
 pub(crate) struct TxnBuilder<'ctx, 'rpc> {
     ctx: &'ctx Context,
     client: Option<&'rpc RpcClient>,
@@ -108,6 +129,34 @@ impl Context {
                 .borrow_mut()
                 .drain(..)
                 .collect(),
+        }
+    }
+
+    /// Like `new_txn`, but copies the initial instructions instead of taking them, so
+    /// the first transaction of a flow can be size-checked before it is built for real.
+    pub(crate) fn preview_txn(&self) -> TxnBuilder {
+        TxnBuilder {
+            ctx: self,
+            client: None,
+            instructions_with_descriptions: self
+                .initial_instructions
+                .borrow()
+                .iter()
+                .map(|initial| InstructionWithDescription {
+                    instruction: initial.instruction.clone(),
+                    description: initial.description.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A builder without the initial instructions, to size-check a transaction that is
+    /// built after the first one of a flow (which takes the initial instructions).
+    pub(crate) fn preview_txn_without_initial_instructions(&self) -> TxnBuilder {
+        TxnBuilder {
+            ctx: self,
+            client: None,
+            instructions_with_descriptions: Vec::new(),
         }
     }
 
@@ -177,6 +226,25 @@ impl<'ctx, 'rpc> TxnBuilder<'ctx, 'rpc> {
             .iter()
             .map(|i| i.instruction.clone())
             .collect()
+    }
+
+    /// Serialized size of the legacy transaction this builder sends, with the context's
+    /// payer as fee payer and signature slots included.
+    pub(crate) fn serialized_size(&self) -> usize {
+        let txn = Transaction::new_unsigned(Message::new(
+            &self.instructions(),
+            Some(&self.ctx.payer_pubkey),
+        ));
+        bincode::serialized_size(&txn).expect("Failed to size transaction") as usize
+    }
+
+    /// Returns the builder if its transaction fits Solana's transaction size limit.
+    pub(crate) fn check_size_limit(self) -> Result<Self, TransactionTooLarge> {
+        let size = self.serialized_size();
+        if size > MAX_TRANSACTION_SIZE {
+            return Err(TransactionTooLarge { size });
+        }
+        Ok(self)
     }
 
     pub(crate) fn pretty_print_transaction(&self, payer: &Pubkey) {

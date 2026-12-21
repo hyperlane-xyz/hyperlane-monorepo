@@ -7,7 +7,7 @@
 
 /** SHA-256 of Rust sealevel sources at generation time. Used for CI staleness detection. */
 export const SEALEVEL_SOURCE_HASH =
-  'e22ae9309a617027411bea00b9cfa4152874e2db445ac8eb4feb683931d726a4';
+  'e264c8e02dcd70030377675f948725f24ebb9a83fa0e3c84f43a4705f67204f5';
 
 export const HYPERLANE_SVM_PROGRAM_BYTES = {
   mailbox: new Uint8Array([
