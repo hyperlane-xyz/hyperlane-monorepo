@@ -228,10 +228,13 @@ describe('SvmCompositeIsmWriter.update', () => {
     ({ address: storagePda } = await deriveCompositeIsmStoragePda(PROGRAM_ID));
   });
 
-  function writerFor(state: OnChainState): SvmCompositeIsmWriter {
+  function writerFor(
+    state: OnChainState,
+    owner: Address = keypair.address,
+  ): SvmCompositeIsmWriter {
     return new SvmCompositeIsmWriter(
       { program: { programId: PROGRAM_ID } },
-      createRpc(storagePda, keypair.address, state),
+      createRpc(storagePda, owner, state),
       signer,
     );
   }
@@ -276,6 +279,34 @@ describe('SvmCompositeIsmWriter.update', () => {
       expect(
         estimateTransactionWireSize(keypair.address, rootTx.instructions),
       ).to.equal(1227);
+    });
+
+    it('sizes the root UpdateConfig for the on-chain owner when it is not the signer', async () => {
+      const owner = parseAddress(NEW_OWNER);
+      const txs = await writerFor(PAUSABLE_ROOT, owner).update(
+        deployed(
+          aggregationRoot(
+            NEW_OWNER,
+            [multisig(24), multisig(22, 100)],
+            TRUSTED_RELAYER_DOMAINS,
+          ),
+        ),
+      );
+
+      const rootTx = txs.at(-1);
+      assert(rootTx, 'Expected a root transaction');
+      expect(rootTx.feePayer).to.equal(owner);
+      expect(instructionKinds(rootTx)).to.deep.equal([
+        CompositeIsmInstructionKind.UpdateConfig,
+      ]);
+      expect(estimateTransactionWireSize(owner, rootTx.instructions)).to.equal(
+        1227,
+      );
+      // The signer is not in the transaction, so sizing it with the signer as
+      // fee payer would add an account and a signature and reject this tree.
+      expect(
+        estimateTransactionWireSize(keypair.address, rootTx.instructions),
+      ).to.be.greaterThan(1232);
     });
   });
 

@@ -833,7 +833,7 @@ export class SvmCompositeIsmWriter
       );
       assertCompositeIsmRootInstructionFitsSizeLimit(
         ix,
-        this.svmSigner.signer.address,
+        currentOwner,
         'update',
       );
       rootTx = {
