@@ -58,7 +58,10 @@ import type {
   SvmRpc,
 } from '../types.js';
 
-import { validatorBytesToHex } from './ism-query.js';
+import {
+  fetchCompositeIsmStorageAccount,
+  validatorBytesToHex,
+} from './ism-query.js';
 
 const DECIMAL_INTEGER_REGEX = /^\d+$/;
 const DOMAIN_ID_REGEX = /^(0|[1-9]\d*)$/;
@@ -517,6 +520,23 @@ export async function assertCompositeIsmFitsSizeLimit(
 const COMPOSITE_OVERSIZED_DOMAIN_DETAIL =
   ' The nested ISM tree for this domain is too large.';
 
+/**
+ * Reads only the storage account: pause/unpause need just the owner, so the
+ * domain ISM scan done by `read()` is skipped.
+ */
+async function fetchCompositeIsmOwner(
+  rpc: SvmRpc,
+  programId: Address,
+): Promise<Address> {
+  const storage = await fetchCompositeIsmStorageAccount(rpc, programId);
+  assert(storage, `Composite ISM not initialized at program: ${programId}`);
+  assert(
+    storage.owner,
+    `Composite ISM at ${programId} has no owner (ownership renounced) — not supported`,
+  );
+  return storage.owner;
+}
+
 export class SvmCompositeIsmReader implements ArtifactReader<
   CompositeIsmArtifactConfig,
   SvmDeployedIsm
@@ -861,8 +881,7 @@ export class SvmCompositeIsmWriter
    * next `update()` (e.g. from an unrelated `apply`) will unpause it again.
    */
   async pause(programId: Address): Promise<AnnotatedSvmTransaction> {
-    const current = await this.read(programId);
-    const currentOwner = parseAddress(current.config.owner);
+    const currentOwner = await fetchCompositeIsmOwner(this.rpc, programId);
     const ix = await getPauseCompositeIsmInstruction(programId, currentOwner);
     return {
       feePayer: currentOwner,
@@ -873,8 +892,7 @@ export class SvmCompositeIsmWriter
 
   /** Sets every `Pausable` node in the tree to unpaused. */
   async unpause(programId: Address): Promise<AnnotatedSvmTransaction> {
-    const current = await this.read(programId);
-    const currentOwner = parseAddress(current.config.owner);
+    const currentOwner = await fetchCompositeIsmOwner(this.rpc, programId);
     const ix = await getUnpauseCompositeIsmInstruction(programId, currentOwner);
     return {
       feePayer: currentOwner,
