@@ -442,8 +442,8 @@ export function sortArraysInObject(
   // Check if the current object is an array
   if (Array.isArray(obj)) {
     return obj
-      .sort(sortFunction)
-      .map((item) => sortArraysInObject(item, sortFunction));
+      .map((item) => sortArraysInObject(item, sortFunction))
+      .sort(sortFunction);
   }
   // Check if it's an object and not null or undefined
   else if (isObject(obj)) {
