@@ -15,6 +15,8 @@ export const LOW_URGENCY_KEY_FUNDER_FOOTER = `    # Mainnets that don't use key-
 
     # Solana
     last_over_time(hyperlane_wallet_balance{wallet_name="relayer", hyperlane_context="hyperlane", chain=~"solanamainnet"}[1d]) - 27 or
+    # The MoonPay inventory signer is sampled every minute by the rebalancer.
+    last_over_time(hyperlane_wallet_balance{wallet_name="CROSS/moonpay/inventory", chain="solanamainnet", token_address="native"}[5m]) - 2.5 or
     # Any ATA payer on Solana (exclude USDCSTAGE staging route ata-payer — idle staging, not important, excluded 2026-07-31 for PD Q1VFMA8E9P5OEO)
     last_over_time(hyperlane_wallet_balance{wallet_name=~".*/ata-payer", wallet_name!~"USDCSTAGE/.*", chain=~"solanamainnet"}[1d]) - 0.2 or
     # USDC/eclipsemainnet
@@ -44,6 +46,8 @@ export const LOW_URGENCY_ENG_KEY_FUNDER_FOOTER = `    # Mainnets that don't use 
 
     # Solana
     last_over_time(hyperlane_wallet_balance{wallet_name="relayer", hyperlane_context="hyperlane", chain=~"solanamainnet"}[1d]) - 13.5 or
+    # Engineering fallback for the same inventory signer.
+    last_over_time(hyperlane_wallet_balance{wallet_name="CROSS/moonpay/inventory", chain="solanamainnet", token_address="native"}[5m]) - 1.25 or
     # Any ATA payer on Solana (exclude USDCSTAGE staging route ata-payer — idle staging, not important, excluded 2026-07-31 for PD Q1VFMA8E9P5OEO)
     last_over_time(hyperlane_wallet_balance{wallet_name=~".*/ata-payer", wallet_name!~"USDCSTAGE/.*", chain=~"solanamainnet"}[1d]) - 0.1 or
     # Any ATA payer on Solana
