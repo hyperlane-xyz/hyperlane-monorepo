@@ -24,7 +24,9 @@ import {
   type ChainMap,
   ContractVerifier,
   type DerivedTokenRouterConfig,
+  EV5JsonRpcSubmissionError,
   EV5JsonRpcTxSubmitter,
+  type EV5SubmittedTransaction,
   EvmLayerZeroV2HookIsmModule,
   EvmWarpModule,
   EvmWarpRouteReader,
@@ -57,7 +59,7 @@ import {
   type ExtendedChainSubmissionStrategy,
   ExtendedSubmissionStrategySchema,
 } from '../submitters/types.js';
-import { writeYamlOrJson } from '../utils/files.js';
+import { readYamlOrJson, writeYamlOrJson } from '../utils/files.js';
 
 import {
   deriveOnChainStandards,
@@ -1987,11 +1989,22 @@ describe('submitChainTransactions', function () {
     dedicatedFeeSubmitter: boolean;
     failingRegistryReads: number[];
     failingBatch?: TxBatch;
+    failingBatchSubmittedTxs?: EV5SubmittedTransaction[];
     expectedRejection?: string;
     expectedResult?: Awaited<ReturnType<typeof submitChainTransactions>>;
     expectedSubmittedBatches: TxBatch[];
     expectedRegistryReads: number;
+    expectedPartialReceiptFiles?: string[];
   }
+
+  const NOW = 1_700_000_000_000;
+  const submittedTxs: EV5SubmittedTransaction[] = [
+    {
+      // Built rather than written out so the pre-commit key check doesn't
+      // read a 32-byte hex literal as a private key.
+      transactionHash: `0x${'ab'.repeat(32)}`,
+    },
+  ];
 
   const cases: Case[] = [
     {
@@ -2056,6 +2069,55 @@ describe('submitChainTransactions', function () {
       expectedSubmittedBatches: [TxBatch.Main, TxBatch.Fee, TxBatch.Ownership],
       expectedRegistryReads: 1,
     },
+    {
+      name: 'writes partial main receipts when the main batch fails after broadcasting',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [],
+      failingBatch: TxBatch.Main,
+      failingBatchSubmittedTxs: submittedTxs,
+      expectedRejection: 'main batch failed',
+      expectedSubmittedBatches: [TxBatch.Main],
+      expectedRegistryReads: 1,
+      expectedPartialReceiptFiles: [
+        `${chain}-jsonRpc-partial-${NOW}-receipts.json`,
+      ],
+    },
+    {
+      name: 'writes partial fee receipts and reports a fee error when the fee batch fails after broadcasting',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [],
+      failingBatch: TxBatch.Fee,
+      failingBatchSubmittedTxs: submittedTxs,
+      expectedResult: { safePayloads: [], feeError: 'fee batch failed' },
+      expectedSubmittedBatches: [TxBatch.Main, TxBatch.Fee, TxBatch.Ownership],
+      expectedRegistryReads: 1,
+      expectedPartialReceiptFiles: [
+        `${chain}-fee-partial-${NOW}-receipts.json`,
+      ],
+    },
+    {
+      name: 'writes partial ownership receipts when the ownership batch fails after broadcasting',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [],
+      failingBatch: TxBatch.Ownership,
+      failingBatchSubmittedTxs: submittedTxs,
+      expectedRejection: 'ownership batch failed',
+      expectedSubmittedBatches: [TxBatch.Main, TxBatch.Fee, TxBatch.Ownership],
+      expectedRegistryReads: 1,
+      expectedPartialReceiptFiles: [
+        `${chain}-ownership-partial-${NOW}-receipts.json`,
+      ],
+    },
+    {
+      name: 'writes no partial receipts when the failed main batch broadcast nothing',
+      dedicatedFeeSubmitter: false,
+      failingRegistryReads: [],
+      failingBatch: TxBatch.Main,
+      failingBatchSubmittedTxs: [],
+      expectedRejection: 'main batch failed',
+      expectedSubmittedBatches: [TxBatch.Main],
+      expectedRegistryReads: 1,
+    },
   ];
 
   let directory: string;
@@ -2078,6 +2140,7 @@ describe('submitChainTransactions', function () {
 
   for (const c of cases) {
     it(c.name, async () => {
+      sinon.stub(Date, 'now').returns(NOW);
       const registry = new PartialRegistry({
         chainMetadata: testChainMetadata,
       });
@@ -2098,7 +2161,15 @@ describe('submitChainTransactions', function () {
           assert(first?.annotation, 'Submitted batch is missing its label');
           submittedBatches.push(first.annotation);
           if (first.annotation === c.failingBatch) {
-            throw new Error(`${first.annotation} batch failed`);
+            const message = `${first.annotation} batch failed`;
+            if (c.failingBatchSubmittedTxs) {
+              throw new EV5JsonRpcSubmissionError(
+                message,
+                c.failingBatchSubmittedTxs,
+                new Error('broadcast failed'),
+              );
+            }
+            throw new Error(message);
           }
           return [];
         });
@@ -2155,6 +2226,17 @@ describe('submitChainTransactions', function () {
       expect(result).to.deep.equal(c.expectedResult);
       expect(submittedBatches).to.deep.equal(c.expectedSubmittedBatches);
       expect(registryReads).to.equal(c.expectedRegistryReads);
+
+      const expectedPartialReceiptFiles = c.expectedPartialReceiptFiles ?? [];
+      const partialReceiptFiles = fs
+        .readdirSync(directory)
+        .filter((file) => file.includes('-partial-'));
+      expect(partialReceiptFiles).to.have.members(expectedPartialReceiptFiles);
+      for (const file of expectedPartialReceiptFiles) {
+        expect(readYamlOrJson(path.join(directory, file))).to.deep.equal(
+          submittedTxs,
+        );
+      }
     });
   }
 });

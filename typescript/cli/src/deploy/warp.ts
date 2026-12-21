@@ -41,6 +41,7 @@ import {
   type CompositeIsmNodeConfig,
   CompositeIsmNodeType,
   ContractVerifier,
+  EV5JsonRpcSubmissionError,
   EvmLayerZeroV2HookIsmModule,
   EvmWormholeHookIsmModule,
   EvmWarpModule,
@@ -2053,6 +2054,46 @@ function submitChainBatch(
   );
 }
 
+/**
+ * Submits a per-chain batch and, when a JSON-RPC submission fails after some
+ * transactions were already broadcast, writes those to the receipts directory
+ * before rethrowing so they are not lost.
+ */
+async function submitChainBatchRecordingPartial({
+  receiptsDir,
+  chain,
+  label,
+  submitter,
+  txs,
+}: {
+  receiptsDir: string;
+  chain: ChainName;
+  label: string;
+  submitter: TxSubmitterBuilder<ProtocolType>;
+  txs: TypedAnnotatedTransaction[];
+}): ReturnType<TxSubmitterBuilder<ProtocolType>['submit']> {
+  try {
+    return await submitChainBatch(submitter, txs);
+  } catch (error: unknown) {
+    if (
+      error instanceof EV5JsonRpcSubmissionError &&
+      error.submittedTransactions.length > 0
+    ) {
+      const partialReceiptPath = `${receiptsDir}/${chain}-${label}-partial-${Date.now()}-receipts.json`;
+      writeYamlOrJson(partialReceiptPath, error.submittedTransactions);
+      warnYellow(
+        `Partial ${label} transaction results for chain ${chain} written to ${partialReceiptPath}`,
+      );
+    }
+    throw error;
+  }
+}
+
+const ChainBatchLabel = {
+  Fee: 'fee',
+  Ownership: 'ownership',
+} as const;
+
 // Building a submitter only reads (registry, Safe service, chain state), so it
 // is safe to retry; submit() is never retried because it may have broadcast.
 const SUBMITTER_BUILD_RETRY_ATTEMPTS = 5;
@@ -2153,7 +2194,13 @@ export async function submitChainTransactions(
 
   const transactionReceipts =
     mainTransactions.length > 0
-      ? await submitChainBatch(submitter, mainTransactions)
+      ? await submitChainBatchRecordingPartial({
+          receiptsDir: params.receiptsDir,
+          chain,
+          label: submitter.txSubmitterType,
+          submitter,
+          txs: mainTransactions,
+        })
       : undefined;
 
   const { safePayloads: mainSafePayloads, rest: mainReceipts } =
@@ -2216,12 +2263,18 @@ export async function submitChainTransactions(
         : mainSafeAddress;
       const { safePayloads: feeSafePayloads, rest: feeReceipts } =
         splitSafeTxBuilderPayloads(
-          await submitChainBatch(feeSubmitter, feeTxs),
+          await submitChainBatchRecordingPartial({
+            receiptsDir: params.receiptsDir,
+            chain,
+            label: ChainBatchLabel.Fee,
+            submitter: feeSubmitter,
+            txs: feeTxs,
+          }),
           feeSafeAddressForBundle,
         );
       result.safePayloads.push(...feeSafePayloads);
       if (feeReceipts && isEVMLike(protocol)) {
-        const feeReceiptPath = `${params.receiptsDir}/${chain}-fee-${Date.now()}-receipts.json`;
+        const feeReceiptPath = `${params.receiptsDir}/${chain}-${ChainBatchLabel.Fee}-${Date.now()}-receipts.json`;
         writeYamlOrJson(feeReceiptPath, feeReceipts);
         logGreen(
           `Fee transaction receipts for ${protocol} chain ${chain} successfully written to ${feeReceiptPath}`,
@@ -2244,12 +2297,18 @@ export async function submitChainTransactions(
   if (ownershipTxs.length > 0) {
     const { safePayloads: ownershipSafePayloads, rest: ownershipReceipts } =
       splitSafeTxBuilderPayloads(
-        await submitChainBatch(submitter, ownershipTxs),
+        await submitChainBatchRecordingPartial({
+          receiptsDir: params.receiptsDir,
+          chain,
+          label: ChainBatchLabel.Ownership,
+          submitter,
+          txs: ownershipTxs,
+        }),
         mainSafeAddress,
       );
     result.safePayloads.push(...ownershipSafePayloads);
     if (ownershipReceipts && isEVMLike(protocol)) {
-      const ownershipReceiptPath = `${params.receiptsDir}/${chain}-ownership-${Date.now()}-receipts.json`;
+      const ownershipReceiptPath = `${params.receiptsDir}/${chain}-${ChainBatchLabel.Ownership}-${Date.now()}-receipts.json`;
       writeYamlOrJson(ownershipReceiptPath, ownershipReceipts);
       logGreen(
         `Ownership transaction receipts for ${protocol} chain ${chain} successfully written to ${ownershipReceiptPath}`,
