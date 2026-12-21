@@ -170,9 +170,10 @@
     "lint": "oxlint -c ../../oxlint.json",
     "prepublishOnly": "pnpm build",
     "format": "oxfmt --write ./src",
-    "test": "pnpm test:unit && pnpm test:exports && pnpm test:hardhat && pnpm test:foundry",
-    "test:ci": "pnpm test",
-    "test:exports": "pnpm build && mocha --config .mocharc.json './test/**/*.test.ts' --exit",
+    "test": "pnpm build && pnpm test:ci",
+    "test:ci": "pnpm test:unit && pnpm test:exports:built && pnpm test:hardhat && pnpm test:foundry",
+    "test:exports": "pnpm build && pnpm test:exports:built",
+    "test:exports:built": "mocha --config .mocharc.json './test/**/*.test.ts' --exit",
     "test:unit": "mocha --config .mocharc.json './src/**/*.test.ts' --exit",
     "test:hardhat": "NODE_OPTIONS='--import tsx/esm' hardhat --config hardhat.config.cts test $(find ./src -name \"*.hardhat-test.ts\")",
     "test:foundry": "./scripts/foundry-test.sh"

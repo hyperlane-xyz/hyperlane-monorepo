@@ -319,10 +319,6 @@ export class RelayerHelmManager extends OmniscientAgentHelmManager {
       dbBootstrap: await this.dbBootstrapConfig(
         this.config.relayerConfig.dbBootstrap,
       ),
-      mixing: this.config.relayerConfig.mixing ?? { enabled: false },
-      // Enable by default in our infra
-      environmentVariableEndpointEnabled:
-        this.config.relayerConfig.environmentVariableEndpointEnabled ?? true,
       cacheDefaultExpirationSeconds:
         this.config.relayerConfig.cache?.defaultExpirationSeconds,
       relayApi: this.config.relayerConfig.relayApi ?? { enabled: false },

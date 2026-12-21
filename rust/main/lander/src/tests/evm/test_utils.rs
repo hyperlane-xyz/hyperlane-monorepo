@@ -8,7 +8,7 @@ use hyperlane_core::{HyperlaneDomain, KnownHyperlaneDomain, H256, U256};
 use hyperlane_ethereum::EthereumReorgPeriod;
 
 use crate::adapter::chains::ethereum::{
-    tests::{dummy_evm_tx, ExpectedTxType, MockEvmProvider},
+    tests::{dummy_evm_tx, mock_ample_balance, ExpectedTxType, MockEvmProvider},
     EthereumAdapter, EthereumAdapterMetrics, NonceDb, NonceManager, NonceManagerState,
     NonceUpdater,
 };
@@ -26,6 +26,7 @@ pub fn mocked_evm_provider() -> MockEvmProvider {
     mock_finalized_block_number(&mut mock_evm_provider);
     mock_estimate_gas_limit(&mut mock_evm_provider);
     mock_get_block(&mut mock_evm_provider);
+    mock_ample_balance(&mut mock_evm_provider);
     mock_get_next_nonce_on_finalized_block(&mut mock_evm_provider);
 
     mock_evm_provider

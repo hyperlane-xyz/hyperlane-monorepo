@@ -134,6 +134,7 @@ jobs:
     outputs:
       base_sha: ${{ steps.determine-sha.outputs.base_sha }}
       current_sha: ${{ steps.determine-sha.outputs.current_sha }}
+      run_rust_e2e: ${{ steps.check-vm.outputs.run_rust_e2e }}
       skip_ts: ${{ steps.decide.outputs.skip_ts }}
       run_lint_prettier: ${{ steps.decide.outputs.run_lint_prettier }}
       run_cli_e2e: ${{ steps.decide.outputs.run_cli_e2e }}
@@ -153,6 +154,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          sparse-checkout: .github/actions
 
       - name: Determine BASE_SHA
         id: determine-sha
@@ -182,11 +184,33 @@ jobs:
           head_sha: ${{ steps.determine-sha.outputs.current_sha }}
           path_pattern: '\.github/'
 
+      - name: Check if this workflow changed
+        id: check-test-workflow
+        uses: ./.github/actions/check-path-changes
+        with:
+          base_sha: ${{ steps.determine-sha.outputs.base_sha }}
+          head_sha: ${{ steps.determine-sha.outputs.current_sha }}
+          path_pattern: '\.github/workflows/test\.yml'
+
       - name: Categorize changes for CLI e2e and VM detection
         id: check-vm
         run: |
           BASE_SHA="${{ steps.determine-sha.outputs.base_sha }}"
           HEAD_SHA="${{ steps.determine-sha.outputs.current_sha }}"
+
+          # Select Rust E2Es once, before their recursive checkouts.
+          run_rust_e2e=true
+          if [[ "${{ steps.context.outputs.should_skip }}" == "true" || ( "$GITHUB_EVENT_NAME" == "pull_request" && "$GITHUB_BASE_REF" != "main" ) ]]; then
+            run_rust_e2e=false
+          elif [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" && "$GITHUB_REF" != refs/heads/audit-* ]]; then
+            # Diff errors leave the suite enabled. Ignore only deployment paths.
+            if git diff --quiet --no-renames "$BASE_SHA"..."$HEAD_SHA" -- \
+              rust/ .github/workflows/test.yml .github/workflows/test-rust-e2e.yml '.github/workflows/rust.*' .github/actions/ \
+              ':!rust/main/helm/' ':!rust/sealevel/environments/mainnet3/' ':!rust/sealevel/environments/testnet4/' ':!rust/sealevel/.vscode/'; then
+              run_rust_e2e=false
+            fi
+          fi
+          echo "run_rust_e2e=$run_rust_e2e" >> "$GITHUB_OUTPUT"
 
           if ! CHANGED_FILES=$(git diff --name-only "$BASE_SHA"..."$HEAD_SHA" 2>/dev/null); then
             # Can't determine changes — run everything
@@ -301,6 +325,11 @@ jobs:
           fi
 
           SKIP_TS="${{ steps.check-skip-ts.outputs.only_changes }}"
+          # This workflow owns the TypeScript test setup (e.g. the Postgres
+          # service), so changes to it must run those tests.
+          if [[ "${{ steps.check-test-workflow.outputs.has_changes }}" == "true" ]]; then
+            SKIP_TS=false
+          fi
           RUN_LINT_PRETTIER=false
           if [[ "$SKIP_TS" != "true" || "${{ steps.check-github.outputs.has_changes }}" == "true" ]]; then
             RUN_LINT_PRETTIER=true
@@ -328,6 +357,20 @@ jobs:
     # The job token is exposed to the unit tests below, so keep it read-only.
     permissions:
       contents: read
+    # scraper-proxy runs its SQL against a real database; without it those
+    # tests skip. Match the scraper DB's major version (Cloud SQL PG 14).
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -341,11 +384,14 @@ jobs:
         uses: ./.github/actions/checkout-registry
 
       - name: Unit Tests
-        run: pnpm run test:ci
+        # Bound CPU and memory use when many suites miss the cache together.
+        run: pnpm run test:ci --concurrency=3
         env:
           # Registry reads in infra tests use the authenticated GitHub API
           # rate limit instead of the shared unauthenticated one.
           GITHUB_TOKEN: ${{ github.token }}
+          SCRAPER_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          DIAGNOSTICS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
 
   pnpm-test:
     runs-on: ubuntu-latest
@@ -499,11 +545,14 @@ jobs:
           result: ${{ needs.sdk-e2e-tests.result }}
 
   rust-e2e-tests:
+    needs: [change-detection]
+    # Report detection failures but allow newer commits to cancel the matrix.
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/test-rust-e2e.yml
     secrets: inherit
     with:
-      event_name: ${{ github.event_name }}
-      base_ref: ${{ github.base_ref }}
+      run_e2e: ${{ needs.change-detection.outputs.run_rust_e2e != 'false' }}
+      detection_result: ${{ needs.change-detection.result }}
 
   coverage-tests:
     uses: ./.github/workflows/test-coverage.yml

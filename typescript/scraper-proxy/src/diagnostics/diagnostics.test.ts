@@ -34,97 +34,37 @@ function row(
     activity,
   };
 }
-function signature(
-  collected: number,
-  collection = 'a',
-  root = 'root',
-  index = 1,
-) {
-  return {
-    type: 'checkpoint',
-    ism,
-    collection_id: collection,
-    threshold: 3,
-    summary: {
-      collected,
-      index,
-      root,
-      attempts: 1,
-      latest_indices: {},
-      unavailable: {},
+void it('reduces only snapshot rows and leaves legacy per-event rows in history', () => {
+  const later = '2026-11-06 00:00:00+00';
+  const [legacy] = reduceStatus([
+    row({ type: 'validator_set', ism, validators: ['a'], threshold: 1 }),
+    { ...row({ type: 'delivered' }, 2), observed_at: later },
+  ]);
+  assert.equal(legacy?.phase, Phase.Unknown);
+  assert.deepEqual(legacy?.modules, []);
+  assert.equal(legacy?.observed_at, later);
+  const module = { node_id: 'root', ism, children: [] };
+  const anchor = row({
+    type: 'snapshot',
+    state: {
+      phase: 'awaiting_signatures',
+      tree_root: 'root',
+      modules: [module],
     },
-  };
-}
-
-void it('reduces threshold progress without combining roots, attempts or relayers', () => {
-  const rows = [
-    row({
-      type: 'validator_set',
-      ism,
-      validators: ['a', 'b', 'c', 'd'],
-      threshold: 3,
-    }),
-    row(signature(2), 2),
-    row(
-      {
-        type: 'retry',
-        reason: 'AwaitingValidatorSignatures',
-        retry_count: 1,
-        next_attempt_at_millis: 123,
-      },
-      3,
-    ),
-  ];
-  const state = reduceStatus(rows)[0];
-  assert.equal(state?.phase, Phase.AwaitingSignatures);
-  assert.equal(state?.modules[0]?.signatures?.collected, 2);
-  assert.equal(state?.modules[0]?.signatures?.threshold, 3);
-  assert.equal(state?.modules[0]?.validators?.length, 4);
-  assert.equal(
-    reduceStatus([...rows, row(signature(1, 'a', 'other-root'), 4)])[0]
-      ?.modules[0]?.signatures?.collected,
-    1,
-  );
-  assert.equal(
-    reduceStatus([...rows, row(signature(1, 'b'), 4)])[0]?.modules[0]
-      ?.signatures?.collected,
-    1,
-  );
-  assert.equal(
-    reduceStatus([...rows, row(signature(1, 'a', 'root', 2), 4)])[0]?.modules[0]
-      ?.signatures?.index,
-    2,
-  );
-  assert.equal(
-    reduceStatus([...rows, row(signature(1), 4, 'relayer-b')]).length,
-    2,
-  );
-  const restarted = reduceStatus([
-    ...rows,
-    row({ type: 'metadata_started', ism }, 4),
-  ])[0];
-  assert.equal(restarted?.modules[0]?.signatures, undefined);
-  assert.equal(restarted?.retry, undefined);
-});
-
-void it('keeps aggregation module thresholds separate from signatures and verification', () => {
-  const state = reduceStatus([
-    row({ type: 'aggregation', ism, modules: ['a', 'b', 'c'], threshold: 2 }),
-    row({ type: 'aggregation_progress', ism, verified: 1, threshold: 2 }, 2),
-    row({ type: 'ism_verification', ism: 'a', outcome: 'succeeded' }, 3),
-    row({ type: 'metadata', ism, error: null }, 4),
-  ])[0];
-  assert.equal(state?.modules[0]?.verified, 1);
-  assert.equal(state?.modules[0]?.threshold, 2);
-  assert.equal(state?.modules[0]?.verification, undefined);
-  assert.equal(state?.modules[1]?.verification, 'succeeded');
-  assert.equal(state?.phase, Phase.Unknown);
+  });
+  const [mixed] = reduceStatus([
+    anchor,
+    { ...row({ type: 'delivered' }, 2), observed_at: later },
+  ]);
+  assert.equal(mixed?.phase, Phase.AwaitingSignatures);
+  assert.equal(mixed?.observed_at, anchor.observed_at);
+  assert.equal(mixed?.modules[0]?.node_id, 'root');
   assert.equal(
     reduceStatus([row({ type: 'future_event' })])[0]?.phase,
     Phase.Unknown,
   );
   assert.equal(
-    reduceStatus([{ ...row({ type: 'delivered' }), version: 2 }])[0]?.phase,
+    reduceStatus([{ ...anchor, version: 2 }])[0]?.phase,
     Phase.Unknown,
   );
 });
@@ -149,71 +89,6 @@ void it('validates opt-in subscriptions and history bounds', async () => {
   await assert.rejects(db.history('invalid'));
   await assert.rejects(db.history(id, undefined, 501));
   await assert.rejects(db.history(id, '9223372036854775808'));
-});
-
-void it('marks exhausted retries dropped even without a subsequent dropped event', () => {
-  const state = reduceStatus([
-    row({
-      type: 'retry',
-      reason: 'ErrorBuildingMetadata',
-      retry_count: 3,
-      next_attempt_at_millis: 123,
-    }),
-    row({ type: 'retry_limit_reached', retries: 3, limit: 3 }, 2),
-  ])[0];
-  assert.equal(state?.phase, Phase.Dropped);
-  assert.equal(state?.retry, undefined);
-});
-
-void it('marks runtime-denylist eviction inactive until preparation resumes', () => {
-  const denied = reduceStatus([
-    row({
-      type: 'retry',
-      reason: 'AwaitingValidatorSignatures',
-      retry_count: 3,
-      next_attempt_at_millis: 123,
-    }),
-    row({ type: 'filtered', reason: 'runtime_denylisted' }, 2),
-  ])[0];
-  assert.equal(denied?.phase, Phase.Dropped);
-  assert.equal(denied?.retry, undefined);
-  const resumed = reduceStatus([
-    row({ type: 'filtered', reason: 'runtime_denylisted' }),
-    row({ type: 'progress', stage: 'prepare', outcome: 'started' }, 2),
-  ])[0];
-  assert.equal(resumed?.phase, Phase.Preparing);
-});
-
-void it('retains null-ISM progress separately from known modules and collections', () => {
-  const rows = [
-    row({
-      type: 'validator_set',
-      ism: null,
-      validators: ['a', 'b'],
-      threshold: 3,
-    }),
-    row({ ...signature(2), ism: null }, 2),
-    row(signature(1), 3),
-  ];
-  const state = reduceStatus(rows)[0];
-  assert.equal(state?.modules.length, 2);
-  const unknown = state?.modules.find((module) => module.ism === 'unknown');
-  assert.deepEqual(unknown?.validators, ['a', 'b']);
-  assert.equal(unknown?.threshold, 3);
-  assert.equal(unknown?.signatures?.collected, 2);
-  assert.equal(
-    state?.modules.find((module) => module.ism === ism)?.signatures?.collected,
-    1,
-  );
-  const restarted = reduceStatus([
-    ...rows,
-    row({ ...signature(1, 'new-collection'), ism: null }, 4),
-  ])[0];
-  assert.equal(
-    restarted?.modules.find((module) => module.ism === 'unknown')?.signatures
-      ?.collected,
-    1,
-  );
 });
 
 void it('paginates history and marks truncated snapshot state as partial', async () => {
@@ -267,7 +142,22 @@ void it('exposes history and status in GraphQL, with explicit disabled errors', 
     query: async (sql) =>
       sql.includes('ORDER BY message_activity.id DESC')
         ? [history]
-        : [row(signature(2))],
+        : [
+            row({
+              type: 'snapshot',
+              state: {
+                phase: 'awaiting_signatures',
+                tree_root: 'root',
+                modules: [
+                  {
+                    node_id: 'root',
+                    ism,
+                    signatures: { collected: 2, threshold: 3, unavailable: [] },
+                  },
+                ],
+              },
+            }),
+          ],
   });
   const app = await createScraperProxyApp(
     { query: async () => [] },
@@ -307,142 +197,47 @@ void it('exposes history and status in GraphQL, with explicit disabled errors', 
   }
 });
 
-void it('clears obsolete retries, failures and nested ISM state across attempts', () => {
-  const previous = [
-    row({ type: 'ism_verification', ism: 'old-child', outcome: 'succeeded' }),
-    row({ type: 'chain_failure', stage: 'prepare', reason: 'rpc_error' }, 2),
-    row(
-      {
-        type: 'retry',
-        reason: 'ErrorBuildingMetadata',
-        retry_count: 2,
-        next_attempt_at_millis: 100,
-      },
-      3,
-    ),
-  ];
-  const restarted = reduceStatus([
-    ...previous,
-    row({ type: 'progress', stage: 'prepare', outcome: 'started' }, 4),
-  ])[0];
-  assert.deepEqual(restarted?.modules, []);
-  assert.equal(restarted?.retry, undefined);
-  assert.equal(restarted?.failure, undefined);
-  const delivered = reduceStatus([
-    ...previous,
-    row({ type: 'delivered' }, 4),
-  ])[0];
-  assert.equal(delivered?.phase, Phase.Delivered);
-  assert.equal(delivered?.retry, undefined);
-  assert.equal(delivered?.failure, undefined);
-  const nextCollection = reduceStatus([
-    row(signature(2)),
-    row(
-      {
-        type: 'checkpoint',
-        ism,
-        collection_id: 'new-attempt',
-        threshold: 3,
-        observation: { type: 'latest_index' },
-      },
-      2,
-    ),
-  ])[0];
-  assert.equal(nextCollection?.modules[0]?.signatures?.collected, undefined);
-});
-
-void it('does not label a collected signature missing when only latest-index discovery fails', () => {
-  const state = reduceStatus([
-    row(signature(2)),
-    row(
-      {
-        type: 'checkpoint',
-        ism,
-        collection_id: 'a',
-        threshold: 3,
-        observation: {
-          type: 'unavailable',
-          index: null,
-          validator: 'validator',
-          reason: 'fetch_error',
-        },
-      },
-      2,
-    ),
-  ])[0];
-  assert.equal(state?.modules[0]?.signatures?.collected, 2);
-  assert.deepEqual(state?.modules[0]?.signatures?.unavailable, []);
-});
-
-void it('normalizes structured retry reasons and unknown verification outcomes', () => {
-  const state = reduceStatus([
-    row({
-      type: 'retry',
-      reason: { ApplicationReport: 'ZeroAmount' },
-      retry_count: 2,
-      next_attempt_at_millis: 1793868325894,
-    }),
-    row({ type: 'ism_verification', ism, outcome: 'future_outcome' }, 2),
-  ])[0];
-  assert.equal(state?.retry?.reason, 'ApplicationReport.ZeroAmount');
-  assert.equal(state?.modules[0]?.verification, VerificationOutcome.Unknown);
-  const unknown = reduceStatus([
-    row({
-      type: 'retry',
-      reason: { future: { nested: true } },
-      retry_count: 2,
-      next_attempt_at_millis: null,
-    }),
-  ])[0];
-  assert.equal(unknown?.retry?.reason, 'unknown');
-});
-
 void it('serves typed progress with the same values over GraphQL and WebSocket', async () => {
   const { createScraperProxyApp } = await import('../module.js');
   const events = [
-    row({ type: 'metadata_module', ism, module_type: 'MessageIdMultisig' }),
-    row(
-      { type: 'validator_set', ism, validators: ['a', 'b', 'c'], threshold: 3 },
-      2,
-    ),
-    row(signature(2, 'a', 'root', 4294967295), 3),
-    row(
-      {
-        type: 'checkpoint',
-        ism,
-        collection_id: 'a',
-        threshold: 3,
-        observation: {
-          type: 'unavailable',
-          index: 4294967295,
-          validator: 'c',
-          reason: 'missing',
+    row({
+      type: 'snapshot',
+      state: {
+        phase: 'retrying',
+        tree_root: 'root',
+        failure: { stage: 'prepare', reason: 'rpc_error' },
+        retry: {
+          reason: 'ApplicationReport.ZeroAmount',
+          count: 4294967295,
+          next_attempt_at_millis: 1793868325894,
         },
+        modules: [
+          {
+            node_id: 'root',
+            ism,
+            children: [],
+            module_type: 'MessageIdMultisig',
+            validators: ['a', 'b', 'c'],
+            threshold: 3,
+            verification: 'future_outcome',
+            signatures: {
+              collection_id: 'a',
+              index: 4294967295,
+              root: 'root',
+              collected: 2,
+              threshold: 3,
+              unavailable: [{ validator: 'c', reason: 'missing' }],
+            },
+            offchain_read: {
+              state: 'pending',
+              attempt: 1,
+              endpoint: null,
+              http_status: 202,
+            },
+          },
+        ],
       },
-      4,
-    ),
-    row({ type: 'ism_verification', ism, outcome: 'future_outcome' }, 5),
-    row(
-      {
-        type: 'offchain_read',
-        ism,
-        state: 'pending',
-        attempt: 1,
-        endpoint: null,
-        http_status: 202,
-      },
-      6,
-    ),
-    row({ type: 'chain_failure', stage: 'prepare', reason: 'rpc_error' }, 7),
-    row(
-      {
-        type: 'retry',
-        reason: { ApplicationReport: 'ZeroAmount' },
-        retry_count: 4294967295,
-        next_attempt_at_millis: 1793868325894,
-      },
-      8,
-    ),
+    }),
   ];
   const service = new DiagnosticsService({
     query: async () => [...events].reverse(),
@@ -462,10 +257,10 @@ void it('serves typed progress with the same values over GraphQL and WebSocket',
       message_diagnostics(message_id: "${id}") {
         version message_id partial
         relayers {
-          relayer phase observed_at failure { stage reason }
+          relayer phase observed_at tree_root failure { stage reason }
           retry { reason count next_attempt_at_millis }
           modules {
-            ism observed_at module_type validators threshold verification
+            node_id ism observed_at children { node_id ism } modules module_type validators threshold verification
             signatures { collection_id index root collected threshold unavailable { validator reason } }
             offchain_read { state attempt endpoint http_status }
           }
@@ -477,6 +272,10 @@ void it('serves typed progress with the same values over GraphQL and WebSocket',
     assert.equal(result.json().errors, undefined, result.body);
     const snapshot = (await service.snapshots([id]))[0];
     assert(snapshot);
+    assert.equal(
+      snapshot.relayers[0]?.modules[0]?.verification,
+      VerificationOutcome.Unknown,
+    );
     // GraphQL selection excludes only raw history; progress is identical.
     assert.deepEqual(result.json().data.message_diagnostics, {
       version: snapshot.version,
@@ -512,74 +311,6 @@ void it('keeps GraphQL progress enums aligned with the WebSocket contract', asyn
       values,
     );
   }
-});
-
-void it('replaces compact checkpoint summaries and clears previous attempt errors', () => {
-  const previous = [
-    row(signature(2)),
-    row({ type: 'metadata', ism, error: 'Awaiting validator signatures' }, 2),
-    row({ type: 'chain_failure', stage: 'simulate', reason: 'rpc_error' }, 3),
-  ];
-  const snapshot = row(
-    {
-      type: 'checkpoint',
-      ism,
-      collection_id: 'next',
-      threshold: 3,
-      summary: {
-        index: null,
-        root: null,
-        collected: 0,
-        attempts: 0,
-        latest_indices: {},
-        unavailable: { validator: 'no_storage' },
-      },
-    },
-    4,
-  );
-  const signatures = reduceStatus([...previous, snapshot])[0]?.modules[0]
-    ?.signatures;
-  assert.equal(signatures?.collected, 0);
-  assert.equal(signatures?.root, null);
-  assert.equal(signatures?.index, null);
-  assert.deepEqual(signatures?.unavailable, [
-    { validator: 'validator', reason: 'no_storage' },
-  ]);
-  const restarted = reduceStatus([
-    ...previous,
-    row({ type: 'progress', stage: 'prepare', outcome: 'started' }, 4),
-    row({ type: 'metadata_module', ism, module_type: 'MessageIdMultisig' }, 5),
-  ])[0];
-  assert.equal(restarted?.failure, undefined);
-  assert.equal(restarted?.modules[0]?.metadata_error, undefined);
-  assert.equal(restarted?.modules[0]?.signatures, undefined);
-  // An aggregation fallback may rebuild the same child within one prepare attempt.
-  const rebuilt = reduceStatus([
-    ...previous,
-    row({ type: 'metadata_module', ism, module_type: 'MessageIdMultisig' }, 4),
-    row({ type: 'metadata', ism, error: null }, 5),
-  ])[0];
-  assert.equal(rebuilt?.modules[0]?.signatures, undefined);
-  assert.equal(rebuilt?.modules[0]?.metadata_error, null);
-});
-
-void it('still reads per-signature checkpoint events from older relayers', () => {
-  const state = reduceStatus([
-    row({
-      type: 'checkpoint',
-      ism,
-      collection_id: 'legacy',
-      threshold: 2,
-      observation: {
-        type: 'signature',
-        validator: 'a',
-        index: 1,
-        root: 'root',
-        collected: 1,
-      },
-    }),
-  ])[0];
-  assert.equal(state?.modules[0]?.signatures?.collected, 1);
 });
 
 void it('streams the latest full snapshot and newest cumulative update', async () => {

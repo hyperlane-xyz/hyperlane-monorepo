@@ -58,7 +58,6 @@ export const legacyIgpChains: ChainName[] = Array.from(
   new Set([
     'coti',
     'electroneum',
-    'metis',
     'torus',
 
     // Keep chains with repeatedly unreliable deployment/proposal execution on
@@ -76,9 +75,6 @@ export const legacyIgpChains: ChainName[] = Array.from(
 export const chainsToSkip: ChainName[] = [
   // not AW owned
   'eden',
-
-  // ZKSync stack chains
-  'abstract',
 
   ...getDisabledChains(),
 ];

@@ -1,7 +1,6 @@
 // These chains may be any protocol type.
 // Placing them here instead of adjacent chains file to avoid circular dep
 export const mainnet3SupportedChainNames = [
-  'abstract',
   'aevo',
   'aleo',
   'apechain',
@@ -32,15 +31,12 @@ export const mainnet3SupportedChainNames = [
   'kiichain',
   'krown',
   'kyve',
-  'lazai',
   'linea',
   'lukso',
   'mantle',
   'mantra',
   'metal',
-  'metis',
   'mitosis',
-  'mocachain',
   'mode',
   'monad',
   'nesachain',
@@ -54,7 +50,6 @@ export const mainnet3SupportedChainNames = [
   'solanamainnet',
   'solaxy',
   'soneium',
-  'sonic',
   'sonicsvm',
   'stable',
   'starknet',

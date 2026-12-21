@@ -1,7 +1,6 @@
 #![allow(clippy::enum_variant_names)]
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,13 +8,11 @@ use ethers::providers::Middleware;
 use tracing::instrument;
 
 use hyperlane_core::{
-    ChainResult, ContractLocator, HyperlaneAbi, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
+    ChainResult, ContractLocator, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
     HyperlaneMessage, HyperlaneProvider, RawHyperlaneMessage, RoutingIsm, H256,
 };
 
-use crate::interfaces::i_routing_ism::{
-    IRoutingIsm as EthereumRoutingIsmInternal, IROUTINGISM_ABI,
-};
+use crate::interfaces::i_routing_ism::IRoutingIsm as EthereumRoutingIsmInternal;
 use crate::{BuildableWithProvider, ConnectionConf, EthereumProvider};
 
 pub struct RoutingIsmBuilder {}
@@ -24,6 +21,10 @@ pub struct RoutingIsmBuilder {}
 impl BuildableWithProvider for RoutingIsmBuilder {
     type Output = Box<dyn RoutingIsm>;
     const NEEDS_SIGNER: bool = false;
+
+    fn shares_fallback_client(&self) -> bool {
+        true
+    }
 
     async fn build_with_provider<M: Middleware + 'static>(
         &self,
@@ -98,15 +99,5 @@ where
             .call()
             .await?;
         Ok(ism.into())
-    }
-}
-
-pub struct EthereumRoutingIsmAbi;
-
-impl HyperlaneAbi for EthereumRoutingIsmAbi {
-    const SELECTOR_SIZE_BYTES: usize = 4;
-
-    fn fn_map() -> HashMap<Vec<u8>, &'static str> {
-        crate::extract_fn_map(&IROUTINGISM_ABI)
     }
 }

@@ -98,9 +98,6 @@ pub fn normalize_public_key(
 pub fn cometbft_pubkey_to_cosmrs_pubkey(
     cometbft_key: &cometbft::PublicKey,
 ) -> ChainResult<cosmrs::crypto::PublicKey> {
-    let cometbft_key_json = serde_json::to_string(&cometbft_key)
-        .map_err(|e| HyperlaneCosmosError::PublicKeyError(e.to_string()))?;
-
     let cosmos_key_json = match cometbft_key {
         cometbft::PublicKey::Ed25519(key) => CosmosKeyJsonFormat {
             key_type: cosmrs::crypto::PublicKey::ED25519_TYPE_URL,

@@ -1,11 +1,17 @@
+import type { Interface } from '@ethersproject/abi';
 import { expect } from 'chai';
 import Fastify from 'fastify';
 import { pino } from 'pino';
 import sinon from 'sinon';
 
-import { CctpService__factory } from '@hyperlane-xyz/core';
+import {
+  CctpService__factory,
+  Mailbox__factory,
+  OpL2toL1Service__factory,
+} from '@hyperlane-xyz/core';
 
 import { type CcipApp, MAX_CCIP_PARAMETER_LENGTH } from '../../src/http.js';
+import { OPStackService } from '../../src/services/OPStackService.js';
 import { VaaPendingError } from '../../src/services/WormholeVaaFetcher.js';
 import {
   ABI_ROUTE_OPTIONS,
@@ -34,10 +40,9 @@ const ETHERS_SERVER_ERROR =
 const VAA_ID = `2/${'00'.repeat(32)}/7`;
 const ERROR_LOG = 'Error in ABI handler';
 const PENDING_LOG = 'Lookup pending';
+const CCTP_PENDING_LOG = 'CCTP attestation pending';
 const DEBUG_LEVEL = 20;
-const INFO_LEVEL = 30;
 const WARN_LEVEL = 40;
-const ERROR_LEVEL = 50;
 const IGNORED_BODY_FIELD = 'ignored-body-field-marker';
 const sender = '0x' + '03'.repeat(20);
 const canonical = CctpService__factory.createInterface().encodeFunctionData(
@@ -63,13 +68,54 @@ async function cctpApp(logger = pino({ level: 'silent' })) {
 }
 
 describe('ABI handler error responses', () => {
+  it('rejects incompatible ABI inputs at registration', () => {
+    expect(() =>
+      createAbiHandler(Mailbox__factory, 'owner', async () => '0x'),
+    ).to.throw('Expected a single bytes argument for owner');
+  });
+
+  it('passes the entire decoded message to both OP Stack withdrawal lookups', async () => {
+    // Restore the methods without constructing live RPC providers.
+    const sandbox = sinon.createSandbox();
+    const service = sandbox.createStubInstance(OPStackService);
+    sandbox.restore();
+    const lookup = sandbox
+      .stub(service, 'getWithdrawalAndProofFromMessage')
+      .rejects(new Error('no proof'));
+    const { logger } = captureLogger();
+    const app: CcipApp = Fastify({ loggerInstance: logger });
+    try {
+      service.registerRoutes(app, '');
+      const abi: Interface = OpL2toL1Service__factory.createInterface();
+      for (const name of ['getWithdrawalProof', 'getFinalizeWithdrawalTx']) {
+        const data = abi.encodeFunctionData(name, ['0x1234']);
+        const response = await app.inject({
+          method: 'POST',
+          url: `/${name}`,
+          payload: { data },
+        });
+        expect(response.statusCode).to.equal(500);
+      }
+      expect(lookup.getCalls().map(({ args }) => args[0])).to.deep.equal([
+        '0x1234',
+        '0x1234',
+      ]);
+    } finally {
+      sandbox.restore();
+      await app.close();
+    }
+  });
+
   interface Case {
     name: string;
     error: Error;
     statusCode: number;
     body: { error: string };
     /** The handler's one log line for the error, if any. */
-    handlerLog?: typeof ERROR_LOG | typeof PENDING_LOG;
+    handlerLog?:
+      | typeof ERROR_LOG
+      | typeof PENDING_LOG
+      | typeof CCTP_PENDING_LOG;
   }
   const cases: Case[] = [
     {
@@ -91,7 +137,7 @@ describe('ABI handler error responses', () => {
       error: new AttestationPendingError(),
       statusCode: 500,
       body: { error: 'CCTP attestation is pending' },
-      handlerLog: PENDING_LOG,
+      handlerLog: CCTP_PENDING_LOG,
     },
     {
       name: 'returns the message of a pending Wormhole VAA',
@@ -139,11 +185,19 @@ describe('ABI handler error responses', () => {
       }
       const errorLines = lines.filter((line) => line.includes(ERROR_LOG));
       const pendingLines = lines
-        .filter((line) => line.includes(PENDING_LOG))
+        .filter(
+          (line) =>
+            line.includes(PENDING_LOG) || line.includes(CCTP_PENDING_LOG),
+        )
         .map((line): unknown => JSON.parse(line));
       expect(errorLines).to.have.length(c.handlerLog === ERROR_LOG ? 1 : 0);
-      expect(pendingLines).to.have.length(c.handlerLog === PENDING_LOG ? 1 : 0);
+      expect(pendingLines).to.have.length(
+        c.handlerLog === PENDING_LOG || c.handlerLog === CCTP_PENDING_LOG
+          ? 1
+          : 0,
+      );
       for (const entry of pendingLines) {
+        expect(entry).to.have.property('msg', c.handlerLog);
         expect(entry).to.have.property('level', DEBUG_LEVEL);
         expect(entry).to.have.property('error', c.body.error);
       }
@@ -272,128 +326,4 @@ describe('ABI handler call data canonicality', () => {
       await app.close();
     }
   });
-});
-
-describe('ABI handler request body logging', () => {
-  const originTxHash = '0x' + 'ab'.repeat(32);
-  const SIGNATURE_MARKER = 'signature-marker';
-  const NESTED_MARKER = 'nested-value-marker';
-  const PROCESSING_LOG = 'Processing ABI handler request';
-  const fullBody = {
-    data: canonical,
-    sender,
-    origin_tx_hash: originTxHash,
-    signature: SIGNATURE_MARKER,
-    note: IGNORED_BODY_FIELD,
-  };
-
-  interface Case {
-    name: string;
-    /** JSON request body; a case without one sends a GET. */
-    body?: unknown;
-    serviceError?: Error;
-    statusCode: number;
-    logMessage: typeof PROCESSING_LOG | typeof ERROR_LOG;
-    level: number;
-    reqBody: Record<string, string>;
-  }
-  const cases: Case[] = [
-    {
-      name: 'keeps only the known string fields in the request log',
-      body: fullBody,
-      statusCode: 200,
-      logMessage: PROCESSING_LOG,
-      level: INFO_LEVEL,
-      reqBody: { data: canonical, sender, origin_tx_hash: originTxHash },
-    },
-    {
-      name: 'keeps only the known string fields in the error log',
-      body: fullBody,
-      serviceError: new Error('service failed'),
-      statusCode: 500,
-      logMessage: ERROR_LOG,
-      level: ERROR_LEVEL,
-      reqBody: { data: canonical, sender, origin_tx_hash: originTxHash },
-    },
-    {
-      name: 'drops non-string values of known fields',
-      body: {
-        data: canonical,
-        sender: { nested: NESTED_MARKER },
-        origin_tx_hash: [NESTED_MARKER],
-      },
-      serviceError: new Error('service failed'),
-      statusCode: 500,
-      logMessage: ERROR_LOG,
-      level: ERROR_LEVEL,
-      reqBody: { data: canonical },
-    },
-    {
-      name: 'logs an empty body for a null JSON body',
-      body: null,
-      statusCode: 400,
-      logMessage: PROCESSING_LOG,
-      level: INFO_LEVEL,
-      reqBody: {},
-    },
-    {
-      name: 'logs an empty body for an array JSON body',
-      body: [SIGNATURE_MARKER],
-      statusCode: 400,
-      logMessage: PROCESSING_LOG,
-      level: INFO_LEVEL,
-      reqBody: {},
-    },
-    {
-      name: 'logs an empty body for a string JSON body',
-      body: SIGNATURE_MARKER,
-      statusCode: 400,
-      logMessage: PROCESSING_LOG,
-      level: INFO_LEVEL,
-      reqBody: {},
-    },
-    {
-      name: 'logs an empty body for a GET request',
-      statusCode: 200,
-      logMessage: PROCESSING_LOG,
-      level: INFO_LEVEL,
-      reqBody: {},
-    },
-  ];
-  for (const c of cases) {
-    it(c.name, async () => {
-      const { logger, lines } = captureLogger('info');
-      const { app, service } = await cctpApp(logger);
-      if (c.serviceError) service.rejects(c.serviceError);
-      try {
-        const response =
-          'body' in c
-            ? await app.inject({
-                method: 'POST',
-                url: '/',
-                headers: { 'content-type': 'application/json' },
-                payload: JSON.stringify(c.body),
-              })
-            : await app.inject({
-                method: 'GET',
-                url: `/${sender}/${canonical}.json`,
-              });
-        expect(response.statusCode).to.equal(c.statusCode);
-        const entries = lines
-          .filter((line) => line.includes(c.logMessage))
-          .map((line): unknown => JSON.parse(line));
-        expect(entries).to.have.length(1);
-        const [entry] = entries;
-        expect(entry).to.have.property('level', c.level);
-        expect(entry).to.have.property('reqBody').that.deep.equals(c.reqBody);
-        for (const line of lines) {
-          expect(line).to.not.include(SIGNATURE_MARKER);
-          expect(line).to.not.include(IGNORED_BODY_FIELD);
-          expect(line).to.not.include(NESTED_MARKER);
-        }
-      } finally {
-        await app.close();
-      }
-    });
-  }
 });

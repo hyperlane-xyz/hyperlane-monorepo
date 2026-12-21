@@ -22,11 +22,6 @@ pub struct QueryRoutingIsmGeneralRequest<T> {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct QueryRoutingIsmRouteResponse {
-    pub ism: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct QueryIsmGeneralRequest<T> {
     pub ism: T,
 }
@@ -34,10 +29,4 @@ pub struct QueryIsmGeneralRequest<T> {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct QueryIsmModuleTypeRequest {
     pub module_type: EmptyStruct,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct QueryIsmModuleTypeResponse {
-    #[serde(rename = "type")]
-    pub typ: hyperlane_cosmwasm_interface::ism::IsmType,
 }

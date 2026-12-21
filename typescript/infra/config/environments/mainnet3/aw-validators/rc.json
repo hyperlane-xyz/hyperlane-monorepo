@@ -35,9 +35,6 @@
   "lukso": {
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },
-  "metis": {
-    "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
-  },
   "mode": {
     "validators": ["0xf2028e9b93249c4a4310aeefae5c60d4915725af"]
   },

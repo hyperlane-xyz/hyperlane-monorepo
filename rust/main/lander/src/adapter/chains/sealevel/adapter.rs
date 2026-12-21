@@ -13,6 +13,7 @@ use solana_sdk::{
     message::Message,
     pubkey::Pubkey,
     signature::{Signature, Signer},
+    transaction::TransactionError,
 };
 use solana_transaction_status::{
     TransactionConfirmationStatus, TransactionStatus as SealevelTransactionStatus,
@@ -29,7 +30,7 @@ use hyperlane_base::{
             client_builder::SealevelRpcClientBuilder, ConnectionConf, PriorityFeeOracle,
             SealevelKeypair, TransactionSubmitter,
         },
-        BuildableWithSignerConf, ChainConf, ChainConnectionConf, RawChainConf, SignerConf,
+        BuildableWithSignerConf, ChainConf, ChainConnectionConf, SignerConf,
     },
     CoreMetrics,
 };
@@ -48,7 +49,7 @@ use crate::{
             SealevelTxPrecursor,
         },
         core::TxBuildingResult,
-        AdaptsChain, GasLimit,
+        AdaptsChain,
     },
     error::{self, LanderError},
     payload::{FullPayload, PayloadDetails},
@@ -81,11 +82,7 @@ pub struct SealevelAdapter {
 }
 
 impl SealevelAdapter {
-    pub fn new(
-        conf: ChainConf,
-        raw_conf: RawChainConf,
-        metrics: &CoreMetrics,
-    ) -> eyre::Result<Self> {
+    pub fn new(conf: ChainConf, metrics: &CoreMetrics) -> eyre::Result<Self> {
         let connection_conf = get_connection_conf(&conf);
         let urls = connection_conf.urls.expose_secret();
         let chain_info = conf.metrics_conf().chain;
@@ -118,7 +115,6 @@ impl SealevelAdapter {
 
         Self::new_internal(
             conf,
-            raw_conf,
             Arc::new(client),
             Arc::new(provider),
             oracle,
@@ -128,7 +124,6 @@ impl SealevelAdapter {
 
     fn new_internal(
         conf: ChainConf,
-        _raw_conf: RawChainConf,
         client: Arc<dyn SubmitSealevelRpc>,
         provider: Arc<dyn SealevelProviderForLander>,
         oracle: Arc<dyn PriorityFeeOracle>,
@@ -361,17 +356,6 @@ impl SealevelAdapter {
 
 #[async_trait]
 impl AdaptsChain for SealevelAdapter {
-    async fn estimate_gas_limit(
-        &self,
-        payload: &FullPayload,
-    ) -> Result<Option<GasLimit>, LanderError> {
-        info!(?payload, "estimating payload");
-        let not_estimated = SealevelTxPrecursor::from_payload(payload);
-        let estimated = self.estimate(&not_estimated).await?;
-        info!(?payload, ?estimated, "estimated payload");
-        Ok(Some(estimated.estimate.compute_units.into()))
-    }
-
     async fn build_transactions(&self, payloads: &[FullPayload]) -> Vec<TxBuildingResult> {
         info!(?payloads, "building transactions for payloads");
         let payloads_and_precursors = payloads
@@ -398,16 +382,27 @@ impl AdaptsChain for SealevelAdapter {
         let precursor = tx.precursor();
         let svm_transaction = self.create_unsigned_transaction(precursor).await?;
 
-        // Simulate based on transaction type
-        let result = match &svm_transaction {
-            SealevelTxType::Legacy(t) => self.client.simulate_transaction(t).await,
-            SealevelTxType::Versioned(t) => self.client.simulate_versioned_transaction(t).await,
-        };
-
-        result.map_err(|e| {
-            error!(?tx, ?e, "failed to simulate transaction");
-            LanderError::SimulationFailed(vec![e.to_string()])
-        })?;
+        let result = self
+            .client
+            .simulate_sealevel_tx(&svm_transaction)
+            .await
+            .map_err(|e| {
+                error!(?tx, ?e, "failed to simulate transaction");
+                LanderError::SimulationFailed(vec![e.to_string()])
+            })?;
+        if let Some(err) = result.err {
+            return Err(match TransactionError::from(err) {
+                err @ (TransactionError::AccountNotFound
+                | TransactionError::InsufficientFundsForFee
+                | TransactionError::ProgramAccountNotFound
+                | TransactionError::AccountInUse
+                | TransactionError::BlockhashNotFound) => {
+                    warn!(?tx, ?err, "deferring transaction after simulation error");
+                    LanderError::TxSubmissionDeferred
+                }
+                err => LanderError::SimulationFailed(vec![err.to_string()]),
+            });
+        }
         info!(?tx, "simulated transaction successfully");
         Ok(vec![])
     }

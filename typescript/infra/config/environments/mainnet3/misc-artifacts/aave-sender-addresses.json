@@ -20,9 +20,6 @@
   "base": {
     "sender": "0x529467C76f234F2bD359d7ecF7c660A2846b04e2"
   },
-  "metis": {
-    "sender": "0x6fDaFb26915ABD6065a1E1501a37Ac438D877f70"
-  },
   "gnosis": {
     "sender": "0x8Dc5310fc9D3D7D1Bb3D1F686899c8F082316c9F"
   },

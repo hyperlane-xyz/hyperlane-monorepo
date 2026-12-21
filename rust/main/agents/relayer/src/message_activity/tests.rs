@@ -80,10 +80,9 @@ async fn admission_scans_do_not_replay_diagnostics() {
                 db.clone(),
                 Arc::default(),
                 Arc::new(MatchingList::with_message_id(messages[0].id())),
-                Arc::new(AddressBlacklist::new(vec![messages[1]
-                    .sender
-                    .as_bytes()
-                    .to_vec()])),
+                Arc::new(
+                    AddressBlacklist::new(vec![messages[1].sender.as_bytes().to_vec()]).unwrap(),
+                ),
                 dummy_message_loader_metrics(),
                 HashMap::from([(destination.id(), sender)]),
                 HashMap::from([(destination.id(), context)]),

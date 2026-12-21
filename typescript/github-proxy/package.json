@@ -26,7 +26,6 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.0",
     "@cloudflare/workers-types": "^5.20261110.1",
-    "@faker-js/faker": "^10.6.0",
     "@hyperlane-xyz/tsconfig": "workspace:^",
     "chai": "catalog:",
     "typescript": "catalog:",

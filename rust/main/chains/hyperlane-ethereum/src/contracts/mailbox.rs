@@ -1,7 +1,6 @@
 #![allow(clippy::enum_variant_names)]
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::ops::{Mul, RangeInclusive};
 use std::sync::Arc;
 
@@ -21,15 +20,15 @@ use tracing::{instrument, warn};
 
 use hyperlane_core::{
     rpc_clients::call_and_retry_indefinitely, BatchItem, BatchResult, ChainCommunicationError,
-    ChainResult, ContractLocator, Decode, HyperlaneAbi, HyperlaneChain, HyperlaneContract,
-    HyperlaneDomain, HyperlaneMessage, HyperlaneProtocolError, HyperlaneProvider, Indexed, Indexer,
-    LogMeta, Mailbox, QueueOperation, RawHyperlaneMessage, ReorgPeriod, SequenceAwareIndexer,
+    ChainResult, ContractLocator, Decode, HyperlaneChain, HyperlaneContract, HyperlaneDomain,
+    HyperlaneMessage, HyperlaneProtocolError, HyperlaneProvider, Indexed, Indexer, LogMeta,
+    Mailbox, QueueOperation, RawHyperlaneMessage, ReorgPeriod, SequenceAwareIndexer,
     TxCostEstimate, TxOutcome, H160, H256, H512, U256,
 };
 
 use crate::error::HyperlaneEthereumError;
 use crate::interfaces::arbitrum_node_interface::ArbitrumNodeInterface;
-use crate::interfaces::i_mailbox::{IMailbox as EthereumMailboxInternal, IMAILBOX_ABI};
+use crate::interfaces::i_mailbox::IMailbox as EthereumMailboxInternal;
 use crate::interfaces::mailbox::DispatchFilter;
 use crate::tx::{
     call_with_reorg_period, estimate_eip1559_fees, fill_tx_gas_params, report_tx, Eip1559Fee,
@@ -905,16 +904,6 @@ where
     }
 }
 
-pub struct EthereumMailboxAbi;
-
-impl HyperlaneAbi for EthereumMailboxAbi {
-    const SELECTOR_SIZE_BYTES: usize = 4;
-
-    fn fn_map() -> HashMap<Vec<u8>, &'static str> {
-        crate::extract_fn_map(&IMAILBOX_ABI)
-    }
-}
-
 #[cfg(test)]
 mod test {
     use std::{ops::Mul, str::FromStr, sync::Arc};
@@ -950,6 +939,7 @@ mod test {
             consider_null_transaction_receipt: false,
             fallback_hedge: None,
             mev_submission: None,
+            shared_fallback_client: Default::default(),
         };
 
         let mailbox = EthereumMailbox::new(

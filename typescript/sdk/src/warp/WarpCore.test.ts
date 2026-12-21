@@ -158,6 +158,49 @@ describe('WarpCore', () => {
     expect(fromConfig.tokens.length).to.equal(exampleConfig.tokens.length);
   });
 
+  describe('shared portal connections', () => {
+    const portal = {
+      chainName: test2.name,
+      standard: TokenStandard.EvmM0Portal,
+      decimals: 6,
+      symbol: 'USD',
+      name: 'USD',
+      addressOrDenom: '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd',
+    };
+    const connection = {
+      token: `ethereum|${test2.name}|${portal.addressOrDenom.replace('abc', 'ABC')}`,
+    };
+    const source = {
+      ...portal,
+      chainName: test1.name,
+      connections: [connection],
+    };
+
+    it('matches within a route and keeps first-match order for untagged sources', () => {
+      const { tokens } = WarpCore.FromConfig(multiProvider, {
+        tokens: [
+          { ...portal, warpRouteId: 'a' },
+          { ...portal, warpRouteId: 'b' },
+          { ...source, warpRouteId: 'b' },
+          source,
+        ],
+      });
+      expect(tokens[2].getConnections()[0].token).to.equal(tokens[1]);
+      expect(tokens[3].getConnections()[0].token).to.equal(tokens[0]);
+    });
+
+    it('rejects a destination on another route even if its address matches', () => {
+      expect(() =>
+        WarpCore.FromConfig(multiProvider, {
+          tokens: [
+            { ...portal, warpRouteId: 'a' },
+            { ...source, warpRouteId: 'b' },
+          ],
+        }),
+      ).to.throw('Connected token not found');
+    });
+  });
+
   it('Preserves warp route deploy token type in token metadata', () => {
     const fromConfig = WarpCore.FromConfig(multiProvider, {
       tokens: [

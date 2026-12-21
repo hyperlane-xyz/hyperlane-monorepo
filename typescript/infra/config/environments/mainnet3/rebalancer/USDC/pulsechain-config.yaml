@@ -1,0 +1,60 @@
+warpRouteId: USDC/pulsechain
+
+strategy:
+  rebalanceStrategy: weighted
+  chains:
+    arbitrum:
+      weighted:
+        weight: 15 # should have 15% of all the collateral in this route
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x4c19c653a8419A475d9B6735511cB81C15b8d9b2'
+
+    avalanche:
+      weighted:
+        weight: 9 # should have 9% of all the collateral in this route
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x33e94B6D2ae697c16a750dB7c3d9443622C4405a'
+
+    base:
+      weighted:
+        weight: 25 # should have 25% of all the collateral in this route
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x33e94B6D2ae697c16a750dB7c3d9443622C4405a'
+
+    ethereum:
+      weighted:
+        weight: 23 # should have 23% of all the collateral in this route
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x8c8D831E1e879604b4B304a2c951B8AEe3aB3a23'
+
+    optimism:
+      weighted:
+        weight: 11 # should have 11% of all the collateral in this route
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x33e94B6D2ae697c16a750dB7c3d9443622C4405a'
+
+    polygon:
+      weighted:
+        weight: 6 # should have 6% of all the collateral in this route
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x33e94B6D2ae697c16a750dB7c3d9443622C4405a'
+
+    unichain:
+      weighted:
+        weight: 11 # should have 11% of all the collateral in this route
+        tolerance: 5 # 5% deviation on the expected balance before triggering a rebalance
+      bridgeLockTime: 1800 # 30 mins in seconds (required for CCTP latency)
+      bridgeMinAcceptedAmount: 3500
+      bridge: '0x33e94B6D2ae697c16a750dB7c3d9443622C4405a'

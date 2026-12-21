@@ -248,6 +248,7 @@ pub enum OffchainReadState {
     SenderMismatch,
     OriginTransactionMissing,
     OriginTransactionLookupFailed,
+    RevealNotForMessage,
     UrlRejected,
     DomainNotAllowed,
     ClientFailed,

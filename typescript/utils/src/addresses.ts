@@ -309,11 +309,18 @@ export function normalizeAddress(address: Address, protocol?: ProtocolType) {
 }
 
 export function eqAddressEvm(a1: Address, a2: Address) {
+  // Normalization recomputes the checksum from lowercase hex. For two
+  // full EVM addresses the casing adds no information to equality.
+  if (isAddressEvm(a1) && isAddressEvm(a2)) {
+    return a1.toLowerCase() === a2.toLowerCase();
+  }
   return normalizeAddressEvm(a1) === normalizeAddressEvm(a2);
 }
 
 export function eqAddressSol(a1: Address, a2: Address) {
-  return normalizeAddressSealevel(a1) === normalizeAddressSealevel(a2);
+  // Base58 has one spelling per byte sequence. Invalid strings were
+  // already returned unchanged by normalizeAddressSealevel.
+  return a1 === a2;
 }
 
 export function eqAddressCosmos(a1: Address, a2: Address) {
@@ -335,25 +342,21 @@ export function eqAddressTron(a1: Address, a2: Address) {
   return normalizeAddressTron(a1) === normalizeAddressTron(a2);
 }
 
+const addressComparators = {
+  [ProtocolType.Ethereum]: eqAddressEvm,
+  [ProtocolType.Sealevel]: eqAddressSol,
+  [ProtocolType.Cosmos]: eqAddressCosmos,
+  [ProtocolType.CosmosNative]: eqAddressCosmos,
+  [ProtocolType.Starknet]: eqAddressStarknet,
+  [ProtocolType.Radix]: eqAddressRadix,
+  [ProtocolType.Aleo]: eqAddressAleo,
+  [ProtocolType.Tron]: eqAddressTron,
+};
+
 export function eqAddress(a1: Address, a2: Address) {
-  const p1 = getAddressProtocolType(a1);
-  const p2 = getAddressProtocolType(a2);
-  if (p1 !== p2) return false;
-  return routeAddressUtil(
-    {
-      [ProtocolType.Ethereum]: (_a1) => eqAddressEvm(_a1, a2),
-      [ProtocolType.Sealevel]: (_a1) => eqAddressSol(_a1, a2),
-      [ProtocolType.Cosmos]: (_a1) => eqAddressCosmos(_a1, a2),
-      [ProtocolType.CosmosNative]: (_a1) => eqAddressCosmos(_a1, a2),
-      [ProtocolType.Starknet]: (_a1) => eqAddressStarknet(_a1, a2),
-      [ProtocolType.Radix]: (_a1) => eqAddressRadix(_a1, a2),
-      [ProtocolType.Aleo]: (_a1) => eqAddressAleo(_a1, a2),
-      [ProtocolType.Tron]: (_a1) => eqAddressTron(_a1, a2),
-    },
-    a1,
-    false,
-    p1,
-  );
+  const protocol = getAddressProtocolType(a1);
+  if (!protocol || protocol !== getAddressProtocolType(a2)) return false;
+  return addressComparators[protocol](a1, a2);
 }
 
 export function isValidTransactionHashEvm(input: string) {

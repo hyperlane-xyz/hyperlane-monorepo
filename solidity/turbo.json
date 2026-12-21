@@ -24,6 +24,9 @@
         "types/**"
       ]
     },
+    "test:ci": {
+      "outputs": ["fixtures/**"]
+    },
     "coverage": {
       "outputs": ["coverage/**", "fixtures/**", "lcov.info"]
     },

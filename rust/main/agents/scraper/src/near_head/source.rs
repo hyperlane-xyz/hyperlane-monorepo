@@ -86,6 +86,13 @@ pub(super) trait Source: Send + Sync {
     async fn fresh_range_end(&self, after: u64, through: u64, head: u64) -> Result<Header> {
         self.range_end(after, through, head).await
     }
+    /// Finalized event state covering a checkpoint that the RPC no longer retains.
+    async fn pruned_checkpoint(
+        &self,
+        _height: u64,
+    ) -> Result<Option<hyperlane_core::FinalizedEventState>> {
+        Ok(None)
+    }
     async fn events(&self, from: u64, through: u64) -> Result<Vec<Event>>;
     async fn events_after(
         &self,

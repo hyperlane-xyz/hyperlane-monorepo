@@ -41,10 +41,9 @@ testcontainers.workspace = true
 testcontainers-modules.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test.workspace = true
-ethers-prometheus = { path = "../../ethers-prometheus", features = ["serde"] }
+ethers-prometheus = { path = "../../ethers-prometheus" }
 
 [features]
-default = ["color-eyre", "oneline-errors"]
+default = ["oneline-errors"]
 oneline-errors = ["hyperlane-base/oneline-errors"]
-color-eyre = ["hyperlane-base/color-eyre"]
 aleo = ["hyperlane-base/aleo"]

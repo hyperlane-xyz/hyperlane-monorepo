@@ -65,6 +65,10 @@ export class RadixSigner
     });
   }
 
+  getProvider(): AltVM.IProvider<RadixSDKTransaction> {
+    return this;
+  }
+
   getSignerAddress(): string {
     return this.account.address;
   }

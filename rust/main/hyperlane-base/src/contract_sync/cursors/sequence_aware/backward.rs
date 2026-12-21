@@ -16,14 +16,17 @@ use tokio::time::sleep;
 use tracing::{debug, info, instrument, warn};
 
 use hyperlane_core::{
-    indexed_to_sequence_indexed_array, BackwardCursorProgress, ContractSyncCursor, CursorAction,
-    HyperlaneDomain, HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta,
-    SequenceAwareIndexer, SequenceCoverage, SequenceIndexed,
+    BackwardCursorProgress, ContractSyncCursor, CursorAction, HyperlaneDomain,
+    HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta, SequenceAwareIndexer,
+    SequenceCoverage, SequenceIndexed,
 };
 
 use crate::cursors::Indexable;
 
-use super::{CursorMetrics, LastIndexedSnapshot, MetricsData, TargetSnapshot};
+use super::{
+    sequence_mismatch, sorted_sequence_logs, CursorMetrics, LastIndexedSnapshot, MetricsData,
+    TargetSnapshot,
+};
 
 const MAX_BACKWARD_SYNC_BLOCKING_TIME: Duration = Duration::from_secs(5);
 const INITIAL_SEQUENCE_GAP_BACKOFF: Duration = Duration::from_secs(5);
@@ -40,6 +43,8 @@ pub(crate) struct BackwardSequenceAwareSyncCursor<T> {
     /// This is used to check if there are new logs to index and to
     /// establish targets to index towards.
     latest_sequence_querier: Arc<dyn SequenceAwareIndexer<T>>,
+    /// First sequence needed by the caller in either indexing mode.
+    pub(super) sequence_floor: u32,
     /// The lowest block height or sequence of an entity which should be indexed.
     pub lowest_block_height_or_sequence: i64,
     /// A store used to check which logs have already been indexed.
@@ -151,6 +156,7 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
         Self {
             chunk_size,
             latest_sequence_querier,
+            sequence_floor: 0,
             lowest_block_height_or_sequence,
             store,
             persisted_progress,
@@ -416,7 +422,10 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
         &mut self,
         current_indexing_snapshot: &TargetSnapshot,
     ) -> Option<RangeInclusive<u32>> {
-        let lowest_block_height_or_sequence = self.get_lowest_block_height_or_sequence().await?;
+        let lowest_block_height_or_sequence = self
+            .get_lowest_block_height_or_sequence()
+            .await?
+            .max(self.sequence_floor);
 
         // Query the sequence range ending at the current_indexing_snapshot's sequence.
         // When current sequence equals lowest sequence, we still need to index it
@@ -490,6 +499,10 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
         while let Some(current_indexing_sequence) =
             self.current_indexing_snapshot.as_ref().map(|s| s.sequence)
         {
+            if current_indexing_sequence < self.sequence_floor {
+                self.current_indexing_snapshot = None;
+                break;
+            }
             // Jump across a previously verified range, then continue below it.
             // Reading its lower endpoint still supplies the block for floor checks.
             let current_indexing_sequence = self
@@ -498,7 +511,9 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
                     range.first <= current_indexing_sequence
                         && current_indexing_sequence <= range.last
                 })
-                .map_or(current_indexing_sequence, |range| range.first);
+                .map_or(current_indexing_sequence, |range| {
+                    range.first.max(self.sequence_floor)
+                });
             // Require the block number as well.
             if let Some(block_number) = self
                 .get_sequence_log_block_number(current_indexing_sequence)
@@ -576,19 +591,14 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
     async fn update_block_range(
         &mut self,
         logs: Vec<(SequenceIndexed<T>, LogMeta)>,
-        all_log_sequences: &HashSet<u32>,
         range: RangeInclusive<u32>,
         current_indexing_snapshot: TargetSnapshot,
     ) -> Result<bool> {
         // We require no sequence gaps and to build upon the last snapshot.
         // A non-inclusive range is used to allow updates without any logs.
-        let expected_sequences = (current_indexing_snapshot
-            .sequence
-            .saturating_add(1)
-            .saturating_sub(logs.len() as u32)
-            ..(current_indexing_snapshot.sequence.saturating_add(1)))
-            .collect::<HashSet<_>>();
-        if all_log_sequences != &expected_sequences {
+        let end = current_indexing_snapshot.sequence.saturating_add(1);
+        let start = end.saturating_sub(logs.len() as u32);
+        if let Some((actual, expected)) = sequence_mismatch(&logs, start..end) {
             // At startup the snapshot pairs a count with an RPC tip. The forward
             // cursor may since have stored that sequence at its actual, later block.
             if let Some(block) = self
@@ -600,7 +610,7 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
                     self.startup_scan_from = None;
                 }
             }
-            self.rewind_due_to_sequence_gaps(&logs, all_log_sequences, &expected_sequences, &range);
+            self.rewind_due_to_sequence_gaps(&logs, &actual, &expected, &range);
             // A block range can return different subsets on each retry. Keep backing
             // off for this target until stored or contiguous logs advance the cursor.
             let target = current_indexing_snapshot.sequence;
@@ -650,7 +660,6 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
     fn update_sequence_range(
         &mut self,
         logs: Vec<(SequenceIndexed<T>, LogMeta)>,
-        all_log_sequences: &HashSet<u32>,
         range: RangeInclusive<u32>,
         current_indexing_snapshot: TargetSnapshot,
     ) -> Result<Option<HashSet<u32>>> {
@@ -669,20 +678,17 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
         }
 
         // We require that we've gotten all sequences in the range.
-        let expected_sequences = range.clone().collect::<HashSet<_>>();
-        if all_log_sequences != &expected_sequences {
-            // If there are any missing sequences, rewind to just before the last indexed snapshot.
-            // Rewind to the last snapshot.
-            let mut missing_sequences = expected_sequences
-                .difference(all_log_sequences)
+        if let Some((actual, expected)) = sequence_mismatch(&logs, range.clone()) {
+            let mut missing_sequences = expected
+                .difference(&actual)
                 .copied()
                 .collect::<HashSet<_>>();
+            self.rewind_due_to_sequence_gaps(&logs, &actual, &expected, &range);
             // An unexpected-only response is still incomplete for cursor purposes. Keep a
             // stable marker so repeated (or rotating) extra sequences cannot clear backoff.
             if missing_sequences.is_empty() {
-                missing_sequences = expected_sequences.clone();
+                missing_sequences = expected;
             }
-            self.rewind_due_to_sequence_gaps(&logs, all_log_sequences, &expected_sequences, &range);
             return Ok(Some(missing_sequences));
         }
 
@@ -863,29 +869,14 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ContractSyncCursor<T>
             return Ok(());
         };
 
-        // Remove any duplicates, filter out any logs with a higher sequence than our
-        // current snapshot, and sort in ascending order.
-        let logs = indexed_to_sequence_indexed_array(logs)?
-            .into_iter()
-            .unique_by(|(log, _)| log.sequence)
-            .filter(|(log, _)| log.sequence <= current_indexing_snapshot.sequence)
-            .sorted_by_key(|(log, _)| log.sequence)
-            .collect::<Vec<_>>();
+        let logs = sorted_sequence_logs(logs, ..=current_indexing_snapshot.sequence)?;
         let logs_are_empty = logs.is_empty();
         let starts_at_genesis = *range.start() == 0;
-        let all_log_sequences = logs
-            .iter()
-            .map(|(log, _)| log.sequence)
-            .collect::<HashSet<_>>();
-
         let block_progressed = match &self.index_mode {
             IndexMode::Sequence => {
-                if let Some(missing_sequences) = self.update_sequence_range(
-                    logs,
-                    &all_log_sequences,
-                    range,
-                    current_indexing_snapshot.clone(),
-                )? {
+                if let Some(missing_sequences) =
+                    self.update_sequence_range(logs, range, current_indexing_snapshot.clone())?
+                {
                     self.schedule_sequence_gap_retry(
                         current_indexing_snapshot.sequence,
                         missing_sequences,
@@ -896,7 +887,7 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ContractSyncCursor<T>
                 false
             }
             IndexMode::Block => {
-                self.update_block_range(logs, &all_log_sequences, range, current_indexing_snapshot)
+                self.update_block_range(logs, range, current_indexing_snapshot)
                     .await?
             }
         };
@@ -2150,6 +2141,19 @@ mod test {
         async fn get_cursor() -> BackwardSequenceAwareSyncCursor<MockSequencedData> {
             get_test_backward_sequence_aware_sync_cursor(INDEX_MODE, CHUNK_SIZE, LOWEST_SEQUENCE)
                 .await
+        }
+
+        #[tokio::test]
+        async fn missing_leaf_respects_both_sequence_floors() {
+            for (configured, resume, expected) in [(95, 98, 98), (97, 0, 97)] {
+                let mut cursor =
+                    get_test_backward_sequence_aware_sync_cursor(INDEX_MODE, 20, configured).await;
+                cursor.sequence_floor = resume;
+                assert_eq!(
+                    cursor.get_next_range().await.expect("sequence range"),
+                    Some(expected..=99)
+                );
+            }
         }
 
         #[tracing_test::traced_test]

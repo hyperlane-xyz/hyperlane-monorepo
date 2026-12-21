@@ -43,34 +43,34 @@ interface MainnetDockerTags extends BaseDockerTags {
 
 export const mainnetDockerTags: MainnetDockerTags = {
   // rust agents
-  relayer: '35afedd-20261124-185322',
-  relayerRC: '35afedd-20261124-185322',
-  relayerFastPath: '35afedd-20261124-185322',
-  validator: 'cdeacee-20261120-123426',
-  validatorRC: 'cdeacee-20261120-123426',
-  validatorFastPath: 'cdeacee-20261120-123426',
-  scraper: 'eb9fb6a-20261126-092318',
+  relayer: '6fff9eb-20261218-153747',
+  relayerRC: '6fff9eb-20261218-153747',
+  relayerFastPath: '6fff9eb-20261218-153747',
+  validator: '6fff9eb-20261218-153747',
+  validatorRC: '6fff9eb-20261218-153747',
+  validatorFastPath: '6fff9eb-20261218-153747',
+  scraper: '6fff9eb-20261218-153747',
   // monorepo services
-  checkWarpDeploy: 'main',
-  validatorMonitor: '957cb09-20261021-152517',
+  checkWarpDeploy: 'c5aca7e-20261218-162111',
+  validatorMonitor: 'c5aca7e-20261218-162111',
   // standalone services
-  keyFunder: 'fa8c137-20261120-114705',
-  warpMonitor: '957cb09-20261021-152528',
-  rebalancer: '957cb09-20261021-152528',
-  scraperProxy: '340f0f9-20261126-095428',
+  keyFunder: 'c5aca7e-20261218-162132',
+  warpMonitor: 'c5aca7e-20261218-162132',
+  rebalancer: 'c5aca7e-20261218-162132',
+  scraperProxy: 'c5aca7e-20261218-162132',
   feeQuoting: '12d899d-20260325-184337',
 };
 
 export const testnetDockerTags: BaseDockerTags = {
   // rust agents
-  relayer: '35afedd-20261124-185322',
-  relayerRC: '35afedd-20261124-185322',
-  relayerFastPath: '35afedd-20261124-185322',
-  validator: '4ce76cb-20261117-083347',
-  validatorRC: '63fa540-20261110-120849',
-  validatorFastPath: '4ce76cb-20261117-083347',
-  scraper: 'eb9fb6a-20261126-092318',
+  relayer: '6fff9eb-20261218-153747',
+  relayerRC: '6fff9eb-20261218-153747',
+  relayerFastPath: '6fff9eb-20261218-153747',
+  validator: '6fff9eb-20261218-153747',
+  validatorRC: '6fff9eb-20261218-153747',
+  validatorFastPath: '6fff9eb-20261218-153747',
+  scraper: '6fff9eb-20261218-153747',
   // standalone services
-  keyFunder: '957cb09-20261021-152528',
-  scraperProxy: '340f0f9-20261126-095428',
+  keyFunder: 'c5aca7e-20261218-162132',
+  scraperProxy: 'c5aca7e-20261218-162132',
 };

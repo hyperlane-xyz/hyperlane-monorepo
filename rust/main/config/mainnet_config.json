@@ -561,7 +561,12 @@
       "quotedCalls": "0xe38E2E3B4d9Aef4556e62e4D2B1e6Fc155bCc985",
       "universalRouter": "0x52dd779c1b5eeb54d5f218EfA72D52117ca04115",
       "interchainAccountRouterV3": "0xD61F078592CeD81449a7405d837Ff1B963b830EA",
-      "quotedCallsV3": "0x7411773a3Fe643CAc5F3af5794dF7D1BdC24a670"
+      "quotedCallsV3": "0x7411773a3Fe643CAc5F3af5794dF7D1BdC24a670",
+      "transactionOverrides": {
+        "priorityFeePercentile": 50,
+        "minPriorityFeePerGas": 50000000,
+        "priorityFeeEscalationFloor": 1000000000
+      }
     },
     "fraxtal": {
       "aggregationHook": "0xa37d61cda0De8096F03d08897Bb1c43E654bdc32",
@@ -791,7 +796,10 @@
       "technicalStack": "other",
       "quotedCalls": "0x9a5eEF9010ea9C3418dc01B1b92da3cA3D5ca03C",
       "interchainAccountRouterV3": "0x4974e1e9576BC4381d3368A0eB6Ef82E24c8b495",
-      "quotedCallsV3": "0xdf78607Cc222Ef72D803000bD7c05A80f22B2f9b"
+      "quotedCallsV3": "0xdf78607Cc222Ef72D803000bD7c05A80f22B2f9b",
+      "transactionOverrides": {
+        "priorityFeeCap": 500000000
+      }
     },
     "lukso": {
       "aggregationHook": "0xCdc658e149534058B2d7798807571205cA6763f9",
@@ -937,77 +945,6 @@
       "quotedCalls": "0xF1a6A7827E57681E3930B799Ba07a75D990D7A5A",
       "interchainAccountRouterV3": "0xEBFB57004702AFB2565ef3179091C4237Ce79fA6",
       "quotedCallsV3": "0xbf14ed04d598BF4e78F5F2154F2388b24CAcb7eA"
-    },
-    "metis": {
-      "aggregationHook": "0xeA0750A30369403db665844661E1390E0Ce49e15",
-      "blockExplorers": [
-        {
-          "apiUrl": "https://andromeda-explorer.metis.io/api/eth-rpc",
-          "family": "blockscout",
-          "name": "Metis Andromeda Explorer",
-          "url": "https://andromeda-explorer.metis.io"
-        },
-        {
-          "apiUrl": "https://api.routescan.io/v2/network/mainnet/evm/1088/etherscan/api",
-          "family": "routescan",
-          "name": "Metis Explorer",
-          "url": "https://explorer.metis.io"
-        }
-      ],
-      "blocks": {
-        "confirmations": 1,
-        "estimateBlockTime": 5,
-        "reorgPeriod": 5
-      },
-      "chainId": 1088,
-      "deployer": {
-        "name": "Abacus Works",
-        "url": "https://www.hyperlane.xyz"
-      },
-      "displayName": "Metis Andromeda",
-      "domainId": 1088,
-      "domainRoutingIsm": "0xaDc0cB48E8DB81855A930C0C1165ea3dCe4Ba5C7",
-      "domainRoutingIsmFactory": "0x1052eF3419f26Bec74Ed7CEf4a4FA6812Bc09908",
-      "fallbackRoutingHook": "0xd21192429df453021e896f2897Dc8B1167DD61E5",
-      "gasCurrencyCoinGeckoId": "metis-token",
-      "index": {
-        "from": 17966274
-      },
-      "interchainGasPaymaster": "0x9844aFFaBE17c37F791ff99ABa58B0FbB75e22AF",
-      "interchainSecurityModule": "0x8229c8093c0CE7F08DAf8Fac7849632D5289178a",
-      "mailbox": "0x2f2aFaE1139Ce54feFC03593FeE8AB2aDF4a85A7",
-      "merkleTreeHook": "0xF5da68b2577EF5C0A0D98aA2a58483a68C2f232a",
-      "name": "metis",
-      "nativeToken": {
-        "decimals": 18,
-        "name": "Metis",
-        "symbol": "METIS"
-      },
-      "pausableHook": "0x61594D2cA900C44ab51d07776465397FefC643C6",
-      "pausableIsm": "0xDab56C5A1EffFdd23f6BD1243E457B1575984Bc6",
-      "protocol": "ethereum",
-      "protocolFee": "0x4E55aDA3ef1942049EA43E904EB01F4A0a9c39bd",
-      "proxyAdmin": "0x0761b0827849abbf7b0cC09CE14e1C93D87f5004",
-      "rpcUrls": [
-        {
-          "http": "https://andromeda.metis.io/?owner=1088"
-        }
-      ],
-      "staticAggregationHookFactory": "0xB9C5c0664B9d2CCA4139763141763101609D40BA",
-      "staticAggregationIsm": "0x64946Bc95d9b12aBd7CF02507D5E2b709670eD48",
-      "staticAggregationIsmFactory": "0x8F7454AC98228f3504Bb91eA3D8Adafe6406110A",
-      "staticMerkleRootMultisigIsmFactory": "0x2C1FAbEcd7bFBdEBF27CcdB67baADB38b6Df90fC",
-      "staticMessageIdMultisigIsmFactory": "0x8b83fefd896fAa52057798f6426E9f0B080FCCcE",
-      "storageGasOracle": "0x7b2e996742fA42d223652A344252B725D1bC428C",
-      "technicalStack": "opstack",
-      "testRecipient": "0x2c61Cda929e4e2174cb10cd8e2724A9ceaD62E67",
-      "validatorAnnounce": "0x062200d92dF6bB7bA89Ce4D6800110450f94784e",
-      "staticMerkleRootWeightedMultisigIsmFactory": "0xcd849e612Aaa138f03698C3Edb42a34117BFF631",
-      "staticMessageIdWeightedMultisigIsmFactory": "0xb129828B9EDa48192D0B2db35D0E40dCF51B3594",
-      "interchainAccountRouter": "0x04Bd82Ba84a165BE5D555549ebB9890Bb327336E",
-      "timelockController": "0x0000000000000000000000000000000000000000",
-      "quotedCalls": "0xC6dD93193520dFD0894d482b4B1fcf4567C23c2e",
-      "interchainAccountRouterV3": "0x0ba86A1d6E54F69781B962Fa9356C8dB9Af9EF72"
     },
     "mode": {
       "aggregationHook": "0xea5D6e42DD913fD7f1529c95f07Dbf15950B9132",
@@ -1972,78 +1909,6 @@
       "interchainAccountRouterV3": "0xe715F279ADDBf537659342949225332CC15D32f8",
       "quotedCallsV3": "0xFeeB86e70e4a640cDd29636CCE19BD6fe8628135"
     },
-    "sonic": {
-      "blockExplorers": [
-        {
-          "apiKey": "GP69JEAP2W7YFJT9ZJTEPGQT6Y6KMW44ZN",
-          "apiUrl": "https://api.etherscan.io/v2/api?chainid=146",
-          "family": "etherscan",
-          "name": "Sonic Explorer",
-          "url": "https://sonicscan.org"
-        }
-      ],
-      "blocks": {
-        "confirmations": 1,
-        "estimateBlockTime": 2,
-        "reorgPeriod": 5
-      },
-      "chainId": 146,
-      "deployer": {
-        "name": "Abacus Works",
-        "url": "https://www.hyperlane.xyz"
-      },
-      "displayName": "Sonic",
-      "domainId": 146,
-      "gasCurrencyCoinGeckoId": "fantom",
-      "name": "sonic",
-      "nativeToken": {
-        "decimals": 18,
-        "name": "Sonic",
-        "symbol": "S"
-      },
-      "protocol": "ethereum",
-      "rpcUrls": [
-        {
-          "http": "https://rpc.soniclabs.com"
-        }
-      ],
-      "technicalStack": "other",
-      "aggregationHook": "0x8E5e62877cE2fEE55E8A15F50dF0728cf908A59F",
-      "domainRoutingIsm": "0xBD70Ea9D599a0FC8158B026797177773C3445730",
-      "domainRoutingIsmFactory": "0x1052eF3419f26Bec74Ed7CEf4a4FA6812Bc09908",
-      "fallbackRoutingHook": "0x2f0E57527Bb37E5E064EF243fad56CCE6241906c",
-      "interchainAccountRouter": "0xEfad3f079048bE2765b6bCfAa3E9d99e9A2C3Df6",
-      "interchainGasPaymaster": "0xDf178647caB5e0222F4B53C57274FD2A03BEaed6",
-      "interchainSecurityModule": "0xcA5504F800C0FCF12b63da4b01F0018151443cB2",
-      "mailbox": "0x3a464f746D23Ab22155710f44dB16dcA53e0775E",
-      "merkleTreeHook": "0xDc1508844B99C606E16C2Ae87f33c373edD4B0F6",
-      "pausableHook": "0xA8A311B69f688c1D9928259D872C31ca0d473642",
-      "pausableIsm": "0xbed53B5C5BCE9433f25A2A702e6df13E22d84Ae9",
-      "protocolFee": "0x5DdFCA27f9a308c1429A010C4daB291b5534a297",
-      "proxyAdmin": "0x2f2aFaE1139Ce54feFC03593FeE8AB2aDF4a85A7",
-      "staticAggregationHookFactory": "0x3eBFfd3365AE457b84154F67Cfcb782bEc7724e9",
-      "staticAggregationIsm": "0x95cE3183137f906753463933C5dfDe777D2E7fE2",
-      "staticAggregationIsmFactory": "0x8F7454AC98228f3504Bb91eA3D8Adafe6406110A",
-      "staticMerkleRootMultisigIsmFactory": "0x2C1FAbEcd7bFBdEBF27CcdB67baADB38b6Df90fC",
-      "staticMerkleRootWeightedMultisigIsmFactory": "0x0761b0827849abbf7b0cC09CE14e1C93D87f5004",
-      "staticMessageIdMultisigIsmFactory": "0x8b83fefd896fAa52057798f6426E9f0B080FCCcE",
-      "staticMessageIdWeightedMultisigIsmFactory": "0x4Ed7d626f1E96cD1C0401607Bf70D95243E3dEd1",
-      "storageGasOracle": "0x1c6f404800bA49Ed581af734eA0d25c0c7d017B2",
-      "testRecipient": "0x4Ee9dEBB3046139661b51E17bdfD54Fd63211de7",
-      "timelockController": "0x0000000000000000000000000000000000000000",
-      "validatorAnnounce": "0x84444cE490233CFa76E3F1029bc166aa8c266907",
-      "index": {
-        "from": 482156
-      },
-      "gnosisSafeTransactionServiceUrl": "https://api.safe.global/tx-service/sonic",
-      "quotedCalls": "0x7b059949368ea2C13733b9C6674F70a4Aab02Ba8",
-      "availability": {
-        "reasons": [
-          "deprecated"
-        ],
-        "status": "disabled"
-      }
-    },
     "starknet": {
       "blockExplorers": [
         {
@@ -2110,66 +1975,6 @@
         "key": "0x07db2e8ccdf9cb838dd15d20bfbcb551a6687abcf94215e3af72c54904272433",
         "address": "0x064cac8f901dbd8245f8e8762d76ff8cc287285d6fa82fa60df94cb6c8f4d950"
       }
-    },
-    "abstract": {
-      "blockExplorers": [
-        {
-          "apiUrl": "https://api.abscan.org/api",
-          "family": "etherscan",
-          "name": "Abstract Block Explorer",
-          "url": "https://abscan.org"
-        }
-      ],
-      "blocks": {
-        "confirmations": 1,
-        "estimateBlockTime": 1,
-        "reorgPeriod": 0
-      },
-      "chainId": 2741,
-      "deployer": {
-        "name": "Abacus Works",
-        "url": "https://www.hyperlane.xyz"
-      },
-      "displayName": "Abstract",
-      "domainId": 2741,
-      "gasCurrencyCoinGeckoId": "ethereum",
-      "index": {
-        "from": 201749
-      },
-      "name": "abstract",
-      "nativeToken": {
-        "decimals": 18,
-        "name": "Ethereum",
-        "symbol": "ETH"
-      },
-      "protocol": "ethereum",
-      "rpcUrls": [
-        {
-          "http": "https://api.mainnet.abs.xyz"
-        }
-      ],
-      "technicalStack": "zksync",
-      "domainRoutingIsm": "0xd0133980785c4DA716445Dd503804Cad858A5ecB",
-      "domainRoutingIsmFactory": "0x0000000000000000000000000000000000000000",
-      "fallbackDomainRoutingHook": "0x72f747270ED9C92c7026b222c5767561Be281DaF",
-      "fallbackRoutingHook": "0x72f747270ED9C92c7026b222c5767561Be281DaF",
-      "interchainGasPaymaster": "0x874AaCa847B365592B2b9dB7235517c5F3a5c689",
-      "interchainSecurityModule": "0xa6E251a9c1360208FE57D705a93f02445d609751",
-      "mailbox": "0x9BbDf86b272d224323136E15594fdCe487F40ce7",
-      "merkleTreeHook": "0x11b69aB33AD8a550dcF9B4A041AA1121255F08A5",
-      "proxyAdmin": "0x038F9F4e93e88Af2C688da265222FdE80e455aA4",
-      "staticAggregationHookFactory": "0x0000000000000000000000000000000000000000",
-      "staticAggregationIsmFactory": "0x0000000000000000000000000000000000000000",
-      "staticMerkleRootMultisigIsmFactory": "0x0000000000000000000000000000000000000000",
-      "staticMerkleRootWeightedMultisigIsmFactory": "0x0000000000000000000000000000000000000000",
-      "staticMessageIdMultisigIsmFactory": "0x0000000000000000000000000000000000000000",
-      "staticMessageIdWeightedMultisigIsmFactory": "0x0000000000000000000000000000000000000000",
-      "storageGasOracle": "0x1cE4d0E16570C362feef85Ce2713555fCbd3dBC7",
-      "testRecipient": "0xCDfE1782fDC9E74810D3B69E971d752bC4b4D6E6",
-      "validatorAnnounce": "0x2235662a9a8ED39AE489aafb2feE13Db26f72044",
-      "gnosisSafeTransactionServiceUrl": "https://transaction.safe.abs.xyz",
-      "interchainAccountRouterV3": "0x5b7f9d6441ab388139D38571f232729267d247E4",
-      "quotedCallsV3": "0x8cF6eA15688Fb35595ebFB63a18c937461C10d94"
     },
     "sonicsvm": {
       "blockExplorers": [
@@ -3343,71 +3148,6 @@
       "interchainAccountRouterV3": "0x50105110D9e14Eb3d1e4BA7C32daC7f002AC50FD",
       "quotedCallsV3": "0x34C76076248ab6caA626FEd09d364c698347aB32"
     },
-    "lazai": {
-      "blockExplorers": [
-        {
-          "apiUrl": "https://explorer-api.mainnet.lazai.network/api",
-          "family": "blockscout",
-          "name": "LazAI Explorer",
-          "url": "https://explorer.mainnet.lazai.network"
-        }
-      ],
-      "blocks": {
-        "confirmations": 1,
-        "estimateBlockTime": 1,
-        "reorgPeriod": 5
-      },
-      "chainId": 52924,
-      "deployer": {
-        "name": "Abacus Works",
-        "url": "https://www.hyperlane.xyz"
-      },
-      "displayName": "LazAI",
-      "domainId": 52924,
-      "gasCurrencyCoinGeckoId": "metis-token",
-      "name": "lazai",
-      "nativeToken": {
-        "decimals": 18,
-        "name": "METIS",
-        "symbol": "METIS"
-      },
-      "protocol": "ethereum",
-      "rpcUrls": [
-        {
-          "http": "https://mainnet.lazai.network"
-        }
-      ],
-      "technicalStack": "other",
-      "aggregationHook": "0x6E98fd11A8af2dca6511b988A889679684d3958A",
-      "domainRoutingIsm": "0x2b0225778a567D11F612D8955b6D01a722490A58",
-      "domainRoutingIsmFactory": "0x7f50C5776722630a0024fAE05fDe8b47571D7B39",
-      "fallbackRoutingHook": "0x89Ebf977E83087959aD78e5372F4AF15DcdC8143",
-      "interchainAccountRouter": "0x946E9f4540E032a9fAc038AE58187eFcad9DE952",
-      "interchainGasPaymaster": "0xF6CC9B10c607afB777380bF71F272E4D7037C3A9",
-      "interchainSecurityModule": "0x36a5a97BDaE5dde48E4664B5Ac48640FE711fC57",
-      "mailbox": "0xCB5C99F908410add8241b558299fe9aadC06bA99",
-      "merkleTreeHook": "0xBCD18636e5876DFd7AAb5F2B2a5Eb5ca168BA1d8",
-      "pausableHook": "0x284226F651eb5cbd696365BC27d333028FCc5D54",
-      "pausableIsm": "0x5244d3359065C883BDfeEEff5329DE38c0Bd227e",
-      "protocolFee": "0x6c5012B7eDfE317Be53D13Fc730a460f4810e234",
-      "proxyAdmin": "0x23ce76645EC601148fa451e751eeB75785b97A00",
-      "staticAggregationHookFactory": "0x8873A96FEd6e01369D59369Ab26E4ed3400011ce",
-      "staticAggregationIsm": "0x19f142AE9A7Ff81c9dEd4A3FE1B8E34b75717Bb7",
-      "staticAggregationIsmFactory": "0x3a464f746D23Ab22155710f44dB16dcA53e0775E",
-      "staticMerkleRootMultisigIsmFactory": "0x2f2aFaE1139Ce54feFC03593FeE8AB2aDF4a85A7",
-      "staticMerkleRootWeightedMultisigIsmFactory": "0x2f9DB5616fa3fAd1aB06cB2C906830BA63d135e3",
-      "staticMessageIdMultisigIsmFactory": "0xeA87ae93Fa0019a82A727bfd3eBd1cFCa8f64f1D",
-      "staticMessageIdWeightedMultisigIsmFactory": "0x02d16BC51af6BfD153d67CA61754cF912E82C4d9",
-      "storageGasOracle": "0x0DbB60c348DF645c295Fd0ce26F87bB850710185",
-      "testRecipient": "0x2ed6030D204745aC0Cd6be8301C3a63bf14D97Cc",
-      "validatorAnnounce": "0xA28344Ac1Fc47C1dc212E178540dD0F3e7a781A6",
-      "index": {
-        "from": 104537
-      },
-      "quotedCalls": "0x3F644D1ACd89848BcA7003D537ebA6Eb02417232",
-      "interchainAccountRouterV3": "0xdFdf9b8B608e7d2bF7fC2E464c1cDd284ec43858",
-      "quotedCallsV3": "0xA205e9979e0beE2fBD1DD23e702cA98a118BCd5c"
-    },
     "stable": {
       "blockExplorers": [
         {
@@ -3533,7 +3273,7 @@
     "citrea": {
       "blockExplorers": [
         {
-          "apiUrl": "https://explorer.mainnet.citrea.xyz/api",
+          "apiUrl": "https://explorer-api.mainnet.citrea.xyz/api",
           "family": "blockscout",
           "name": "Citrea Explorer",
           "url": "https://explorer.mainnet.citrea.xyz"
@@ -3594,7 +3334,8 @@
       },
       "quotedCalls": "0x23D5c752a43F6A2562449197E57977ebC643C28c",
       "interchainAccountRouterV3": "0xD7392157C877391C0d3f935545914750d99EcAf8",
-      "quotedCallsV3": "0x531b723c76b66637100E10e2566e6574B30086E6"
+      "quotedCallsV3": "0x531b723c76b66637100E10e2566e6574B30086E6",
+      "batchContractAddress": "0x05a8D5b24d54f9e37B3646ded7fC984c6B04331a"
     },
     "eni": {
       "blockExplorers": [
@@ -3857,6 +3598,7 @@
       "quotedCalls": "0x3CBCa631A797fd4c6332Cd4435C92065AFb57ef8",
       "interchainAccountRouterV3": "0x5D095B73B82785Ba6B1E3B67476e9bE02515C296",
       "quotedCallsV3": "0xD126Ed458a6eD624AeE125Ef2F5285E80CEe980D",
+      "batchContractAddress": "0x0010C847707F5854223F42d3Ff3afCe535533E2b",
       "transactionOverrides": {
         "gasPrice": 1000000000000
       }
@@ -4073,72 +3815,6 @@
       "interchainAccountRouterV3": "0xC2AaBc8D51e55c75c87F2FCa7448dAE4F6b7F4BE",
       "quotedCallsV3": "0x544bd682Ba218A194A3209f89D92a31E009315E0"
     },
-    "mocachain": {
-      "blockExplorers": [
-        {
-          "apiUrl": "https://moca-mainnet.cloud.blockscout.com/api",
-          "family": "blockscout",
-          "name": "Moca Explorer",
-          "url": "https://moca-mainnet.cloud.blockscout.com"
-        }
-      ],
-      "blocks": {
-        "confirmations": 1,
-        "estimateBlockTime": 1,
-        "reorgPeriod": 5
-      },
-      "chainId": 2288,
-      "deployer": {
-        "name": "Abacus Works",
-        "url": "https://www.hyperlane.xyz"
-      },
-      "displayName": "Moca Chain",
-      "domainId": 2288,
-      "gasCurrencyCoinGeckoId": "mocaverse",
-      "name": "mocachain",
-      "nativeToken": {
-        "decimals": 18,
-        "name": "MOCA",
-        "symbol": "MOCA"
-      },
-      "protocol": "ethereum",
-      "rpcUrls": [
-        {
-          "http": "https://rpc.mocachain.dev"
-        }
-      ],
-      "technicalStack": "other",
-      "aggregationHook": "0x65fD8D2bFF5A0a8A766BDfD73319C9E21f7CE6Ec",
-      "domainRoutingIsm": "0xBD70Ea9D599a0FC8158B026797177773C3445730",
-      "domainRoutingIsmFactory": "0x1052eF3419f26Bec74Ed7CEf4a4FA6812Bc09908",
-      "fallbackRoutingHook": "0xF6CC9B10c607afB777380bF71F272E4D7037C3A9",
-      "incrementalDomainRoutingIsmFactory": "0x0761b0827849abbf7b0cC09CE14e1C93D87f5004",
-      "interchainAccountRouter": "0xA697222b77cDe62A8C47E627d5A1c49A87018236",
-      "interchainGasPaymaster": "0xA28344Ac1Fc47C1dc212E178540dD0F3e7a781A6",
-      "interchainSecurityModule": "0x1fa95cb5Bbe454052B764e91c16bBcDaB39Dd6c7",
-      "mailbox": "0x3a867fCfFeC2B790970eeBDC9023E75B0a172aa7",
-      "merkleTreeHook": "0x0dc95Af5156fb0cC34a8c9BD646B748B9989A956",
-      "pausableHook": "0x794Fe7970EE45945b0ad2667f99A5bBc9ddfB5d7",
-      "pausableIsm": "0x8452363d5c78bf95538614441Dc8B465e03A89ca",
-      "protocolFee": "0xA9Adb480F10547f10202173a49b7F52116304476",
-      "proxyAdmin": "0xeA87ae93Fa0019a82A727bfd3eBd1cFCa8f64f1D",
-      "staticAggregationHookFactory": "0xEb9FcFDC9EfDC17c1EC5E1dc085B98485da213D6",
-      "staticAggregationIsm": "0xe1D29C242F9AE7Ad7ff76d7b3f557F0416Af514e",
-      "staticAggregationIsmFactory": "0x8F7454AC98228f3504Bb91eA3D8Adafe6406110A",
-      "staticMerkleRootMultisigIsmFactory": "0x2C1FAbEcd7bFBdEBF27CcdB67baADB38b6Df90fC",
-      "staticMerkleRootWeightedMultisigIsmFactory": "0x4Ed7d626f1E96cD1C0401607Bf70D95243E3dEd1",
-      "staticMessageIdMultisigIsmFactory": "0x8b83fefd896fAa52057798f6426E9f0B080FCCcE",
-      "staticMessageIdWeightedMultisigIsmFactory": "0x2f2aFaE1139Ce54feFC03593FeE8AB2aDF4a85A7",
-      "storageGasOracle": "0x7B8AA8f23Ab6B0757eC6FC71894211376D9335b0",
-      "testRecipient": "0x58CA3F0D65FFd40727cF6Eb2f323151853Ad3D44",
-      "validatorAnnounce": "0xc8826EA18D9884A1A335b2Cd7d5f44B159084301",
-      "index": {
-        "from": 10715205
-      },
-      "quotedCalls": "0x33E0c225A54a0A86E9B267e90A90DE8CBb0fDB8f",
-      "interchainAccountRouterV3": "0x4F21990f336229452F1cbe881981Daa147E34c7D",
-      "quotedCallsV3": "0xCBdbc78fa5896128b48cE8287aEDbE268985AcBB"
-    },
     "robinhood": {
       "blockExplorers": [
         {
@@ -4276,7 +3952,8 @@
         "from": 16032
       },
       "interchainAccountRouterV3": "0x0991d28C3a7D3e292a7ca0FbF5168468DBfA3242",
-      "quotedCallsV3": "0x549F241472FccdA169E3202048aE2241231A7772"
+      "quotedCallsV3": "0x549F241472FccdA169E3202048aE2241231A7772",
+      "batchContractAddress": "0x83f647970B213675412b76e1cCDB55D0e35365fD"
     },
     "arc": {
       "blockExplorers": [

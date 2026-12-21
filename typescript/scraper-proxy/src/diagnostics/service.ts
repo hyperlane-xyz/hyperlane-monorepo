@@ -9,7 +9,7 @@ import { activityRow, reduceStatus, type ActivityRow } from './status.js';
 
 const SNAPSHOT_LIMIT = 100;
 export const SNAPSHOT_BATCH_SIZE = 20;
-export const MESSAGE_ACTIVITY_CHANNEL = 'message_activity_insert';
+const MESSAGE_ACTIVITY_CHANNEL = 'message_activity_insert';
 const LISTENER_HEALTH_MS = 30_000;
 const MAX_HISTORY_LIMIT = 500;
 const logger = rootLogger.child({ module: 'Diagnostics' });

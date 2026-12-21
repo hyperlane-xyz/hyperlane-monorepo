@@ -57,6 +57,10 @@ class CapacityError extends Error {
   }
 }
 
+// Yield to the event loop after this much fanout work.
+export const FANOUT_BYTES_PER_TURN = 256 * 1024;
+export const FANOUT_MESSAGES_PER_TURN = 64;
+
 /** One retained range per domain/event type. Connections own release cursors,
  * never readers. Each route owns an isolated instance of this implementation. */
 export class EventSource {
@@ -439,15 +443,29 @@ export class EventSource {
       .map((cursor) => ({
         cursor,
         target: cursor.target < window.through ? cursor.target : window.through,
-      }));
+      }))
+      .sort((a, b) => comparePosition(a.cursor.position, b.cursor.position));
+    // Rows arrive in (height, id) order. Each cursor joins at its first
+    // unread row and leaves once its confirmation target is behind us.
+    const active = new Set<(typeof cursors)[number]>();
+    let next = 0;
     let sent = 0;
     let sentBytes = 0;
     for (const row of window.rows) {
+      while (
+        next < cursors.length &&
+        comparePosition(row.position, cursors[next].cursor.position) > 0
+      )
+        active.add(cursors[next++]);
+      if (!active.size) continue;
       const frames = new Map<number, Record<string, unknown>>();
-      for (const pass of cursors) {
+      for (const pass of active) {
         const { cursor } = pass;
         // Skipped rows also consume fanout work. Recheck ancestry after yielding.
-        if (++sent >= 64 || sentBytes >= 256 * 1024) {
+        if (
+          ++sent >= FANOUT_MESSAGES_PER_TURN ||
+          sentBytes >= FANOUT_BYTES_PER_TURN
+        ) {
           sent = 0;
           sentBytes = 0;
           await nextTurn();
@@ -459,12 +477,10 @@ export class EventSource {
             return false;
         }
         if (cursor.target < pass.target) pass.target = cursor.target;
-        if (
-          !cursor.owner.started ||
-          row.position[0] > pass.target ||
-          comparePosition(row.position, cursor.position) <= 0
-        )
+        if (!cursor.owner.started || row.position[0] > pass.target) {
+          active.delete(pass);
           continue;
+        }
         cursor.position = row.position;
         if (row.position[0] > cursor.exposed) cursor.exposed = row.position[0];
         const frame = frames.get(cursor.confirmations) ?? {

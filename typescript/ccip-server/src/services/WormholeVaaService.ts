@@ -16,9 +16,9 @@ import {
 
 import type { CcipApp } from '../http.js';
 import {
-  ABI_ROUTE_OPTIONS,
-  type AbiRoute,
   createAbiHandler,
+  registerAbiRoutes,
+  originTxHint,
 } from '../utils/abiHandler.js';
 import {
   PrometheusMetrics,
@@ -165,43 +165,20 @@ export class WormholeVaaService extends BaseService {
   }
 
   registerRoutes(app: CcipApp, prefix: string): void {
-    // CCIP-read spec: GET /getWormholeVaa/:sender/:callData.json
-    app.get<AbiRoute>(
-      `${prefix}/getWormholeVaa/:sender/:callData.json`,
-      ABI_ROUTE_OPTIONS,
-      async (request, reply) =>
-        createAbiHandler(
-          IWormholeVaaService__factory,
-          'getWormholeVaa',
-          (message: string, logger: Logger) =>
-            this.getWormholeVaa(
-              message,
-              request.params.sender,
-              undefined,
-              logger,
-            ),
-        )(request, reply),
-    );
-
-    // CCIP-read spec: POST /getWormholeVaa
-    app.post<AbiRoute>(
+    registerAbiRoutes(
+      app,
       `${prefix}/getWormholeVaa`,
-      ABI_ROUTE_OPTIONS,
-      async (request, reply) => {
-        const rawTxHash = request.body?.origin_tx_hash;
-        const originTxHash =
-          typeof rawTxHash === 'string' &&
-          ethers.utils.isHexString(rawTxHash, 32)
-            ? rawTxHash
-            : undefined;
-        const requestRouter = request.body?.sender;
-        return createAbiHandler(
-          IWormholeVaaService__factory,
-          'getWormholeVaa',
-          (message: string, logger: Logger) =>
-            this.getWormholeVaa(message, requestRouter, originTxHash, logger),
-        )(request, reply);
-      },
+      createAbiHandler(
+        IWormholeVaaService__factory,
+        'getWormholeVaa',
+        (message, logger, request) =>
+          this.getWormholeVaa(
+            message,
+            request.params.sender ?? request.body?.sender,
+            originTxHint(request),
+            logger,
+          ),
+      ),
     );
   }
 

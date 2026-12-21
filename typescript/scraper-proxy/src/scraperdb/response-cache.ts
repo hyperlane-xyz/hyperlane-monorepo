@@ -9,15 +9,16 @@ import {
   validate,
   type GraphQLSchema,
   print,
-  visit,
   type DocumentNode,
   type OperationDefinitionNode,
 } from 'graphql';
 
+import { isRecord } from '../live/protocol.js';
 import { cacheDirective } from './cache-config.js';
 import { stripUnusedVariables } from './request-compatibility.js';
 import {
-  MAX_GRAPHQL_TOKENS,
+  documentSizeError,
+  GRAPHQL_PARSE_OPTIONS,
   scraperProxyValidationRule,
 } from './validation.js';
 
@@ -41,7 +42,7 @@ export type PreparedCacheRequest = {
   ttl: number;
 };
 
-export type CachedGraphqlResponse = {
+type CachedGraphqlResponse = {
   body: string;
   ttl: number;
 };
@@ -105,18 +106,20 @@ export class GraphqlResponseCache {
     }
     let document: DocumentNode;
     try {
-      document = stripUnusedVariables(
-        parse(query, { maxTokens: MAX_GRAPHQL_TOKENS }),
-      );
+      document = stripUnusedVariables(parse(query, GRAPHQL_PARSE_OPTIONS));
     } catch {
       return null;
     }
-    if (validate(schema, document, VALIDATION_RULES).length) return null;
+    if (
+      documentSizeError(document) ||
+      validate(schema, document, VALIDATION_RULES).length
+    )
+      return null;
     const operation = getOperationAST(document, operationName);
     if (!operation || !cacheDirective(operation)) return null;
     const prepared = {
       operation,
-      cacheDocument: prepareCacheDocument(document),
+      cacheDocument: prepareCacheDocument(document, operation),
     };
     // Bound retained ASTs as well as response bodies. Large queries still work.
     if (Buffer.byteLength(key) <= MAX_PREPARED_DOCUMENT_BYTES) {
@@ -174,19 +177,31 @@ export class GraphqlResponseCache {
   }
 }
 
-function prepareCacheDocument(document: DocumentNode): CacheDocument {
-  const normalized = stripUnusedVariables(
-    visit(document, {
-      Directive: (node) => (node.name.value === 'cached' ? null : undefined),
-    }),
-  );
-  const usedVariables = new Set<string>();
-  visit(normalized, {
-    Variable: ({ name }) => {
-      usedVariables.add(name.value);
-    },
+function prepareCacheDocument(
+  document: DocumentNode,
+  operation: OperationDefinitionNode,
+): CacheDocument {
+  // Validation guarantees a single operation and @cached only on that operation.
+  const normalized = stripUnusedVariables({
+    ...document,
+    definitions: document.definitions.map((node) =>
+      node === operation
+        ? {
+            ...node,
+            directives: node.directives?.filter(
+              ({ name }) => name.value !== 'cached',
+            ),
+          }
+        : node,
+    ),
   });
-  return { query: print(normalized), usedVariables };
+  const variables = getOperationAST(normalized)?.variableDefinitions;
+  return {
+    query: print(normalized),
+    usedVariables: new Set(
+      variables?.map(({ variable }) => variable.name.value),
+    ),
+  };
 }
 
 function cacheKey(
@@ -216,8 +231,4 @@ function sortObjectKeys(value: unknown): unknown {
       .sort()
       .map((key) => [key, sortObjectKeys(value[key])]),
   );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

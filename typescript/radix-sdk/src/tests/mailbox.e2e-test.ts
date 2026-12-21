@@ -2,16 +2,24 @@ import { expect } from 'chai';
 
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import { MailboxOnChain } from '@hyperlane-xyz/provider-sdk/mailbox';
-import { assert, ZERO_ADDRESS_HEX_32 } from '@hyperlane-xyz/utils';
+import {
+  assert,
+  eqAddressRadix,
+  ZERO_ADDRESS_HEX_32,
+} from '@hyperlane-xyz/utils';
 
 import { RadixSigner } from '../clients/signer.js';
 import { RadixMailboxArtifactManager } from '../mailbox/mailbox-artifact-manager.js';
+import { RadixMailboxWriter } from '../mailbox/mailbox.js';
 import {
   DEFAULT_E2E_TEST_TIMEOUT,
+  OTHER_RADIX_PRIVATE_KEY,
+  OTHER_TEST_RADIX_DEPLOYER_ADDRESS,
   TEST_RADIX_BURN_ADDRESS,
   TEST_RADIX_DEPLOYER_ADDRESS,
   TEST_RADIX_PRIVATE_KEY,
 } from '../testing/constants.js';
+import { transactionManifestToString } from '../utils/utils.js';
 
 import { DEPLOYED_TEST_CHAIN_METADATA } from './e2e-test.setup.js';
 
@@ -19,6 +27,7 @@ describe('Radix Mailbox (e2e)', function () {
   this.timeout(DEFAULT_E2E_TEST_TIMEOUT);
 
   let radixSigner: RadixSigner;
+  let otherRadixSigner: RadixSigner;
   let artifactManager: RadixMailboxArtifactManager;
 
   // Test domain ID for mailbox
@@ -41,6 +50,23 @@ describe('Radix Mailbox (e2e)', function () {
       base,
       TEST_DOMAIN_ID,
     );
+
+    otherRadixSigner = await RadixSigner.connectWithSigner(
+      DEPLOYED_TEST_CHAIN_METADATA,
+      OTHER_RADIX_PRIVATE_KEY,
+    );
+
+    const xrdAddress = DEPLOYED_TEST_CHAIN_METADATA.nativeToken?.denom;
+    assert(xrdAddress, 'Expected the XRD resource address to be set');
+    await radixSigner.sendAndConfirmTransaction({
+      networkId: base.getNetworkId(),
+      manifest: await base.transfer({
+        from_address: TEST_RADIX_DEPLOYER_ADDRESS,
+        to_address: OTHER_TEST_RADIX_DEPLOYER_ADDRESS,
+        resource_address: xrdAddress,
+        amount: '1000',
+      }),
+    });
   });
 
   describe('Mailbox Artifact Operations', () => {
@@ -257,6 +283,98 @@ describe('Radix Mailbox (e2e)', function () {
       const [updateTx] = updateTxs;
       assert(updateTx, 'Expected one update transaction');
       expect(updateTx.annotation).to.include('ownership');
+    });
+
+    it('should build update transactions for the current owner when it is not the signer', async () => {
+      const buildConfig = (
+        owner: string,
+        ismAndHookAddress: string,
+      ): MailboxOnChain => ({
+        owner,
+        defaultIsm: {
+          artifactState: ArtifactState.UNDERIVED,
+          deployed: { address: ismAndHookAddress },
+        },
+        defaultHook: {
+          artifactState: ArtifactState.UNDERIVED,
+          deployed: { address: ismAndHookAddress },
+        },
+        requiredHook: {
+          artifactState: ArtifactState.UNDERIVED,
+          deployed: { address: ismAndHookAddress },
+        },
+      });
+
+      // Built directly rather than via the artifact manager so update() returns
+      // the concrete Radix transaction type, whose manifest can be inspected.
+      const writer = new RadixMailboxWriter(
+        radixSigner.getGatewayClient(),
+        radixSigner.getBaseSigner(),
+        radixSigner.getBaseClient(),
+        TEST_DOMAIN_ID,
+      );
+      const [deployedMailbox] = await writer.create({
+        config: buildConfig(TEST_RADIX_DEPLOYER_ADDRESS, ZERO_ADDRESS_HEX_32),
+      });
+
+      const ownershipTxs = await writer.update({
+        artifactState: ArtifactState.DEPLOYED,
+        config: buildConfig(
+          OTHER_TEST_RADIX_DEPLOYER_ADDRESS,
+          ZERO_ADDRESS_HEX_32,
+        ),
+        deployed: deployedMailbox.deployed,
+      });
+      expect(ownershipTxs).to.have.length(1);
+      for (const tx of ownershipTxs) {
+        await radixSigner.sendAndConfirmTransaction(tx);
+      }
+
+      const reader = artifactManager.createReader('mailbox');
+      const mailboxAddress = deployedMailbox.deployed.address;
+      const ownedByOther = await reader.read(mailboxAddress);
+      expect(
+        eqAddressRadix(
+          ownedByOther.config.owner,
+          OTHER_TEST_RADIX_DEPLOYER_ADDRESS,
+        ),
+      ).to.be.true;
+
+      const updateTxs = await writer.update({
+        artifactState: ArtifactState.DEPLOYED,
+        config: buildConfig(TEST_RADIX_BURN_ADDRESS, TEST_RADIX_BURN_ADDRESS),
+        deployed: deployedMailbox.deployed,
+      });
+      expect(updateTxs).to.have.length(4);
+
+      const networkId = radixSigner.getBaseClient().getNetworkId();
+      for (const tx of updateTxs) {
+        assert(
+          typeof tx.manifest !== 'string',
+          'Expected a TransactionManifest object',
+        );
+        const manifestString = await transactionManifestToString(
+          tx.manifest,
+          networkId,
+        );
+        expect(manifestString).to.include(OTHER_TEST_RADIX_DEPLOYER_ADDRESS);
+        expect(manifestString).not.to.include(TEST_RADIX_DEPLOYER_ADDRESS);
+
+        await otherRadixSigner.sendAndConfirmTransaction(tx);
+      }
+
+      const updated = await reader.read(mailboxAddress);
+      expect(updated.config.defaultIsm.deployed.address).to.equal(
+        TEST_RADIX_BURN_ADDRESS,
+      );
+      expect(updated.config.defaultHook.deployed.address).to.equal(
+        TEST_RADIX_BURN_ADDRESS,
+      );
+      expect(updated.config.requiredHook.deployed.address).to.equal(
+        TEST_RADIX_BURN_ADDRESS,
+      );
+      expect(eqAddressRadix(updated.config.owner, TEST_RADIX_BURN_ADDRESS)).to
+        .be.true;
     });
 
     it('should return no transactions when mailbox state matches desired state', async () => {

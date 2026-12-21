@@ -1,5 +1,3 @@
-use cometbft::account::Id as TendermintAccountId;
-use cometbft::public_key::PublicKey as TendermintPublicKey;
 use cosmrs::{crypto::PublicKey, AccountId};
 use hyperlane_cosmwasm_interface::types::keccak256_hash;
 

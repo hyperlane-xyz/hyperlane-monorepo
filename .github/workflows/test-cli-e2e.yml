@@ -279,7 +279,6 @@ jobs:
           # Core Commands
           - core-deploy
           - core-apply
-          - core-apply-updates
           # ISM Commands
           - ism
           # Warp Commands
@@ -287,6 +286,13 @@ jobs:
           - warp-apply-ism-updates
           - warp-apply-ownership-updates
           - warp-apply-route-extension
+        # Run each long suite in two isolated jobs. New tests fall into exactly one half.
+        include:
+          - test: core-apply-updates
+            grep: &coreHooks --grep=Core.Hook.updates
+          - test: core-apply-updates
+            grep: *coreHooks
+            invert: --invert
     steps:
       - uses: actions/checkout@v7
         with:
@@ -303,6 +309,7 @@ jobs:
         run: pnpm -C typescript/cli test:radix:e2e
         env:
           CLI_E2E_TEST: ${{ matrix.test }}
+          MOCHA_OPTIONS: ${{ matrix.grep }} ${{ matrix.invert }}
 
   # ── Starknet ─────────────────────────────────────────
 
@@ -590,13 +597,27 @@ jobs:
           - warp-alt
           - warp-composite-ism
           - warp-cross-collateral
-          - warp-fee
-          - warp-fee-apply
           - warp-fork
           - warp-legacy-upgrade-fee
-          - warp-quote
           - warp-read
           - warp-routing-message-id-multisig-ism
+        # Run each long suite in two isolated jobs. New tests fall into exactly one half.
+        include:
+          - test: warp-fee
+            grep: &beneficiary --grep=beneficiary
+          - test: warp-fee
+            grep: *beneficiary
+            invert: --invert
+          - test: warp-fee-apply
+            grep: &feeApply --grep=beneficiary|quote
+          - test: warp-fee-apply
+            grep: *feeApply
+            invert: --invert
+          - test: warp-quote
+            grep: &routing --grep=RoutingFee
+          - test: warp-quote
+            grep: *routing
+            invert: --invert
     steps:
       - uses: actions/checkout@v7
         with:
@@ -629,6 +650,7 @@ jobs:
         run: pnpm -C typescript/cli test:sealevel:e2e
         env:
           CLI_E2E_TEST: ${{ matrix.test }}
+          MOCHA_OPTIONS: ${{ matrix.grep }} ${{ matrix.invert }}
 
   # ── Package-specific targeted tests ─────────────────
   # Run only when peripheral packages change, testing just the

@@ -645,18 +645,9 @@ contract PredicateRouterWrapperForkTest is Test {
             "Registry should be updated"
         );
     }
-}
 
-/**
- * @title PredicateRouterWrapperForkIntegrationTest
- * @notice Integration tests demonstrating full flow on Base fork with real cryptographic validation
- * @dev Cancun EVM version required to avoid `NotActivated` errors on Base fork
- * forge-config: default.evm_version = "cancun"
- */
-contract PredicateRouterWrapperForkIntegrationTest is
-    PredicateRouterWrapperForkTest
-{
-    using TypeCasts for address;
+    // ============ Integration ============
+
     function test_fork_integration_fullTransferFlow() public {
         // This test demonstrates the complete flow on a real fork:
         // 1. User gets attestation signed by registered attester

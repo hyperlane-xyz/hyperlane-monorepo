@@ -29,7 +29,7 @@ pub struct ProcessAltOverride {
 pub struct ConnectionConf {
     /// A list of urls to connect to
     pub urls: Secret<Vec<Url>>,
-    /// Highest transaction version accepted by JSON RPC reads (0 by default).
+    /// Highest supported transaction version for RPC reads and relayer submission (0 by default).
     pub max_supported_transaction_version: u8,
     /// Operation batching configuration
     pub op_submission_config: OpSubmissionConfig,
@@ -40,8 +40,7 @@ pub struct ConnectionConf {
     /// Transaction submitter configuration
     pub transaction_submitter: TransactionSubmitterConfig,
     /// Address Lookup Tables (ALTs) for mailbox process transactions.
-    /// When configured, versioned transactions using these ALTs are built for
-    /// reduced tx size. Otherwise legacy transactions are used.
+    /// Used on legacy/v0 SVM chains. Solana v1 always uses inline addresses.
     pub mailbox_process_alts: SealevelTransactionFormat,
     /// Per-message ALT overrides. First matching entry wins.
     /// Falls back to `mailbox_process_alts` if no match.

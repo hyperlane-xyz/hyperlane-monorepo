@@ -1,12 +1,9 @@
-import { type ethers } from 'ethers';
-
 import { loadProtocolProviders } from '@hyperlane-xyz/deploy-sdk';
 import {
   type AltVM,
   getProtocolProvider,
   hasProtocol,
 } from '@hyperlane-xyz/provider-sdk';
-import { type IRegistry } from '@hyperlane-xyz/registry';
 import { getRegistry } from '@hyperlane-xyz/registry/fs';
 import {
   type ChainMap,
@@ -242,8 +239,11 @@ export async function getContext({
     ? SignerKeyProtocolMapSchema.parse({})
     : getSignerKeyMap(key);
 
-  const multiProvider = await getMultiProvider(registry);
-  const multiProtocolProvider = await getMultiProtocolProvider(registry);
+  const chainMetadata = await registry.getMetadata();
+  // Verification prompts mutate explorer keys. Keep those updates local to
+  // the command metadata, separate from providers derived for signing.
+  const multiProvider = new MultiProvider(structuredClone(chainMetadata));
+  const multiProtocolProvider = new MultiProtocolProvider(chainMetadata);
 
   // This mapping gets populated as part of signerMiddleware
   const altVmProviders: ChainMap<AltVM.IProvider> = {};
@@ -301,23 +301,6 @@ function getSignerKeyMap(
   });
 
   return keyMap;
-}
-
-/**
- * Retrieves a new MultiProvider based on all known chain metadata & custom user chains
- * @param customChains Custom chains specified by the user
- * @returns a new MultiProvider
- */
-async function getMultiProvider(registry: IRegistry, signer?: ethers.Signer) {
-  const chainMetadata = await registry.getMetadata();
-  const multiProvider = new MultiProvider(chainMetadata);
-  if (signer) multiProvider.setSharedSigner(signer);
-  return multiProvider;
-}
-
-async function getMultiProtocolProvider(registry: IRegistry) {
-  const chainMetadata = await registry.getMetadata();
-  return new MultiProtocolProvider(chainMetadata);
 }
 
 /**

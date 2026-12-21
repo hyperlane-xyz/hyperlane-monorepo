@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { buildByPk, buildCount, buildSelect } from './sql.js';
+import {
+  buildByPk,
+  buildCount,
+  buildProvisionalSelect,
+  buildSelect,
+} from './sql.js';
 
 void describe('scraper database SQL', () => {
   void it('builds bounded parameterized selects', () => {
@@ -23,17 +28,28 @@ void describe('scraper database SQL', () => {
     );
   });
 
-  void it('preserves parameters supplied by a custom relation', () => {
-    const query = buildSelect(
-      'message_view',
-      { limit: 5, where: { origin_domain_id: { _eq: 1 } } },
-      { relation: 'provisional_message_view', values: [0] },
+  void it('reuses bindings after the three snapshot parameters for all provisional selects', () => {
+    const ids = ['\\x01', '\\x02'];
+    const query = buildProvisionalSelect({
+      columns: ['id'],
+      limit: 5,
+      where: { msg_id: { _in: ids } },
+      order_by: { id: 'desc' },
+    });
+    assert.deepEqual(query.values, [ids, 5]);
+    const clause = ' WHERE (("msg_id" = ANY($4))) ORDER BY "id" DESC LIMIT $5';
+    for (const source of [
+      'canonical_message_view',
+      'affected_projection',
+      'provisional_message_view',
+    ]) {
+      assert.ok(query.sql.includes(`FROM "${source}"${clause}`));
+    }
+    assert.ok(
+      query.sql.endsWith(
+        `SELECT "id" FROM "provisional_message_view"${clause}`,
+      ),
     );
-    assert.match(
-      query.sql,
-      /FROM "provisional_message_view" WHERE \(\("origin_domain_id" = \$2\)\) LIMIT \$3$/,
-    );
-    assert.deepEqual(query.values, [0, 1, 5]);
   });
 
   void it('preserves the public dispatch name while filtering every read through confirmed history', () => {
@@ -57,36 +73,17 @@ void describe('scraper database SQL', () => {
     assert.deepEqual(select.values, [10, 500]);
 
     const count = buildCount('message_view', {
-      distinct_on: ['origin_domain'],
       limit: 2,
-      offset: 1,
+      order_by: { nonce: 'desc' },
     });
     assert.equal(
       count.sql,
-      'SELECT COUNT(*)::int AS count FROM (SELECT DISTINCT ON ("origin_domain") 1 FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" LIMIT $1 OFFSET $2) AS rows',
+      'SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" LIMIT $1) AS rows',
     );
-    assert.deepEqual(count.values, [2, 1]);
-  });
-
-  void it('builds column and distinct aggregate counts', () => {
+    assert.deepEqual(count.values, [2]);
     assert.equal(
-      buildCount(
-        'message_view',
-        {},
-        {
-          columns: ['origin_domain'],
-          distinct: true,
-        },
-      ).sql,
-      'SELECT COUNT(DISTINCT "origin_domain")::int AS count FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view"',
-    );
-    assert.equal(
-      buildCount(
-        'message_view',
-        { limit: 10, order_by: { nonce: 'desc' } },
-        { columns: ['origin_domain', 'destination_domain'], distinct: true },
-      ).sql,
-      'SELECT COUNT(DISTINCT ("origin_domain", "destination_domain"))::int AS count FROM (SELECT "origin_domain", "destination_domain" FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view" ORDER BY "nonce" DESC LIMIT $1) AS rows',
+      buildCount('message_view').sql,
+      'SELECT COUNT(*)::int AS count FROM (SELECT *, FALSE AS is_provisional FROM "message_view") AS "message_view"',
     );
   });
 

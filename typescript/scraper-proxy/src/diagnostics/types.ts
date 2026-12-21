@@ -40,7 +40,6 @@ export type IsmProgress = {
   validators?: string[] | null;
   threshold?: number | null;
   modules?: string[] | null;
-  routed_module?: string | null;
   verified?: number | null;
   verification?: VerificationOutcome | null;
   metadata_error?: string | null;

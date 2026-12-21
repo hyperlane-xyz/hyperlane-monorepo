@@ -12,6 +12,32 @@ import { ProviderType } from '../providers/ProviderType.js';
 import { SeismicSigner } from '../providers/SeismicSigner.js';
 
 describe('MultiProtocolProvider', () => {
+  it('validates extended metadata without changing the source', () => {
+    const provider = new MultiProtocolProvider({ test1, test2 });
+    expect(() =>
+      provider.extendChainMetadata({ test2: { domainId: test1.domainId } }),
+    ).to.throw('Domain id collision');
+    const extended = provider.extendChainMetadata({
+      test1: { mailbox: '0x1' },
+    });
+    expect(extended).to.be.instanceOf(MultiProtocolProvider);
+    expect(extended.getChainMetadata('test1').mailbox).to.equal('0x1');
+    expect(provider.getChainMetadata('test1')).not.to.have.property('mailbox');
+  });
+
+  it('keeps intersection order and enforces strict subsets', () => {
+    const provider = new MultiProtocolProvider({ test1, test2 });
+    const chains = ['test2', 'unknown', 'test1', 'test2'];
+    const { intersection, result } = provider.intersect(chains);
+    expect(intersection).to.deep.equal(['test2', 'test1', 'test2']);
+    expect(result).to.be.instanceOf(MultiProtocolProvider);
+    expect(result.getKnownChainNames()).to.deep.equal(['test2', 'test1']);
+    expect(() => provider.intersect(chains, true)).to.throw(
+      'Known chains does not include unknown',
+    );
+    expect(() => provider.intersect(['unknown'])).to.throw('No chains shared');
+  });
+
   describe('seismic signers', () => {
     const seismic = {
       ...test2,

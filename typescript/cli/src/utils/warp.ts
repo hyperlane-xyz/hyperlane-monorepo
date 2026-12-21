@@ -5,6 +5,7 @@ import {
   type ChainName,
   filterWarpCoreConfigMapByChains,
   type WarpCoreConfig,
+  WarpCoreConfigSchema,
   type WarpRouteDeployConfigMailboxRequired,
 } from '@hyperlane-xyz/sdk';
 import {
@@ -14,15 +15,15 @@ import {
   setEquality,
 } from '@hyperlane-xyz/utils';
 
-import {
-  readWarpCoreConfig,
-  readWarpRouteDeployConfig,
-} from '../config/warp.js';
-import {
-  type CommandContext,
-  type WriteCommandContext,
-} from '../context/types.js';
+import { readWarpRouteDeployConfig } from '../config/warp.js';
+import { type CommandContext } from '../context/types.js';
 import { logRed } from '../logger.js';
+
+interface WarpCoreConfigArgs {
+  context: CommandContext;
+  warpRouteId?: string;
+  chains?: string[];
+}
 
 /**
  * Resolves a warp route ID and returns its WarpCoreConfig.
@@ -34,22 +35,28 @@ import { logRed } from '../logger.js';
  * When `chains` is provided, symbol-only resolution is limited to routes
  * that span all provided chains.
  */
-export async function getWarpCoreConfigOrExit({
+export async function getWarpCoreConfigOrExit(
+  args: WarpCoreConfigArgs,
+): Promise<WarpCoreConfig> {
+  return (await resolveWarpCoreConfig(args)).warpCoreConfig;
+}
+
+export async function resolveWarpCoreConfig({
   context,
   warpRouteId,
   chains,
-}: {
-  context: CommandContext;
-  warpRouteId?: string;
-  chains?: string[];
-}): Promise<WarpCoreConfig> {
-  const resolvedWarpRouteId = await resolveWarpRouteId({
-    context,
-    warpRouteId,
-    chains,
-  });
-  const config = await context.registry.getWarpRoute(resolvedWarpRouteId);
-  assert(config, `No warp route found with ID "${resolvedWarpRouteId}"`);
+}: WarpCoreConfigArgs) {
+  // A direct lookup already checks that a full ID exists.
+  const resolvedWarpRouteId = warpRouteId?.includes('/')
+    ? warpRouteId
+    : await resolveWarpRouteId({ context, warpRouteId, chains });
+  const warpCoreConfig = await requireWarpRoute(context, resolvedWarpRouteId);
+  return { resolvedWarpRouteId, warpCoreConfig };
+}
+
+async function requireWarpRoute(context: CommandContext, warpRouteId: string) {
+  const config = await context.registry.getWarpRoute(warpRouteId);
+  assert(config, `No warp route found with ID "${warpRouteId}"`);
   return config;
 }
 
@@ -102,6 +109,11 @@ export async function resolveWarpRouteId(args: {
     'Legacy "symbol"/"warp" params are not supported. Use "warpRouteId".',
   );
 
+  if (warpRouteId?.includes('/') && !promptByDeploymentConfigs) {
+    await requireWarpRoute(context, warpRouteId);
+    return warpRouteId;
+  }
+
   const deployments = (await context.registry.listRegistryContent())
     .deployments;
   const source = promptByDeploymentConfigs
@@ -110,15 +122,10 @@ export async function resolveWarpRouteId(args: {
 
   if (warpRouteId) {
     if (warpRouteId.includes('/')) {
-      if (promptByDeploymentConfigs) {
-        assert(
-          Object.hasOwn(source, warpRouteId),
-          `No warp route found with ID "${warpRouteId}"`,
-        );
-      } else {
-        const config = await context.registry.getWarpRoute(warpRouteId);
-        assert(config, `No warp route found with ID "${warpRouteId}"`);
-      }
+      assert(
+        Object.hasOwn(source, warpRouteId),
+        `No warp route found with ID "${warpRouteId}"`,
+      );
       return warpRouteId;
     }
 
@@ -204,33 +211,28 @@ export async function resolveWarpRouteId(args: {
   });
 }
 
-export async function getWarpConfigs({
-  context,
-  warpRouteId,
-  chains,
-}: {
-  context: CommandContext | WriteCommandContext;
-  warpRouteId?: string;
-  chains?: string[];
-}): Promise<{
+export async function getWarpConfigs(args: WarpCoreConfigArgs): Promise<{
   warpDeployConfig: WarpRouteDeployConfigMailboxRequired;
   warpCoreConfig: WarpCoreConfig;
   resolvedWarpRouteId: string;
 }> {
-  const resolvedWarpRouteId = await resolveWarpRouteId({
-    context,
-    warpRouteId,
-    chains,
-  });
+  const configs = await getWarpConfigsForCheck(args);
+  const { warpDeployConfig } = configs;
+  assert(warpDeployConfig, 'No warp route deploy config found!');
+  return { ...configs, warpDeployConfig };
+}
 
-  const warpCoreConfig = await readWarpCoreConfig({
-    context,
-    warpRouteId: resolvedWarpRouteId,
-  });
-  const warpDeployConfig = await readWarpRouteDeployConfig({
-    warpRouteId: resolvedWarpRouteId,
-    context,
-  });
+// CROSS routes can be checked without their own deployment config.
+export async function getWarpConfigsForCheck(args: WarpCoreConfigArgs) {
+  const { resolvedWarpRouteId, warpCoreConfig: rawConfig } =
+    await resolveWarpCoreConfig(args);
+  const warpCoreConfig = WarpCoreConfigSchema.parse(rawConfig);
+  const config =
+    await args.context.registry.getWarpDeployConfig(resolvedWarpRouteId);
+  const warpDeployConfig =
+    config == null
+      ? undefined
+      : await readWarpRouteDeployConfig({ context: args.context, config });
 
   return { warpDeployConfig, warpCoreConfig, resolvedWarpRouteId };
 }

@@ -15,10 +15,10 @@ import {
 import { config } from '../config.js';
 import type { DbService } from '../db/db.service.js';
 import {
-  type WebSocketMetricsSnapshot,
   websocketClientMessageRejections,
   websocketConnectionRejections,
   websocketConnections,
+  websocketGauges,
   websocketNotificationQueueOverflows,
   websocketSendFailures,
 } from '../metrics.js';
@@ -47,7 +47,11 @@ import {
   type ClientMessage,
   ConfirmationUnavailableError,
 } from './protocol.js';
-import { EventSource } from './event-source.js';
+import {
+  EventSource,
+  FANOUT_BYTES_PER_TURN,
+  FANOUT_MESSAGES_PER_TURN,
+} from './event-source.js';
 import {
   type Row,
   STREAMS,
@@ -60,7 +64,7 @@ import { MessageSource } from './message-source.js';
 import { rawData } from './websocket-data.js';
 import { NotificationWorker } from './notification-worker.js';
 import { validatorClientIp } from './validator-client.js';
-import { BroadcastQueue } from './broadcast-queue.js';
+import { BroadcastQueue, serialize, sharedEncoder } from './broadcast-queue.js';
 
 // Explorer types first: a failure in an agent-only type must not close Explorer
 // clients that already received this range. No cross-type order is promised.
@@ -84,10 +88,6 @@ const EVENT_CHANNEL = 'scraper_event';
 const EXPLORER_CHANNEL = 'scraper_explorer_event';
 const HEAD_CHANNEL = 'scraper_head';
 const HEARTBEAT_MS = 30_000;
-// Node's setInterval() warns and clamps to 1 for non-positive values and
-// overflows above a signed 32-bit integer, so heartbeat overrides must stay
-// in this range.
-const MAX_INTERVAL_MS = 2_147_483_647;
 const LISTENER_RETRY_MS = 1_000;
 const NOTIFICATION_BATCH_MS = 100;
 const NOTIFICATION_BATCH_SIZE = 1_000;
@@ -104,10 +104,10 @@ const MAX_EXPLORER_PENDING_MESSAGES = 2_000;
 // backlog well inside the shared read queue.
 const MAX_EXPLORER_REFRESHES = 4;
 const MAX_CLIENT_MESSAGES = 30;
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+const MAX_TOTAL_BUFFERED_BYTES = 32 * 1024 * 1024;
 const MAX_PENDING_NOTIFICATIONS = 10_000;
 const MAX_HEAD_PUBLICATION_FAILURES = 3;
-const FANOUT_BYTES_PER_TURN = 256 * 1024;
-const FANOUT_MESSAGES_PER_TURN = 64;
 const VALIDATOR_SOURCE_LIMITS = {
   rows: 10_000,
   bytes: 8 * 1024 * 1024,
@@ -141,6 +141,7 @@ type Limits = {
   maxAgentClients: number;
   maxBufferedBytes: number;
   maxExplorerClients: number;
+  maxExplorerTotalPendingBytes: number;
   maxValidatorClients: number;
   maxValidatorClientsPerIp: number;
   maxTotalBufferedBytes: number;
@@ -196,6 +197,8 @@ export class EventWebSocketServer {
   private readonly pendingHeads = new Map<number, HeadNotification>();
   private readonly headRanges = new Map<number, HeadRange>();
   private readonly headFailures = new Map<number, number>();
+  // Bumped when agent queues reset, so a read that outlives it cannot requeue.
+  private agentEpoch = 0;
   private heartbeatTimer?: NodeJS.Timeout;
   private listenerRetryTimer?: NodeJS.Timeout;
   private readonly agentNotifications = new NotificationWorker(
@@ -232,7 +235,7 @@ export class EventWebSocketServer {
     },
   );
   private pendingBytes = 0;
-  private readonly explorerQueue = this.createBroadcastQueue();
+  private readonly explorerQueue: BroadcastQueue;
   private readonly eventQueue = this.createBroadcastQueue(16 * 1024 * 1024);
   private readonly validatorQueue = this.createBroadcastQueue(8 * 1024 * 1024);
   private readonly routes = new WeakMap<WebSocket, Route>();
@@ -262,7 +265,8 @@ export class EventWebSocketServer {
   private readonly diagnostics?: DiagnosticsStream;
   // Frames shared by many sockets (message upserts, blocks, diagnostics) are
   // encoded once.
-  private readonly serializedFrames = new WeakMap<object, SerializedMessage>();
+  private readonly serializeShared = sharedEncoder();
+  private readonly serializeMessage = sharedEncoder(true);
 
   constructor(
     private readonly db: EventDatabase,
@@ -283,27 +287,20 @@ export class EventWebSocketServer {
     this.limits = {
       heartbeatMs: HEARTBEAT_MS,
       maxAgentClients: config.EVENT_STREAM_MAX_AGENT_CLIENTS,
-      maxBufferedBytes: config.EVENT_STREAM_MAX_BUFFERED_BYTES,
+      maxBufferedBytes: MAX_BUFFERED_BYTES,
       maxExplorerClients: MAX_EXPLORER_CLIENTS,
+      maxExplorerTotalPendingBytes: MAX_EXPLORER_TOTAL_PENDING_BYTES,
       maxValidatorClients: MAX_VALIDATOR_CLIENTS,
       maxValidatorClientsPerIp: MAX_VALIDATOR_CLIENTS_PER_IP,
-      maxTotalBufferedBytes: config.EVENT_STREAM_MAX_TOTAL_BUFFERED_BYTES,
+      maxTotalBufferedBytes: MAX_TOTAL_BUFFERED_BYTES,
       ...limits,
     };
+    this.explorerQueue = this.createBroadcastQueue(
+      this.limits.maxExplorerTotalPendingBytes,
+    );
   }
 
   async start(server: Server): Promise<void> {
-    const { heartbeatMs } = this.limits;
-    if (
-      typeof heartbeatMs !== 'number' ||
-      !Number.isInteger(heartbeatMs) ||
-      heartbeatMs < 1 ||
-      heartbeatMs > MAX_INTERVAL_MS
-    ) {
-      throw new Error(
-        `Invalid heartbeatMs ${String(heartbeatMs)}: must be an integer between 1 and ${MAX_INTERVAL_MS}`,
-      );
-    }
     await this.connectListener();
     this.diagnostics?.start();
     this.agentServer = new WebSocketServer({
@@ -329,7 +326,10 @@ export class EventWebSocketServer {
           this.failSocket(socket, formatError(error)),
         ),
     );
-    this.heartbeatTimer = setInterval(() => this.heartbeat(), heartbeatMs);
+    this.heartbeatTimer = setInterval(
+      () => this.heartbeat(),
+      this.limits.heartbeatMs,
+    );
     this.logger.info(
       `event websockets listening on ${AGENT_PATH}, ${MESSAGE_PATH}, ${VALIDATOR_PATH} batchSize=${config.EVENT_STREAM_BATCH_SIZE} maxAgentClients=${this.limits.maxAgentClients} maxValidatorClients=${this.limits.maxValidatorClients} maxBufferedBytes=${this.limits.maxBufferedBytes} maxTotalBufferedBytes=${this.limits.maxTotalBufferedBytes}`,
     );
@@ -369,9 +369,9 @@ export class EventWebSocketServer {
     );
   }
 
-  metricsSnapshot(): WebSocketMetricsSnapshot {
-    const explorerQueue = this.explorerQueue.metrics();
-    const subscriptions: WebSocketMetricsSnapshot['subscriptions'] = {
+  collectMetrics(): void {
+    const gauges = websocketGauges;
+    const subscriptions: Record<EventType, number> = {
       delivery: 0,
       dispatch: 0,
       gas_payment: 0,
@@ -379,14 +379,13 @@ export class EventWebSocketServer {
     };
     const validatorSubscriptions = new Map<
       number,
-      { domain: number; canonical: number; custom: number }
+      Record<'canonical' | 'custom', number>
     >();
     for (const [socket, client] of this.clients) {
       if (this.validatorClients.has(socket)) {
         for (const request of client.subscriptions.values()) {
           for (const domain of request.domains ?? []) {
             const counts = validatorSubscriptions.get(domain) ?? {
-              domain,
               canonical: 0,
               custom: 0,
             };
@@ -401,73 +400,100 @@ export class EventWebSocketServer {
       for (const eventType of client.subscriptions.keys())
         subscriptions[eventType]++;
     }
-    const sockets = [...this.clients.keys(), ...this.explorerClients.keys()];
     const validatorIps = new Map<string, number>();
-    for (const { ip } of this.validatorClients.values())
+    let validatorPendingSetups = 0;
+    for (const { ip, pending } of this.validatorClients.values()) {
       validatorIps.set(ip, (validatorIps.get(ip) ?? 0) + 1);
-    const validatorConnections = this.validatorCount();
-    return {
-      connections: {
-        agent: this.clients.size - validatorConnections,
-        messages: this.explorerClients.size,
-        validators: validatorConnections,
-      },
-      validatorPendingSetups: [...this.validatorClients.values()].filter(
-        (client) => client.pending,
-      ).length,
-      explorerPendingSetups: this.explorerPendingSetups.size,
-      messageSource: this.messageSource.metrics(),
-      eventSource: this.eventSource.metrics(),
-      validatorSource: this.validatorSource.metrics(),
-      queues: {
-        agent: this.eventQueue.metrics(),
-        validators: this.validatorQueue.metrics(),
-        messages: explorerQueue,
-      },
-      validatorReservedConnections: this.validatorClients.size,
-      validatorSharedReaders: this.validatorSource.metrics().ranges,
-      validatorSubscriptions: [...validatorSubscriptions.values()],
-      validatorClientIps: validatorIps.size,
-      validatorMaxConnectionsPerIp: Math.max(0, ...validatorIps.values()),
-      explorerPendingMessages: explorerQueue.messages,
-      explorerPendingBytes: explorerQueue.bytes,
-      maxExplorerPendingBytes: explorerQueue.maxBytes,
-      maxExplorerPendingMessages: explorerQueue.maxMessages,
-      messageClientIps: this.explorerClientsByIp.size,
-      messageMaxConnectionsPerIp: Math.max(
-        0,
-        ...this.explorerClientsByIp.values(),
-      ),
-      limits: {
-        agentConnections: this.limits.maxAgentClients,
-        clientMessagesPerMinute: MAX_CLIENT_MESSAGES,
-        explorerPendingBytes: MAX_EXPLORER_PENDING_BYTES,
-        explorerPendingMessages: MAX_EXPLORER_PENDING_MESSAGES,
-        messageConnections: this.limits.maxExplorerClients,
-        messageConnectionsPerIp: MAX_EXPLORER_CLIENTS_PER_IP,
-        messageSetups: MAX_EXPLORER_PENDING_SETUPS,
-        messageSetupsPerIp: MAX_EXPLORER_PENDING_SETUPS_PER_IP,
-        validatorConnections: this.limits.maxValidatorClients,
-        validatorSetups: MAX_VALIDATOR_PENDING_SETUPS,
-        validatorConnectionsPerIp: this.limits.maxValidatorClientsPerIp,
-        validatorMessageBytes: MAX_VALIDATOR_MESSAGE_BYTES,
-        notificationEvents: MAX_PENDING_NOTIFICATIONS,
-        socketBufferedBytes: this.limits.maxBufferedBytes,
-        totalPendingBytes: this.limits.maxTotalBufferedBytes,
-      },
-      listenerReady: this.listenerReady,
-      maxClientBufferedBytes: sockets.reduce(
-        (max, socket) => Math.max(max, socket.bufferedAmount),
-        0,
-      ),
-      notificationQueue: {
-        agent: this.notifications.size,
-        messages: this.explorerNotifications.size,
-        validators: this.validatorNotifications.size,
-      },
-      outboundPendingBytes: this.pendingBytes,
-      subscriptions,
-    };
+      if (pending) validatorPendingSetups++;
+    }
+    const validators = this.validatorCount();
+    gauges.connections.set({ route: 'agent' }, this.clients.size - validators);
+    gauges.connections.set({ route: 'messages' }, this.explorerClients.size);
+    gauges.connections.set({ route: 'validators' }, validators);
+    const { limits } = this;
+    gauges.connectionLimit.set({ route: 'agent' }, limits.maxAgentClients);
+    gauges.connectionLimit.set(
+      { route: 'messages' },
+      limits.maxExplorerClients,
+    );
+    gauges.connectionLimit.set(
+      { route: 'validators' },
+      limits.maxValidatorClients,
+    );
+    gauges.validatorPendingSetups.set(validatorPendingSetups);
+    gauges.validatorConnectionLimitPerIp.set(limits.maxValidatorClientsPerIp);
+    gauges.validatorSubscriptions.reset();
+    for (const [domain, counts] of validatorSubscriptions)
+      for (const [policy, count] of Object.entries(counts))
+        gauges.validatorSubscriptions.set(
+          { domain: String(domain), policy },
+          count,
+        );
+    gauges.validatorSetupLimit.set(MAX_VALIDATOR_PENDING_SETUPS);
+    gauges.validatorReservedConnections.set(this.validatorClients.size);
+    const validatorSource = this.validatorSource.metrics();
+    gauges.validatorClientIps.set(validatorIps.size);
+    gauges.validatorMaxConnectionsPerIp.set(
+      Math.max(0, ...validatorIps.values()),
+    );
+    gauges.validatorClientMessageLimitBytes.set(MAX_VALIDATOR_MESSAGE_BYTES);
+    const messageSource = this.messageSource.metrics();
+    gauges.messageSourceRanges.set(messageSource.ranges);
+    const eventSource = this.eventSource.metrics();
+    gauges.eventSourceRanges.set(eventSource.ranges);
+    gauges.eventSourceRows.set(eventSource.rows);
+    gauges.eventSourceBytes.set(eventSource.bytes);
+    gauges.validatorSourceRanges.set(validatorSource.ranges);
+    gauges.validatorSourceRows.set(validatorSource.rows);
+    gauges.validatorSourceBytes.set(validatorSource.bytes);
+    const explorerQueue = this.explorerQueue.metrics();
+    for (const [route, queue] of Object.entries({
+      agent: this.eventQueue.metrics(),
+      validators: this.validatorQueue.metrics(),
+      messages: explorerQueue,
+    })) {
+      gauges.queuedBytes.set({ route }, queue.bytes);
+      gauges.queuedMessages.set({ route }, queue.messages);
+    }
+    gauges.messageSourceChanges.set(messageSource.changes);
+    gauges.messageSourceFactBytes.set(messageSource.factBytes);
+    gauges.messagePendingSetups.set(this.explorerPendingSetups.size);
+    gauges.messageSetupLimit.set(MAX_EXPLORER_PENDING_SETUPS);
+    gauges.messageSetupLimitPerIp.set(MAX_EXPLORER_PENDING_SETUPS_PER_IP);
+    gauges.messageClientIps.set(this.explorerClientsByIp.size);
+    gauges.messageConnectionLimitPerIp.set(MAX_EXPLORER_CLIENTS_PER_IP);
+    gauges.messageMaxConnectionsPerIp.set(
+      Math.max(0, ...this.explorerClientsByIp.values()),
+    );
+    gauges.listenerReady.set(this.listenerReady ? 1 : 0);
+    gauges.clientMessageLimitPerMinute.set(MAX_CLIENT_MESSAGES);
+    for (const [eventType, count] of Object.entries(subscriptions))
+      gauges.subscriptions.set({ event_type: eventType }, count);
+    gauges.notificationQueue.set({ route: 'agent' }, this.notifications.size);
+    gauges.notificationQueue.set(
+      { route: 'messages' },
+      this.explorerNotifications.size,
+    );
+    gauges.notificationQueue.set(
+      { route: 'validators' },
+      this.validatorNotifications.size,
+    );
+    for (const route of ['agent', 'messages', 'validators'])
+      gauges.notificationQueueLimit.set({ route }, MAX_PENDING_NOTIFICATIONS);
+    gauges.explorerMaxPendingBytes.set(explorerQueue.maxBytes);
+    gauges.explorerPendingByteLimit.set(MAX_EXPLORER_PENDING_BYTES);
+    gauges.explorerMaxPendingMessages.set(explorerQueue.maxMessages);
+    gauges.explorerPendingMessageLimit.set(MAX_EXPLORER_PENDING_MESSAGES);
+    gauges.outboundPendingBytes.set(this.pendingBytes);
+    gauges.outboundPendingByteLimit.set(limits.maxTotalBufferedBytes);
+    let maxBufferedBytes = 0;
+    for (const socket of [
+      ...this.clients.keys(),
+      ...this.explorerClients.keys(),
+    ])
+      maxBufferedBytes = Math.max(maxBufferedBytes, socket.bufferedAmount);
+    gauges.maxClientBufferedBytes.set(maxBufferedBytes);
+    gauges.clientBufferedByteLimit.set(limits.maxBufferedBytes);
   }
 
   private connectAgent(socket: WebSocket): void {
@@ -751,7 +777,7 @@ export class EventWebSocketServer {
         custom,
         messageIds,
         (frame) =>
-          this.explorerQueue.enqueue(socket, [this.serializeShared(frame)]),
+          this.explorerQueue.enqueue(socket, [this.serializeMessage(frame)]),
         (error) => this.failSocket(socket, formatError(error)),
       );
     client.unsubscribe = subscription?.unsubscribe;
@@ -1142,11 +1168,17 @@ export class EventWebSocketServer {
 
   private async connectListener(): Promise<void> {
     try {
-      this.stopListening = await this.db.listen(
+      const stopListening = await this.db.listen(
         [EVENT_CHANNEL, EXPLORER_CHANNEL, HEAD_CHANNEL],
         (channel, payload) => this.queueNotification(channel, payload),
         (error) => this.listenerDisconnected(error),
       );
+      // stop() cannot see a listener that was still connecting.
+      if (this.stopped) {
+        await stopListening();
+        return;
+      }
+      this.stopListening = stopListening;
       this.listenerReady = true;
     } catch (error) {
       this.logger.error(`database listener failed: ${formatError(error)}`);
@@ -1194,17 +1226,12 @@ export class EventWebSocketServer {
           head.confirmedHeight <= head.previousConfirmedHeight
         )
           return;
-        const current = this.headRanges.get(head.domain);
-        this.headRanges.set(head.domain, {
-          after:
-            current && current.after < head.previousConfirmedHeight
-              ? current.after
-              : head.previousConfirmedHeight,
-          through:
-            current && current.through > head.confirmedHeight
-              ? current.through
-              : head.confirmedHeight,
-        });
+        extendHeadRange(
+          this.headRanges,
+          head.domain,
+          head.previousConfirmedHeight,
+          head.confirmedHeight,
+        );
         this.headUpdates.schedule();
       } else if (channel === EXPLORER_CHANNEL) {
         const messageId = parseExplorerNotification(payload).messageId;
@@ -1322,7 +1349,9 @@ export class EventWebSocketServer {
           this.failValidatorDomain(domain, error);
       }
     }
-    for (const [domain, range] of this.validatorHeadRanges) {
+    for (const domain of pendingDomains(this.validatorHeadRanges)) {
+      const range = takeHeadRange(this.validatorHeadRanges, domain);
+      if (!range) continue;
       try {
         for await (const rows of this.validatorStore.headEvents(
           'merkle_tree_insertion',
@@ -1336,18 +1365,21 @@ export class EventWebSocketServer {
       } catch (error) {
         this.failValidatorDomain(domain, error);
       }
-      this.releaseHeadRange(domain, range, this.validatorHeadRanges);
     }
     if (this.validatorHeadRanges.size) this.validatorUpdates.schedule();
   }
 
   private async drainHeadNotifications(): Promise<void> {
     try {
-      for (const [domain, range] of this.headRanges) {
+      for (const domain of pendingDomains(this.headRanges)) {
+        const range = takeHeadRange(this.headRanges, domain);
+        if (!range) continue;
+        const epoch = this.agentEpoch;
         try {
           await this.publishHeadRange(domain, range);
           this.headFailures.delete(domain);
         } catch (error) {
+          if (epoch !== this.agentEpoch) continue;
           const failure =
             error instanceof HeadPublicationError
               ? error
@@ -1364,36 +1396,22 @@ export class EventWebSocketServer {
             this.failAgentDomain(domain, failure.original);
             if (failure.explorerAffected && this.explorerClients.size)
               this.failExplorerDomain(domain, failure.original);
-            this.releaseHeadRange(domain, range);
             this.headFailures.delete(domain);
+          } else {
+            extendHeadRange(
+              this.headRanges,
+              domain,
+              range.after,
+              range.through,
+            );
           }
-          continue;
         }
-        this.releaseHeadRange(domain, range);
       }
     } finally {
       if (this.headRanges.size)
         this.headUpdates.schedule(
           this.headFailures.size ? LISTENER_RETRY_MS : NOTIFICATION_BATCH_MS,
         );
-    }
-  }
-
-  /** Drop a handled range, keeping any extension that arrived meanwhile. */
-  private releaseHeadRange(
-    domain: number,
-    range: HeadRange,
-    ranges = this.headRanges,
-  ): void {
-    const current = ranges.get(domain);
-    if (!current) return;
-    if (current.through <= range.through) {
-      ranges.delete(domain);
-    } else {
-      ranges.set(domain, {
-        after: range.through,
-        through: current.through,
-      });
     }
   }
 
@@ -1421,12 +1439,7 @@ export class EventWebSocketServer {
         !explorerInterested &&
         !this.hasSubscriber({ domain, eventType }, true)
       ) {
-        const current = this.validatorHeadRanges.get(domain);
-        this.validatorHeadRanges.set(domain, {
-          after: current && current.after < after ? current.after : after,
-          through:
-            current && current.through > through ? current.through : through,
-        });
+        extendHeadRange(this.validatorHeadRanges, domain, after, through);
         this.validatorUpdates.schedule(0);
         continue;
       }
@@ -1555,11 +1568,6 @@ export class EventWebSocketServer {
     return false;
   }
 
-  private explorerMessageIds(socket: WebSocket, ids: string[]): string[] {
-    const filter = this.explorerClients.get(socket)?.messageIds;
-    return filter ? ids.filter((id) => filter.has(id)) : ids;
-  }
-
   private async publishExplorer(messageIds: string[]): Promise<void> {
     if (!this.explorerClients.size) return;
     this.messageSource.invalidateIds(messageIds);
@@ -1576,29 +1584,33 @@ export class EventWebSocketServer {
 
   private async publishCanonicalMessages(messageIds: string[]): Promise<void> {
     const canonicalIds = new Set<string>();
-    for (const [socket, client] of this.explorerClients) {
-      if (client.ready && !client.custom)
-        for (const id of this.explorerMessageIds(socket, messageIds))
+    for (const client of this.explorerClients.values()) {
+      if (!client.ready || client.custom) continue;
+      for (const id of messageIds) {
+        if (!client.messageIds || client.messageIds.has(id))
           canonicalIds.add(id);
+      }
+      if (!client.messageIds) break;
     }
     if (!canonicalIds.size) return;
+    const ids = [...canonicalIds];
     let rows: Row[];
     try {
-      rows = await this.store.canonicalMessages([...canonicalIds]);
+      rows = await this.store.canonicalMessages(ids);
     } catch (error) {
       for (const [socket, client] of this.explorerClients)
         if (
           client.ready &&
           !client.custom &&
-          this.explorerMessageIds(socket, [...canonicalIds]).length
+          (!client.messageIds || ids.some((id) => client.messageIds?.has(id)))
         )
           this.failSocket(socket, formatError(error));
       return;
     }
-    const messages = rows.map((row) => ({
-      id: row.msg_id,
-      frame: serialize({ data: row, type: 'message_upsert' }),
-    }));
+    const allFrames = rows.map((row) =>
+      serialize({ data: row, type: 'message_upsert' }),
+    );
+    let allBytes: number | undefined;
     const budget = Math.min(
       FANOUT_BYTES_PER_TURN,
       this.outboundQuota('messages'),
@@ -1606,18 +1618,17 @@ export class EventWebSocketServer {
     let bytes = 0;
     for (const [socket, client] of this.explorerClients) {
       if (!client.ready || client.custom) continue;
-      const frames = messages
-        .filter(
-          ({ id }) =>
-            !client.messageIds ||
-            (typeof id === 'string' && client.messageIds.has(id)),
-        )
-        .map(({ frame }) => frame);
+      const { messageIds: filter } = client;
+      const frames = filter
+        ? allFrames.filter((_, index) => {
+            const id = rows[index].msg_id;
+            return typeof id === 'string' && filter.has(id);
+          })
+        : allFrames;
       if (!frames.length) continue;
-      const frameBytes = frames.reduce(
-        (total, frame) => total + frame.length,
-        0,
-      );
+      const frameBytes = filter
+        ? batchBytes(frames)
+        : (allBytes ??= batchBytes(allFrames));
       if (bytes && bytes + frameBytes > budget) {
         bytes = 0;
         await nextTurn();
@@ -1632,9 +1643,7 @@ export class EventWebSocketServer {
     }
   }
 
-  private createBroadcastQueue(
-    totalBytes = MAX_EXPLORER_TOTAL_PENDING_BYTES,
-  ): BroadcastQueue {
+  private createBroadcastQueue(totalBytes: number): BroadcastQueue {
     return new BroadcastQueue(
       {
         send: (socket, message) => this.sendSerializedAndWait(socket, message),
@@ -1778,6 +1787,7 @@ export class EventWebSocketServer {
   }
 
   private closeAgentClients(reason: string, code = 1013): void {
+    this.agentEpoch++;
     this.notifications.clear();
     this.validatorNotifications.clear();
     this.validatorHeadRanges.clear();
@@ -1817,15 +1827,6 @@ export class EventWebSocketServer {
         type: 'heartbeat',
       });
     }
-  }
-
-  private serializeShared(frame: Record<string, unknown>): SerializedMessage {
-    let message = this.serializedFrames.get(frame);
-    if (!message) {
-      message = serialize(frame);
-      this.serializedFrames.set(frame, message);
-    }
-    return message;
   }
 
   private send(socket: WebSocket, message: Record<string, unknown>): boolean {
@@ -2070,9 +2071,45 @@ export class EventWebSocketServer {
   }
 }
 
-function serialize(message: Record<string, unknown>): SerializedMessage {
-  // Explorer broadcasts share this payload; encode UTF-8 once for every recipient.
-  return Buffer.from(JSON.stringify(message));
+/**
+ * Yield each queued domain once per drain, reading live keys so a domain
+ * queued mid-drain runs in the same pass, ahead of any domain requeued for retry.
+ */
+function* pendingDomains(ranges: Map<number, HeadRange>): Generator<number> {
+  const attempted = new Set<number>();
+  for (;;) {
+    const domain = [...ranges.keys()].find((key) => !attempted.has(key));
+    if (domain === undefined) return;
+    attempted.add(domain);
+    yield domain;
+  }
+}
+
+/**
+ * Remove a range before reading it. Notifications during the read start a
+ * fresh range, including a replay below it after a confirmed rewind.
+ */
+function takeHeadRange(
+  ranges: Map<number, HeadRange>,
+  domain: number,
+): HeadRange | undefined {
+  const range = ranges.get(domain);
+  ranges.delete(domain);
+  return range;
+}
+
+/** Widen a domain's pending head range to cover (after, through]. */
+function extendHeadRange(
+  ranges: Map<number, HeadRange>,
+  domain: number,
+  after: bigint,
+  through: bigint,
+): void {
+  const current = ranges.get(domain);
+  ranges.set(domain, {
+    after: current && current.after < after ? current.after : after,
+    through: current && current.through > through ? current.through : through,
+  });
 }
 
 function matchesDomain(request: StreamRequest, domain: number): boolean {
@@ -2099,4 +2136,8 @@ function consumeMessage(client: Client): boolean {
     client.messages = 0;
   }
   return ++client.messages <= MAX_CLIENT_MESSAGES;
+}
+
+function batchBytes(frames: Buffer[]): number {
+  return frames.reduce((total, frame) => total + frame.length, 0);
 }

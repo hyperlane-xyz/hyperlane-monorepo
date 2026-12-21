@@ -1249,7 +1249,7 @@ impl HyperlaneWatermarkedLogStore<InterchainGasPayment> for HyperlaneRocksDB {
     }
 }
 
-// Keep this implementation for type compatibility with the `contract_syncs` sync builder
+// Keep this implementation for type compatibility with the relayer's generic contract sync builder
 #[async_trait]
 impl HyperlaneWatermarkedLogStore<HyperlaneMessage> for HyperlaneRocksDB {
     /// Gets the block number high watermark
@@ -1263,7 +1263,7 @@ impl HyperlaneWatermarkedLogStore<HyperlaneMessage> for HyperlaneRocksDB {
     }
 }
 
-// Keep this implementation for type compatibility with the `contract_syncs` sync builder
+// Keep this implementation for type compatibility with the relayer's generic contract sync builder
 #[async_trait]
 impl HyperlaneWatermarkedLogStore<MerkleTreeInsertion> for HyperlaneRocksDB {
     /// Gets the block number high watermark

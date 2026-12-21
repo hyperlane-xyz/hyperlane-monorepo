@@ -23,6 +23,7 @@ use tower::ServiceExt;
 
 use crate::msg::db_loader::tests::DummyApplicationOperationVerifier;
 use crate::msg::gas_payment::GasPaymentEnforcer;
+use crate::msg::message_filters::MessageFilters;
 use crate::msg::pending_message::MessageContext;
 use crate::msg::QueueOperationBatch;
 use crate::relay_api::handlers::{
@@ -641,7 +642,16 @@ async fn test_blacklisted_message_rejected() {
 
     // Blacklist that matches our test message's destination domain
     let blacklist = Arc::new(MatchingList::with_destination_domain(DEST_ID));
-    let status = send_relay(state.with_message_blacklist(blacklist).router(), TX_HASH).await;
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                blacklist,
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(rx.len(), 0, "nothing should be enqueued");
@@ -661,7 +671,47 @@ async fn test_runtime_denylisted_message_rejected() {
         _tempdir,
     } = make_state(Arc::new(MockIndexer::cctp(msg)), ORIGIN_ID, DEST_ID).await;
 
-    let status = send_relay(state.with_runtime_denylist(denylist).router(), TX_HASH).await;
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                runtime_denylist: denylist,
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rx.len(), 0, "nothing should be enqueued");
+}
+
+#[tokio::test]
+async fn test_runtime_denylisted_signer_rejected() {
+    let msg = test_msg(ORIGIN_ID, DEST_ID, 1);
+    let signer = H256::random();
+    let denylist = crate::msg::runtime_denylist::RuntimeDenylist::from_rules_for_test(
+        serde_json::json!([{ "reason": "test", "addedBy": "test", "address": format!("{signer:?}") }]),
+    );
+    denylist
+        .cache_origin_signers_for_test(msg.id(), vec![signer])
+        .await;
+    let TestHarness {
+        state,
+        rx,
+        _tempdir,
+    } = make_state(Arc::new(MockIndexer::cctp(msg)), ORIGIN_ID, DEST_ID).await;
+
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                runtime_denylist: Arc::new(denylist),
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(rx.len(), 0, "nothing should be enqueued");
@@ -678,7 +728,16 @@ async fn test_non_whitelisted_message_rejected() {
 
     // Whitelist that matches only destination domain 999 — our message (dest=2) won't match
     let whitelist = Arc::new(MatchingList::with_destination_domain(999));
-    let status = send_relay(state.with_message_whitelist(whitelist).router(), TX_HASH).await;
+    let status = send_relay(
+        state
+            .with_message_filters(MessageFilters {
+                whitelist,
+                ..Default::default()
+            })
+            .router(),
+        TX_HASH,
+    )
+    .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(rx.len(), 0, "nothing should be enqueued");

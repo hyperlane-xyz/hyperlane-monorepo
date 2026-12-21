@@ -6,10 +6,9 @@ import { parseArgs } from 'node:util';
 import { pino } from 'pino';
 import { z } from 'zod';
 
-import { ChainMetadataSchema } from '@hyperlane-xyz/sdk';
 import { ProtocolType, assert } from '@hyperlane-xyz/utils';
 
-import { SwapsXyzBridge } from '../bridges/SwapsXyzBridge.js';
+import type { SwapsXyzBridge } from '../bridges/SwapsXyzBridge.js';
 import { SwapsXyzBridgeConfigSchema } from '../config/types.js';
 import type { BridgeQuoteParams } from '../interfaces/IExternalBridge.js';
 
@@ -80,6 +79,10 @@ async function main(): Promise<void> {
   const request = SwapsXyzPreflightRequestSchema.parse(
     JSON.parse(await readFile(values.request, 'utf8')),
   );
+  const [{ ChainMetadataSchema }, { SwapsXyzBridge }] = await Promise.all([
+    import('@hyperlane-xyz/sdk'),
+    import('../bridges/SwapsXyzBridge.js'),
+  ]);
   const chainMetadata = z
     .record(z.string(), ChainMetadataSchema)
     .parse(JSON.parse(await readFile(values.metadata, 'utf8')));

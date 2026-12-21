@@ -6,10 +6,7 @@ import { config } from './config.js';
 import { openDiagnostics } from './diagnostics/service.js';
 import { DbService } from './db/db.service.js';
 import { EventWebSocketServer } from './live/event-websocket.js';
-import {
-  setDatabaseMetricsProvider,
-  setWebSocketMetricsProvider,
-} from './metrics.js';
+import { setGaugeCollector } from './metrics.js';
 import { createScraperProxyApp } from './module.js';
 
 const logger = rootLogger.child({ module: 'Shutdown' });
@@ -27,8 +24,10 @@ async function bootstrap(): Promise<void> {
     {},
     diagnostics?.service,
   );
-  setDatabaseMetricsProvider(() => db.metricsSnapshot());
-  setWebSocketMetricsProvider(() => eventWebSocketServer.metricsSnapshot());
+  setGaugeCollector(() => {
+    db.collectMetrics();
+    eventWebSocketServer.collectMetrics();
+  });
   app.addHook('onReady', () => db.start());
   app.addHook('onReady', () => eventWebSocketServer.start(app.server));
   app.addHook('preClose', () => eventWebSocketServer.stop());
