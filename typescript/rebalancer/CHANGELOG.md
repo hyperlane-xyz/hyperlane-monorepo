@@ -1,5 +1,31 @@
 # @hyperlane-xyz/rebalancer
 
+## 29.2.1
+
+### Patch Changes
+
+- 4db19e0: Reduced action history reads during intent reconciliation and inventory checks to one per nonempty batch.
+- a25567b: The rebalancer monitor no longer stalls every cycle when a chain's reorgPeriod is a named finality tag (e.g. `finalized`) that the active provider backend cannot serve. `getConfirmedBlockTag` now degrades to a numeric confirmation depth when `getBlock(<tag>)` returns null or throws, instead of asserting and aborting the whole poll cycle for all chains.
+- aabd676: The swaps.xyz preflight script reported missing arguments and invalid requests faster by loading the SDK and bridge only after request validation.
+- Updated dependencies [5ae28be]
+- Updated dependencies [384d90e]
+- Updated dependencies [9dac66d]
+- Updated dependencies [d4c9095]
+- Updated dependencies [b71af7e]
+- Updated dependencies [c1c04ce]
+- Updated dependencies [e3a8e29]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [4c5d2b2]
+- Updated dependencies [a0c7cb8]
+- Updated dependencies [c3235bc]
+- Updated dependencies [369b16b]
+  - @hyperlane-xyz/utils@46.1.0
+  - @hyperlane-xyz/sdk@46.1.0
+  - @hyperlane-xyz/provider-sdk@12.0.0
+  - @hyperlane-xyz/tron-sdk@26.2.0
+  - @hyperlane-xyz/core@12.4.0
+  - @hyperlane-xyz/metrics@1.0.8
+
 ## 29.2.0
 
 ### Minor Changes
