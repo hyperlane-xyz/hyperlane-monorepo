@@ -98,11 +98,12 @@ covers, is a CCIP-read ISM of the tree that verifies the reveal on its destinati
 starts at the destination mailbox's `recipientIsm` for that router and follows `route` of
 routing ISMs and every module of aggregation ISMs for the reveal message. Its limits match the relayer's (the
 recipient ISM at depth 0; ISMs at depth 13 or after the first 100 read are not walked),
-so a CCIP-read ISM beyond them is not accepted. The walk stops once it finds `sender`. An
-ISM whose read the chain reverts is not a CCIP-read ISM. An ISM whose read fails over RPC
-is skipped; if `sender` is not found, the request gets HTTP 500 with the pending error
-`Chain read is pending` so the relayer retries. The same check runs for Sealevel-origin
-reveals but does not bind them: their ISM field is chosen by the request.
+so a CCIP-read ISM beyond them is not accepted. Unlike the relayer, the walk does not
+read the modules of an aggregation ISM that lists more than 100. The walk stops once it
+finds `sender`. An ISM whose read the chain reverts is not a CCIP-read ISM. An ISM whose
+read fails over RPC is skipped; if `sender` is not found, the request gets HTTP 500 with
+the pending error `Chain read is pending` so the relayer retries. The same check runs for
+Sealevel-origin reveals but does not bind them: their ISM field is chosen by the request.
 
 ## General calldata lookup
 
