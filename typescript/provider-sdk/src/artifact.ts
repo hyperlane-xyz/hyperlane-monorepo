@@ -4,7 +4,7 @@ import {
   ZERO_ADDRESS_HEX_32,
 } from '@hyperlane-xyz/utils';
 import { ISigner } from './altvm.js';
-import { AnnotatedTx, TxReceipt } from './module.js';
+import { AnnotatedTx, TransactionWithMetadata, TxReceipt } from './module.js';
 
 export const ArtifactState = {
   NEW: 'new',
@@ -120,7 +120,7 @@ export interface ArtifactWriter<C, D> extends ArtifactReader<C, D> {
    * @param artifact The desired artifact state (must be deployed)
    * @returns Array of transactions needed to perform the update
    */
-  update(artifact: ArtifactDeployed<C, D>): Promise<AnnotatedTx[]>;
+  update(artifact: ArtifactDeployed<C, D>): Promise<TransactionWithMetadata[]>;
 }
 
 /**

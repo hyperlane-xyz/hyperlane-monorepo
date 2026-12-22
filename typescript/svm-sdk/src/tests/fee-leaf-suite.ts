@@ -2,6 +2,7 @@ import { address, generateKeyPairSigner } from '@solana/kit';
 import { expect } from 'chai';
 import { it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import type {
   ArtifactReader,
   ArtifactWriter,
@@ -41,7 +42,11 @@ export function defineLeafFeeTests<C extends ParamsFeeConfig>(
   ): Promise<void> {
     const { signer } = getContext();
     for (const tx of txs) {
-      await signer.send({ instructions: tx['instructions'] });
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.getSignerAddress(),
+      });
+      await signer.send({ instructions: tx.transaction['instructions'] });
     }
   }
 
@@ -138,7 +143,7 @@ export function defineLeafFeeTests<C extends ParamsFeeConfig>(
     expect(updateTxs).to.have.length(1);
     const [updateTx] = updateTxs;
     assert(updateTx, 'expected one update tx');
-    expect(updateTx['instructions']).to.have.length(1);
+    expect(updateTx.transaction['instructions']).to.have.length(1);
     await executeUpdateTxs(updateTxs);
 
     const readResult = await reader.read(deployed.deployed.programId);
@@ -159,8 +164,8 @@ export function defineLeafFeeTests<C extends ParamsFeeConfig>(
     expect(updateTxs).to.have.length(1);
     const [updateTx] = updateTxs;
     assert(updateTx, 'expected one update tx');
-    expect(updateTx['instructions']).to.have.length(1);
-    expect(updateTx['instructions'][0]?.programAddress).to.equal(
+    expect(updateTx.transaction['instructions']).to.have.length(1);
+    expect(updateTx.transaction['instructions'][0]?.programAddress).to.equal(
       ASSOCIATED_TOKEN_PROGRAM_ADDRESS,
     );
     await executeUpdateTxs(updateTxs);
@@ -199,8 +204,8 @@ export function defineLeafFeeTests<C extends ParamsFeeConfig>(
     const [updateTx] = updateTxs;
     assert(updateTx, 'expected one update tx');
     // ATA-idempotent ix prepended to the SetBeneficiary ix in the same tx.
-    expect(updateTx['instructions']).to.have.length(2);
-    expect(updateTx['instructions'][0]?.programAddress).to.equal(
+    expect(updateTx.transaction['instructions']).to.have.length(2);
+    expect(updateTx.transaction['instructions'][0]?.programAddress).to.equal(
       ASSOCIATED_TOKEN_PROGRAM_ADDRESS,
     );
     await executeUpdateTxs(updateTxs);
@@ -262,8 +267,29 @@ export function defineLeafFeeTests<C extends ParamsFeeConfig>(
       }),
     });
     expect(paramUpdateTxs.length).to.be.greaterThan(0);
+    // The previous owner's writer must still build for the on-chain owner.
+    const builtByPreviousSigner = await writer.update({
+      ...deployed,
+      config: makeConfig({
+        owner: newOwnerSigner.getSignerAddress(),
+        params: {
+          type: FeeParamsType.raw,
+          maxFee: '7777777',
+          halfAmount: '3333333',
+        },
+      }),
+    });
+    expect(builtByPreviousSigner.map((tx) => tx.sender)).to.deep.equal(
+      paramUpdateTxs.map(() => newOwnerSigner.getSignerAddress()),
+    );
     for (const tx of paramUpdateTxs) {
-      await newOwnerSigner.send({ instructions: tx['instructions'] });
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: newOwnerSigner.getSignerAddress(),
+      });
+      await newOwnerSigner.send({
+        instructions: tx.transaction['instructions'],
+      });
     }
 
     const afterUpdate = await reader.read(deployed.deployed.programId);

@@ -4,6 +4,7 @@ import {
 } from '@provablehq/sdk';
 
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
+import type { TransactionWithMetadata } from '@hyperlane-xyz/provider-sdk/module';
 import { type RawWarpArtifactConfig } from '@hyperlane-xyz/provider-sdk/warp';
 import { type Annotated, assert } from '@hyperlane-xyz/utils';
 
@@ -13,6 +14,8 @@ export { AleoNetworkId };
 
 export interface AleoTransaction extends ExecuteOptions {}
 export type AnnotatedAleoTransaction = Annotated<AleoTransaction>;
+export type AleoTransactionWithMetadata =
+  TransactionWithMetadata<AleoTransaction>;
 export interface AleoReceipt extends ConfirmedTransactionJSON {
   transactionHash: string;
 }

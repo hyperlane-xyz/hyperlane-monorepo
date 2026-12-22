@@ -172,6 +172,47 @@ describe('hyperlane submit', function () {
     ]);
   });
 
+  it('submits a file mixing raw transactions and transactions with metadata', async function () {
+    const chain2MintAmount = randomInt(1, 1000);
+    const chain3MintAmount = randomInt(1, 1000);
+    const [chain2Transaction, chain3Transaction] = await Promise.all([
+      getMintOnlyOwnerTransaction(
+        xerc20Chain2,
+        ALICE,
+        chain2MintAmount,
+        ANVIL2_CHAIN_ID,
+      ),
+      getMintOnlyOwnerTransaction(
+        xerc20Chain3,
+        BOB,
+        chain3MintAmount,
+        ANVIL3_CHAIN_ID,
+      ),
+    ]);
+    const transactionsPath = `${TEMP_PATH}/mixed-format-transactions.yaml`;
+    writeYamlOrJson(transactionsPath, [
+      chain2Transaction,
+      {
+        chain: CHAIN_NAME_3,
+        sender: chain3Transaction.from,
+        annotation: 'mint on chain 3',
+        transaction: chain3Transaction,
+      },
+    ]);
+
+    const users = [ALICE, BOB];
+    const xerc20Chains = [xerc20Chain2, xerc20Chain3];
+
+    const initialBalances = await Promise.all(
+      users.map((user, i) => xerc20Chains[i].balanceOf(user)),
+    );
+    await hyperlaneSubmit({ transactionsPath });
+    await expectUserBalances(users, xerc20Chains, [
+      initialBalances[0].add(chain2MintAmount).toNumber(),
+      initialBalances[1].add(chain3MintAmount).toNumber(),
+    ]);
+  });
+
   it('submits a transaction file with a Turnkey external signer', async function () {
     const provider = xerc20Chain2.provider;
     const feeWallet = Wallet.createRandom().connect(provider);
@@ -281,7 +322,10 @@ describe('hyperlane submit', function () {
       await hyperlaneSubmit({ strategyPath, transactionsPath });
 
       const outputtedTransactions = readYamlOrJson(outputTransactionPath);
-      expect(outputtedTransactions).to.deep.equal(transactions);
+      expect(outputtedTransactions).to.deep.equal([
+        { chain: CHAIN_NAME_2, transaction: transactions[0] },
+        { chain: CHAIN_NAME_3, transaction: transactions[1] },
+      ]);
     });
 
     it('should serialize parallel writes to the same file', async () => {
@@ -312,12 +356,29 @@ describe('hyperlane submit', function () {
         ),
       ]);
 
-      await Promise.all([submitterA.submit(tx1), submitterB.submit(tx2)]);
+      await Promise.all([
+        submitterA.submit({
+          chain: CHAIN_NAME_2,
+          sender: undefined,
+          transaction: tx1,
+        }),
+        submitterB.submit({
+          chain: CHAIN_NAME_3,
+          sender: undefined,
+          transaction: tx2,
+        }),
+      ]);
 
       const outputtedTransactions = readYamlOrJson(outputTransactionPath);
       expect(outputtedTransactions).to.have.length(2);
-      expect(outputtedTransactions).to.deep.include(tx1);
-      expect(outputtedTransactions).to.deep.include(tx2);
+      expect(outputtedTransactions).to.deep.include({
+        chain: CHAIN_NAME_2,
+        transaction: tx1,
+      });
+      expect(outputtedTransactions).to.deep.include({
+        chain: CHAIN_NAME_3,
+        transaction: tx2,
+      });
     });
 
     it('should overwrite a transactions file if it is malformed (not array)', async () => {
@@ -350,7 +411,9 @@ describe('hyperlane submit', function () {
 
       await hyperlaneSubmit({ strategyPath, transactionsPath });
       const outputtedTransactions = readYamlOrJson(outputTransactionPath);
-      expect(outputtedTransactions).to.deep.equal(transactions);
+      expect(outputtedTransactions).to.deep.equal([
+        { chain: CHAIN_NAME_2, transaction: transaction },
+      ]);
     });
   });
 });

@@ -15,7 +15,7 @@ import {
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { RadixTransactionWithMetadata } from '../utils/types.js';
 
 import { getValidatorAnnounceConfig } from './validator-announce-query.js';
 import { getCreateValidatorAnnounceTx } from './validator-announce-tx.js';
@@ -111,7 +111,7 @@ export class RadixValidatorAnnounceWriter
       RawValidatorAnnounceConfig,
       DeployedValidatorAnnounceAddress
     >,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     // ValidatorAnnounce has no mutable state - mailbox address is set at creation
     return [];
   }

@@ -1,7 +1,12 @@
 import { expect } from 'chai';
 
 import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import type { ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
+import type {
+  AnnotatedTx,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import { assert, eqAddressStarknet } from '@hyperlane-xyz/utils';
 
 import { StarknetSigner } from '../clients/signer.js';
@@ -13,7 +18,6 @@ import {
   TEST_STARKNET_CHAIN_METADATA,
 } from '../testing/constants.js';
 import { createSigner } from '../testing/utils.js';
-import { StarknetAnnotatedTx } from '../types.js';
 
 describe('2. starknet sdk mailbox e2e tests', function () {
   this.timeout(DEFAULT_E2E_TEST_TIMEOUT);
@@ -136,8 +140,9 @@ describe('2. starknet sdk mailbox e2e tests', function () {
     });
 
     expect(txs.length).to.be.greaterThan(0);
+    const genericSigner: ISigner<AnnotatedTx, TxReceipt> = signer;
     for (const tx of txs) {
-      await signer.sendAndConfirmTransaction(tx as StarknetAnnotatedTx);
+      await genericSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     const updated = await artifactManager.readMailbox(created.deployed.address);

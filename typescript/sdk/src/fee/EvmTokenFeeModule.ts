@@ -30,7 +30,7 @@ import {
 } from '../core/AbstractHyperlaneModule.js';
 import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainNameOrId } from '../types.js';
 import { normalizeConfig } from '../utils/ism.js';
 
@@ -484,7 +484,7 @@ export class EvmTokenFeeModule extends HyperlaneModule<
   async update(
     targetConfig: TokenFeeConfigInput,
     params?: Partial<TokenFeeReaderParams>,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     TokenFeeConfigInputSchema.parse(targetConfig);
 
     const actualConfig = await this.read(
@@ -538,6 +538,7 @@ export class EvmTokenFeeModule extends HyperlaneModule<
     ) {
       return [
         ...this.createQuoteSignerUpdateTxs(
+          normalizedActualConfig.owner,
           normalizedActualConfig.quoteSigners,
           normalizedTargetConfig.quoteSigners,
         ),
@@ -595,24 +596,31 @@ export class EvmTokenFeeModule extends HyperlaneModule<
           }
         }
       }
-      const removalTxs: AnnotatedEV5Transaction[] =
+      const removalTxs: EV5TransactionWithMetadata[] =
         removalDestinations.length > 0
           ? [
               {
+                chain: this.chainName,
+                sender: actualConfig.owner,
                 annotation:
                   'Clearing removed CrossCollateralRoutingFee sub-contract pointers',
-                chainId: this.chainId,
-                to: this.args.addresses.deployedFee,
-                data: CrossCollateralRoutingFee__factory.createInterface().encodeFunctionData(
-                  'setCrossCollateralRouterFeeContracts',
-                  [removalDestinations, removalRouterKeys, zeroAddresses],
-                ),
+                transaction: {
+                  chainId: this.chainId,
+                  to: this.args.addresses.deployedFee,
+                  data: CrossCollateralRoutingFee__factory.createInterface().encodeFunctionData(
+                    'setCrossCollateralRouterFeeContracts',
+                    [removalDestinations, removalRouterKeys, zeroAddresses],
+                  ),
+                },
               },
             ]
           : [];
 
       return [
-        ...(await this.updateCrossCollateralRoutingFee(merged)),
+        ...(await this.updateCrossCollateralRoutingFee(
+          merged,
+          actualConfig.owner,
+        )),
         ...removalTxs,
         ...this.createOwnershipUpdateTxs(
           normalizedActualConfig,
@@ -649,26 +657,30 @@ export class EvmTokenFeeModule extends HyperlaneModule<
       // actualConfig is authoritative here: the reader enumerates the RoutingFee
       // contract's own domains(), so orphan pointers (whose router was unenrolled before
       // the fee key was removed from target) are present and get reconciled to zero.
-      const removalTxs: AnnotatedEV5Transaction[] = [];
+      const removalTxs: EV5TransactionWithMetadata[] = [];
       for (const chainName of Object.keys(actualConfig.feeContracts ?? {})) {
         if (!(chainName in targetFeeContracts)) {
           removalTxs.push({
+            chain: this.chainName,
+            sender: actualConfig.owner,
             annotation: `Clearing removed RoutingFee destination ${chainName}`,
-            chainId: this.chainId,
-            to: this.args.addresses.deployedFee,
-            data: RoutingFee__factory.createInterface().encodeFunctionData(
-              'setFeeContract(uint32,address)',
-              [
-                this.multiProvider.getDomainId(chainName),
-                constants.AddressZero,
-              ],
-            ),
+            transaction: {
+              chainId: this.chainId,
+              to: this.args.addresses.deployedFee,
+              data: RoutingFee__factory.createInterface().encodeFunctionData(
+                'setFeeContract(uint32,address)',
+                [
+                  this.multiProvider.getDomainId(chainName),
+                  constants.AddressZero,
+                ],
+              ),
+            },
           });
         }
       }
 
       return [
-        ...(await this.updateRoutingFee(merged)),
+        ...(await this.updateRoutingFee(merged, actualConfig.owner)),
         ...removalTxs,
         ...this.createOwnershipUpdateTxs(
           normalizedActualConfig,
@@ -685,8 +697,9 @@ export class EvmTokenFeeModule extends HyperlaneModule<
 
   private async updateCrossCollateralRoutingFee(
     targetConfig: DerivedCrossCollateralRoutingFeeConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+    routingFeeOwner: Address,
+  ): Promise<EV5TransactionWithMetadata[]> {
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
     if (!targetConfig.feeContracts) return [];
 
     const currentRoutingAddress = this.args.addresses.deployedFee;
@@ -829,21 +842,28 @@ export class EvmTokenFeeModule extends HyperlaneModule<
 
     if (destinations.length > 0) {
       updateTransactions.push({
+        chain: this.chainName,
+        sender: routingFeeOwner,
         annotation: 'Updating CrossCollateralRoutingFee sub-contract pointers',
-        chainId: this.chainId,
-        to: currentRoutingAddress,
-        data: CrossCollateralRoutingFee__factory.createInterface().encodeFunctionData(
-          'setCrossCollateralRouterFeeContracts',
-          [destinations, routerKeys, newAddresses],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: currentRoutingAddress,
+          data: CrossCollateralRoutingFee__factory.createInterface().encodeFunctionData(
+            'setCrossCollateralRouterFeeContracts',
+            [destinations, routerKeys, newAddresses],
+          ),
+        },
       });
     }
 
     return updateTransactions;
   }
 
-  private async updateRoutingFee(targetConfig: DerivedRoutingFeeConfig) {
-    const updateTransactions: AnnotatedEV5Transaction[] = [];
+  private async updateRoutingFee(
+    targetConfig: DerivedRoutingFeeConfig,
+    routingFeeOwner: Address,
+  ) {
+    const updateTransactions: EV5TransactionWithMetadata[] = [];
 
     if (!targetConfig.feeContracts) return [];
     const currentRoutingAddress = this.args.addresses.deployedFee;
@@ -871,13 +891,17 @@ export class EvmTokenFeeModule extends HyperlaneModule<
         const annotation = `New sub fee contract deployed. Setting contract for ${chainName} to ${deployedSubFee}`;
         this.logger.debug(annotation);
         updateTransactions.push({
+          chain: this.chainName,
+          sender: routingFeeOwner,
           annotation: annotation,
-          chainId: this.chainId,
-          to: currentRoutingAddress,
-          data: RoutingFee__factory.createInterface().encodeFunctionData(
-            'setFeeContract(uint32,address)',
-            [this.multiProvider.getDomainId(chainName), deployedSubFee],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: currentRoutingAddress,
+            data: RoutingFee__factory.createInterface().encodeFunctionData(
+              'setFeeContract(uint32,address)',
+              [this.multiProvider.getDomainId(chainName), deployedSubFee],
+            ),
+          },
         });
       } else {
         // Update existing sub-fee contract
@@ -903,13 +927,17 @@ export class EvmTokenFeeModule extends HyperlaneModule<
           const annotation = `Sub fee contract redeployed on chain ${this.chainName}. Updating fee contract for destination ${chainName} to ${deployedSubFee}`;
           this.logger.debug(annotation);
           updateTransactions.push({
+            chain: this.chainName,
+            sender: routingFeeOwner,
             annotation: annotation,
-            chainId: this.chainId,
-            to: currentRoutingAddress,
-            data: RoutingFee__factory.createInterface().encodeFunctionData(
-              'setFeeContract(uint32,address)',
-              [this.multiProvider.getDomainId(chainName), deployedSubFee],
-            ),
+            transaction: {
+              chainId: this.chainId,
+              to: currentRoutingAddress,
+              data: RoutingFee__factory.createInterface().encodeFunctionData(
+                'setFeeContract(uint32,address)',
+                [this.multiProvider.getDomainId(chainName), deployedSubFee],
+              ),
+            },
           });
         }
       }
@@ -919,10 +947,11 @@ export class EvmTokenFeeModule extends HyperlaneModule<
   }
 
   private createQuoteSignerUpdateTxs(
+    owner: Address,
     actualSigners: string[] | undefined,
     targetSigners: string[] | undefined,
-  ): AnnotatedEV5Transaction[] {
-    const txs: AnnotatedEV5Transaction[] = [];
+  ): EV5TransactionWithMetadata[] {
+    const txs: EV5TransactionWithMetadata[] = [];
     const iface = OffchainQuotedLinearFee__factory.createInterface();
     const contractAddress = this.args.addresses.deployedFee;
 
@@ -935,19 +964,27 @@ export class EvmTokenFeeModule extends HyperlaneModule<
 
     for (const signer of difference(targetSet, actualSet)) {
       txs.push({
+        chain: this.chainName,
+        sender: owner,
         annotation: `Add quote signer ${signer}`,
-        chainId: this.chainId,
-        to: contractAddress,
-        data: iface.encodeFunctionData('addQuoteSigner', [signer]),
+        transaction: {
+          chainId: this.chainId,
+          to: contractAddress,
+          data: iface.encodeFunctionData('addQuoteSigner', [signer]),
+        },
       });
     }
 
     for (const signer of difference(actualSet, targetSet)) {
       txs.push({
+        chain: this.chainName,
+        sender: owner,
         annotation: `Remove quote signer ${signer}`,
-        chainId: this.chainId,
-        to: contractAddress,
-        data: iface.encodeFunctionData('removeQuoteSigner', [signer]),
+        transaction: {
+          chainId: this.chainId,
+          to: contractAddress,
+          data: iface.encodeFunctionData('removeQuoteSigner', [signer]),
+        },
       });
     }
 
@@ -957,13 +994,14 @@ export class EvmTokenFeeModule extends HyperlaneModule<
   private createOwnershipUpdateTxs(
     actualConfig: TokenFeeConfig,
     expectedConfig: TokenFeeConfig,
-  ): AnnotatedEV5Transaction[] {
-    return transferOwnershipTransactions(
-      this.multiProvider.getEvmChainId(this.args.chain),
-      this.args.addresses.deployedFee,
-      actualConfig,
-      expectedConfig,
-      `${expectedConfig.type} Warp Route`,
-    );
+  ): EV5TransactionWithMetadata[] {
+    return transferOwnershipTransactions({
+      chain: this.chainName,
+      chainId: this.multiProvider.getEvmChainId(this.args.chain),
+      contract: this.args.addresses.deployedFee,
+      actual: actualConfig,
+      expected: expectedConfig,
+      label: `${expectedConfig.type} Warp Route`,
+    });
   }
 }

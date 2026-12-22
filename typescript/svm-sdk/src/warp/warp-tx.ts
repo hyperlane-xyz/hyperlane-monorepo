@@ -44,10 +44,10 @@ import {
 } from '../instructions/utils.js';
 
 import type {
-  AnnotatedSvmTransaction,
   SvmInstruction,
   SvmReceipt,
   SvmRpc,
+  SvmTransactionWithMetadata,
 } from '../types.js';
 
 import { routerHexToBytes } from './warp-query.js';
@@ -310,8 +310,8 @@ export async function buildFundAtaPayerInstruction(
 
 /**
  * Diffs current vs expected config and returns the minimal set of annotated
- * update transactions needed to reconcile them, batched to stay within
- * Solana's 1232-byte transaction size limit.
+ * update transactions needed to reconcile them on `chain`, batched to stay
+ * within Solana's 1232-byte transaction size limit.
  *
  * Transaction grouping:
  *   1. ISM + IGP hook changes (combined, both are small)
@@ -323,6 +323,7 @@ export async function buildFundAtaPayerInstruction(
  *                e.g. "native token <programId>"
  */
 export async function computeWarpTokenUpdateInstructions(
+  chain: string,
   current: RawWarpArtifactConfig,
   expected: RawWarpArtifactConfig,
   programId: Address,
@@ -332,8 +333,8 @@ export async function computeWarpTokenUpdateInstructions(
   feeSalt: Uint8Array = DEFAULT_FEE_SALT,
   currentOnChainFeeConfig?: TokenFeeConfig,
   upgradingToVersion?: string,
-): Promise<AnnotatedSvmTransaction[]> {
-  const txs: AnnotatedSvmTransaction[] = [];
+): Promise<SvmTransactionWithMetadata[]> {
+  const txs: SvmTransactionWithMetadata[] = [];
 
   // 1. ISM + IGP hook — combined into a single tx (both are small instructions)
   const configInstructions: SvmInstruction[] = [];
@@ -381,9 +382,13 @@ export async function computeWarpTokenUpdateInstructions(
 
   if (configInstructions.length > 0) {
     txs.push({
-      feePayer: ownerAddress,
-      instructions: configInstructions,
+      chain,
+      sender: ownerAddress,
       annotation: `Update ${label}: ISM/hook config`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: configInstructions,
+      },
     });
   }
 
@@ -429,30 +434,38 @@ export async function computeWarpTokenUpdateInstructions(
       );
 
       txs.push({
+        chain,
+        sender: ownerAddress,
+        annotation: `Update ${label}: set fee config`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            await getTokenSetFeeConfigInstruction(
+              programId,
+              ownerAddress,
+              parseAddress(current.mailbox),
+              expectedFeeConfig,
+            ),
+          ],
+        },
+      });
+    }
+  } else if (currentOnChainFeeConfig) {
+    txs.push({
+      chain,
+      sender: ownerAddress,
+      annotation: `Update ${label}: remove fee config`,
+      transaction: {
         feePayer: ownerAddress,
         instructions: [
           await getTokenSetFeeConfigInstruction(
             programId,
             ownerAddress,
             parseAddress(current.mailbox),
-            expectedFeeConfig,
+            null,
           ),
         ],
-        annotation: `Update ${label}: set fee config`,
-      });
-    }
-  } else if (currentOnChainFeeConfig) {
-    txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenSetFeeConfigInstruction(
-          programId,
-          ownerAddress,
-          parseAddress(current.mailbox),
-          null,
-        ),
-      ],
-      annotation: `Update ${label}: remove fee config`,
+      },
     });
   }
 
@@ -478,15 +491,19 @@ export async function computeWarpTokenUpdateInstructions(
     const batch = diff.toUnenroll.slice(i, i + MAX_ROUTERS_PER_TX);
     const batchNum = i / MAX_ROUTERS_PER_TX + 1;
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenEnrollRemoteRoutersInstruction(
-          programId,
-          ownerAddress,
-          batch.map((domain) => ({ domain, router: null })),
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Update ${label}: unenroll routers${unenrollRouterBatches > 1 ? ` (${batchNum}/${unenrollRouterBatches})` : ''}`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getTokenEnrollRemoteRoutersInstruction(
+            programId,
+            ownerAddress,
+            batch.map((domain) => ({ domain, router: null })),
+          ),
+        ],
+      },
     });
   }
 
@@ -497,15 +514,19 @@ export async function computeWarpTokenUpdateInstructions(
     const batch = diff.toUnenroll.slice(i, i + MAX_GAS_CONFIGS_PER_TX);
     const batchNum = i / MAX_GAS_CONFIGS_PER_TX + 1;
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenSetDestinationGasConfigsInstruction(
-          programId,
-          ownerAddress,
-          batch.map((domain) => ({ domain, gas: null })),
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Update ${label}: unenroll gas configs${unenrollGasBatches > 1 ? ` (${batchNum}/${unenrollGasBatches})` : ''}`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getTokenSetDestinationGasConfigsInstruction(
+            programId,
+            ownerAddress,
+            batch.map((domain) => ({ domain, gas: null })),
+          ),
+        ],
+      },
     });
   }
 
@@ -516,18 +537,22 @@ export async function computeWarpTokenUpdateInstructions(
     const batch = diff.toEnroll.slice(i, i + MAX_ROUTERS_PER_TX);
     const batchNum = i / MAX_ROUTERS_PER_TX + 1;
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenEnrollRemoteRoutersInstruction(
-          programId,
-          ownerAddress,
-          batch.map((e) => ({
-            domain: e.domainId,
-            router: routerHexToBytes(e.routerAddress),
-          })),
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Update ${label}: enroll routers${enrollRouterBatches > 1 ? ` (${batchNum}/${enrollRouterBatches})` : ''}`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getTokenEnrollRemoteRoutersInstruction(
+            programId,
+            ownerAddress,
+            batch.map((e) => ({
+              domain: e.domainId,
+              router: routerHexToBytes(e.routerAddress),
+            })),
+          ),
+        ],
+      },
     });
   }
 
@@ -538,18 +563,22 @@ export async function computeWarpTokenUpdateInstructions(
     const batch = diff.toEnroll.slice(i, i + MAX_GAS_CONFIGS_PER_TX);
     const batchNum = i / MAX_GAS_CONFIGS_PER_TX + 1;
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenSetDestinationGasConfigsInstruction(
-          programId,
-          ownerAddress,
-          batch.map((e) => ({
-            domain: e.domainId,
-            gas: BigInt(e.gas),
-          })),
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Update ${label}: enroll gas configs${enrollGasBatches > 1 ? ` (${batchNum}/${enrollGasBatches})` : ''}`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getTokenSetDestinationGasConfigsInstruction(
+            programId,
+            ownerAddress,
+            batch.map((e) => ({
+              domain: e.domainId,
+              gas: BigInt(e.gas),
+            })),
+          ),
+        ],
+      },
     });
   }
 
@@ -559,15 +588,19 @@ export async function computeWarpTokenUpdateInstructions(
   // 4. Ownership change — own tx
   if (!eqOptionalAddress(current.owner, expected.owner, eqAddressSol)) {
     txs.push({
-      feePayer: ownerAddress,
-      instructions: [
-        await getTokenTransferOwnershipInstruction(
-          programId,
-          ownerAddress,
-          expectedOwnerAddress ? parseAddress(expectedOwnerAddress) : null,
-        ),
-      ],
+      chain,
+      sender: ownerAddress,
       annotation: `Update ${label}: transfer ownership`,
+      transaction: {
+        feePayer: ownerAddress,
+        instructions: [
+          await getTokenTransferOwnershipInstruction(
+            programId,
+            ownerAddress,
+            expectedOwnerAddress ? parseAddress(expectedOwnerAddress) : null,
+          ),
+        ],
+      },
     });
   }
 
@@ -586,15 +619,19 @@ export async function computeWarpTokenUpdateInstructions(
     )
   ) {
     txs.push({
-      feePayer: currentUpgradeAuthority,
-      instructions: [
-        await getSetUpgradeAuthorityInstruction(
-          programId,
-          currentUpgradeAuthority,
-          expectedOwnerAddress ? parseAddress(expectedOwnerAddress) : null,
-        ),
-      ],
+      chain,
+      sender: currentUpgradeAuthority,
       annotation: `Update ${label}: ${expectedOwnerAddress ? 'transfer' : 'renounce'} upgrade authority`,
+      transaction: {
+        feePayer: currentUpgradeAuthority,
+        instructions: [
+          await getSetUpgradeAuthorityInstruction(
+            programId,
+            currentUpgradeAuthority,
+            expectedOwnerAddress ? parseAddress(expectedOwnerAddress) : null,
+          ),
+        ],
+      },
     });
   }
 

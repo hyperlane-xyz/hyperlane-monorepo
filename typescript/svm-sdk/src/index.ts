@@ -11,6 +11,7 @@ export type {
   SvmTransaction as SealevelTransaction,
   SvmReceipt as SealevelReceipt,
   AnnotatedSvmTransaction as AnnotatedSealevelTransaction,
+  SvmTransactionWithMetadata as SealevelTransactionWithMetadata,
   SvmProgramTarget as SealevelProgramTarget,
   SvmDeployedIsm as SealevelDeployedIsm,
   SvmDeployedHook as SealevelDeployedHook,

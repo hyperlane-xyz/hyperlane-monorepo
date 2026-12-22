@@ -15,7 +15,7 @@ import {
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import { type CosmosTransactionWithMetadata } from '../utils/types.js';
 
 import {
   type CosmosIsmQueryClient,
@@ -108,7 +108,7 @@ export class CosmosMessageIdMultisigIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<MultisigIsmConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     // Multisig ISMs are immutable.
     // To change configuration, a new ISM must be deployed
     return [];
@@ -196,7 +196,7 @@ export class CosmosMerkleRootMultisigIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<MultisigIsmConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     // Multisig ISMs are immutable.
     // To change configuration, a new ISM must be deployed
     return [];

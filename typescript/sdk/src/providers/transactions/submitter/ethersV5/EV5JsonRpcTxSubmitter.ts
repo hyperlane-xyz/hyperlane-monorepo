@@ -5,7 +5,7 @@ import { Logger } from 'pino';
 import { assert, formatError, rootLogger } from '@hyperlane-xyz/utils';
 
 import { MultiProvider } from '../../../MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../../../ProviderType.js';
+import { EV5TransactionWithMetadata } from '../../../ProviderType.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
 
 import { EV5TxSubmitterInterface } from './EV5TxSubmitterInterface.js';
@@ -43,18 +43,21 @@ export class EV5JsonRpcTxSubmitter implements EV5TxSubmitterInterface {
   ) {}
 
   public async submit(
-    ...txs: AnnotatedEV5Transaction[]
+    ...txs: EV5TransactionWithMetadata[]
   ): Promise<TransactionReceipt[]> {
     const receipts: TransactionReceipt[] = [];
     const submittedTransactions: EV5SubmittedTransaction[] = [];
     const submitterChainId = this.multiProvider.getChainId(this.props.chain);
 
     // Validate the entire batch before the first irreversible broadcast.
-    for (const tx of txs) {
-      assert(tx.chainId, 'Invalid PopulatedTransaction: Missing chainId field');
+    for (const { transaction } of txs) {
       assert(
-        tx.chainId === submitterChainId,
-        `Transaction chainId ${tx.chainId} does not match submitter chainId ${submitterChainId}`,
+        transaction.chainId,
+        'Invalid PopulatedTransaction: Missing chainId field',
+      );
+      assert(
+        transaction.chainId === submitterChainId,
+        `Transaction chainId ${transaction.chainId} does not match submitter chainId ${submitterChainId}`,
       );
     }
 
@@ -66,14 +69,13 @@ export class EV5JsonRpcTxSubmitter implements EV5TxSubmitterInterface {
       : this.multiProvider.getSigner(this.props.chain);
     const signerAddress = await signer.getAddress();
 
-    for (const tx of txs) {
+    for (const { annotation, transaction } of txs) {
       try {
-        const { annotation, ...populatedTx } = tx;
         if (annotation) this.logger.info(annotation);
 
         const txRequest = await this.multiProvider.prepareTx(
           this.props.chain,
-          populatedTx,
+          transaction,
           signerAddress,
         );
         const response = await signer.sendTransaction(txRequest);

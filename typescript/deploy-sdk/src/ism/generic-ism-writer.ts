@@ -15,7 +15,11 @@ import {
   IRawIsmArtifactManager,
   IsmArtifactConfig,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import { assert } from '@hyperlane-xyz/utils';
 
 import { IsmReader, createIsmArtifactManagerContext } from './generic-ism.js';
@@ -121,7 +125,9 @@ export class IsmWriter
    * @param artifact The desired ISM state (must include deployed address)
    * @returns Array of transactions needed to perform the update
    */
-  async update(artifact: DeployedIsmArtifact): Promise<AnnotatedTx[]> {
+  async update(
+    artifact: DeployedIsmArtifact,
+  ): Promise<TransactionWithMetadata[]> {
     const { artifactState, config, deployed } = artifact;
     assert(
       config.type !== AltVM.IsmType.AGGREGATION &&

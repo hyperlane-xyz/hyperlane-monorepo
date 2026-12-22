@@ -3,9 +3,9 @@ import { basename, dirname, join } from 'path';
 import yargs from 'yargs';
 
 import {
-  AnnotatedEV5Transaction,
   ChainName,
   EV5GnosisSafeTxBuilder,
+  EV5TransactionWithMetadata,
   getSafe,
 } from '@hyperlane-xyz/sdk';
 import { assert, rootLogger } from '@hyperlane-xyz/utils';
@@ -245,11 +245,15 @@ async function main() {
     }
 
     const chainId = multiProvider.getEvmChainId(chain);
-    const ev5Txs: AnnotatedEV5Transaction[] = transactions.map((call) => ({
-      to: call.to,
-      data: call.data,
-      value: call.value,
-      chainId,
+    const ev5Txs: EV5TransactionWithMetadata[] = transactions.map((call) => ({
+      chain,
+      sender: safeAddress,
+      transaction: {
+        to: call.to,
+        data: call.data,
+        value: call.value,
+        chainId,
+      },
     }));
     const batch = await builder.submit(...ev5Txs);
 

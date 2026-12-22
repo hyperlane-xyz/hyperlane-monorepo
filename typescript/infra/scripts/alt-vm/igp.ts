@@ -237,7 +237,9 @@ async function main() {
           `Using file submitter. Transactions will be written to ${filesubmitter}`,
         );
         let json = await Promise.all(
-          transactions.map((x) => signer.transactionToPrintableJson(x)),
+          transactions.map((x) =>
+            signer.transactionToPrintableJson(x.transaction),
+          ),
         );
         const file = `${filesubmitter}/igp-update-${chain}.json`;
         const dir = filesubmitter;

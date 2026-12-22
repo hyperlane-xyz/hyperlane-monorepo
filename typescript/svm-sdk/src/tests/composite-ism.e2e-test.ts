@@ -7,6 +7,7 @@ import {
 import { expect } from 'chai';
 import { before, describe, it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { IsmType } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -32,7 +33,11 @@ import { SvmIsmArtifactManager } from '../ism/ism-artifact-manager.js';
 import { createRpc } from '../rpc.js';
 import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
 import { airdropSol } from '../testing/setup.js';
-import type { AnnotatedSvmTransaction, SvmDeployedIsm } from '../types.js';
+import type {
+  AnnotatedSvmTransaction,
+  SvmDeployedIsm,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 const TEST_PRIVATE_KEY =
   '0x0000000000000000000000000000000000000000000000000000000000000001';
@@ -46,10 +51,10 @@ const ALT_OWNER_PRIVATE_KEY =
  * without the instruction itself changing.
  */
 function txHasInstructionKind(
-  tx: AnnotatedSvmTransaction,
+  tx: SvmTransactionWithMetadata,
   kind: CompositeIsmInstructionKind,
 ): boolean {
-  return tx.instructions.some(
+  return tx.transaction.instructions.some(
     (ix) => decodeCompositeIsmInstructionKind(ix.data) === kind,
   );
 }
@@ -180,7 +185,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       const txs = await writer.update(expected);
       expect(txs).to.have.length.greaterThan(0);
       for (const tx of txs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const after = await writer.read(programId);
@@ -325,7 +330,7 @@ describe('SVM Composite ISM E2E Tests', function () {
         deployed: current.deployed,
       });
       for (const tx of handoverTxs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
       const handedOver = await writer.read(programId);
       expect(handedOver.config.owner).to.equal(altOwner);
@@ -370,7 +375,7 @@ describe('SVM Composite ISM E2E Tests', function () {
         deployed: current.deployed,
       });
       for (const tx of restoreTxs) {
-        await altOwnerSigner.send(tx);
+        await altOwnerSigner.send(tx.transaction);
       }
       const restored = await writer.read(programId);
       expect(restored.config.owner).to.equal(signer.signer.address);
@@ -406,7 +411,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       const txs = await writer.update(expected);
       expect(txs).to.have.length.greaterThan(0);
       for (const tx of txs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const after = await writer.read(programId);
@@ -421,15 +426,19 @@ describe('SVM Composite ISM E2E Tests', function () {
       });
       expect(restoreTxs).to.have.length.greaterThan(0);
       for (const tx of restoreTxs) {
-        expect(tx.feePayer).to.equal(altOwnerSigner.signer.address);
-        for (const ix of tx.instructions) {
+        assertTransactionMetadata(tx, {
+          chain: TEST_SVM_CHAIN_METADATA.name,
+          sender: altOwnerSigner.signer.address,
+        });
+        expect(tx.transaction.feePayer).to.equal(altOwnerSigner.signer.address);
+        for (const ix of tx.transaction.instructions) {
           const [ownerMeta] = ix.accounts ?? [];
           expect(ownerMeta).to.deep.equal({
             address: altOwnerSigner.signer.address,
             role: AccountRole.WRITABLE_SIGNER,
           });
         }
-        await altOwnerSigner.send(tx);
+        await altOwnerSigner.send(tx.transaction);
       }
 
       const restored = await writer.read(programId);
@@ -479,7 +488,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       });
       expect(txs).to.have.length.greaterThan(1);
       for (const tx of txs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const after = await writer.read(localProgramId);
@@ -512,7 +521,9 @@ describe('SVM Composite ISM E2E Tests', function () {
         deployed: after.deployed,
       });
       const instructionKinds = ownerTxs.flatMap((tx) =>
-        tx.instructions.map((ix) => decodeCompositeIsmInstructionKind(ix.data)),
+        tx.transaction.instructions.map((ix) =>
+          decodeCompositeIsmInstructionKind(ix.data),
+        ),
       );
       expect(instructionKinds).to.have.members([
         CompositeIsmInstructionKind.UpdateConfig,
@@ -521,15 +532,19 @@ describe('SVM Composite ISM E2E Tests', function () {
         CompositeIsmInstructionKind.TransferOwnership,
       ]);
       for (const tx of ownerTxs) {
-        expect(tx.feePayer).to.equal(altOwnerSigner.signer.address);
-        for (const ix of tx.instructions) {
+        assertTransactionMetadata(tx, {
+          chain: TEST_SVM_CHAIN_METADATA.name,
+          sender: altOwnerSigner.signer.address,
+        });
+        expect(tx.transaction.feePayer).to.equal(altOwnerSigner.signer.address);
+        for (const ix of tx.transaction.instructions) {
           const [ownerMeta] = ix.accounts ?? [];
           expect(ownerMeta).to.deep.equal({
             address: altOwnerSigner.signer.address,
             role: AccountRole.WRITABLE_SIGNER,
           });
         }
-        await altOwnerSigner.send(tx);
+        await altOwnerSigner.send(tx.transaction);
       }
 
       const final = await writer.read(localProgramId);
@@ -585,7 +600,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       const txs = await writer.update({ ...current, config });
       expect(txs).to.have.length.greaterThan(0);
       for (const tx of txs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const afterSet = await writer.read(programId);
@@ -614,7 +629,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       });
       expect(diffTxs).to.have.length.greaterThan(0);
       for (const tx of diffTxs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const afterDiff = await writer.read(programId);
@@ -683,7 +698,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       });
       expect(txs).to.have.length.greaterThan(0);
       for (const tx of txs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const after = await writer.read(localProgramId);
@@ -748,7 +763,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       assert(removeDomainTx, 'expected a RemoveCompositeIsmDomain transaction');
       for (const tx of txs) {
         if (tx === removeDomainTx) continue;
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const afterPartial = await writer.read(localProgramId);
@@ -773,7 +788,7 @@ describe('SVM Composite ISM E2E Tests', function () {
         },
       });
       for (const tx of backToRoutingTxs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const final = await writer.read(localProgramId);
@@ -827,7 +842,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       assert(removeDomainTx, 'expected a RemoveCompositeIsmDomain transaction');
       for (const tx of toNonRoutingTxs) {
         if (tx === removeDomainTx) continue;
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const nonRoutingState = await writer.read(localProgramId);
@@ -869,7 +884,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       expect(Math.max(...domainTxIndices)).to.be.lessThan(rootTxIndex);
 
       for (const tx of activateTxs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const final = await writer.read(localProgramId);
@@ -923,7 +938,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       assert(removeDomainTx, 'expected a RemoveCompositeIsmDomain transaction');
       for (const tx of toNonRoutingTxs) {
         if (tx === removeDomainTx) continue;
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const nonRoutingState = await writer.read(localProgramId);
@@ -967,7 +982,7 @@ describe('SVM Composite ISM E2E Tests', function () {
       expect(Math.max(...domainTxIndices)).to.be.lessThan(rootTxIndex);
 
       for (const tx of activateTxs) {
-        await signer.send(tx);
+        await signer.send(tx.transaction);
       }
 
       const final = await writer.read(localProgramId);

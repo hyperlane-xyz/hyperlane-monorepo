@@ -1,4 +1,8 @@
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import type { ContractType } from '@hyperlane-xyz/starknet-core/runtime';
 import {
   Call,
@@ -11,7 +15,7 @@ export type StarknetInvokeCall = Omit<Call, 'calldata'> & {
   calldata: RawArgsArray;
 };
 
-export type StarknetInvokeTx = AnnotatedTx & {
+export type StarknetInvokeTransaction = {
   kind: 'invoke';
   contractAddress: Call['contractAddress'];
   entrypoint: Call['entrypoint'];
@@ -19,14 +23,25 @@ export type StarknetInvokeTx = AnnotatedTx & {
   calls?: StarknetInvokeCall[];
 };
 
-export type StarknetDeployTx = AnnotatedTx & {
+export type StarknetDeployTransaction = {
   kind: 'deploy';
   contractName: string;
   contractType?: ContractType;
   constructorArgs: RawArgs;
 };
 
+export type StarknetTransaction =
+  | StarknetInvokeTransaction
+  | StarknetDeployTransaction;
+
+export type StarknetInvokeTx = AnnotatedTx & StarknetInvokeTransaction;
+
+export type StarknetDeployTx = AnnotatedTx & StarknetDeployTransaction;
+
 export type StarknetAnnotatedTx = StarknetInvokeTx | StarknetDeployTx;
+
+export type StarknetTransactionWithMetadata =
+  TransactionWithMetadata<StarknetTransaction>;
 
 /**
  * Chain-scoped data passed as the first constructor parameter of writers.

@@ -188,12 +188,12 @@ describe('routing multisig ISM updates wrapped in a Squads proposal', () => {
         deployed: { address: ISM_PROGRAM },
       });
 
-      expect(txs.flatMap((tx) => tx.instructions)).to.have.length(
+      expect(txs.flatMap((tx) => tx.transaction.instructions)).to.have.length(
         c.domainCount,
       );
       for (const tx of txs) {
         const inner = buildInstructionsFromPrintable(
-          tx.instructions.map((ix) => {
+          tx.transaction.instructions.map((ix) => {
             assert(ix.accounts, 'instruction must list accounts');
             assert(ix.data, 'instruction must carry data');
             return {

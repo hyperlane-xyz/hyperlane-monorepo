@@ -1,8 +1,9 @@
 import { createHookWriter } from '@hyperlane-xyz/deploy-sdk';
+import { type ProtocolType } from '@hyperlane-xyz/provider-sdk';
 import {
   EvmHookModule,
   type HookConfig,
-  type TypedAnnotatedTransaction,
+  type ProtocolTransactionWithMetadata,
   altVmChainLookup,
   extractIsmAndHookFactoryAddresses,
 } from '@hyperlane-xyz/sdk';
@@ -92,9 +93,7 @@ export async function runHookApply({
   });
 
   logGray(`Submitting ${transactions.length} hook update transactions...`);
-  // CAST: the TxSubmitterBuilder.submit signature is overly narrow for the
-  // unified TypedAnnotatedTransaction shape; warp apply does the same cast.
-  await submitter.submit(...(transactions as any[]));
+  await submitter.submit(...transactions);
   logGreen(`Hook config updated on ${chain}.`);
 }
 
@@ -110,7 +109,10 @@ async function generateEvmHookUpdateTxs({
   address: Address;
   hookConfig: Exclude<HookConfig, string>;
   chainAddresses: Record<string, string>;
-}): Promise<{ address: Address; transactions: TypedAnnotatedTransaction[] }> {
+}): Promise<{
+  address: Address;
+  transactions: ProtocolTransactionWithMetadata<ProtocolType>[];
+}> {
   const { multiProvider } = context;
 
   assert(
@@ -151,7 +153,10 @@ async function generateNonEvmHookUpdateTxs({
   address: Address;
   hookConfig: Exclude<HookConfig, string>;
   chainAddresses: Record<string, string>;
-}): Promise<{ address: Address; transactions: TypedAnnotatedTransaction[] }> {
+}): Promise<{
+  address: Address;
+  transactions: ProtocolTransactionWithMetadata<ProtocolType>[];
+}> {
   const { multiProvider, altVmSigners } = context;
 
   const signer = mustGet(altVmSigners, chain);

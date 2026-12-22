@@ -402,9 +402,9 @@ Stop the background task noted in 9a per `/stop-http-registry`. Always stop it, 
 
 ### 9e: Fork-Simulate-Verify Before Shipping (mandatory)
 
-The customer tx files are **pending multisig execution** (the customer signs later), so validate them up front per the `/warp-verify-onchain-config` contract's **Mode B** before handing them off. **If the customer files are a single flat EVM tx file**, invoke `/warp-route-check` with the warp route ID + that file: it forks each chain, impersonates the customer's Safe / ICA owners, replays the batch calldata from those addresses, self-relays ICA messages, and runs `hyperlane warp check` on the fork against the target deploy.yaml. Otherwise, take the **UNSUPPORTED** path in the outcomes below — do not invoke it on a format it can't consume.
+The customer tx files are **pending multisig execution** (the customer signs later), so validate them up front per the `/warp-verify-onchain-config` contract's **Mode B** before handing them off. **If the customer files are a single EVM transactions file** (an array of raw transactions and/or `{chain, sender?, annotation?, transaction}` entries), invoke `/warp-route-check` with the warp route ID + that file: it forks each chain, impersonates the customer's Safe / ICA owners, replays the batch calldata from those addresses, self-relays ICA messages, and runs `hyperlane warp check` on the fork against the target deploy.yaml. Otherwise, take the **UNSUPPORTED** path in the outcomes below — do not invoke it on a format it can't consume.
 
-**Fail-closed caveat:** per `/warp-verify-onchain-config`, `/warp-route-check` today only consumes a **single flat EVM transactions file** — not a receipts directory, a Safe-object batch, or an SVM batch. An extension whose customer files are a directory / Safe-object / SVM batch **cannot** be fork-verified by the current implementation: do NOT report it fork-verified — surface the files for manual verification and rely on the post-execution registry-PR CI, until the part-2 warp-route-check rework. Only a single-file EVM batch is fork-authoritative today.
+**Fail-closed caveat:** per `/warp-verify-onchain-config`, `/warp-route-check` today only consumes a **single EVM transactions file** (an array of raw transactions and/or `{chain, sender?, annotation?, transaction}` entries) — not a receipts directory, a Safe-object batch, or an SVM batch. An extension whose customer files are a directory / Safe-object / SVM batch **cannot** be fork-verified by the current implementation: do NOT report it fork-verified — surface the files for manual verification and rely on the post-execution registry-PR CI, until the part-2 warp-route-check rework. Only a single-file EVM batch is fork-authoritative today.
 
 - **PASS** (EVM single-file fork check ran clean) → proceed to Step 10 and ship the files.
 - **FAIL** → do NOT ship: the batch would leave the route misconfigured once signed. Surface the violations, fix the deploy.yaml / strategy, and re-run Step 9.
@@ -428,7 +428,7 @@ For `gnosisSafeTxBuilder`: the output JSON is a Safe Transaction Builder batch i
 
 For `interchainAccount` submitter: generates **one separate Safe TX Builder JSON per destination chain**, all with `chainId: "1"` (all destined for the ethereum Safe). The customer must import and execute each file separately — they are NOT combined into one file.
 
-For `file` submitter: raw transaction JSON for that chain.
+For `file` submitter: a JSON array of `{chain, sender?, annotation?, transaction}` entries for that chain, where `transaction` is the unsigned transaction.
 
 **New chain receipt file is NOT for the customer**: The `<new-chain>-jsonRpc-*.json` file contains transactions that were already executed directly by the deployer key during `warp apply` (e.g. setting destination gas on the new contract). Do NOT send this to the customer.
 
@@ -531,7 +531,7 @@ Show the user the PR URL.
 - `gnosisSafeTxBuilder` output is importable to Gnosis Safe UI: Apps → Transaction Builder → "Import".
 - `interchainAccount` submitter generates **one file per destination chain** (all `chainId: "1"`, all for the ethereum Safe) — NOT a single bundled file.
 - If the customer has an `apiKey` for the Safe (from the strategy yaml pattern in nexus-strategy.yaml), ask if they need it included.
-- The `file` submitter for Sealevel chains writes raw transactions — the customer executes these with their Solana CLI or tooling.
+- The `file` submitter for Sealevel chains writes `{chain, sender?, annotation?, transaction}` entries whose `transaction` is the unsigned, printable Solana transaction — the customer signs and executes these with their Solana CLI or tooling.
 - After this skill, run `/warp-deploy-register-route` once the registry PR is merged to update warpIds.ts and agent config.
 - **`warp apply` re-runs corrupt deploy.yaml owners (bug, fixed in monorepo):** `runWarpRouteApply` previously set ALL chain owners to the deployer in `intermediateOwnerConfig` and wrote that back to the registry — meaning a second run would generate `transferOwnership(deployer)` for every existing chain. The fix scopes this override to new chains only. If working with an older CLI, always check for unexpected `transferOwnership` calls after running (see Step 9c).
 - **Multi-RPC failure modes on the new-chain deploy:** a stale-gas OOG on `initialize`, or a confirmation-timeout on a tx that already landed (`status: 1`), are read-after-write / short-confirmation-budget artifacts, not real failures. Apply the same cushions a fresh deploy uses — pin a single premium RPC for opstack/multi-RPC chains, and/or raise `estimateBlockTime` in the local registry metadata for short-block chains (ethereum, bsc, tron), then restore per the cleanup gate. Full mechanism in `/warp-deploy-init-route` §8c.

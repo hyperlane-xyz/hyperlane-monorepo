@@ -35,11 +35,11 @@ don't hold the authority's key.
 
 ## Input Parameters
 
-| Parameter       | Required | Description                                                                                                                                                   |
-| --------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `warp_route_id` | Yes      | The warp route ID being changed, e.g. `SOL/solanamainnet-...`.                                                                                                |
-| `svm_txs`       | Yes      | The governance transactions to replay, as a `PrintableSvmTransaction[]` file — the output of `warp apply --submitter file`, or a Squads export in that shape. |
-| `target_config` | Yes      | The desired config to check against — usually a hyperlane-registry PR branch. Serve it via the local HTTP registry.                                           |
+| Parameter       | Required | Description                                                                                                                                                                                                  |
+| --------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `warp_route_id` | Yes      | The warp route ID being changed, e.g. `SOL/solanamainnet-...`.                                                                                                                                               |
+| `svm_txs`       | Yes      | The governance transactions to replay — the output of `warp apply --submitter file` (`{ chain, sender?, annotation?, transaction }` entries), or a `PrintableSvmTransaction[]` file such as a Squads export. |
+| `target_config` | Yes      | The desired config to check against — usually a hyperlane-registry PR branch. Serve it via the local HTTP registry.                                                                                          |
 
 ## Prerequisites
 
@@ -59,7 +59,7 @@ don't hold the authority's key.
 
 ## Instructions
 
-### Step 1 — Produce the transactions to replay (`PrintableSvmTransaction[]`)
+### Step 1 — Produce the transactions to replay
 
 If you don't already have the tx file, generate it with `warp apply` and the **file
 submitter**, which writes the governance txs (as base58 wire transactions) to a file
@@ -80,9 +80,11 @@ cd $MONOREPO_ROOT && pnpm -C typescript/cli exec tsx cli.ts warp apply \
   --strategy $WORK/strategy.yaml
 ```
 
-The result is `$WORK/svm-txs.json` — a flat `PrintableSvmTransaction[]` array (each
-element carries `transaction_base58`, and optionally `waitForSlotAdvance`). A Squads
-proposal export in the same shape works too.
+The result is `$WORK/svm-txs.json` — an array of `{ chain, sender?, annotation?,
+transaction }` entries whose `transaction` is a `PrintableSvmTransaction` (carrying
+`transaction_base58`, and optionally `waitForSlotAdvance`). A flat
+`PrintableSvmTransaction[]` array (older files, or a Squads proposal export in that
+shape) works too.
 
 ### Step 2 — Build the fork-config
 

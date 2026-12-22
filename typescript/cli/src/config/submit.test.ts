@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { BigNumber, Wallet, providers } from 'ethers';
-import { mkdtempSync, readdirSync, rmSync } from 'fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import sinon from 'sinon';
@@ -8,14 +8,17 @@ import sinon from 'sinon';
 import {
   EV5JsonRpcSubmissionError,
   EV5JsonRpcTxSubmitter,
+  type EV5TransactionWithMetadata,
   MultiProvider,
   testChainMetadata,
   testSealevelChain,
 } from '@hyperlane-xyz/sdk';
 
+import { EV5FileSubmitter } from '../submitters/EV5FileSubmitter.js';
 import { readYamlOrJson } from '../utils/files.js';
 
 import {
+  getTransactions,
   prepareExternalSubmission,
   runExternalSubmit,
   validateExternalTransactions,
@@ -29,6 +32,11 @@ describe('external submission', () => {
     from: signer.address,
     to: Wallet.createRandom().address,
     data: '0x12345678',
+  };
+  const txWithMetadata: EV5TransactionWithMetadata = {
+    chain: 'test1',
+    sender: undefined,
+    transaction: tx,
   };
 
   let multiProvider: MultiProvider;
@@ -64,7 +72,7 @@ describe('external submission', () => {
       const plans = await prepareExternalSubmission({
         context: { multiProvider },
         signer,
-        transactions: [tx],
+        transactions: [txWithMetadata],
       });
 
       expect(plans).to.have.length(1);
@@ -78,9 +86,13 @@ describe('external submission', () => {
         signer,
         transactions: [
           {
-            ...tx,
-            gasLimit: BigNumber.from(30_000),
-            maxFeePerGas: BigNumber.from(5),
+            chain: 'test1',
+            sender: undefined,
+            transaction: {
+              ...tx,
+              gasLimit: BigNumber.from(30_000),
+              maxFeePerGas: BigNumber.from(5),
+            },
           },
         ],
       });
@@ -94,7 +106,14 @@ describe('external submission', () => {
         await prepareExternalSubmission({
           context: { multiProvider },
           signer,
-          transactions: [tx, { ...tx, from: Wallet.createRandom().address }],
+          transactions: [
+            txWithMetadata,
+            {
+              chain: 'test1',
+              sender: undefined,
+              transaction: { ...tx, from: Wallet.createRandom().address },
+            },
+          ],
         });
       } catch (caught) {
         error = caught instanceof Error ? caught : new Error(String(caught));
@@ -115,7 +134,16 @@ describe('external submission', () => {
         await prepareExternalSubmission({
           context: { multiProvider: nonEvmMultiProvider },
           signer,
-          transactions: [{ ...tx, chainId: Number(testSealevelChain.chainId) }],
+          transactions: [
+            {
+              chain: testSealevelChain.name,
+              sender: undefined,
+              transaction: {
+                ...tx,
+                chainId: Number(testSealevelChain.chainId),
+              },
+            },
+          ],
         });
       } catch (caught) {
         error = caught instanceof Error ? caught : new Error(String(caught));
@@ -134,7 +162,7 @@ describe('external submission', () => {
         await prepareExternalSubmission({
           context: { multiProvider },
           signer,
-          transactions: [tx],
+          transactions: [txWithMetadata],
         });
       } catch (caught) {
         error = caught instanceof Error ? caught : new Error(String(caught));
@@ -253,41 +281,295 @@ describe('external submission', () => {
 
   describe('validateExternalTransactions', () => {
     it('normalizes supported numeric and access-list fields', () => {
-      const [validated] = validateExternalTransactions([
-        {
-          ...tx,
-          accessList: {
-            [Wallet.createRandom().address]: [`0x${'00'.repeat(32)}`],
+      const [validated] = validateExternalTransactions(
+        [
+          {
+            ...tx,
+            accessList: {
+              [Wallet.createRandom().address]: [`0x${'00'.repeat(32)}`],
+            },
+            gasLimit: '0x5208',
+            maxFeePerGas: '3',
+            maxPriorityFeePerGas: 1,
+            type: 2,
+            value: '0',
           },
-          gasLimit: '0x5208',
-          maxFeePerGas: '3',
-          maxPriorityFeePerGas: 1,
-          type: 2,
-          value: '0',
-        },
-      ]);
+        ],
+        multiProvider,
+      );
 
-      expect(BigNumber.isBigNumber(validated.gasLimit)).to.equal(true);
-      expect(validated.gasLimit?.toString()).to.equal('21000');
-      expect(validated.accessList).to.have.length(1);
+      expect(BigNumber.isBigNumber(validated.transaction.gasLimit)).to.equal(
+        true,
+      );
+      expect(validated.transaction.gasLimit?.toString()).to.equal('21000');
+      expect(validated.transaction.accessList).to.have.length(1);
     });
 
     it('rejects unsupported transaction fields', () => {
       expect(() =>
-        validateExternalTransactions([{ ...tx, ccipReadEnabled: true }]),
+        validateExternalTransactions(
+          [{ ...tx, ccipReadEnabled: true }],
+          multiProvider,
+        ),
       ).to.throw('Unrecognized key');
     });
 
     it('rejects incompatible fee fields', () => {
       expect(() =>
-        validateExternalTransactions([{ ...tx, gasPrice: 1, maxFeePerGas: 2 }]),
+        validateExternalTransactions(
+          [{ ...tx, gasPrice: 1, maxFeePerGas: 2 }],
+          multiProvider,
+        ),
       ).to.throw('gasPrice cannot be combined');
     });
 
     it('rejects negative serialized values', () => {
       expect(() =>
-        validateExternalTransactions([{ ...tx, maxFeePerGas: '-1' }]),
+        validateExternalTransactions(
+          [{ ...tx, maxFeePerGas: '-1' }],
+          multiProvider,
+        ),
       ).to.throw('Invalid');
+    });
+
+    it('accepts raw transactions and transactions with metadata', () => {
+      const sender = signer.address;
+      const validated = validateExternalTransactions(
+        [
+          {
+            chainId: tx.chainId,
+            from: tx.from,
+            to: tx.to,
+            data: tx.data,
+            annotation: 'raw',
+          },
+          {
+            chain: 'test2',
+            sender,
+            annotation: 'with metadata',
+            transaction: {
+              chainId: Number(testChainMetadata.test2.chainId),
+              from: tx.from,
+              to: tx.to,
+              data: tx.data,
+              gasLimit: '0x5208',
+            },
+          },
+        ],
+        multiProvider,
+      );
+
+      expect(validated).to.have.length(2);
+      expect(validated[0]).to.deep.equal({
+        chain: 'test1',
+        sender: undefined,
+        annotation: 'raw',
+        transaction: tx,
+      });
+      expect(validated[1].chain).to.equal('test2');
+      expect(validated[1].sender).to.equal(sender);
+      expect(validated[1].annotation).to.equal('with metadata');
+      expect(validated[1].transaction.gasLimit?.toString()).to.equal('21000');
+    });
+
+    it('rejects unsupported transaction fields inside transactions with metadata', () => {
+      expect(() =>
+        validateExternalTransactions(
+          [
+            {
+              chain: 'test1',
+              transaction: {
+                chainId: tx.chainId,
+                from: tx.from,
+                to: tx.to,
+                data: tx.data,
+                ccipReadEnabled: true,
+              },
+            },
+          ],
+          multiProvider,
+        ),
+      ).to.throw('Unrecognized key');
+    });
+  });
+
+  describe('getTransactions', () => {
+    const writeTransactionsFile = (content: unknown): string => {
+      const dir = mkdtempSync(join(tmpdir(), 'hyperlane-submit-transactions-'));
+      tempDirs.push(dir);
+      const filepath = join(dir, 'transactions.json');
+      writeFileSync(filepath, JSON.stringify(content));
+      return filepath;
+    };
+
+    const rawTx = {
+      chainId: tx.chainId,
+      from: tx.from,
+      to: tx.to,
+      data: tx.data,
+      annotation: 'raw transfer',
+    };
+    const test2Tx = {
+      chainId: Number(testChainMetadata.test2.chainId),
+      to: tx.to,
+      data: '0xabcdef01',
+    };
+    const envelope = {
+      chain: 'test2',
+      sender: signer.address,
+      annotation: 'enroll router',
+      transaction: test2Tx,
+    };
+
+    it('reads a file of raw transactions', () => {
+      const transactions = getTransactions(
+        writeTransactionsFile([rawTx]),
+        multiProvider,
+      );
+
+      expect(transactions).to.deep.equal([
+        {
+          chain: 'test1',
+          sender: undefined,
+          annotation: 'raw transfer',
+          transaction: tx,
+        },
+      ]);
+    });
+
+    it('reads a file of transactions with metadata', () => {
+      const transactions = getTransactions(
+        writeTransactionsFile([envelope]),
+        multiProvider,
+      );
+
+      expect(transactions).to.deep.equal([
+        {
+          chain: 'test2',
+          sender: signer.address,
+          annotation: 'enroll router',
+          transaction: test2Tx,
+        },
+      ]);
+    });
+
+    it('reads a file mixing both formats', () => {
+      const transactions = getTransactions(
+        writeTransactionsFile([rawTx, envelope]),
+        multiProvider,
+      );
+
+      expect(transactions.map(({ chain }) => chain)).to.deep.equal([
+        'test1',
+        'test2',
+      ]);
+      expect(transactions.map(({ sender }) => sender)).to.deep.equal([
+        undefined,
+        signer.address,
+      ]);
+      expect(transactions.map(({ transaction }) => transaction)).to.deep.equal([
+        tx,
+        test2Tx,
+      ]);
+    });
+
+    it('reads back the transactions written by the file submitter', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'hyperlane-submit-transactions-'));
+      tempDirs.push(dir);
+      const filepath = join(dir, 'transactions.json');
+      const transaction = {
+        chainId: tx.chainId,
+        from: tx.from,
+        to: tx.to,
+        data: tx.data,
+        value: BigNumber.from(5),
+      };
+      await new EV5FileSubmitter({ chain: 'test1', filepath }).submit(
+        { chain: 'test1', sender: undefined, transaction },
+        {
+          chain: 'test2',
+          sender: signer.address,
+          annotation: 'enroll router',
+          transaction: test2Tx,
+        },
+      );
+
+      const transactions = getTransactions(filepath, multiProvider);
+
+      expect(transactions).to.have.length(2);
+      expect(transactions[0].chain).to.equal('test1');
+      expect(transactions[0].sender).to.equal(undefined);
+      expect(transactions[0].transaction.to).to.equal(tx.to);
+      expect(
+        BigNumber.from(transactions[0].transaction.value).toNumber(),
+      ).to.equal(5);
+      expect(transactions[1]).to.deep.equal({
+        chain: 'test2',
+        sender: signer.address,
+        annotation: 'enroll router',
+        transaction: test2Tx,
+      });
+    });
+
+    it('rejects an entry that is neither format', () => {
+      expect(() =>
+        getTransactions(writeTransactionsFile([{ to: tx.to }]), multiProvider),
+      ).to.throw('Transactions file contains an invalid EVM transaction');
+    });
+
+    it('reads a transaction with metadata that has no sender', () => {
+      const transactions = getTransactions(
+        writeTransactionsFile([{ chain: 'test2', transaction: test2Tx }]),
+        multiProvider,
+      );
+
+      expect(transactions).to.deep.equal([
+        {
+          chain: 'test2',
+          sender: undefined,
+          annotation: undefined,
+          transaction: test2Tx,
+        },
+      ]);
+    });
+
+    it('rejects a transaction with metadata with a misspelled key', () => {
+      expect(() =>
+        getTransactions(
+          writeTransactionsFile([
+            { chain: 'test2', sendr: signer.address, transaction: test2Tx },
+          ]),
+          multiProvider,
+        ),
+      ).to.throw('Unrecognized key');
+    });
+
+    it('rejects a transaction with metadata with an invalid sender', () => {
+      expect(() =>
+        getTransactions(
+          writeTransactionsFile([
+            { chain: 'test2', sender: 'not-an-address', transaction: test2Tx },
+          ]),
+          multiProvider,
+        ),
+      ).to.throw('Invalid EVM address');
+    });
+
+    it('rejects an entry that is both a raw transaction and a transaction with metadata', () => {
+      expect(() =>
+        getTransactions(
+          writeTransactionsFile([
+            {
+              chainId: test2Tx.chainId,
+              to: test2Tx.to,
+              data: test2Tx.data,
+              chain: 'test2',
+              transaction: test2Tx,
+            },
+          ]),
+          multiProvider,
+        ),
+      ).to.throw('Unrecognized keys: \\"chainId\\", \\"to\\", \\"data\\"');
     });
   });
 });

@@ -19,7 +19,7 @@ import {
 import { ChainMap } from '../../../types.js';
 import { MultiProvider } from '../../MultiProvider.js';
 import {
-  AnnotatedEV5Transaction,
+  EV5TransactionWithMetadata,
   ProtocolTypedReceipt,
 } from '../../ProviderType.js';
 import { CallData } from '../types.js';
@@ -142,7 +142,7 @@ export class EvmIcaTxSubmitter implements TxSubmitterInterface<ProtocolType.Ethe
   }
 
   async submit(
-    ...txs: AnnotatedEV5Transaction[]
+    ...txs: EV5TransactionWithMetadata[]
   ): Promise<
     | void
     | ProtocolTypedReceipt<ProtocolType.Ethereum>['receipt']
@@ -152,7 +152,9 @@ export class EvmIcaTxSubmitter implements TxSubmitterInterface<ProtocolType.Ethe
       return [];
     }
 
-    const transactionChains = new Set(txs.map((tx) => tx.chainId));
+    const transactionChains = new Set(
+      txs.map(({ transaction }) => transaction.chainId),
+    );
     if (transactionChains.size !== 1) {
       throw new Error(
         'ICA transactions should have all the same destination chain',
@@ -178,7 +180,7 @@ export class EvmIcaTxSubmitter implements TxSubmitterInterface<ProtocolType.Ethe
     }
 
     const innerCalls: CallData[] = txs.map(
-      ({ to, data, chainId, value }): CallData => {
+      ({ transaction: { to, data, chainId, value } }): CallData => {
         assert(chainId, 'Invalid PopulatedTransaction: "chainId" is required');
         assert(to, 'Invalid PopulatedTransaction: "to" is required');
         assert(data, 'Invalid PopulatedTransaction: "data" is required');
@@ -215,17 +217,22 @@ export class EvmIcaTxSubmitter implements TxSubmitterInterface<ProtocolType.Ethe
       hookMetadata,
     });
 
+    const owner = bytes32ToAddress(this.config.owner);
     return this.submitter.submit({
-      chainId: this.multiProvider.getDomainId(this.config.chain),
-      ...icaTx,
-      value: icaTx.value
-        ? BigNumber.from(icaTx.value).mul(ICA_QUOTE_BUFFER_MULTIPLIER)
-        : undefined,
-      // callRemote derives the ICA from msg.sender, so `from` must be the owner (not the
-      // populating signer) for file output to be self-describing. Live submitters are
-      // unaffected: MultiProvider.sendTransaction calls prepareTx with no `from`, which
-      // overwrites tx.from with getSignerAddress(chain).
-      from: bytes32ToAddress(this.config.owner),
+      chain: this.config.chain,
+      sender: owner,
+      transaction: {
+        chainId: this.multiProvider.getDomainId(this.config.chain),
+        ...icaTx,
+        value: icaTx.value
+          ? BigNumber.from(icaTx.value).mul(ICA_QUOTE_BUFFER_MULTIPLIER)
+          : undefined,
+        // callRemote derives the ICA from msg.sender, so `from` must be the owner (not the
+        // populating signer) for file output to be self-describing. Live submitters are
+        // unaffected: MultiProvider.sendTransaction calls prepareTx with no `from`, which
+        // overwrites tx.from with getSignerAddress(chain).
+        from: owner,
+      },
     });
   }
 }

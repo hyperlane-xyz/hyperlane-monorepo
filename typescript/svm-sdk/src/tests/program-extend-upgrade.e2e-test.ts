@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { before, describe, it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { assert, sleep } from '@hyperlane-xyz/utils';
 
 import { SvmSigner } from '../clients/signer.js';
@@ -93,6 +94,7 @@ describe('SVM ExtendProgram (feature-gate inactive) E2E', function () {
     const initialSize = Buffer.from(initial.value.data[0], 'base64').length;
 
     const upgrade = await prepareProgramUpgrade(
+      TEST_SVM_CHAIN_METADATA.name,
       programId,
       '1.0.0',
       '2.0.0',
@@ -104,9 +106,14 @@ describe('SVM ExtendProgram (feature-gate inactive) E2E', function () {
     assert(upgrade, 'expected an upgrade to be prepared');
 
     for (const tx of upgrade.authorityTransactions) {
+      assertTransactionMetadata(tx, {
+        chain: TEST_SVM_CHAIN_METADATA.name,
+        sender: signer.signer.address,
+      });
+      expect(tx.transaction.feePayer).to.equal(signer.signer.address);
       await signer.send({
-        instructions: tx.instructions,
-        additionalSigners: tx.additionalSigners,
+        instructions: tx.transaction.instructions,
+        additionalSigners: tx.transaction.additionalSigners,
         skipPreflight: true,
       });
     }

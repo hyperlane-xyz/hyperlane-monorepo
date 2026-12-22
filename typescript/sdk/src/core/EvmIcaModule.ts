@@ -5,6 +5,7 @@ import {
   InterchainAccountRouter__factory,
 } from '@hyperlane-xyz/core';
 import {
+  Address,
   Domain,
   EvmChainId,
   ProtocolType,
@@ -26,8 +27,8 @@ import type {
 import { InterchainAccountDeployer } from '../middleware/account/InterchainAccountDeployer.js';
 import { InterchainAccountFactories } from '../middleware/account/contracts.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
-import { ChainNameOrId } from '../types.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
+import { ChainName, ChainNameOrId } from '../types.js';
 
 import {
   HyperlaneModule,
@@ -41,6 +42,7 @@ export class EvmIcaModule extends HyperlaneModule<
 > {
   protected logger = rootLogger.child({ module: 'EvmIcaModule' });
   protected icaRouterReader: EvmIcaRouterReader;
+  public readonly chainName: ChainName;
   public readonly domainId: Domain;
   public readonly chainId: EvmChainId;
 
@@ -56,6 +58,7 @@ export class EvmIcaModule extends HyperlaneModule<
       multiProvider,
       this.args.chain,
     );
+    this.chainName = multiProvider.getChainName(args.chain);
     this.domainId = multiProvider.getDomainId(args.chain);
     this.chainId = multiProvider.getEvmChainId(args.chain);
   }
@@ -68,15 +71,19 @@ export class EvmIcaModule extends HyperlaneModule<
 
   public async update(
     expectedConfig: InterchainAccountConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     const actualConfig = await this.read();
 
-    const transactions: AnnotatedEV5Transaction[] = [
+    const transactions: EV5TransactionWithMetadata[] = [
       ...(await this.updateRemoteRoutersEnrollment(
         actualConfig.remoteRouters,
         expectedConfig.remoteRouters,
+        actualConfig.owner,
       )),
-      ...(await this.getFeeTokenApprovalTxs(expectedConfig.feeTokenApprovals)),
+      ...(await this.getFeeTokenApprovalTxs(
+        expectedConfig.feeTokenApprovals,
+        actualConfig.owner,
+      )),
     ];
 
     return transactions;
@@ -85,10 +92,19 @@ export class EvmIcaModule extends HyperlaneModule<
   private async updateRemoteRoutersEnrollment(
     actualConfig: DerivedIcaRouterConfig['remoteRouters'],
     expectedConfig: InterchainAccountConfig['remoteRouters'] = {},
-  ): Promise<AnnotatedEV5Transaction[]> {
-    const transactions: AnnotatedEV5Transaction[] = [
-      ...(await this.getEnrollRemoteRoutersTxs(actualConfig, expectedConfig)),
-      ...(await this.getUnenrollRemoteRoutersTxs(actualConfig, expectedConfig)),
+    routerOwner: Address,
+  ): Promise<EV5TransactionWithMetadata[]> {
+    const transactions: EV5TransactionWithMetadata[] = [
+      ...(await this.getEnrollRemoteRoutersTxs(
+        actualConfig,
+        expectedConfig,
+        routerOwner,
+      )),
+      ...(await this.getUnenrollRemoteRoutersTxs(
+        actualConfig,
+        expectedConfig,
+        routerOwner,
+      )),
     ];
 
     return transactions;
@@ -100,12 +116,13 @@ export class EvmIcaModule extends HyperlaneModule<
    */
   private async getFeeTokenApprovalTxs(
     feeTokenApprovals: FeeTokenApproval[] = [],
-  ): Promise<AnnotatedEV5Transaction[]> {
+    routerOwner: Address,
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (feeTokenApprovals.length === 0) {
       return [];
     }
 
-    const transactions: AnnotatedEV5Transaction[] = [];
+    const transactions: EV5TransactionWithMetadata[] = [];
     const routerAddress = this.args.addresses.interchainAccountRouter;
     const provider = this.multiProvider.getProvider(this.args.chain);
 
@@ -124,13 +141,17 @@ export class EvmIcaModule extends HyperlaneModule<
           `Generating approval tx for fee token ${approval.feeToken} to hook ${approval.hook}`,
         );
         transactions.push({
-          chainId: this.chainId,
+          chain: this.chainName,
+          sender: routerOwner,
           annotation: `Approving hook ${approval.hook} to spend fee token ${approval.feeToken} on behalf of ICA router ${routerAddress}`,
-          to: routerAddress,
-          data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
-            'approveFeeTokenForHook',
-            [approval.feeToken, approval.hook],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: routerAddress,
+            data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
+              'approveFeeTokenForHook',
+              [approval.feeToken, approval.hook],
+            ),
+          },
         });
       }
     }
@@ -141,12 +162,13 @@ export class EvmIcaModule extends HyperlaneModule<
   private async getEnrollRemoteRoutersTxs(
     actualConfig: Readonly<DerivedIcaRouterConfig['remoteRouters']>,
     expectedConfig: Readonly<InterchainAccountConfig['remoteRouters']> = {},
-  ): Promise<AnnotatedEV5Transaction[]> {
+    routerOwner: Address,
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (!actualConfig) {
       return [];
     }
 
-    const transactions: AnnotatedEV5Transaction[] = [];
+    const transactions: EV5TransactionWithMetadata[] = [];
 
     const routesToEnroll = Array.from(
       difference(
@@ -169,29 +191,36 @@ export class EvmIcaModule extends HyperlaneModule<
       remoteIsm.push(ethers.utils.hexZeroPad('0x', 32));
     }
 
-    const remoteTransactions: AnnotatedEV5Transaction[] = domainsToEnroll.map(
-      (domainId) => ({
+    const remoteTransactions: EV5TransactionWithMetadata[] =
+      domainsToEnroll.map((domainId) => ({
+        chain: this.multiProvider.getChainName(domainId),
+        sender: undefined,
         annotation: `Enrolling InterchainAccountRouter on domain ${this.domainId} on InterchainAccountRouter at ${expectedConfig[domainId].address} on domain ${domainId}`,
-        chainId: this.multiProvider.getEvmChainId(domainId),
-        to: expectedConfig[domainId].address,
-        data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
-          'enrollRemoteRouter(uint32,bytes32)',
-          [
-            this.domainId,
-            addressToBytes32(this.args.addresses.interchainAccountRouter),
-          ],
-        ),
-      }),
-    );
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(domainId),
+          to: expectedConfig[domainId].address,
+          data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
+            'enrollRemoteRouter(uint32,bytes32)',
+            [
+              this.domainId,
+              addressToBytes32(this.args.addresses.interchainAccountRouter),
+            ],
+          ),
+        },
+      }));
 
     transactions.push({
+      chain: this.chainName,
+      sender: routerOwner,
       annotation: `Enrolling remote InterchainAccountRouters on domain ${this.domainId}`,
-      chainId: this.chainId,
-      to: this.args.addresses.interchainAccountRouter,
-      data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
-        'enrollRemoteRouterAndIsms(uint32[],bytes32[],bytes32[])',
-        [domainsToEnroll, remoteDomainIca, remoteIsm],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: this.args.addresses.interchainAccountRouter,
+        data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
+          'enrollRemoteRouterAndIsms(uint32[],bytes32[],bytes32[])',
+          [domainsToEnroll, remoteDomainIca, remoteIsm],
+        ),
+      },
     });
 
     transactions.push(...remoteTransactions);
@@ -202,12 +231,13 @@ export class EvmIcaModule extends HyperlaneModule<
   private async getUnenrollRemoteRoutersTxs(
     actualConfig: Readonly<DerivedIcaRouterConfig['remoteRouters']>,
     expectedConfig: Readonly<InterchainAccountConfig['remoteRouters']> = {},
-  ): Promise<AnnotatedEV5Transaction[]> {
+    routerOwner: Address,
+  ): Promise<EV5TransactionWithMetadata[]> {
     if (!actualConfig) {
       return [];
     }
 
-    const transactions: AnnotatedEV5Transaction[] = [];
+    const transactions: EV5TransactionWithMetadata[] = [];
 
     const routesToUnenroll = Array.from(
       difference(
@@ -221,26 +251,33 @@ export class EvmIcaModule extends HyperlaneModule<
     }
 
     transactions.push({
+      chain: this.chainName,
+      sender: routerOwner,
       annotation: `Unenrolling remote InterchainAccountRouters from chain ${this.domainId}`,
-      chainId: this.chainId,
-      to: this.args.addresses.interchainAccountRouter,
-      data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
-        'unenrollRemoteRouters(uint32[])',
-        [routesToUnenroll],
-      ),
+      transaction: {
+        chainId: this.chainId,
+        to: this.args.addresses.interchainAccountRouter,
+        data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
+          'unenrollRemoteRouters(uint32[])',
+          [routesToUnenroll],
+        ),
+      },
     });
 
-    const remoteTransactions: AnnotatedEV5Transaction[] = routesToUnenroll.map(
-      (domainId) => ({
+    const remoteTransactions: EV5TransactionWithMetadata[] =
+      routesToUnenroll.map((domainId) => ({
+        chain: this.multiProvider.getChainName(domainId),
+        sender: undefined,
         annotation: `Removing InterchainAccountRouter on domain ${this.domainId} from InterchainAccountRouter at ${actualConfig[domainId].address} on domain ${domainId}`,
-        chainId: this.multiProvider.getEvmChainId(domainId),
-        to: bytes32ToAddress(actualConfig[domainId].address),
-        data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
-          'unenrollRemoteRouter(uint32)',
-          [this.domainId],
-        ),
-      }),
-    );
+        transaction: {
+          chainId: this.multiProvider.getEvmChainId(domainId),
+          to: bytes32ToAddress(actualConfig[domainId].address),
+          data: InterchainAccountRouter__factory.createInterface().encodeFunctionData(
+            'unenrollRemoteRouter(uint32)',
+            [this.domainId],
+          ),
+        },
+      }));
 
     transactions.push(...remoteTransactions);
 

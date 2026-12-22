@@ -8,7 +8,7 @@ import { EMPTY_BYTES_32 } from '../../../../timelock/evm/constants.js';
 import { ChainMap } from '../../../../types.js';
 import { MultiProvider } from '../../../MultiProvider.js';
 import {
-  AnnotatedEV5Transaction,
+  EV5TransactionWithMetadata,
   ProtocolTypedReceipt,
 } from '../../../ProviderType.js';
 import { CallData } from '../../types.js';
@@ -75,7 +75,7 @@ export class EV5TimelockSubmitter implements TxSubmitterInterface<ProtocolType.E
   }
 
   async submit(
-    ...txs: AnnotatedEV5Transaction[]
+    ...txs: EV5TransactionWithMetadata[]
   ): Promise<
     | void
     | ProtocolTypedReceipt<ProtocolType.Ethereum>['receipt']
@@ -85,7 +85,9 @@ export class EV5TimelockSubmitter implements TxSubmitterInterface<ProtocolType.E
       return [];
     }
 
-    const transactionChains = new Set(txs.map((tx) => tx.chainId));
+    const transactionChains = new Set(
+      txs.map(({ transaction }) => transaction.chainId),
+    );
     if (transactionChains.size !== 1) {
       throw new Error(
         'TimelockController transactions should have all the same destination chain',
@@ -99,7 +101,7 @@ export class EV5TimelockSubmitter implements TxSubmitterInterface<ProtocolType.E
       domainId ?? this.config.chain,
     );
 
-    const calldata: CallData[] = txs.map((transaction): CallData => {
+    const calldata: CallData[] = txs.map(({ transaction }): CallData => {
       assert(transaction.data, 'Invalid Transaction: data must be defined');
       assert(
         transaction.to,
@@ -159,8 +161,12 @@ export class EV5TimelockSubmitter implements TxSubmitterInterface<ProtocolType.E
     ]);
 
     const proposeFormattedCallData = await this.proposerSubmitter.submit({
-      chainId: destinationChainDomainId,
-      ...proposeCallData,
+      chain: this.config.chain,
+      sender: undefined,
+      transaction: {
+        chainId: destinationChainDomainId,
+        ...proposeCallData,
+      },
     });
 
     if (!proposeFormattedCallData) {
