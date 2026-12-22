@@ -1246,6 +1246,153 @@ describe('ChainSubmissionStrategySchema', () => {
     }
   });
 
+  describe(`${TxSubmitterType.JSON_RPC} signer settings`, () => {
+    const SENDER: Address = '0x00000000000000000000000000000000000000Aa';
+    const PRIVATE_KEY =
+      '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+    const SIGNER_URL = `http://127.0.0.1:3333/#${SENDER}`;
+
+    type Placement = {
+      name: string;
+      strategy: (jsonRpc: Record<string, unknown>) => unknown;
+      path: PropertyKey[];
+    };
+
+    const placements: Placement[] = [
+      {
+        name: 'the submitter',
+        strategy: (jsonRpc) => ({ submitter: jsonRpc }),
+        path: ['submitter'],
+      },
+      {
+        name: 'a feeSubmitter',
+        strategy: (jsonRpc) => ({
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: jsonRpc,
+        }),
+        path: ['feeSubmitter'],
+      },
+      {
+        name: `a ${TxSubmitterType.ROUTING_SENDER} child`,
+        strategy: (jsonRpc) => ({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: { [SENDER]: jsonRpc },
+            fallbackSubmitter: { type: TxSubmitterType.JSON_RPC },
+          },
+        }),
+        path: ['submitter', 'submitters', SENDER],
+      },
+      {
+        name: `the internal submitter of an ${TxSubmitterType.INTERCHAIN_ACCOUNT}`,
+        strategy: (jsonRpc) => ({
+          submitter: {
+            type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+            chain: DESTINATION_CHAIN_MOCK,
+            owner: OWNER_ADDRESS_MOCK,
+            internalSubmitter: jsonRpc,
+          },
+        }),
+        path: ['submitter', 'internalSubmitter'],
+      },
+    ];
+
+    interface SettingsCase {
+      name: string;
+      settings: { privateKey?: string; signerUrl?: string };
+      expectedIssues: (chain: string) => Array<{
+        message: string;
+        field: string;
+      }>;
+    }
+
+    const settingsCases: SettingsCase[] = [
+      {
+        name: 'accept a signerUrl',
+        settings: { signerUrl: SIGNER_URL },
+        expectedIssues: () => [],
+      },
+      {
+        name: 'accept a privateKey',
+        settings: { privateKey: PRIVATE_KEY },
+        expectedIssues: () => [],
+      },
+      {
+        name: 'reject both a privateKey and a signerUrl',
+        settings: { privateKey: PRIVATE_KEY, signerUrl: SIGNER_URL },
+        expectedIssues: (chain) => [
+          {
+            message: `${TxSubmitterType.JSON_RPC} submitter on ${chain} has both a privateKey and a signerUrl`,
+            field: 'signerUrl',
+          },
+        ],
+      },
+      {
+        name: 'reject an HTTP signer URL as the privateKey',
+        settings: { privateKey: SIGNER_URL },
+        expectedIssues: () => [
+          {
+            message:
+              'privateKey must not be an HTTP signer URL, set it as the signerUrl instead',
+            field: 'privateKey',
+          },
+        ],
+      },
+      {
+        name: 'reject a signerUrl that is not a loopback HTTP signer URL',
+        settings: { signerUrl: `http://localhost:3333/#${SENDER}` },
+        expectedIssues: () => [
+          {
+            message: 'HTTP signer URL must use 127.0.0.1 or ::1',
+            field: 'signerUrl',
+          },
+        ],
+      },
+      {
+        name: 'reject a private key as the signerUrl without quoting it',
+        settings: { signerUrl: PRIVATE_KEY },
+        expectedIssues: () => [
+          {
+            message: 'HTTP signer URL must use http://',
+            field: 'signerUrl',
+          },
+        ],
+      },
+    ];
+
+    for (const placement of placements) {
+      for (const { name, settings, expectedIssues } of settingsCases) {
+        it(`should ${name} in ${placement.name}`, () => {
+          const result = ChainSubmissionStrategySchema.safeParse({
+            [CHAIN_MOCK]: placement.strategy({
+              type: TxSubmitterType.JSON_RPC,
+              privateKey: settings.privateKey,
+              signerUrl: settings.signerUrl,
+            }),
+          });
+
+          const issues = result.success
+            ? []
+            : result.error.issues.map(({ message, path }) => ({
+                message,
+                path,
+              }));
+          const chain =
+            placement.path.at(-1) === 'internalSubmitter'
+              ? DESTINATION_CHAIN_MOCK
+              : CHAIN_MOCK;
+          expect(issues).to.deep.equal(
+            expectedIssues(chain).map(({ message, field }) => ({
+              message,
+              path: [CHAIN_MOCK, ...placement.path, field],
+            })),
+          );
+          expect(JSON.stringify(issues)).to.not.include(PRIVATE_KEY.slice(2));
+        });
+      }
+    }
+  });
+
   describe('buildSubmitterMetadataSchemas', () => {
     const FileSubmitterMetadataSchema = z.object({
       type: z.literal('file'),

@@ -14,6 +14,7 @@ import {
   ProtocolType,
   assert,
   isEVMLike,
+  isNullish,
   rootLogger,
 } from '@hyperlane-xyz/utils';
 
@@ -156,11 +157,18 @@ export class MultiProtocolSignerManager implements IMultiProtocolSignerManager {
     let signerConfig: SignerConfig;
     const defaultPrivateKey = (this.options.key ?? {})[protocolType];
     if (isJsonRpcSubmitterConfig(rawConfig)) {
-      signerConfig = rawConfig;
-
-      // Even if the config is a json rpc one,
-      // the private key might be undefined
-      signerConfig.privateKey ??= defaultPrivateKey;
+      // A json rpc config without a privateKey or signerUrl signs with the
+      // default key.
+      signerConfig = {
+        chain: rawConfig.chain,
+        userAddress: rawConfig.userAddress,
+        accountAddress: rawConfig.accountAddress,
+        privateKey:
+          rawConfig.privateKey ??
+          (isNullish(rawConfig.signerUrl) ? defaultPrivateKey : undefined),
+        signerUrl: rawConfig.signerUrl,
+        extraParams: rawConfig.extraParams,
+      };
     } else {
       signerConfig = {
         chain,

@@ -130,10 +130,14 @@ function toComparableSender(protocol: ProtocolType, address: Address): Address {
     : address;
 }
 
-// eqAddress infers the protocol from the address shape, which is ambiguous
-// for some formats (a 64 hex char Starknet address reads as CosmosNative), so
-// the chain's protocol normalizes both addresses as well.
-function eqSenderAddress(
+/**
+ * Compares two transaction senders of a chain of `protocol`. eqAddress infers
+ * the protocol from the address shape, which is ambiguous for some formats (a
+ * 64 hex char Starknet address reads as CosmosNative), so the chain's protocol
+ * normalizes both addresses as well, and Tron base58 addresses are compared in
+ * their EVM hex form.
+ */
+export function eqSenderAddress(
   protocol: ProtocolType,
   a: Address,
   b: Address,
