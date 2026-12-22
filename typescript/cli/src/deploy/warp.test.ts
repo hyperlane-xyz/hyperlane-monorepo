@@ -1,4 +1,5 @@
-import { expect } from 'chai';
+import chai, { expect } from 'chai';
+import chaiAsPromised from 'chai-as-promised';
 import { Wallet, ethers } from 'ethers';
 import fs from 'fs';
 import os from 'os';
@@ -7,15 +8,18 @@ import sinon from 'sinon';
 
 import {
   type HypERC20,
+  IAccessManager__factory,
   type IPostDispatchHook,
   IPostDispatchHook__factory,
   type Mailbox,
   Mailbox__factory,
+  TimelockController__factory,
 } from '@hyperlane-xyz/core';
 import { type IRegistry, PartialRegistry } from '@hyperlane-xyz/registry';
 import {
   ProtocolType,
   addressToBytes32,
+  assert,
   isNullish,
   rootLogger,
 } from '@hyperlane-xyz/utils';
@@ -25,18 +29,26 @@ import {
   type DerivedTokenRouterConfig,
   EvmLayerZeroV2HookIsmModule,
   EvmWarpModule,
+  EV5GnosisSafeTxBuilder,
+  type EV5TransactionWithMetadata,
+  EV5GnosisSafeTxSubmitter,
+  EV5JsonRpcTxSubmitter,
   EvmWarpRouteReader,
   EvmWormholeHookIsmModule,
   type HookConfig,
   HyperlaneDeployer,
   HookType,
   HypERC20Deployer,
+  InterchainAccount,
   type IsmConfig,
   IsmType,
   LayerZeroV2ConfigMode,
   MultiProtocolProvider,
   MultiProvider,
   OnchainHookType,
+  type ProtocolTransactionWithMetadata,
+  ROUTING_SENDER_SUBMIT_ATTEMPTS,
+  RoutingSenderSubmissionError,
   TestChainName,
   TokenStandard,
   TokenMetadataMap,
@@ -50,16 +62,20 @@ import {
 } from '@hyperlane-xyz/sdk';
 
 import { type WriteCommandContext } from '../context/types.js';
+import { EV5FileSubmitter } from '../submitters/EV5FileSubmitter.js';
+import { writeCombinedBundles } from '../submitters/results.js';
 import {
+  CustomTxSubmitterType,
   type ExtendedChainSubmissionStrategy,
-  ExtendedSubmissionStrategySchema,
+  ExtendedChainSubmissionStrategySchema,
+  isRecord,
 } from '../submitters/types.js';
-import { writeYamlOrJson } from '../utils/files.js';
+import { readYamlOrJson, writeYamlOrJson } from '../utils/files.js';
 
 import {
+  assertValidRoutingSenderStrategy,
   deriveOnChainStandards,
   extendWarpRoute,
-  extractSafeAddressFromSubmitter,
   fullyConnectTokens,
   generateTokenConfigs,
   getSubmitterByStrategy,
@@ -69,10 +85,12 @@ import {
   runWarpRouteCombine,
   runWarpRouteDeploy,
   runWarpUpdatePlanning,
-  splitSafeTxBuilderPayloads,
+  submitChainTransactions,
   transformDeployConfigForDisplay,
   withIntermediateWarpOwner,
 } from './warp.js';
+
+chai.use(chaiAsPromised);
 
 // What the derivation of the standard of an Aevo token calls the token with: the
 // selector of the getter of what a minter has minted, with the zero address as
@@ -2172,254 +2190,6 @@ describe('transformDeployConfigForDisplay', () => {
   });
 });
 
-describe('splitSafeTxBuilderPayloads', () => {
-  const SAFE_ADDRESS = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
-  const ACCESS_MANAGER = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
-
-  interface SafePayloadFixture {
-    version: string;
-    chainId: string;
-    meta: Record<string, unknown>;
-    transactions: Array<{ to: string; value: string; data: string }>;
-  }
-
-  interface DeferredTxFixture {
-    to: string;
-    data: string;
-    chainId: number;
-  }
-
-  interface ReceiptFixture {
-    transactionHash: string;
-    blockNumber: number;
-    cumulativeGasUsed: string;
-  }
-
-  type SubmitResultItem =
-    | SafePayloadFixture
-    | DeferredTxFixture
-    | ReceiptFixture;
-
-  const scheduleCall = {
-    to: ACCESS_MANAGER,
-    value: '0',
-    data: '0xf801a698',
-  };
-  const payload: SafePayloadFixture = {
-    version: '1.0',
-    chainId: '31347',
-    meta: {},
-    transactions: [scheduleCall],
-  };
-  const payloadWithMeta: SafePayloadFixture = {
-    version: '1.0',
-    chainId: '31347',
-    meta: { name: 'Warp apply' },
-    transactions: [scheduleCall, scheduleCall],
-  };
-  const firstExecuteTx: DeferredTxFixture = {
-    to: ACCESS_MANAGER,
-    data: '0x1cff79cd01',
-    chainId: 31347,
-  };
-  const secondExecuteTx: DeferredTxFixture = {
-    to: ACCESS_MANAGER,
-    data: '0x1cff79cd02',
-    chainId: 31347,
-  };
-  const receipt: ReceiptFixture = {
-    transactionHash: `0x${'ab'.repeat(32)}`,
-    blockNumber: 12,
-    cumulativeGasUsed: '21000',
-  };
-  const taggedPayload: SafePayloadFixture = {
-    version: '1.0',
-    chainId: '31347',
-    meta: { _safeAddress: SAFE_ADDRESS },
-    transactions: [scheduleCall],
-  };
-  const taggedPayloadWithMeta: SafePayloadFixture = {
-    version: '1.0',
-    chainId: '31347',
-    meta: { name: 'Warp apply', _safeAddress: SAFE_ADDRESS },
-    transactions: [scheduleCall, scheduleCall],
-  };
-
-  interface Case {
-    name: string;
-    result: void | SubmitResultItem | SubmitResultItem[];
-    expectedSafePayloads: SafePayloadFixture[];
-    expectedRest: void | SubmitResultItem | SubmitResultItem[];
-  }
-
-  const cases: Case[] = [
-    {
-      name: 'no result',
-      result: undefined,
-      expectedSafePayloads: [],
-      expectedRest: undefined,
-    },
-    {
-      name: 'a bare payload',
-      result: payload,
-      expectedSafePayloads: [taggedPayload],
-      expectedRest: undefined,
-    },
-    {
-      name: 'a single receipt',
-      result: receipt,
-      expectedSafePayloads: [],
-      expectedRest: receipt,
-    },
-    {
-      name: 'an empty array',
-      result: [],
-      expectedSafePayloads: [],
-      expectedRest: [],
-    },
-    {
-      name: 'receipts followed by deferred execute txs',
-      result: [receipt, firstExecuteTx],
-      expectedSafePayloads: [],
-      expectedRest: [receipt, firstExecuteTx],
-    },
-    {
-      name: 'a payload followed by deferred execute txs',
-      result: [payload, firstExecuteTx, secondExecuteTx],
-      expectedSafePayloads: [taggedPayload],
-      expectedRest: [firstExecuteTx, secondExecuteTx],
-    },
-    {
-      name: 'an array holding only a payload',
-      result: [payloadWithMeta],
-      expectedSafePayloads: [taggedPayloadWithMeta],
-      expectedRest: undefined,
-    },
-    {
-      name: 'multiple payloads mixed with deferred execute txs',
-      result: [payload, firstExecuteTx, payloadWithMeta],
-      expectedSafePayloads: [taggedPayload, taggedPayloadWithMeta],
-      expectedRest: [firstExecuteTx],
-    },
-  ];
-
-  for (const testCase of cases) {
-    it(`splits ${testCase.name}`, () => {
-      const { safePayloads, rest } = splitSafeTxBuilderPayloads(
-        testCase.result,
-        SAFE_ADDRESS,
-      );
-
-      expect(safePayloads).to.deep.equal(testCase.expectedSafePayloads);
-      expect(rest).to.deep.equal(testCase.expectedRest);
-    });
-  }
-
-  it('does not mutate the input payload meta', () => {
-    splitSafeTxBuilderPayloads([payload, firstExecuteTx], SAFE_ADDRESS);
-
-    expect(payload.meta).to.deep.equal({});
-  });
-});
-
-describe('extractSafeAddressFromSubmitter', () => {
-  const ORIGIN = TestChainName.test1;
-  const DESTINATION = TestChainName.test2;
-  const SAFE_ADDRESS = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
-  const ACCESS_MANAGER = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
-  const TIMELOCK = '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0';
-  const ICA_OWNER = '0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9';
-
-  const safe = {
-    type: TxSubmitterType.GNOSIS_SAFE,
-    chain: ORIGIN,
-    safeAddress: SAFE_ADDRESS,
-  };
-  const safeTxBuilder = {
-    type: TxSubmitterType.GNOSIS_TX_BUILDER,
-    chain: ORIGIN,
-    safeAddress: SAFE_ADDRESS,
-    version: '1.0',
-  };
-  const jsonRpc = { type: TxSubmitterType.JSON_RPC, chain: ORIGIN };
-  const accessManagerWith = (proposerSubmitter: unknown) => ({
-    type: TxSubmitterType.ACCESS_MANAGER,
-    chain: ORIGIN,
-    accessManagerAddress: ACCESS_MANAGER,
-    proposerSubmitter,
-  });
-  const icaWith = (internalSubmitter: unknown) => ({
-    type: TxSubmitterType.INTERCHAIN_ACCOUNT,
-    chain: ORIGIN,
-    destinationChain: DESTINATION,
-    owner: ICA_OWNER,
-    internalSubmitter,
-  });
-
-  interface Case {
-    name: string;
-    submitter: unknown;
-    expected: string;
-  }
-
-  const cases: Case[] = [
-    { name: 'a Safe submitter', submitter: safe, expected: SAFE_ADDRESS },
-    {
-      name: 'a Safe Tx Builder submitter',
-      submitter: safeTxBuilder,
-      expected: SAFE_ADDRESS,
-    },
-    { name: 'ICA -> Safe', submitter: icaWith(safe), expected: SAFE_ADDRESS },
-    {
-      name: 'AccessManager -> Safe Tx Builder',
-      submitter: accessManagerWith(safeTxBuilder),
-      expected: SAFE_ADDRESS,
-    },
-    {
-      name: 'timelock -> Safe',
-      submitter: {
-        type: TxSubmitterType.TIMELOCK_CONTROLLER,
-        chain: ORIGIN,
-        timelockAddress: TIMELOCK,
-        proposerSubmitter: safe,
-      },
-      expected: SAFE_ADDRESS,
-    },
-    {
-      name: 'ICA -> AccessManager -> Safe Tx Builder',
-      submitter: icaWith(accessManagerWith(safeTxBuilder)),
-      expected: SAFE_ADDRESS,
-    },
-    {
-      name: 'AccessManager -> ICA -> Safe',
-      submitter: accessManagerWith(icaWith(safe)),
-      expected: SAFE_ADDRESS,
-    },
-    { name: 'a jsonRpc submitter', submitter: jsonRpc, expected: '' },
-    {
-      name: 'ICA -> AccessManager -> jsonRpc',
-      submitter: icaWith(accessManagerWith(jsonRpc)),
-      expected: '',
-    },
-  ];
-
-  for (const testCase of cases) {
-    it(`resolves ${testCase.name}`, () => {
-      const { submitter } = ExtendedSubmissionStrategySchema.parse({
-        submitter: testCase.submitter,
-      });
-
-      expect(extractSafeAddressFromSubmitter(submitter)).to.equal(
-        testCase.expected,
-      );
-    });
-  }
-
-  it('returns an empty string for a missing submitter', () => {
-    expect(extractSafeAddressFromSubmitter(undefined)).to.equal('');
-  });
-});
-
 describe('getSubmitterByStrategy', () => {
   let directory: string;
 
@@ -2467,6 +2237,890 @@ describe('getSubmitterByStrategy', () => {
         chain: TestChainName.test1,
         type: TxSubmitterType.JSON_RPC,
       },
+    });
+  });
+});
+
+describe('the Safe bundle of each submitter topology', () => {
+  const ORIGIN = TestChainName.test1;
+  const DESTINATION = TestChainName.test2;
+  const SAFE_ADDRESS = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
+  const ACCESS_MANAGER = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
+  const TIMELOCK = '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0';
+  const ICA_OWNER = '0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9';
+  const ORIGIN_ICA_ROUTER = '0x0000000000000000000000000000000000001ca1';
+  const DESTINATION_ICA_ROUTER = '0x0000000000000000000000000000000000001ca2';
+  const WARP_ROUTER = '0x0000000000000000000000000000000000000a11';
+  const WARP_CALL = '0xdeadbeef';
+  const CALL_REMOTE_DATA = '0xc0ffee00';
+
+  const accessManagerInterface = IAccessManager__factory.createInterface();
+  const timelockInterface = TimelockController__factory.createInterface();
+
+  const safe = {
+    type: TxSubmitterType.GNOSIS_SAFE,
+    chain: ORIGIN,
+    safeAddress: SAFE_ADDRESS,
+  };
+  const safeTxBuilder = {
+    type: TxSubmitterType.GNOSIS_TX_BUILDER,
+    chain: ORIGIN,
+    safeAddress: SAFE_ADDRESS,
+    version: '1.0',
+  };
+  const jsonRpc = { type: TxSubmitterType.JSON_RPC, chain: ORIGIN };
+  const accessManagerWith = (
+    proposerSubmitter: unknown,
+    chain: string = ORIGIN,
+  ) => ({
+    type: TxSubmitterType.ACCESS_MANAGER,
+    chain,
+    accessManagerAddress: ACCESS_MANAGER,
+    proposerSubmitter,
+  });
+  // The strategy validation requires the owner of an interchain account to be
+  // the Safe or AccessManager it submits through, and a refund address other
+  // than the AccessManager.
+  const icaWith = (owner: string, internalSubmitter: unknown) => ({
+    type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+    chain: ORIGIN,
+    destinationChain: DESTINATION,
+    owner,
+    refundAddress: ICA_OWNER,
+    internalSubmitter,
+  });
+
+  interface Call {
+    to: string | undefined;
+    data: string | undefined;
+  }
+  interface SafeProposal {
+    safe: string;
+    txs: Call[];
+  }
+  interface JsonRpcSubmission {
+    chain: string;
+    txs: Call[];
+  }
+
+  let directory: string;
+  let multiProvider: MultiProvider;
+  let context: WriteCommandContext;
+  let safeProposals: SafeProposal[];
+  let jsonRpcSubmissions: JsonRpcSubmission[];
+  let icaInnerCalls: Call[][];
+
+  function toCalls(txs: EV5TransactionWithMetadata[]): Call[] {
+    return txs.map(({ transaction }) => ({
+      to: transaction.to,
+      data: transaction.data,
+    }));
+  }
+
+  function chainIdOf(chain: string): number {
+    const chainId = multiProvider.getChainId(chain);
+    assert(typeof chainId === 'number', `Expected a numeric chain id`);
+    return chainId;
+  }
+
+  // Answers the reads of the AccessManager and the timelock: open targets, no
+  // delay, no existing operation.
+  function stubContractReads(chain: string): void {
+    const provider = multiProvider.getProvider(chain);
+    const answers: Record<string, string> = {
+      [accessManagerInterface.getSighash('isTargetClosed')]:
+        accessManagerInterface.encodeFunctionResult('isTargetClosed', [false]),
+      [accessManagerInterface.getSighash('expiration')]:
+        accessManagerInterface.encodeFunctionResult('expiration', [0]),
+      [timelockInterface.getSighash('getMinDelay')]:
+        timelockInterface.encodeFunctionResult('getMinDelay', [0]),
+      [timelockInterface.getSighash('hashOperationBatch')]:
+        timelockInterface.encodeFunctionResult('hashOperationBatch', [
+          ethers.constants.HashZero,
+        ]),
+      [timelockInterface.getSighash('isOperation')]:
+        timelockInterface.encodeFunctionResult('isOperation', [false]),
+    };
+    sinon.stub(provider, 'call').callsFake(async (transaction) => {
+      const data = await transaction.data;
+      const answer =
+        typeof data === 'string' ? answers[data.slice(0, 10)] : undefined;
+      assert(answer, `Unexpected call data ${data}`);
+      return answer;
+    });
+    sinon.stub(provider, 'getBlock').resolves({
+      hash: ethers.constants.HashZero,
+      parentHash: ethers.constants.HashZero,
+      number: 1,
+      timestamp: 1,
+      nonce: '0x0',
+      difficulty: 0,
+      _difficulty: ethers.BigNumber.from(0),
+      gasLimit: ethers.BigNumber.from(0),
+      gasUsed: ethers.BigNumber.from(0),
+      miner: ethers.constants.AddressZero,
+      extraData: '0x',
+      transactions: [],
+      l1BatchNumber: 0,
+      l1BatchTimestamp: 0,
+    });
+  }
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-safe-bundle-'));
+    multiProvider = new MultiProvider(testChainMetadata);
+    multiProvider.setSharedSigner(Wallet.createRandom());
+    const registry = new PartialRegistry({
+      chainMetadata: testChainMetadata,
+      chainAddresses: {
+        [ORIGIN]: { interchainAccountRouter: ORIGIN_ICA_ROUTER },
+        [DESTINATION]: { interchainAccountRouter: DESTINATION_ICA_ROUTER },
+      },
+    });
+    context = {
+      altVmSigners: {},
+      altVmProviders: {},
+      chainMetadata: testChainMetadata,
+      key: {},
+      multiProtocolProvider: new MultiProtocolProvider(testChainMetadata),
+      multiProvider,
+      registry,
+      signer: Wallet.createRandom(),
+      skipConfirmation: true,
+      supportedProtocols: [ProtocolType.Ethereum],
+    };
+
+    // The Safe SDK reads the Safe on chain: build the submitters with a Safe
+    // that turns each call into its Safe transaction data.
+    const safeDouble = Object.create(null);
+    safeDouble.createTransaction = async ({
+      transactions,
+    }: {
+      transactions: Array<{ to: string; data: string; value: string }>;
+    }) => ({ data: transactions[0] });
+    sinon
+      .stub(EV5GnosisSafeTxBuilder, 'create')
+      .callsFake(
+        async (builderMultiProvider, props) =>
+          new EV5GnosisSafeTxBuilder(
+            builderMultiProvider,
+            props,
+            safeDouble,
+            Object.create(null),
+          ),
+      );
+    sinon
+      .stub(EV5GnosisSafeTxSubmitter, 'create')
+      .callsFake(
+        async (submitterMultiProvider, props) =>
+          new EV5GnosisSafeTxSubmitter(
+            submitterMultiProvider,
+            props,
+            safeDouble,
+            Object.create(null),
+          ),
+      );
+    // A Safe proposal goes to the Safe API and returns nothing.
+    safeProposals = [];
+    sinon
+      .stub(EV5GnosisSafeTxSubmitter.prototype, 'submit')
+      .callsFake(async function (
+        this: EV5GnosisSafeTxSubmitter,
+        ...txs: EV5TransactionWithMetadata[]
+      ) {
+        safeProposals.push({
+          safe: this.props.safeAddress,
+          txs: toCalls(txs),
+        });
+      });
+    jsonRpcSubmissions = [];
+    sinon
+      .stub(EV5JsonRpcTxSubmitter.prototype, 'submit')
+      .callsFake(async function (
+        this: EV5JsonRpcTxSubmitter,
+        ...txs: EV5TransactionWithMetadata[]
+      ) {
+        jsonRpcSubmissions.push({ chain: this.props.chain, txs: toCalls(txs) });
+        return [];
+      });
+    sinon
+      .stub(InterchainAccount.prototype, 'estimateIcaHandleGas')
+      .resolves(ethers.BigNumber.from(50_000));
+    icaInnerCalls = [];
+    sinon
+      .stub(InterchainAccount.prototype, 'getCallRemote')
+      .callsFake(async ({ innerCalls }) => {
+        icaInnerCalls.push(innerCalls.map(({ to, data }) => ({ to, data })));
+        return { to: ORIGIN_ICA_ROUTER, data: CALL_REMOTE_DATA };
+      });
+    stubContractReads(ORIGIN);
+    stubContractReads(DESTINATION);
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  function scheduleCall(target: string, data: string) {
+    return {
+      to: ACCESS_MANAGER,
+      data: accessManagerInterface.encodeFunctionData('schedule', [
+        target,
+        data,
+        0,
+      ]),
+      value: '0',
+    };
+  }
+
+  const warpCall: Call = { to: WARP_ROUTER, data: WARP_CALL };
+  const callRemote: Call = { to: ORIGIN_ICA_ROUTER, data: CALL_REMOTE_DATA };
+
+  function scheduleThroughAccessManager(target: string, data: string): Call {
+    const { to, data: scheduleData } = scheduleCall(target, data);
+    return { to, data: scheduleData };
+  }
+
+  interface Case {
+    name: string;
+    /** The chain the strategy entry and the warp tx are for. */
+    chain: string;
+    submitter: unknown;
+    /** The transactions of the bundle of SAFE_ADDRESS, if any. */
+    expectedSafeBundle?: () => Array<{
+      to: string;
+      data: string;
+      value: string;
+    }>;
+    expectedSafeProposals: () => SafeProposal[];
+    expectedJsonRpcSubmissions: () => JsonRpcSubmission[];
+    /** The inner calls of each callRemote of the interchain account. */
+    expectedIcaInnerCalls: () => Call[][];
+  }
+
+  const cases: Case[] = [
+    {
+      name: 'a Safe submitter',
+      chain: ORIGIN,
+      submitter: safe,
+      expectedSafeProposals: () => [{ safe: SAFE_ADDRESS, txs: [warpCall] }],
+      expectedJsonRpcSubmissions: () => [],
+      expectedIcaInnerCalls: () => [],
+    },
+    {
+      name: 'a Safe Tx Builder submitter',
+      chain: ORIGIN,
+      submitter: safeTxBuilder,
+      expectedSafeBundle: () => [
+        { to: WARP_ROUTER, data: WARP_CALL, value: '0' },
+      ],
+      expectedSafeProposals: () => [],
+      expectedJsonRpcSubmissions: () => [],
+      expectedIcaInnerCalls: () => [],
+    },
+    {
+      name: 'ICA -> Safe',
+      chain: DESTINATION,
+      submitter: icaWith(SAFE_ADDRESS, safe),
+      expectedSafeProposals: () => [{ safe: SAFE_ADDRESS, txs: [callRemote] }],
+      expectedJsonRpcSubmissions: () => [],
+      expectedIcaInnerCalls: () => [[warpCall]],
+    },
+    {
+      name: 'AccessManager -> Safe Tx Builder',
+      chain: ORIGIN,
+      submitter: accessManagerWith(safeTxBuilder),
+      expectedSafeBundle: () => [scheduleCall(WARP_ROUTER, WARP_CALL)],
+      expectedSafeProposals: () => [],
+      expectedJsonRpcSubmissions: () => [],
+      expectedIcaInnerCalls: () => [],
+    },
+    {
+      name: 'timelock -> Safe',
+      chain: ORIGIN,
+      submitter: {
+        type: TxSubmitterType.TIMELOCK_CONTROLLER,
+        chain: ORIGIN,
+        timelockAddress: TIMELOCK,
+        proposerSubmitter: safe,
+      },
+      expectedSafeProposals: () => [
+        {
+          safe: SAFE_ADDRESS,
+          txs: [
+            {
+              to: TIMELOCK,
+              data: timelockInterface.encodeFunctionData('scheduleBatch', [
+                [WARP_ROUTER],
+                ['0'],
+                [WARP_CALL],
+                ethers.constants.HashZero,
+                ethers.constants.HashZero,
+                0,
+              ]),
+            },
+          ],
+        },
+      ],
+      expectedJsonRpcSubmissions: () => [],
+      expectedIcaInnerCalls: () => [],
+    },
+    {
+      name: 'ICA -> AccessManager -> Safe Tx Builder',
+      chain: DESTINATION,
+      submitter: icaWith(ACCESS_MANAGER, accessManagerWith(safeTxBuilder)),
+      expectedSafeBundle: () => [
+        scheduleCall(ORIGIN_ICA_ROUTER, CALL_REMOTE_DATA),
+      ],
+      expectedSafeProposals: () => [],
+      expectedJsonRpcSubmissions: () => [],
+      expectedIcaInnerCalls: () => [[warpCall]],
+    },
+    {
+      name: 'AccessManager -> ICA -> Safe',
+      chain: DESTINATION,
+      submitter: accessManagerWith(icaWith(SAFE_ADDRESS, safe), DESTINATION),
+      expectedSafeProposals: () => [{ safe: SAFE_ADDRESS, txs: [callRemote] }],
+      expectedJsonRpcSubmissions: () => [],
+      expectedIcaInnerCalls: () => [
+        [scheduleThroughAccessManager(WARP_ROUTER, WARP_CALL)],
+      ],
+    },
+    {
+      name: 'a jsonRpc submitter',
+      chain: ORIGIN,
+      submitter: jsonRpc,
+      expectedSafeProposals: () => [],
+      expectedJsonRpcSubmissions: () => [{ chain: ORIGIN, txs: [warpCall] }],
+      expectedIcaInnerCalls: () => [],
+    },
+    {
+      name: 'ICA -> AccessManager -> jsonRpc',
+      chain: DESTINATION,
+      submitter: icaWith(ACCESS_MANAGER, accessManagerWith(jsonRpc)),
+      expectedSafeProposals: () => [],
+      expectedJsonRpcSubmissions: () => [
+        {
+          chain: ORIGIN,
+          txs: [
+            scheduleThroughAccessManager(ORIGIN_ICA_ROUTER, CALL_REMOTE_DATA),
+          ],
+        },
+      ],
+      expectedIcaInnerCalls: () => [[warpCall]],
+    },
+  ];
+
+  /** Submits one warp tx on `chain` and writes the Safe bundles it produced. */
+  async function submitAndBundle(chain: string, strategyUrl?: string) {
+    const { safePayloads } = await submitChainTransactions(
+      {
+        context,
+        warpDeployConfig: {},
+        warpCoreConfig: { tokens: [] },
+        receiptsDir: directory,
+        strategyUrl,
+      },
+      chain,
+      [
+        {
+          chain,
+          sender: undefined,
+          transaction: {
+            chainId: chainIdOf(chain),
+            to: WARP_ROUTER,
+            data: WARP_CALL,
+          },
+        },
+      ],
+      [],
+      [],
+      false,
+    );
+    return writeCombinedBundles(directory, safePayloads).map((bundlePath) => {
+      const bundle: unknown = readYamlOrJson(bundlePath);
+      assert(
+        isRecord(bundle) && Array.isArray(bundle.transactions),
+        `Expected a Safe bundle at ${bundlePath}`,
+      );
+      return {
+        file: path.basename(bundlePath).replace(/-\d+-receipts\.json$/, ''),
+        transactions: bundle.transactions,
+      };
+    });
+  }
+
+  for (const testCase of cases) {
+    it(`resolves ${testCase.name}`, async () => {
+      const strategyUrl = path.join(directory, 'strategy.yaml');
+      writeYamlOrJson(strategyUrl, {
+        [testCase.chain]: { submitter: testCase.submitter },
+      });
+
+      const bundles = await submitAndBundle(testCase.chain, strategyUrl);
+
+      expect(bundles).to.deep.equal(
+        testCase.expectedSafeBundle
+          ? [
+              {
+                file: `combined-chainId${chainIdOf(ORIGIN)}-safe${SAFE_ADDRESS.slice(0, 8)}`,
+                transactions: testCase.expectedSafeBundle(),
+              },
+            ]
+          : [],
+      );
+      expect(safeProposals).to.deep.equal(testCase.expectedSafeProposals());
+      expect(jsonRpcSubmissions).to.deep.equal(
+        testCase.expectedJsonRpcSubmissions(),
+      );
+      expect(icaInnerCalls).to.deep.equal(testCase.expectedIcaInnerCalls());
+    });
+  }
+
+  it('writes no Safe bundle for a missing submitter', async () => {
+    const bundles = await submitAndBundle(ORIGIN);
+
+    expect(bundles).to.deep.equal([]);
+    expect(safeProposals).to.deep.equal([]);
+    expect(jsonRpcSubmissions).to.deep.equal([
+      { chain: ORIGIN, txs: [warpCall] },
+    ]);
+    expect(icaInnerCalls).to.deep.equal([]);
+  });
+});
+
+describe('routingSender warp apply submission', () => {
+  const CHAIN = TestChainName.test1;
+  const OWNER_A = '0x7232Ad76d905ae9D8D00379359DDa744a7A21C46';
+  const OWNER_B = '0x32e02dDB233958834fcB5E93b11E254F8D1EAd1b';
+
+  type SubmitParams = Parameters<typeof runWarpRouteApply>[0];
+
+  let directory: string;
+  let signer: Wallet;
+  let multiProvider: MultiProvider;
+  let params: SubmitParams;
+
+  function writeStrategy(entry: Record<string, unknown>): void {
+    const strategyUrl = path.join(directory, 'strategy.yaml');
+    writeYamlOrJson(strategyUrl, { [CHAIN]: entry });
+    params = {
+      context: params.context,
+      warpDeployConfig: params.warpDeployConfig,
+      warpCoreConfig: params.warpCoreConfig,
+      receiptsDir: params.receiptsDir,
+      strategyUrl,
+    };
+  }
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-routed-'));
+    signer = Wallet.createRandom();
+    multiProvider = new MultiProvider(testChainMetadata);
+    multiProvider.setSharedSigner(signer);
+    const context: WriteCommandContext = {
+      altVmSigners: {},
+      altVmProviders: {},
+      chainMetadata: testChainMetadata,
+      key: {},
+      multiProtocolProvider: new MultiProtocolProvider(testChainMetadata),
+      multiProvider,
+      registry: new PartialRegistry({ chainMetadata: testChainMetadata }),
+      signer,
+      skipConfirmation: true,
+      supportedProtocols: [ProtocolType.Ethereum],
+    };
+    params = {
+      context,
+      warpDeployConfig: {},
+      warpCoreConfig: { tokens: [] },
+      receiptsDir: directory,
+    };
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  describe('assertValidRoutingSenderStrategy', () => {
+    const fileChild = {
+      type: CustomTxSubmitterType.FILE,
+      filepath: './a.json',
+    };
+
+    interface StrategyCase {
+      name: string;
+      entry: () => Record<string, unknown>;
+      expectedError?: string;
+    }
+
+    const cases: StrategyCase[] = [
+      {
+        name: 'accepts distinct sender keys with file children',
+        entry: () => ({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: { [OWNER_A]: fileChild, [OWNER_B]: fileChild },
+            fallbackSubmitter: fileChild,
+          },
+        }),
+      },
+      {
+        name: 'rejects submitter keys that are the same sender',
+        entry: () => ({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [OWNER_A]: fileChild,
+              [OWNER_A.toLowerCase()]: fileChild,
+            },
+            fallbackSubmitter: fileChild,
+          },
+        }),
+        expectedError: `routingSender submitter on ${CHAIN} has duplicate submitters for ${OWNER_A} and ${OWNER_A.toLowerCase()}`,
+      },
+      {
+        name: 'rejects a feeSubmitter child that sends as another address than its key',
+        entry: () => ({
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [OWNER_A]: {
+                type: TxSubmitterType.IMPERSONATED_ACCOUNT,
+                userAddress: OWNER_B,
+              },
+            },
+            fallbackSubmitter: fileChild,
+          },
+        }),
+        expectedError: `routingSender submitter on ${CHAIN} has a ${TxSubmitterType.IMPERSONATED_ACCOUNT} submitter for ${OWNER_A} with the userAddress ${OWNER_B}`,
+      },
+    ];
+
+    for (const { name, entry, expectedError } of cases) {
+      it(name, () => {
+        const strategy = ExtendedChainSubmissionStrategySchema.parse({
+          [CHAIN]: entry(),
+        });
+        const check = () =>
+          assertValidRoutingSenderStrategy(multiProvider, strategy, [CHAIN]);
+
+        if (expectedError) {
+          expect(check).to.throw(expectedError);
+        } else {
+          expect(check).to.not.throw();
+        }
+      });
+    }
+
+    it('ignores the routingSender submitters of chains outside the route', () => {
+      const strategy = ExtendedChainSubmissionStrategySchema.parse({
+        [TestChainName.test2]: {
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [OWNER_A]: fileChild,
+              [OWNER_A.toLowerCase()]: fileChild,
+            },
+            fallbackSubmitter: fileChild,
+          },
+        },
+      });
+
+      expect(() =>
+        assertValidRoutingSenderStrategy(multiProvider, strategy, [CHAIN]),
+      ).to.not.throw();
+    });
+
+    it('rejects a malformed routingSender strategy before warp apply plans anything', async () => {
+      writeStrategy({
+        submitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          submitters: {
+            [OWNER_A]: fileChild,
+            [OWNER_A.toLowerCase()]: fileChild,
+          },
+          fallbackSubmitter: fileChild,
+        },
+      });
+      const getAddresses = sinon.spy(params.context.registry, 'getAddresses');
+      const updatePhases = sinon.spy(EvmWarpModule.prototype, 'updatePhases');
+
+      await expect(
+        runWarpRouteApply({
+          context: params.context,
+          strategyUrl: params.strategyUrl,
+          receiptsDir: params.receiptsDir,
+          warpCoreConfig: { tokens: [] },
+          warpDeployConfig: {
+            [CHAIN]: {
+              mailbox: '0x2222222222222222222222222222222222222222',
+              owner: OWNER_A,
+              type: TokenType.native,
+            },
+          },
+        }),
+      ).to.be.rejectedWith(
+        `routingSender submitter on ${CHAIN} has duplicate submitters for ${OWNER_A} and ${OWNER_A.toLowerCase()}`,
+      );
+      expect(getAddresses.called).to.equal(false);
+      expect(updatePhases.called).to.equal(false);
+    });
+  });
+
+  describe('submitChainTransactions', () => {
+    type ChainTx = ProtocolTransactionWithMetadata<ProtocolType>;
+
+    function tx(sender: string, data: string): ChainTx {
+      return {
+        chain: CHAIN,
+        sender,
+        annotation: `call ${data}`,
+        transaction: { to: OWNER_A, data },
+      };
+    }
+
+    function filePath(name: string): string {
+      return path.join(directory, `${name}.json`);
+    }
+
+    function fileSubmitter(name: string) {
+      return { type: CustomTxSubmitterType.FILE, filepath: filePath(name) };
+    }
+
+    function routingWithFiles() {
+      return {
+        type: TxSubmitterType.ROUTING_SENDER,
+        submitters: {
+          [OWNER_A]: fileSubmitter('owner-a'),
+          [OWNER_B]: fileSubmitter('owner-b'),
+        },
+        fallbackSubmitter: fileSubmitter('fallback'),
+      };
+    }
+
+    function submittedBatches(spy: sinon.SinonSpy): string[][] {
+      return spy.getCalls().map((call) =>
+        call.args.map((entry: ChainTx) => {
+          const { transaction } = entry;
+          assert('data' in transaction, 'Expected an EVM transaction');
+          return String(transaction.data);
+        }),
+      );
+    }
+
+    interface FeeCase {
+      name: string;
+      entry: () => Record<string, unknown>;
+      expectedBatches: string[][];
+    }
+
+    const feeCases: FeeCase[] = [
+      {
+        name: 'submits the fee txs apart through a routingSender submitter when there is no feeSubmitter',
+        entry: () => ({ submitter: routingWithFiles() }),
+        expectedBatches: [['0xa1'], ['0xb1'], ['0xbf'], ['0xa2']],
+      },
+      {
+        name: 'submits the fee txs apart through a dedicated feeSubmitter next to a routingSender submitter',
+        entry: () => ({
+          submitter: routingWithFiles(),
+          feeSubmitter: fileSubmitter('fee'),
+        }),
+        expectedBatches: [['0xa1'], ['0xb1'], ['0xbf'], ['0xa2']],
+      },
+    ];
+
+    for (const { name, entry, expectedBatches } of feeCases) {
+      it(name, async () => {
+        const submit = sinon.spy(EV5FileSubmitter.prototype, 'submit');
+        writeStrategy(entry());
+
+        await submitChainTransactions(
+          params,
+          CHAIN,
+          [tx(OWNER_A, '0xa1'), tx(OWNER_B, '0xb1')],
+          [tx(OWNER_B, '0xbf')],
+          [tx(OWNER_A, '0xa2')],
+          false,
+        );
+
+        expect(submittedBatches(submit)).to.deep.equal(expectedBatches);
+      });
+    }
+
+    it('reports failing fee txs of a routingSender submitter without re-submitting the main txs or skipping the ownership txs', async function () {
+      this.timeout(10_000);
+      const submit = sinon
+        .stub(EV5FileSubmitter.prototype, 'submit')
+        .callsFake(async (...txs) => {
+          if (txs.some(({ transaction }) => transaction.data === '0xbf')) {
+            throw new Error('fee write failed');
+          }
+          return [];
+        });
+      writeStrategy({ submitter: routingWithFiles() });
+
+      const result = await submitChainTransactions(
+        params,
+        CHAIN,
+        [tx(OWNER_A, '0xa1'), tx(OWNER_B, '0xb1')],
+        [tx(OWNER_B, '0xbf')],
+        [tx(OWNER_A, '0xa2')],
+        false,
+      );
+
+      expect(result).to.deep.equal({
+        safePayloads: [],
+        feeError: `Failed to submit 1 transaction(s) of sender ${OWNER_B} through the ${CustomTxSubmitterType.FILE} submitter on ${CHAIN} after 0 of 1 bucket(s) were submitted: fee write failed`,
+      });
+      expect(submittedBatches(submit)).to.deep.equal([
+        ['0xa1'],
+        ['0xb1'],
+        ...Array<string[]>(ROUTING_SENDER_SUBMIT_ATTEMPTS).fill(['0xbf']),
+        ['0xa2'],
+      ]);
+    });
+
+    it('merges the fee payload of a routingSender Safe child into the bundle of its Safe', async () => {
+      const SAFE_A = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
+      const SAFE_B = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512';
+      sinon
+        .stub(EV5GnosisSafeTxBuilder, 'create')
+        .callsFake(
+          async (builderMultiProvider, props) =>
+            new EV5GnosisSafeTxBuilder(
+              builderMultiProvider,
+              props,
+              Object.create(null),
+              Object.create(null),
+            ),
+        );
+      // Mirrors the payload of the Safe Transaction Builder, which names its
+      // Safe in `createdFromSafeAddress`.
+      sinon
+        .stub(EV5GnosisSafeTxBuilder.prototype, 'submit')
+        .callsFake(async function (
+          this: EV5GnosisSafeTxBuilder,
+          ...txs: ChainTx[]
+        ) {
+          return {
+            version: this.props.version,
+            chainId: String(multiProvider.getChainId(CHAIN)),
+            meta: { createdFromSafeAddress: this.props.safeAddress },
+            transactions: txs.map(({ transaction }) => {
+              assert('data' in transaction, 'Expected an EVM transaction');
+              return { data: transaction.data };
+            }),
+          };
+        });
+      const safeBuilder = (safeAddress: string) => ({
+        type: TxSubmitterType.GNOSIS_TX_BUILDER,
+        safeAddress,
+        version: '1.0',
+      });
+      writeStrategy({
+        submitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          submitters: {
+            [OWNER_A]: safeBuilder(SAFE_A),
+            [OWNER_B]: safeBuilder(SAFE_B),
+          },
+          fallbackSubmitter: fileSubmitter('fallback'),
+        },
+      });
+
+      const result = await submitChainTransactions(
+        params,
+        CHAIN,
+        [tx(OWNER_A, '0xa1'), tx(OWNER_B, '0xb1')],
+        [tx(OWNER_B, '0xbf')],
+        [],
+        false,
+      );
+
+      expect(result.feeError).to.equal(undefined);
+      const bundles = writeCombinedBundles(directory, result.safePayloads).map(
+        (bundlePath) => readYamlOrJson(bundlePath),
+      );
+      const chainId = String(multiProvider.getChainId(CHAIN));
+      expect(bundles).to.deep.equal([
+        {
+          version: '1.0',
+          chainId,
+          meta: { createdFromSafeAddress: SAFE_A },
+          transactions: [{ data: '0xa1' }],
+        },
+        {
+          version: '1.0',
+          chainId,
+          meta: { createdFromSafeAddress: SAFE_B },
+          transactions: [{ data: '0xb1' }, { data: '0xbf' }],
+        },
+      ]);
+    });
+
+    it('does not re-run the chain submission when its fee txs went through a routingSender feeSubmitter', async () => {
+      let ownershipFailures = 1;
+      const submit = sinon
+        .stub(EV5FileSubmitter.prototype, 'submit')
+        .callsFake(async (...txs) => {
+          if (
+            ownershipFailures > 0 &&
+            txs.some(({ transaction }) => transaction.data === '0xa2')
+          ) {
+            ownershipFailures -= 1;
+            throw new Error('ownership write failed');
+          }
+          return [];
+        });
+      writeStrategy({
+        submitter: fileSubmitter('main'),
+        feeSubmitter: routingWithFiles(),
+      });
+
+      await expect(
+        submitChainTransactions(
+          params,
+          CHAIN,
+          [tx(OWNER_A, '0xa1')],
+          [tx(OWNER_B, '0xbf')],
+          [tx(OWNER_A, '0xa2')],
+          false,
+        ),
+      ).to.be.rejectedWith(Error, 'ownership write failed');
+      expect(submittedBatches(submit)).to.deep.equal([
+        ['0xa1'],
+        ['0xbf'],
+        ['0xa2'],
+      ]);
+    });
+
+    it('does not re-run a failing routingSender submission, whose buckets retry on their own', async function () {
+      this.timeout(10_000);
+      const submit = sinon
+        .stub(EV5FileSubmitter.prototype, 'submit')
+        .rejects(new Error('file write failed'));
+      writeStrategy({ submitter: routingWithFiles() });
+
+      await expect(
+        submitChainTransactions(
+          params,
+          CHAIN,
+          [tx(OWNER_A, '0xa1')],
+          [],
+          [],
+          false,
+        ),
+      ).to.be.rejectedWith(
+        RoutingSenderSubmissionError,
+        `Failed to submit 1 transaction(s) of sender ${OWNER_A} through the ${CustomTxSubmitterType.FILE} submitter on ${CHAIN} after 0 of 1 bucket(s) were submitted: file write failed`,
+      );
+      // Each attempt of the CLI would re-run every retry of the bucket.
+      expect(submit.callCount).to.equal(ROUTING_SENDER_SUBMIT_ATTEMPTS);
     });
   });
 });

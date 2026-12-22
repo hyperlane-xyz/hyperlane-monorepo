@@ -24,6 +24,7 @@ import { TxSubmitterInterface } from '../TxSubmitterInterface.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
 import type { SubmitterGetter } from '../types.js';
 
+import { failedBeforeBroadcast } from './EV5JsonRpcTxSubmitter.js';
 import { EvmAccessManagerSubmitterProps } from './types.js';
 
 type EvmAccessManagerSubmitterConstructorConfig = Pick<
@@ -172,17 +173,36 @@ export class EV5AccessManagerSubmitter implements TxSubmitterInterface<ProtocolT
       }
     }
 
+    // Calls already scheduled on chain stay scheduled whatever the proposer
+    // does, so they keep later immediate calls deferred after a rollback.
+    const scheduledWithoutProposer =
+      this.hasScheduledCalls ||
+      scheduledCalls.some(
+        ({ resolution }) =>
+          resolution.mode === AccessManagerCallMode.AlreadyScheduled,
+      );
     if (scheduledCalls.length > 0) {
       await this.logExecutionWindows(scheduledCalls);
       // Set before the proposer submit: a partially broadcast batch must still
-      // defer later immediate calls
+      // defer later immediate calls. Rolled back below when the proposer
+      // provably broadcast nothing.
       this.hasScheduledCalls = true;
     }
 
-    const proposerResult =
-      proposerTxs.length > 0
-        ? await this.proposerSubmitter.submit(...proposerTxs)
-        : undefined;
+    let proposerResult: void | EvmReceipt | EvmReceipt[];
+    try {
+      proposerResult =
+        proposerTxs.length > 0
+          ? await this.proposerSubmitter.submit(...proposerTxs)
+          : undefined;
+    } catch (error) {
+      // Only a failure proven to have broadcast nothing scheduled nothing.
+      // Any other failure keeps later immediate calls deferred, which is safe.
+      if (failedBeforeBroadcast(error)) {
+        this.hasScheduledCalls = scheduledWithoutProposer;
+      }
+      throw error;
+    }
     const proposerOutput: EvmReceipt[] = !proposerResult
       ? []
       : Array.isArray(proposerResult)

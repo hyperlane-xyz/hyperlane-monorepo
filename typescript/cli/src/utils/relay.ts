@@ -4,6 +4,7 @@ import { Mailbox__factory } from '@hyperlane-xyz/core';
 import { type IRegistry } from '@hyperlane-xyz/registry';
 import { HyperlaneRelayer } from '@hyperlane-xyz/relayer';
 import {
+  type AnyProtocolReceipt,
   type ChainMap,
   type ChainName,
   type DispatchedMessage,
@@ -41,49 +42,53 @@ export function stubMerkleTreeConfig(
   });
 }
 
+/**
+ * Picks the receipts to self relay. A routingSender submission relays every
+ * receipt dispatching a message when any of its children may relay, as its
+ * results do not tell which child produced each receipt. Any other submission
+ * relays its first receipt.
+ */
 export function canSelfRelay(
   selfRelay: boolean,
   config: ExtendedSubmissionStrategy,
   transactionReceipts: Awaited<
     ReturnType<TxSubmitterBuilder<ProtocolType>['submit']>
   >,
-): { relay: true; txReceipt: TransactionReceipt } | { relay: false } {
+): { relay: true; txReceipts: TransactionReceipt[] } | { relay: false } {
   if (!transactionReceipts) {
     return { relay: false };
   }
 
-  const txReceipt = Array.isArray(transactionReceipts)
-    ? transactionReceipts[0]
-    : transactionReceipts;
-
-  if (!txReceipt) {
-    return {
-      relay: false,
-    };
-  }
-
-  // Extremely naive way to narrow the type
-  if (!('cumulativeGasUsed' in txReceipt)) {
-    return {
-      relay: false,
-    };
-  }
-
-  const canRelay = selfRelay && canSelfRelayFromConfig(config.submitter);
-
-  if (!canRelay) {
+  if (!selfRelay || !canSelfRelayFromConfig(config.submitter)) {
     return { relay: false };
   }
 
+  const results = Array.isArray(transactionReceipts)
+    ? transactionReceipts
+    : [transactionReceipts];
+  const candidates =
+    config.submitter.type === TxSubmitterType.ROUTING_SENDER
+      ? results
+      : results.slice(0, 1);
   // The receipt of an AccessManager schedule dispatches no message
-  if (HyperlaneCore.getDispatchedMessages(txReceipt).length === 0) {
+  const txReceipts = candidates
+    .filter(isEvmReceipt)
+    .filter(
+      (receipt) => HyperlaneCore.getDispatchedMessages(receipt).length > 0,
+    );
+
+  if (txReceipts.length === 0) {
     return { relay: false };
   }
 
-  return {
-    relay: canRelay,
-    txReceipt,
-  };
+  return { relay: true, txReceipts };
+}
+
+// Extremely naive way to narrow the type
+function isEvmReceipt(
+  receipt: AnyProtocolReceipt,
+): receipt is TransactionReceipt {
+  return 'cumulativeGasUsed' in receipt;
 }
 
 /**
@@ -106,6 +111,11 @@ function canSelfRelayFromConfig(
     config.type === TxSubmitterType.ACCESS_MANAGER
   ) {
     return canSelfRelayFromConfig(config.proposerSubmitter);
+  } else if (config.type === TxSubmitterType.ROUTING_SENDER) {
+    return (
+      Object.values(config.submitters).some(canSelfRelayFromConfig) ||
+      canSelfRelayFromConfig(config.fallbackSubmitter)
+    );
   }
 
   return false;

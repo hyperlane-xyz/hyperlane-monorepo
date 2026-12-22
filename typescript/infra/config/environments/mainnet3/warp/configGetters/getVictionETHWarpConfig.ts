@@ -4,9 +4,9 @@ import {
   ChainMap,
   ChainSubmissionStrategy,
   HypTokenRouterConfig,
+  NestedSubmitterMetadata,
   OwnableConfig,
   SubmissionStrategy,
-  SubmitterMetadata,
   TokenType,
   TxSubmitterType,
 } from '@hyperlane-xyz/sdk';
@@ -125,7 +125,7 @@ export const getVictionETHStrategyConfig = (): ChainSubmissionStrategy => {
   const safeChain = 'ethereum';
   const safeAddress = awSafes[safeChain];
 
-  const safeSubmitter: SubmitterMetadata = {
+  const safeSubmitter: NestedSubmitterMetadata = {
     type: TxSubmitterType.GNOSIS_TX_BUILDER,
     chain: safeChain,
     safeAddress,

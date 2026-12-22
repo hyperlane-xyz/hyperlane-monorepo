@@ -8,6 +8,7 @@ import {
   HypTokenRouterConfig,
   IsmConfig,
   IsmType,
+  NestedSubmitterMetadata,
   SubmitterMetadata,
   TokenFeeConfigInput,
   TokenFeeType,
@@ -661,7 +662,7 @@ export const getoUSDTStrategyConfig = (
   const originChain = 'ethereum';
   const safeAddress = awSafes[originChain];
   assert(safeAddress, `Missing AbacusWorks safe for ${originChain}`);
-  const originSafeSubmitter: SubmitterMetadata = {
+  const originSafeSubmitter: NestedSubmitterMetadata = {
     type: TxSubmitterType.GNOSIS_TX_BUILDER,
     chain: originChain,
     safeAddress,
@@ -679,7 +680,7 @@ export const getoUSDTStrategyConfig = (
   const turnkeyFeeFilepath = `/tmp/ousdt-turnkey-fees-${Date.now()}.json`;
   const getProposerSubmitter = (
     chain: oUSDTTokenChainName,
-  ): SubmitterMetadata => {
+  ): NestedSubmitterMetadata => {
     if (chain === originChain) {
       return originSafeSubmitter;
     }
