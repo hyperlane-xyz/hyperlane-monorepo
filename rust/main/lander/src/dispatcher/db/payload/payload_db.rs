@@ -161,8 +161,13 @@ pub trait PayloadDb: Send + Sync {
         new_status: PayloadStatus,
     ) -> DbResult<()> {
         if let Some(mut payload) = self.retrieve_payload_by_uuid(payload_uuid).await? {
+            let newly_reverted = payload.status != new_status
+                && new_status == PayloadStatus::Dropped(payload::DropReason::Reverted);
             payload.status = new_status;
             self.store_payload_by_uuid(&payload).await?;
+            if newly_reverted {
+                debug!(?payload_uuid, "Payload marked reverted");
+            }
         } else {
             return Err(DbError::Other(format!(
                 "Payload with UUID {payload_uuid:?} not found"
@@ -662,6 +667,30 @@ mod tests {
             let highest_index = db.retrieve_highest_payload_index().await.unwrap();
             assert_eq!(highest_index, expected_payload_index);
         }
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn repeated_revert_polls_log_only_the_first_transition() -> eyre::Result<()> {
+        let db = tmp_db();
+        let mut payload = FullPayload::random();
+        payload.status = PayloadStatus::InTransaction(TransactionStatus::Included);
+        db.store_payload_by_uuid(&payload).await?;
+
+        for _ in 0..2 {
+            let reverted = PayloadStatus::Dropped(crate::PayloadDropReason::Reverted);
+            db.store_new_payload_status(payload.uuid(), reverted)
+                .await?;
+            logs_assert(|lines| {
+                let count = lines
+                    .iter()
+                    .filter(|l| l.contains("Payload marked reverted"))
+                    .count();
+                assert_eq!(count, 1);
+                Ok(())
+            });
+        }
+        Ok(())
     }
 
     #[tokio::test]
