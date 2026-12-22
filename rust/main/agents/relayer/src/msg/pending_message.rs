@@ -240,7 +240,7 @@ async fn finish_slot_budget_park<T>(
 struct ParkedMetadataBuild {
     ism: H256,
     started_at: Instant,
-    result: oneshot::Receiver<Result<Metadata, MetadataBuildError>>,
+    result: oneshot::Receiver<(Result<Metadata, MetadataBuildError>, Instant)>,
 }
 
 /// A message that is pending processing and submission.
@@ -1822,11 +1822,16 @@ impl PendingMessage {
             if parked.ism == ism_address {
                 // The queue wakes this operation after the driver sends its result.
                 let mut result = parked.result;
-                if let Ok(result) = result.try_recv() {
+                if let Ok((result, finished_at)) = result.try_recv() {
                     return self
-                        .finish_metadata_build(result, parked.started_at)
+                        .finish_metadata_build(result, parked.started_at, finished_at)
                         .map_err(QueuePrepareResult::Complete);
                 }
+            } else {
+                return Err(QueuePrepareResult::Complete(self.on_reprepare::<String>(
+                    None,
+                    ReprepareReason::CouldNotFetchMetadata,
+                )));
             }
         }
 
@@ -1932,7 +1937,7 @@ impl PendingMessage {
                                     .await
                                 }
                             };
-                            let _ = sender.send(result);
+                            let _ = sender.send((result, Instant::now()));
                         },
                     )));
                 }
@@ -1945,7 +1950,7 @@ impl PendingMessage {
             .await
         };
 
-        self.finish_metadata_build(result, started_at)
+        self.finish_metadata_build(result, started_at, Instant::now())
             .map_err(QueuePrepareResult::Complete)
     }
 
@@ -1953,6 +1958,7 @@ impl PendingMessage {
         &mut self,
         metadata_res: Result<Metadata, MetadataBuildError>,
         build_metadata_start: Instant,
+        build_metadata_end: Instant,
     ) -> Result<Metadata, PendingOperationResult> {
         tracing::debug!(?self.message, ?metadata_res, "Metadata build result");
 
@@ -2042,7 +2048,6 @@ impl PendingMessage {
                 Err(reprepare)
             }
         };
-        let build_metadata_end = Instant::now();
 
         let metrics_params = MetadataBuildMetric {
             app_context: self.app_context.clone(),
@@ -2778,6 +2783,51 @@ mod test {
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(70));
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_result_for_another_ism_is_dropped_with_a_counted_retry() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_dir, mut pending) = pending_with_slow_ccip_read_ism(Arc::clone(&reads)).await;
+        let current_ism = H256::zero();
+        let (sender, result) = oneshot::channel();
+        // Consuming this stale result would drop the message instead.
+        sender
+            .send((Err(MetadataBuildError::CcipReadNotAllowed), Instant::now()))
+            .expect("parked result receiver");
+        pending.parked_metadata = Some(ParkedMetadataBuild {
+            ism: H256::repeat_byte(1),
+            started_at: Instant::now(),
+            result,
+        });
+        let start = tokio::time::Instant::now();
+
+        let result = pending.build_metadata(true).await;
+
+        assert!(matches!(
+            result,
+            Err(QueuePrepareResult::Complete(
+                PendingOperationResult::Reprepare(ReprepareReason::CouldNotFetchMetadata)
+            ))
+        ));
+        assert_eq!(pending.num_retries, 1);
+        assert!(pending.next_attempt_after.is_some());
+        assert!(pending.parked_metadata.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let builds_started = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(builds_started, 0);
+
+        // The next attempt builds for the current ISM.
+        let Err(QueuePrepareResult::WaitingForSignatures(ready)) =
+            pending.build_metadata(true).await
+        else {
+            unreachable!("a build outlasting the slot budget is parked");
+        };
+        let parked_ism = pending.parked_metadata.as_ref().map(|parked| parked.ism);
+        assert_eq!(parked_ism, Some(current_ism));
+        ready.await;
+        let builds_started = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(builds_started, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4059,8 +4109,11 @@ mod test {
     #[tokio::test]
     async fn ccip_allowlist_drops_message_without_scheduling_a_retry() {
         let (_dir, mut pending) = pending_with_mailbox(contract_test_mailbox(), None);
-        let result = pending
-            .finish_metadata_build(Err(MetadataBuildError::CcipReadNotAllowed), Instant::now());
+        let result = pending.finish_metadata_build(
+            Err(MetadataBuildError::CcipReadNotAllowed),
+            Instant::now(),
+            Instant::now(),
+        );
         assert!(matches!(result, Err(PendingOperationResult::Drop)));
         assert_eq!(pending.num_retries, 0);
     }
@@ -4080,7 +4133,10 @@ mod test {
             for _ in 0..2 {
                 let (sender, result) = oneshot::channel();
                 sender
-                    .send(Err(MetadataBuildError::RetryLimitReached(max_retries)))
+                    .send((
+                        Err(MetadataBuildError::RetryLimitReached(max_retries)),
+                        Instant::now(),
+                    ))
                     .expect("parked result receiver");
                 pending.parked_metadata = Some(ParkedMetadataBuild {
                     ism,
@@ -4125,6 +4181,44 @@ mod test {
                 .is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_parked_build_duration_ends_when_the_build_finishes() {
+        let ism = H256::repeat_byte(1);
+        let mut mailbox = contract_test_mailbox();
+        mailbox
+            .expect__recipient_ism()
+            .times(1)
+            .returning(move |_| Ok(ism));
+        let (_dir, mut pending) = pending_with_mailbox(mailbox, None);
+        let started_at = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("instant ten seconds ago");
+        let finished_at = started_at + Duration::from_secs(2);
+        let (sender, result) = oneshot::channel();
+        sender
+            .send((Err(MetadataBuildError::CouldNotFetch), finished_at))
+            .expect("parked result receiver");
+        pending.parked_metadata = Some(ParkedMetadataBuild {
+            ism,
+            started_at,
+            result,
+        });
+
+        assert!(matches!(
+            pending.build_metadata(true).await,
+            Err(QueuePrepareResult::Complete(
+                PendingOperationResult::Reprepare(ReprepareReason::CouldNotFetchMetadata)
+            ))
+        ));
+        let recorded_secs = pending
+            .ctx
+            .metrics
+            .metadata_build_duration
+            .with_label_values(&["Unknown", "ethereum", "arbitrum", "failure"])
+            .get();
+        assert_eq!(recorded_secs, 2.0);
     }
 
     #[test]
