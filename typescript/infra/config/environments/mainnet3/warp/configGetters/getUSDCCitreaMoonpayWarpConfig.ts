@@ -1,16 +1,6 @@
-import {
-  ChainMap,
-  ChainName,
-  HookConfig,
-  HookType,
-  HypTokenRouterConfig,
-  IsmConfig,
-  IsmType,
-  TokenType,
-} from '@hyperlane-xyz/sdk';
+import { ChainMap, HypTokenRouterConfig, TokenType } from '@hyperlane-xyz/sdk';
 import { assert } from '@hyperlane-xyz/utils';
 
-import fastpathIsms from '../../fastpath/isms.json' with { type: 'json' };
 import { awIcas } from '../../governance/ica/aw.js';
 import { awSafes } from '../../governance/safe/aw.js';
 import { WARP_FEES_TURNKEY_OWNER } from '../../governance/utils.js';
@@ -25,7 +15,8 @@ import { WarpRouteIds } from '../warpIds.js';
 import {
   buildCrossCollateralRoutingFee,
   getMoonpayCrossCollateralRouters,
-  MOONPAY_ROUTE_CHAINS,
+  getMoonpayRouting,
+  MOONPAY_ROUTE_CHAINS as ROUTE_CHAINS,
 } from './moonpay.js';
 import {
   getRebalancingBridgesConfigFor,
@@ -34,29 +25,8 @@ import {
   REBALANCER,
 } from './utils.js';
 
-const FASTPATH_CHAINS = [
-  'arbitrum',
-  'base',
-  'bsc',
-  'citrea',
-  'ethereum',
-  'katana',
-  'polygon',
-] as const;
-type FastpathChain = (typeof FASTPATH_CHAINS)[number];
-const FASTPATH_ISM_ADDRESSES = fastpathIsms as Record<FastpathChain, string>;
-
-const ROUTE_CHAINS = MOONPAY_ROUTE_CHAINS;
-const CCTP_CHAINS = [
-  'arbitrum',
-  'arc',
-  'base',
-  'ethereum',
-  'polygon',
-] as const satisfies readonly ChainName[];
 const EVM_CHAINS = ['arbitrum', 'base', 'ethereum', 'polygon'] as const;
 type EvmChain = (typeof EVM_CHAINS)[number];
-type CctpChain = (typeof CCTP_CHAINS)[number];
 
 const SOLANA_IGP_ADDRESS = 'BhNcatUDC2D5JTyeaqrdSukiVFsEHK7e3hVmKMztwefv';
 const SOLANA_XO_TOKEN_MINT = 'xoUSDq85Rjsb6SbUwJyreFgeWQvxdkT7R3c3g7s6p5Y';
@@ -73,19 +43,6 @@ const ownersByChain = {
   katana: awIcas.katana,
   polygon: awIcas.polygon,
 } as const;
-
-function getCctpFastRouteAddresses(): Record<CctpChain, string> {
-  const route = getRegistry().getWarpRoute(WarpRouteIds.MainnetCCTPV2Fast);
-  assert(route, 'Mainnet CCTP v2 fast route not found in registry');
-
-  return Object.fromEntries(
-    CCTP_CHAINS.map((chain) => {
-      const token = route.tokens.find(({ chainName }) => chainName === chain);
-      assert(token?.addressOrDenom, `Missing fast route address for ${chain}`);
-      return [chain, token.addressOrDenom];
-    }),
-  ) as Record<CctpChain, string>;
-}
 
 function getTBDAAddresses(): Record<
   'arbitrum' | 'base' | 'ethereum' | 'citrea' | 'polygon',
@@ -109,99 +66,14 @@ function getTBDAAddresses(): Record<
   };
 }
 
-const CCTP_FAST_ROUTE_ADDRESSES = getCctpFastRouteAddresses();
-
 function getUsdtCrossCollateralRouters(): Record<string, string[]> {
   return getMoonpayCrossCollateralRouters([WarpRouteIds.USDTCitreaMoonpay]);
-}
-
-function isCctpChain(chain: ChainName): chain is CctpChain {
-  return CCTP_CHAINS.includes(chain as CctpChain);
-}
-
-function buildDefaultIsm(owner: string): IsmConfig {
-  return {
-    type: IsmType.FALLBACK_ROUTING,
-    domains: {},
-    owner,
-  };
-}
-
-function buildRemoteIsm(
-  local: (typeof ROUTE_CHAINS)[number],
-  remote: (typeof ROUTE_CHAINS)[number],
-  owner: string,
-): IsmConfig {
-  if (isCctpChain(local) && isCctpChain(remote)) {
-    return CCTP_FAST_ROUTE_ADDRESSES[local];
-  }
-
-  const fastpathIsm = FASTPATH_ISM_ADDRESSES[local as FastpathChain];
-  if (fastpathIsm && FASTPATH_CHAINS.includes(remote as FastpathChain)) {
-    return fastpathIsm;
-  }
-
-  return buildDefaultIsm(owner);
-}
-
-function buildInterchainSecurityModule(
-  local: (typeof ROUTE_CHAINS)[number],
-  owner: string,
-): IsmConfig | undefined {
-  if (local === 'solanamainnet') return undefined;
-
-  return {
-    type: IsmType.AGGREGATION,
-    threshold: 1,
-    modules: [
-      {
-        type: IsmType.ROUTING,
-        owner,
-        domains: Object.fromEntries(
-          ROUTE_CHAINS.filter((remote) => remote !== local).map((remote) => [
-            remote,
-            buildRemoteIsm(local, remote, owner),
-          ]),
-        ),
-      } as const,
-      buildDefaultIsm(owner),
-    ],
-  } as const;
-}
-
-function buildFastRouteHook(local: CctpChain, owner: string) {
-  return {
-    type: HookType.FALLBACK_ROUTING,
-    owner,
-    domains: Object.fromEntries(
-      CCTP_CHAINS.filter((remote) => remote !== local).map((remote) => [
-        remote,
-        {
-          type: HookType.AGGREGATION,
-          hooks: [
-            { type: HookType.MAILBOX_DEFAULT },
-            CCTP_FAST_ROUTE_ADDRESSES[local],
-          ],
-        } as const satisfies HookConfig,
-      ]),
-    ),
-    fallback: { type: HookType.MAILBOX_DEFAULT },
-  } as const;
-}
-
-function buildHook(local: (typeof ROUTE_CHAINS)[number], owner: string) {
-  if (local === 'solanamainnet') {
-    return SOLANA_IGP_ADDRESS;
-  }
-
-  if (!isCctpChain(local)) return undefined;
-
-  return buildFastRouteHook(local, owner);
 }
 
 export async function getUSDCCitreaMoonpayWarpConfig(
   routerConfig: ChainMap<RouterConfigWithoutOwner>,
 ): Promise<ChainMap<HypTokenRouterConfig>> {
+  const { buildHook, buildInterchainSecurityModule } = getMoonpayRouting();
   const cctpRebalancingConfigByChain = getUSDCRebalancingBridgesConfigFor(
     ['arbitrum', 'base', 'ethereum', 'polygon'],
     [WarpRouteIds.MainnetCCTPV2Standard, WarpRouteIds.MainnetCCTPV2Fast],
@@ -249,7 +121,7 @@ export async function getUSDCCitreaMoonpayWarpConfig(
       token: SOLANA_XO_TOKEN_MINT,
       mailbox: routerConfig.solanamainnet.mailbox,
       owner: solanaOwner,
-      hook: buildHook('solanamainnet', solanaOwner),
+      hook: SOLANA_IGP_ADDRESS,
       gas: SEALEVEL_WARP_ROUTE_HANDLER_GAS_AMOUNT,
       name: SOLANA_XO_NAME,
       symbol: SOLANA_XO_SYMBOL,
@@ -333,7 +205,6 @@ export async function getUSDCCitreaMoonpayWarpConfig(
       owner: bscOwner,
       ...additionalRebalancingConfigByChain.bsc,
       scale: { numerator: 1, denominator: 1_000_000_000_000 },
-      hook: buildHook('bsc', bscOwner),
       interchainSecurityModule: buildInterchainSecurityModule('bsc', bscOwner),
       tokenFee: buildCrossCollateralRoutingFee(
         WARP_FEES_TURNKEY_OWNER,
@@ -346,7 +217,6 @@ export async function getUSDCCitreaMoonpayWarpConfig(
       token: tokens.katana.USDC,
       mailbox: routerConfig.katana.mailbox,
       owner: katanaOwner,
-      hook: buildHook('katana', katanaOwner),
       interchainSecurityModule: buildInterchainSecurityModule(
         'katana',
         katanaOwner,
