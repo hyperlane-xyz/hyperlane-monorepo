@@ -1,3 +1,7 @@
+## [4.1.0] - 2026-12-22
+
+* chore(agents): reduce repetitive Rust agent logs (#10281)
+
 ## [4.0.0] - 2026-11-17
 
 * perf: narrow reads and overlap independent RPC calls (#9959)
