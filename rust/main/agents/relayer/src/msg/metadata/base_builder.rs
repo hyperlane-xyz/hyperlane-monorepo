@@ -316,20 +316,18 @@ impl BuildsBaseMetadata for BaseMetadataBuilder {
             .await
             .inspect_err(|_| report(Outcome::Failed))?;
 
-        debug!(
-            hyp_message=?message,
+        tracing::trace!(
+            message_id = ?message.id(),
             ?validators,
-            validators_len = ?validators.len(),
             ?storage_locations,
-            storage_locations_len = ?storage_locations.len(),
-            "List of validators and their storage locations for message");
+            "Validator storage locations"
+        );
 
         let result = validators
             .iter()
             .zip(storage_locations)
             .filter(|(validator, _)| H256::from(H160::from(**validator)) == **validator)
             .filter_map(|(validator, validator_storage_locations)| {
-                debug!(hyp_message=?message, ?validator, ?validator_storage_locations, "Validator and its storage locations for message");
                 if validator_storage_locations.is_empty() {
                     self.report_activity(message, Activity::ValidatorStorage { validator: *validator, states: vec![ValidatorStorageState::NotAnnounced], usable: false });
                     // If the validator has not announced any storage locations, we skip it

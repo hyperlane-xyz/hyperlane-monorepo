@@ -101,7 +101,7 @@ impl FinalityStage {
                 .update_liveness_metric(format!("{STAGE_NAME}::receive_txs").as_str(), &domain);
             if let Some(tx) = tx_receiver.recv().await {
                 let _ = pool.insert(tx.clone()).await;
-                info!(?tx, "Received transaction");
+                info!(tx_uuid = ?tx.uuid, "Received transaction");
             } else {
                 error!("Inclusion stage channel closed");
                 return Err(LanderError::ChannelClosed);
@@ -159,7 +159,7 @@ impl FinalityStage {
                 domain,
             );
         super::utils::sort_transactions_for_mutation(&mut pool_snapshot);
-        info!(pool_size=?pool_snapshot.len() , "Processing transactions in finality pool");
+        tracing::trace!(pool_size = pool_snapshot.len(), "Processing finality pool");
 
         let status_batch_size = state
             .adapter
@@ -307,7 +307,7 @@ impl FinalityStage {
         match tx_status {
             TransactionStatus::Included => {
                 // tx is not finalized yet, keep it in the pool
-                info!(?tx, "Transaction is not yet finalized");
+                tracing::trace!("Transaction is not yet finalized");
                 Self::record_reverted_payloads(&mut tx, state).await?;
             }
             TransactionStatus::Finalized => {
@@ -367,6 +367,7 @@ impl FinalityStage {
         // retry. Count reverted payloads only after the terminal commit succeeds.
         for payload in &tx.payload_details {
             if reverted_ids.contains(&payload.uuid) {
+                warn!(tx_uuid = ?tx.uuid, payload_uuid = ?payload.uuid, "Payload reverted");
                 state.update_payload_metric_if_dropped(&PayloadStatus::Dropped(
                     PayloadDropReason::Reverted,
                 ));

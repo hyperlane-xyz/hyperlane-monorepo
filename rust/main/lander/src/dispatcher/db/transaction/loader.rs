@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use hyperlane_metric::rpc_operation::{with_rpc_operation, RpcOperation};
 use tokio::sync::mpsc::Sender;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     dispatcher::{
@@ -148,7 +148,7 @@ impl LoadableFromDb for TransactionDbLoader {
 
     async fn retrieve_by_index(&self, index: u32) -> Result<Option<Self::Item>, LanderError> {
         let transaction = self.db.retrieve_transaction_by_index(index).await?;
-        debug!(?transaction, ?index, "Retrieved transaction by index");
+        trace!(?transaction, ?index, "Retrieved transaction by index");
         if transaction.is_none() {
             self.past_old_boundary.store(true, Ordering::Relaxed);
         }
@@ -184,7 +184,7 @@ impl LoadableFromDb for TransactionDbLoader {
                 Ok(LoadingOutcome::Loaded)
             }
             TransactionStatus::Finalized | TransactionStatus::Dropped(_) => {
-                debug!(?item, "Transaction already processed");
+                trace!(?item, "Transaction already processed");
                 self.past_old_boundary.store(true, Ordering::Relaxed);
                 Ok(LoadingOutcome::Skipped)
             }

@@ -13,7 +13,7 @@ use tokio::{
     sync::{Mutex, Notify},
     task::JoinHandle,
 };
-use tracing::{error, info, instrument, instrument::Instrumented, warn};
+use tracing::{error, instrument, instrument::Instrumented, trace, warn};
 
 use hyperlane_base::{
     db::{HyperlaneRocksDB, DB},
@@ -162,6 +162,7 @@ impl DispatcherState {
         status: PayloadStatus,
     ) {
         for d in details {
+            trace!(details = ?d, new_status = ?status, "Updating payload status");
             if let Err(err) = self
                 .payload_db
                 .store_new_payload_status(&d.uuid, status.clone())
@@ -169,13 +170,12 @@ impl DispatcherState {
             {
                 error!(
                     ?err,
-                    payload_details = ?details,
+                    payload_details = ?d,
                     new_status = ?status,
                     "Error updating payload status in the database"
                 );
             }
             self.update_payload_metric_if_dropped(&status);
-            info!(?details, new_status=?status, "Updated payload status");
         }
     }
 
@@ -221,7 +221,7 @@ impl DispatcherState {
             {
                 error!(
                     ?err,
-                    payload_details = ?tx.payload_details,
+                    payload_details = ?payload_detail,
                     "Error storing to the payload_uuid to tx_uuid mapping in the database"
                 );
             }

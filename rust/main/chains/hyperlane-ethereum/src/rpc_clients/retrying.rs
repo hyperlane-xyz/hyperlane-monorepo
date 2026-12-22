@@ -100,11 +100,7 @@ where
             let backoff_ms = self
                 .base_retry_ms
                 .saturating_mul(2u64.saturating_pow(i.saturating_sub(1)));
-            if let Some(ref last_err) = last_err {
-                // `last_err` is always expected to be `Some` if `i > 1`
-                warn!(attempt = i, ?last_err, "Dispatching request");
-            }
-            trace!(attempt = i, params = %serde_json::to_string(&params).unwrap_or_default(), "Dispatching request");
+            trace!(attempt = i, ?last_err, %params, "Dispatching request");
 
             let fut = match params {
                 Value::Null => self.inner.request(method, ()),
@@ -181,7 +177,7 @@ where
 {
     type Error = RetryingProviderError<PrometheusJsonRpcClient<P>>;
 
-    #[instrument(skip(self), fields(provider_host = %self.inner.node_host(), chain_name = %self.inner.chain_name()))]
+    #[instrument(skip(self, params), fields(provider_host = %self.inner.node_host(), chain_name = %self.inner.chain_name()))]
     async fn request<T, R>(&self, method: &str, params: T) -> Result<R, Self::Error>
     where
         T: Debug + Serialize + Send + Sync,
