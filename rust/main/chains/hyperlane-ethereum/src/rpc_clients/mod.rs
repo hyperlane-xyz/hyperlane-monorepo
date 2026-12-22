@@ -1,5 +1,5 @@
 use ethers::providers::HttpClientError;
-use tracing::{error, info, trace, warn};
+use tracing::{error, trace, warn};
 
 pub use self::{dynamic_tag_quorum::*, fallback::*, provider::*, retrying::*, trait_builder::*};
 pub use error::decode_revert_reason;
@@ -60,7 +60,7 @@ fn categorize_client_response<R>(
     use HttpClientError::*;
     match resp {
         Err(error) if rate_limit::is_rate_limited(&error) => {
-            info!(provider_host, "RPC endpoint returned a rate limit response");
+            warn!(provider_host, method, "RPC rate limit exceeded");
             RateLimitErr(error)
         }
         Ok(res) => {
@@ -72,7 +72,7 @@ fn categorize_client_response<R>(
             RetryableErr(ReqwestError(e))
         }
         Err(SerdeJson { err, text }) => {
-            warn!(provider_host, error=%err, text, "SerdeJson error in http provider");
+            warn!(provider_host, method, error=%err, response_bytes=text.len(), "SerdeJson error in http provider");
             RetryableErr(SerdeJson { err, text })
         }
 
@@ -101,7 +101,7 @@ fn categorize_client_response<R>(
             } else {
                 // the assumption is this is not a "provider error" but rather an invalid
                 // request, e.g. nonce too low, not enough gas, ...
-                warn!(provider_host, error=%e, "Retryable JsonRpcError in http provider");
+                warn!(provider_host, method, code=e.code, error=%e.message, "Retryable JsonRpcError in http provider");
                 RetryableErr(JsonRpcError(e))
             }
         }
@@ -117,6 +117,18 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "code": code, "message": message }))
                 .expect("valid JSON-RPC error"),
         )
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn rate_limit_warning_identifies_the_request_without_the_response() {
+        let error = rpc_error(429, "private response body");
+        let result = categorize_client_response::<()>("rpc.example", "eth_call", Err(error));
+        assert!(matches!(result, CategorizedResponse::RateLimitErr(_)));
+        assert!(logs_contain("WARN"));
+        assert!(logs_contain("rpc.example"));
+        assert!(logs_contain("eth_call"));
+        assert!(!logs_contain("private response body"));
     }
 
     #[test]

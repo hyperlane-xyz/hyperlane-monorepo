@@ -130,7 +130,7 @@ impl InclusionStage {
                     pool_lock.insert(tx.uuid.clone(), tx.clone());
                     pool_len
                 };
-                info!(?tx, "Received transaction");
+                info!(tx_uuid = ?tx.uuid, "Received transaction");
                 state
                     .metrics
                     .update_queue_length_metric(STAGE_NAME, pool_len as u64, &domain);
@@ -207,7 +207,7 @@ impl InclusionStage {
             );
             return Ok(());
         }
-        info!(pool_size=?pool_snapshot.len() , "Processing transactions in inclusion pool");
+        tracing::trace!(pool_size = pool_snapshot.len(), "Processing inclusion pool");
 
         let base_interval = *state.adapter.estimated_block_time();
         let mut eligible_txs = pool_snapshot
@@ -274,7 +274,6 @@ impl InclusionStage {
                         continue;
                     }
                 };
-                info!(tx = ?checked_tx, next_tx_status = ?tx_status, "Transaction status");
                 if let Err(err) = Self::try_process_tx_with_next_status(
                     checked_tx.clone(),
                     tx_status,
@@ -471,7 +470,7 @@ impl InclusionStage {
     ) -> Result<(), LanderError> {
         match tx_status {
             TransactionStatus::PendingInclusion | TransactionStatus::Mempool => {
-                info!(tx_uuid = ?tx.uuid, ?tx_status, "Transaction is pending inclusion");
+                tracing::trace!("Transaction is pending inclusion");
                 update_tx_status(state, &mut tx, tx_status.clone()).await?;
                 pool.lock().await.insert(tx.uuid.clone(), tx.clone());
                 if !with_rpc_operation(
@@ -480,7 +479,7 @@ impl InclusionStage {
                 )
                 .await
                 {
-                    info!(?tx, "Transaction is not ready for resubmission");
+                    tracing::trace!("Transaction is not ready for resubmission");
                     return Ok(());
                 }
                 Self::process_pending_tx(tx, state, pool, domain).await
@@ -520,7 +519,7 @@ impl InclusionStage {
         pool: &InclusionStagePool,
         domain: &str,
     ) -> Result<(), LanderError> {
-        info!(?tx, "Processing pending transaction");
+        tracing::trace!(tx_uuid = ?tx.uuid, "Processing pending transaction");
 
         // update tx submission attempts
         tx.submission_attempts = tx.submission_attempts.saturating_add(1);
@@ -556,7 +555,7 @@ impl InclusionStage {
                 return Self::retain_for_retry(tx, reason, state, pool, domain).await;
             }
         };
-        info!(?tx, "Transaction submitted to node");
+        info!(tx_uuid = ?tx.uuid, latest_known_hash = ?tx.tx_hashes.last(), hash_count = tx.tx_hashes.len(), "Transaction submitted to node");
 
         state
             .metrics
@@ -689,8 +688,8 @@ impl InclusionStage {
         state: &DispatcherState,
     ) -> Result<Transaction, LanderError> {
         if tx.submission_attempts > 1 {
-            info!(
-                ?tx,
+            tracing::trace!(
+                tx_uuid = ?tx.uuid,
                 "Skipping simulation for transaction with submission attempts > 1"
             );
             return Ok(tx);

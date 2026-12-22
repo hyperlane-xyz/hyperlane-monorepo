@@ -186,7 +186,7 @@ impl CheckpointReader {
                 reads.inc();
                 let checkpoint = match timeout(RPC_TIMEOUT, hook.latest_checkpoint(period)).await {
                     Ok(Ok(checkpoint)) => {
-                        tracing::debug!(
+                        tracing::trace!(
                             endpoint_index,
                             ?checkpoint,
                             "Read consensus endpoint checkpoint"

@@ -461,10 +461,9 @@ where
                     continue;
                 }
             };
-            let logs_found = logs.len() as u64;
-            info!(
+            trace!(
                 ?range,
-                num_logs = logs_found,
+                num_logs = logs.len(),
                 estimated_time_to_sync = fmt_sync_time(eta),
                 sequences = ?logs.iter().map(|(log, meta)| IndexedTxIdAndSequence::new(meta.transaction_id, log.sequence)).collect::<Vec<_>>(),
                 cursor = ?cursor,
