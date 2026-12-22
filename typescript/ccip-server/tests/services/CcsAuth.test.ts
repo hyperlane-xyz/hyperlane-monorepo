@@ -1640,6 +1640,23 @@ describe('CCS authenticated reveal recovery integration', () => {
     };
   }
 
+  const moduleTypeAndRouteReads = 2;
+  const leafModuleTypeReads = 1;
+  const icaDerivationReads = 1;
+  const recipientIsmReads = 1;
+  const deliveryReads = 1;
+  /**
+   * The destination reads that serve an EVM-origin reveal verified by the
+   * router's default ISM: the walk reads the router as a routing ISM and the
+   * default ISM as its leaf.
+   */
+  const servedRevealDestinationReads =
+    icaDerivationReads +
+    recipientIsmReads +
+    moduleTypeAndRouteReads +
+    leafModuleTypeReads +
+    deliveryReads;
+
   it("authenticates and serves the dispatched V3 pair's ICA for a record that stores the V2-derived ICA, without database writes", async () => {
     const f = await fixture();
     expect(f.dispatchedIca).not.to.equal(f.v2Ica);
@@ -1657,6 +1674,9 @@ describe('CCS authenticated reveal recovery integration', () => {
       sinon.assert.notCalled(f.updateMany);
       sinon.assert.calledOnce(f.receipt);
       sinon.assert.calledOnce(f.deriveIca);
+      expect(f.ismReads.get(sender)).to.equal(leafModuleTypeReads);
+      expect(f.deliveredIds).to.deep.equal([f.commitmentMessageId]);
+      sinon.assert.callCount(f.destinationCall, servedRevealDestinationReads);
       sinon.assert.notCalled(f.originCall);
     } finally {
       await f.app.close();
@@ -1678,6 +1698,9 @@ describe('CCS authenticated reveal recovery integration', () => {
       );
       expect(f.icaApp.getAccount.called).to.equal(false);
       sinon.assert.calledOnce(f.deriveIca);
+      expect(f.ismReads.get(sender)).to.equal(leafModuleTypeReads);
+      expect(f.deliveredIds).to.deep.equal([f.commitmentMessageId]);
+      sinon.assert.callCount(f.destinationCall, servedRevealDestinationReads);
     } finally {
       await f.app.close();
     }
@@ -1862,6 +1885,9 @@ describe('CCS authenticated reveal recovery integration', () => {
       );
       expect(f.icaApp.getAccount.called).to.equal(false);
       sinon.assert.calledOnce(f.deriveIca);
+      expect(f.ismReads.get(sender)).to.equal(leafModuleTypeReads);
+      expect(f.deliveredIds).to.deep.equal([f.commitmentMessageId]);
+      sinon.assert.callCount(f.destinationCall, servedRevealDestinationReads);
       sinon.assert.notCalled(f.updateMany);
     } finally {
       await f.app.close();
@@ -2389,7 +2415,7 @@ describe('CCS authenticated reveal recovery integration', () => {
       options: {
         revealIsm: aggregationIsm,
         lookupSender: customLeaf,
-        isms: repeatedAggregation(97, 50),
+        isms: repeatedAggregation(33, 3),
       },
       statusCode: 200,
     },
@@ -2474,6 +2500,10 @@ describe('CCS authenticated reveal recovery integration', () => {
   }
 
   const unavailableIsm: FakeIsm = { kind: FakeIsmKind.Unavailable };
+  const modulesBeyondWalkCount = [
+    customLeaf,
+    ...Array.from({ length: 100 }, (_, index) => ismAt(index)),
+  ];
   const earlyMatchCases: EarlyMatchCase[] = [
     {
       name: 'serves the lookup sender without reading a later branch whose read is unavailable',
@@ -2507,6 +2537,14 @@ describe('CCS authenticated reveal recovery integration', () => {
       statusCode: 500,
       error: 'Chain read is pending',
       unread: [],
+    },
+    {
+      name: 'does not read an aggregation ISM that lists more than 100 modules',
+      modules: modulesBeyondWalkCount,
+      isms: { [customLeaf]: ccipReadIsm },
+      statusCode: 403,
+      error: notInTree,
+      unread: modulesBeyondWalkCount,
     },
   ];
 
@@ -2632,41 +2670,10 @@ describe('CCS authenticated reveal recovery integration', () => {
     });
   }
 
-  it('serves a CCIP-read ISM of an aggregation listing 150,000 modules', async function () {
-    // Decoding the response checksums every module address.
-    this.timeout(60_000);
-    // More modules than one call can take as arguments.
-    const modules = Array.from({ length: 150_000 }, (_, index) => ismAt(index));
-    modules[97] = customLeaf;
-    const f = await fixture({
-      revealIsm: aggregationIsm,
-      lookupSender: customLeaf,
-      isms: {
-        [aggregationIsm]: { kind: FakeIsmKind.Aggregation, modules },
-        [customLeaf]: ccipReadIsm,
-      },
-    });
-    try {
-      const response = await f.app.inject({
-        method: 'POST',
-        url: postPath,
-        payload: f.payload,
-      });
-      expect(response.statusCode).to.equal(200);
-      expect(response.json().data).to.equal(
-        f.dispatchedIca +
-          encodeIcaCalls(normalizeCalls(f.calls), f.salt).slice(2),
-      );
-      sinon.assert.notCalled(f.updateMany);
-    } finally {
-      await f.app.close();
-    }
-  });
-
   it('reads a routing ISM that routes to itself once', async () => {
     const f = await fixture({
       revealIsm: aggregationIsm,
-      lookupSender: customLeaf,
+      lookupSender: otherLeaf,
       isms: {
         [aggregationIsm]: {
           kind: FakeIsmKind.Aggregation,
@@ -2682,8 +2689,9 @@ describe('CCS authenticated reveal recovery integration', () => {
         url: postPath,
         payload: f.payload,
       });
-      expect(response.statusCode).to.equal(200);
-      expect(f.ismReads.get(routingIsm)).to.equal(2);
+      expect(response.statusCode).to.equal(403);
+      expect(response.json()).to.deep.equal({ error: notInTree });
+      expect(f.ismReads.get(routingIsm)).to.equal(moduleTypeAndRouteReads);
     } finally {
       await f.app.close();
     }

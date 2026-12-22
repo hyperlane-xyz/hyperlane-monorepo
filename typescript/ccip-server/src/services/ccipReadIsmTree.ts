@@ -1,4 +1,4 @@
-import type { providers } from 'ethers';
+import { type providers, utils } from 'ethers';
 import type { Logger } from 'pino';
 
 import {
@@ -9,6 +9,7 @@ import {
 } from '@hyperlane-xyz/core';
 import { ModuleType } from '@hyperlane-xyz/sdk';
 import {
+  assert,
   bytes32ToAddress,
   eqAddress,
   normalizeAddressEvm,
@@ -44,11 +45,21 @@ async function readIsm<T>(
   }
 }
 
+const aggregationInterface = IAggregationIsm__factory.createInterface();
+/**
+ * The length of a `modulesAndThreshold` answer listing the most modules the
+ * walk reads: the list offset, the threshold, the count and one word per
+ * module.
+ */
+const MAX_MODULES_ANSWER_BYTES = (3 + CCIP_READ_ISM_MAX_COUNT) * 32;
+
 /**
  * Whether `ism` is a CCIP-read ISM of the ISM tree that verifies `message` on
  * its destination: from the mailbox's recipient ISM, through routing ISMs'
  * routes and every module of aggregation ISMs. The walk stops at the first
- * match, so later branches are not read.
+ * match, so later branches are not read. An aggregation ISM whose answer is
+ * longer than a list of 100 modules is skipped like one whose modules read the
+ * chain reverts.
  *
  * The walk is level-order and reads each ISM once, so each is reached at its
  * smallest depth. Like the relayer, it does not read ISMs beyond its limits
@@ -134,15 +145,38 @@ export async function treeContainsCcipReadIsm({
           if (routed !== undefined) enqueue([routed]);
         } else if (canQueueChild() && moduleType === ModuleType.AGGREGATION) {
           const aggregation = await readIsm(
-            () =>
-              IAggregationIsm__factory.connect(
-                ism,
-                provider,
-              ).modulesAndThreshold(message),
+            async () => {
+              const answer = await provider.call({
+                to: ism,
+                data: aggregationInterface.encodeFunctionData(
+                  'modulesAndThreshold',
+                  [message],
+                ),
+              });
+              if (utils.hexDataLength(answer) > MAX_MODULES_ANSWER_BYTES) {
+                log.debug(
+                  { ism },
+                  'The aggregation ISM answer lists more than 100 modules',
+                );
+                return undefined;
+              }
+              return aggregationInterface.decodeFunctionResult(
+                'modulesAndThreshold',
+                answer,
+              );
+            },
             ism,
             log,
           );
-          if (aggregation !== undefined) enqueue(aggregation.modules);
+          if (aggregation !== undefined) {
+            const { modules } = aggregation;
+            assert(
+              Array.isArray(modules) &&
+                modules.every((module) => typeof module === 'string'),
+              `Aggregation ISM ${ism} answered modules that are not addresses`,
+            );
+            enqueue(modules);
+          }
         }
       } catch (error: unknown) {
         if (!(error instanceof RpcUnavailableError)) throw error;
