@@ -439,6 +439,23 @@ describe('WARP_YAML_SORT_CONFIG', () => {
 });
 
 describe('transformYaml', () => {
+  it('keeps block order and the last inline match for repeated content', () => {
+    const input = `first:
+  # one
+  value: 1 # old
+second:
+  # two
+  value: 1
+`;
+    expect(transformYaml(input, (data) => data)).to.equal(`first:
+  value: 1
+second:
+  # one
+  # two
+  value: 1
+`);
+  });
+
   const testCases = [
     {
       name: 'should transform YAML content using the provided transformer',

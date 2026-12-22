@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          sparse-checkout: .github/actions
 
       - name: Check CI context
         id: context
@@ -112,9 +113,11 @@ jobs:
           fi
         working-directory: ./rust/main
 
-      # Codecov can't parse llvm-cov's raw JSON export; reuse the run for an lcov report.
-      - name: Generate lcov report
-        run: cargo llvm-cov report --package lander --lcov --output-path lcov.info
+      # Lander links both crates. Include their tests in Codecov after checking Lander alone.
+      - name: Add shared Rust library tests to the Lander coverage report
+        run: |
+          cargo llvm-cov --no-clean --lib -p hyperlane-core -p hyperlane-base \
+            --features aleo --lcov --output-path lcov.info
         working-directory: ./rust/main
 
       - name: Upload coverage to Codecov
@@ -198,26 +201,9 @@ jobs:
         run: |
           sh -c "$(curl -sSfL https://release.anza.xyz/v3.0.14/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
-      # cargo-build-sbf keeps its pinned toolchain outside Cargo's target cache.
-      - name: Cache SBF platform tools
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/solana
-          key: sbf-platform-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/main/utils/run-locally/src/sealevel/solana.rs') }}
-      - name: Install SBF platform tools
-        run: |
-          for attempt in 1 2 3; do
-            if cargo build-sbf --install-only; then
-              exit 0
-            fi
-            if [[ "$attempt" == "3" ]]; then
-              echo "Failed to install SBF platform tools after $attempt attempts"
-              exit 1
-            fi
-            echo "SBF platform-tools download failed; retrying in $((attempt * 10)) seconds"
-            sleep $((attempt * 10))
-          done
-        working-directory: ./rust/sealevel
+      - name: Setup SBF platform tools
+        uses: ./.github/actions/setup-sbf
+
       - name: Build sealevel SBF programs
         run: cargo build-sbf --manifest-path programs/ism/composite-ism/Cargo.toml
         working-directory: ./rust/sealevel

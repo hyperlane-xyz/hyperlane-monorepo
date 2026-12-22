@@ -488,10 +488,10 @@ mod tests {
             ),
             (
                 MessageFilters {
-                    address_blacklist: Arc::new(AddressBlacklist::new(vec![message
-                        .recipient
-                        .as_bytes()[24..]
-                        .to_vec()])),
+                    address_blacklist: Arc::new(
+                        AddressBlacklist::new(vec![message.recipient.as_bytes()[24..].to_vec()])
+                            .unwrap(),
+                    ),
                     ..Default::default()
                 },
                 "Message involves a blacklisted address",

@@ -267,22 +267,21 @@ export class ActionTracker implements IActionTracker {
     // Check in_progress intents for completion or TTL expiry
     const inProgressIntents =
       await this.rebalanceIntentStore.getByStatus('in_progress');
-    const allActions = await this.rebalanceActionStore.getAll();
+    const actionsByIntent = await this.getActionsByIntent(inProgressIntents);
     const now = Date.now();
-    for (const intent of inProgressIntents) {
-      const completedAmount = await this.getCompletedAmountForIntent(intent.id);
+    for (const { intent, actions } of actionsByIntent) {
+      const completedAmount = this.getCompletedAmountForIntent(actions);
       if (completedAmount >= intent.amount) {
         await this.rebalanceIntentStore.update(intent.id, {
           status: 'complete',
         });
         this.logger.debug({ id: intent.id }, 'RebalanceIntent completed');
       } else if (now - intent.createdAt > this.config.intentTTL) {
-        const sourceStartedActions = allActions.filter(
+        const sourceStartedActions = actions.filter(
           (action) =>
-            action.intentId === intent.id &&
-            (action.status === 'in_progress' ||
-              (action.type === 'inventory_movement' &&
-                action.status === 'complete')),
+            action.status === 'in_progress' ||
+            (action.type === 'inventory_movement' &&
+              action.status === 'complete'),
         );
         if (sourceStartedActions.length > 0) {
           this.logger.warn(
@@ -728,7 +727,9 @@ export class ActionTracker implements IActionTracker {
     const intent = await this.rebalanceIntentStore.get(intentId);
     if (!intent || intent.status === 'complete') return;
 
-    const completedAmount = await this.getCompletedAmountForIntent(intentId);
+    const completedAmount = this.getCompletedAmountForIntent(
+      await this.getActionsForIntent(intentId),
+    );
 
     if (completedAmount >= intent.amount) {
       await this.rebalanceIntentStore.update(intentId, { status: 'complete' });
@@ -743,8 +744,7 @@ export class ActionTracker implements IActionTracker {
    * Get the total completed amount for an intent from its actions.
    * Only `inventory_deposit` and `rebalance_message` actions count.
    */
-  private async getCompletedAmountForIntent(intentId: string): Promise<bigint> {
-    const actions = await this.getActionsForIntent(intentId);
+  private getCompletedAmountForIntent(actions: RebalanceAction[]): bigint {
     return actions
       .filter(
         (a) =>
@@ -800,20 +800,19 @@ export class ActionTracker implements IActionTracker {
       this.rebalanceIntentStore.getByStatus('not_started'),
     ]);
 
-    const allActiveIntents = [...inProgressIntents, ...notStartedIntents];
+    const inventoryIntents = [
+      ...inProgressIntents,
+      ...notStartedIntents,
+    ].filter((intent) => intent.executionMethod === 'inventory');
     const partialIntents: PartialInventoryIntent[] = [];
 
-    for (const intent of allActiveIntents) {
-      // Only inventory execution method
-      if (intent.executionMethod !== 'inventory') continue;
-
-      const actions = await this.getActionsForIntent(intent.id);
-
+    const actionsByIntent = await this.getActionsByIntent(inventoryIntents);
+    for (const { intent, actions } of actionsByIntent) {
       // Any source-started bridge movement blocks automatic retries. Keep the
       // intent active so the rebalancer waits instead of creating another intent.
       // A timeout or not_found status is not proof that the source transaction
       // did not commit.
-      const inflightMovements = actions.filter(
+      const hasInflightMovement = actions.some(
         (a) => a.status === 'in_progress' && a.type === 'inventory_movement',
       );
 
@@ -838,13 +837,29 @@ export class ActionTracker implements IActionTracker {
           intent,
           completedAmount,
           remaining,
-          hasInflightMovement: inflightMovements.length > 0,
+          hasInflightMovement,
           hasInflightDeposit: inflightAmount > 0n,
         });
       }
     }
 
     return partialIntents;
+  }
+
+  private async getActionsByIntent(intents: RebalanceIntent[]) {
+    const groups = new Map<
+      string,
+      { intent: RebalanceIntent; actions: RebalanceAction[] }
+    >();
+    for (const intent of intents) {
+      groups.set(intent.id, { intent, actions: [] });
+    }
+    if (groups.size > 0) {
+      for (const action of await this.rebalanceActionStore.getAll()) {
+        groups.get(action.intentId)?.actions.push(action);
+      }
+    }
+    return groups.values();
   }
 
   /**

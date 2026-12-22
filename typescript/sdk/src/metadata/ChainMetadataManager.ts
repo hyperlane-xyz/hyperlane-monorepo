@@ -482,11 +482,23 @@ export class ChainMetadataManager<MetaExt = {}> {
   extendChainMetadata<NewExt = {}>(
     additionalMetadata: ChainMap<NewExt>,
   ): ChainMetadataManager<MetaExt & NewExt> {
+    return new ChainMetadataManager(
+      ChainMetadataManager.getExtendedMetadata(
+        this.metadata,
+        additionalMetadata,
+      ),
+    );
+  }
+
+  protected static getExtendedMetadata<MetaExt, NewExt>(
+    metadata: ChainMap<ChainMetadata<MetaExt>>,
+    additionalMetadata: ChainMap<NewExt>,
+  ): ChainMap<ChainMetadata<MetaExt & NewExt>> {
     const newMetadata: ChainMap<ChainMetadata<MetaExt & NewExt>> = {};
-    for (const [name, meta] of Object.entries(this.metadata)) {
+    for (const [name, meta] of Object.entries(metadata)) {
       newMetadata[name] = { ...meta, ...additionalMetadata[name] };
     }
-    return new ChainMetadataManager(newMetadata);
+    return newMetadata;
   }
 
   /**
@@ -500,7 +512,20 @@ export class ChainMetadataManager<MetaExt = {}> {
     intersection: ChainName[];
     result: ChainMetadataManager<MetaExt>;
   } {
-    const knownChains = this.getKnownChainNames();
+    const { intersection, metadata } = ChainMetadataManager.intersectMetadata(
+      this,
+      chains,
+      throwIfNotSubset,
+    );
+    return { intersection, result: new ChainMetadataManager(metadata) };
+  }
+
+  protected static intersectMetadata<MetaExt>(
+    manager: ChainMetadataManager<MetaExt>,
+    chains: ChainName[],
+    throwIfNotSubset: boolean,
+  ) {
+    const knownChains = manager.getKnownChainNames();
     const intersection: ChainName[] = [];
 
     for (const chain of chains) {
@@ -515,10 +540,7 @@ export class ChainMetadataManager<MetaExt = {}> {
       );
     }
 
-    const intersectionMetadata = pick(this.metadata, intersection);
-    const result = new ChainMetadataManager(intersectionMetadata);
-
-    return { intersection, result };
+    return { intersection, metadata: pick(manager.metadata, intersection) };
   }
 
   isLocalRpc(chain: ChainName) {

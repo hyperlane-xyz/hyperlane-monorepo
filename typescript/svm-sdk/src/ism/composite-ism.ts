@@ -58,7 +58,10 @@ import type {
   SvmRpc,
 } from '../types.js';
 
-import { validatorBytesToHex } from './ism-query.js';
+import {
+  fetchCompositeIsmStorageAccount,
+  validatorBytesToHex,
+} from './ism-query.js';
 
 const DECIMAL_INTEGER_REGEX = /^\d+$/;
 const DOMAIN_ID_REGEX = /^(0|[1-9]\d*)$/;
@@ -500,7 +503,7 @@ export async function assertCompositeIsmFitsSizeLimit(
   )) {
     const domainIx = await getSetCompositeIsmDomainInstruction(
       placeholderProgramId,
-      payer,
+      payer.address,
       Number(domainStr),
       artifactConfigToIsmNode(domainConfig),
     );
@@ -516,6 +519,23 @@ export async function assertCompositeIsmFitsSizeLimit(
 
 const COMPOSITE_OVERSIZED_DOMAIN_DETAIL =
   ' The nested ISM tree for this domain is too large.';
+
+/**
+ * Reads only the storage account: pause/unpause need just the owner, so the
+ * domain ISM scan done by `read()` is skipped.
+ */
+async function fetchCompositeIsmOwner(
+  rpc: SvmRpc,
+  programId: Address,
+): Promise<Address> {
+  const storage = await fetchCompositeIsmStorageAccount(rpc, programId);
+  assert(storage, `Composite ISM not initialized at program: ${programId}`);
+  assert(
+    storage.owner,
+    `Composite ISM at ${programId} has no owner (ownership renounced) — not supported`,
+  );
+  return storage.owner;
+}
 
 export class SvmCompositeIsmReader implements ArtifactReader<
   CompositeIsmArtifactConfig,
@@ -669,7 +689,7 @@ export class SvmCompositeIsmWriter
         domainEntries.map(([domainStr, domainConfig]) =>
           getSetCompositeIsmDomainInstruction(
             programAddress,
-            this.svmSigner.signer,
+            this.svmSigner.signer.address,
             Number(domainStr),
             artifactConfigToIsmNode(domainConfig),
           ),
@@ -691,7 +711,7 @@ export class SvmCompositeIsmWriter
     if (owner !== this.svmSigner.signer.address) {
       const transferIx = await getTransferCompositeIsmOwnershipInstruction(
         programAddress,
-        this.svmSigner.signer,
+        this.svmSigner.signer.address,
         owner,
       );
       receipts.push(await this.svmSigner.send({ instructions: [transferIx] }));
@@ -714,6 +734,7 @@ export class SvmCompositeIsmWriter
     const expected = artifact.config;
     assertValidCompositeIsmArtifact(expected, programId);
     const current = await this.read(programId);
+    const currentOwner = parseAddress(current.config.owner);
 
     const transactions: AnnotatedSvmTransaction[] = [];
 
@@ -723,11 +744,11 @@ export class SvmCompositeIsmWriter
     if (!deepEqualNode(expectedRootStripped, currentRootStripped)) {
       const ix = await getUpdateCompositeIsmConfigInstruction(
         programId,
-        this.svmSigner.signer,
+        currentOwner,
         artifactConfigToIsmNode(expectedRootStripped),
       );
       rootTx = {
-        feePayer: this.svmSigner.signer.address,
+        feePayer: currentOwner,
         instructions: [ix],
         annotation: 'Update composite ISM config',
       };
@@ -768,7 +789,7 @@ export class SvmCompositeIsmWriter
       domainIxs.push({
         instruction: await getSetCompositeIsmDomainInstruction(
           programId,
-          this.svmSigner.signer,
+          currentOwner,
           domain,
           artifactConfigToIsmNode(domainConfig),
         ),
@@ -781,7 +802,7 @@ export class SvmCompositeIsmWriter
       domainIxs.push({
         instruction: await getRemoveCompositeIsmDomainInstruction(
           programId,
-          this.svmSigner.signer,
+          currentOwner,
           domain,
         ),
         annotation: `Remove composite ISM domain ${domain}`,
@@ -791,13 +812,13 @@ export class SvmCompositeIsmWriter
     const domainIxChunks = chunkInstructionsBySize(
       domainIxs,
       (item) => item.instruction,
-      this.svmSigner.signer.address,
+      currentOwner,
       0,
       COMPOSITE_OVERSIZED_DOMAIN_DETAIL,
     );
     const domainTxs: AnnotatedSvmTransaction[] = domainIxChunks.map(
       (chunk) => ({
-        feePayer: this.svmSigner.signer.address,
+        feePayer: currentOwner,
         instructions: chunk.map((c) => c.instruction),
         annotation: chunk.map((c) => c.annotation).join(', '),
       }),
@@ -829,20 +850,19 @@ export class SvmCompositeIsmWriter
     }
 
     // Ownership transfer must be the last transaction: every other
-    // instruction above requires `this.svmSigner.signer` to still be the
+    // instruction above requires the current owner to still be the
     // on-chain owner (`ensure_owner_signer` checks against `storage.owner`
-    // at execution time), so transferring first would leave the signer
+    // at execution time), so transferring first would leave it
     // unauthorized for the root/domain updates built above.
     const expectedOwner = parseAddress(expected.owner);
-    const currentOwner = parseAddress(current.config.owner);
     if (expectedOwner !== currentOwner) {
       const ix = await getTransferCompositeIsmOwnershipInstruction(
         programId,
-        this.svmSigner.signer,
+        currentOwner,
         expectedOwner,
       );
       transactions.push({
-        feePayer: this.svmSigner.signer.address,
+        feePayer: currentOwner,
         instructions: [ix],
         annotation: 'Transfer composite ISM ownership',
       });
@@ -861,12 +881,10 @@ export class SvmCompositeIsmWriter
    * next `update()` (e.g. from an unrelated `apply`) will unpause it again.
    */
   async pause(programId: Address): Promise<AnnotatedSvmTransaction> {
-    const ix = await getPauseCompositeIsmInstruction(
-      programId,
-      this.svmSigner.signer,
-    );
+    const currentOwner = await fetchCompositeIsmOwner(this.rpc, programId);
+    const ix = await getPauseCompositeIsmInstruction(programId, currentOwner);
     return {
-      feePayer: this.svmSigner.signer.address,
+      feePayer: currentOwner,
       instructions: [ix],
       annotation: 'Pause composite ISM',
     };
@@ -874,12 +892,10 @@ export class SvmCompositeIsmWriter
 
   /** Sets every `Pausable` node in the tree to unpaused. */
   async unpause(programId: Address): Promise<AnnotatedSvmTransaction> {
-    const ix = await getUnpauseCompositeIsmInstruction(
-      programId,
-      this.svmSigner.signer,
-    );
+    const currentOwner = await fetchCompositeIsmOwner(this.rpc, programId);
+    const ix = await getUnpauseCompositeIsmInstruction(programId, currentOwner);
     return {
-      feePayer: this.svmSigner.signer.address,
+      feePayer: currentOwner,
       instructions: [ix],
       annotation: 'Unpause composite ISM',
     };

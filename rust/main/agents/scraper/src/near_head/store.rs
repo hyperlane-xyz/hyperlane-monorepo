@@ -526,7 +526,7 @@ impl Store {
             .await?;
         }
         for (query, rows) in batches {
-            insert_batch(&tx, query, &rows).await?;
+            insert_batch(&tx, query, rows).await?;
         }
         tx.execute(sql(
             "UPDATE scraper_head SET indexed_height=$2,indexed_hash=$3,updated_at=clock_timestamp() WHERE domain=$1",

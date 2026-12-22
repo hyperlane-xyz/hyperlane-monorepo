@@ -22,6 +22,7 @@ import {
   readonlyAccount,
   writableAccount,
   writableSigner,
+  writableSignerAddress,
 } from './utils.js';
 
 const ADDRESS_CODEC = getAddressCodec();
@@ -87,7 +88,7 @@ export async function getInitializeCompositeIsmInstruction(
 
 export async function getUpdateCompositeIsmConfigInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
   root: IsmNode,
 ): Promise<Instruction> {
   const { address: storagePda } =
@@ -95,7 +96,7 @@ export async function getUpdateCompositeIsmConfigInstruction(
   return buildInstruction(
     programAddress,
     [
-      writableSigner(owner),
+      writableSignerAddress(owner),
       writableAccount(storagePda),
       readonlyAccount(SYSTEM_PROGRAM_ADDRESS),
     ],
@@ -108,14 +109,14 @@ export async function getUpdateCompositeIsmConfigInstruction(
 
 export async function getTransferCompositeIsmOwnershipInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
   newOwner: Address | null,
 ): Promise<Instruction> {
   const { address: storagePda } =
     await deriveCompositeIsmStoragePda(programAddress);
   return buildInstruction(
     programAddress,
-    [writableSigner(owner), writableAccount(storagePda)],
+    [writableSignerAddress(owner), writableAccount(storagePda)],
     encodeInstructionData(
       CompositeIsmInstructionKind.TransferOwnership,
       option(newOwner, (address) => ADDRESS_CODEC.encode(address)),
@@ -125,7 +126,7 @@ export async function getTransferCompositeIsmOwnershipInstruction(
 
 export async function getSetCompositeIsmDomainInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
   domain: number,
   ism: IsmNode,
 ): Promise<Instruction> {
@@ -138,7 +139,7 @@ export async function getSetCompositeIsmDomainInstruction(
   return buildInstruction(
     programAddress,
     [
-      writableSigner(owner),
+      writableSignerAddress(owner),
       readonlyAccount(storagePda),
       writableAccount(domainPda),
       readonlyAccount(SYSTEM_PROGRAM_ADDRESS),
@@ -152,7 +153,7 @@ export async function getSetCompositeIsmDomainInstruction(
 
 export async function getRemoveCompositeIsmDomainInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
   domain: number,
 ): Promise<Instruction> {
   const { address: storagePda } =
@@ -164,7 +165,7 @@ export async function getRemoveCompositeIsmDomainInstruction(
   return buildInstruction(
     programAddress,
     [
-      writableSigner(owner),
+      writableSignerAddress(owner),
       readonlyAccount(storagePda),
       writableAccount(domainPda),
     ],
@@ -177,26 +178,26 @@ export async function getRemoveCompositeIsmDomainInstruction(
 
 export async function getPauseCompositeIsmInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
 ): Promise<Instruction> {
   const { address: storagePda } =
     await deriveCompositeIsmStoragePda(programAddress);
   return buildInstruction(
     programAddress,
-    [writableSigner(owner), writableAccount(storagePda)],
+    [writableSignerAddress(owner), writableAccount(storagePda)],
     encodeInstructionData(CompositeIsmInstructionKind.Pause, []),
   );
 }
 
 export async function getUnpauseCompositeIsmInstruction(
   programAddress: Address,
-  owner: TransactionSigner,
+  owner: Address,
 ): Promise<Instruction> {
   const { address: storagePda } =
     await deriveCompositeIsmStoragePda(programAddress);
   return buildInstruction(
     programAddress,
-    [writableSigner(owner), writableAccount(storagePda)],
+    [writableSignerAddress(owner), writableAccount(storagePda)],
     encodeInstructionData(CompositeIsmInstructionKind.Unpause, []),
   );
 }

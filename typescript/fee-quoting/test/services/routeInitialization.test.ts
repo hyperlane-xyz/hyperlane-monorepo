@@ -1,9 +1,11 @@
 import { expect } from 'chai';
+import { rejects } from 'node:assert/strict';
 import { mock } from 'node:test';
 import { pino } from 'pino';
 import { getAddress, hexToBytes } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 
+import { PartialRegistry } from '@hyperlane-xyz/registry';
 import { ProtocolType } from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import {
@@ -20,6 +22,7 @@ import {
   TokenType,
 } from '@hyperlane-xyz/sdk';
 
+import { loadWarpRoutes } from '../../FeeQuotingServer.js';
 import { QuoteMode } from '../../src/config.js';
 import { EvmQuoteService } from '../../src/services/evmQuoteService.js';
 import { SvmQuoteService } from '../../src/services/svmQuoteService.js';
@@ -79,6 +82,43 @@ const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('quote service route initialization', () => {
   afterEach(() => mock.restoreAll());
+
+  it('reads metadata once per chain across overlapping routes with bounded concurrency', async () => {
+    const registry = new PartialRegistry({});
+    const chains = ['a', 'b', 'c', 'd', 'e'];
+    mock.method(registry, 'getWarpRoute', (symbol: string) => ({
+      tokens: chains.map((chainName) => ({ chainName, symbol })),
+    }));
+    const gates = readGates();
+    mock.method(registry, 'getChainMetadata', async (name: string) => {
+      await gates.read();
+      return { name };
+    });
+
+    const routes = ['A', 'B'];
+    const pending = loadWarpRoutes(registry, routes);
+    await tick();
+    expect(gates.active).to.equal(4);
+    for (const release of gates.release) release();
+    await tick();
+    expect(gates.release).to.have.length(5);
+    gates.release[4]();
+    const { warpConfigs, chainMetadataMap } = await pending;
+    expect(warpConfigs.map((c) => c.tokens[0].symbol)).to.deep.equal(routes);
+    for (const chain of chains)
+      expect(chainMetadataMap[chain].name).to.equal(chain);
+  });
+
+  it('rejects missing registry data before reading on-chain state', async () => {
+    const registry = new PartialRegistry({});
+    const metadata = mock.method(registry, 'getChainMetadata');
+    await rejects(loadWarpRoutes(registry, ['A']), /Warp route not found: A/);
+    expect(metadata.mock.callCount()).to.equal(0);
+    mock.method(registry, 'getWarpRoute', () => ({
+      tokens: [{ chainName: 'a' }],
+    }));
+    await rejects(loadWarpRoutes(registry, ['A']), /No chain metadata for: a/);
+  });
 
   for (const protocol of ['evm', 'svm'] as const) {
     function create(gates: ReturnType<typeof readGates>) {

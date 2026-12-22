@@ -1491,33 +1491,31 @@ export class CallCommitmentsService extends BaseService {
     app.post<AbiRoute>(
       `${prefix}${CCS_REVEAL_PATH}`,
       { ...ABI_ROUTE_OPTIONS, preHandler: this.auth.authenticate },
-      async (request, reply) => {
-        return createAbiHandler(
-          CommitmentReadIsmService__factory,
-          'getCallsFromRevealMessage',
-          (message: string, relayer: string, logger: Logger) => {
-            const signedMessageId = this.auth.messageId(request);
-            const revealMessageId = messageId(message).toLowerCase();
-            if (signedMessageId !== revealMessageId) {
-              logger.warn(
-                { relayer, signedMessageId, revealMessageId },
-                REVEAL_MESSAGE_ID_MISMATCH,
-              );
-              throw new CommitmentAccessDeniedError(REVEAL_MESSAGE_ID_MISMATCH);
-            }
-            return this.handleFetchCommitment(
-              message,
-              relayer,
-              logger,
-              this.auth.originTxHash(request),
+      createAbiHandler(
+        CommitmentReadIsmService__factory,
+        'getCallsFromRevealMessage',
+        (message, logger, request) => {
+          const relayer = this.auth.signer(request);
+          const signedMessageId = this.auth.messageId(request);
+          const revealMessageId = messageId(message).toLowerCase();
+          if (signedMessageId !== revealMessageId) {
+            logger.warn(
+              { relayer, signedMessageId, revealMessageId },
+              REVEAL_MESSAGE_ID_MISMATCH,
             );
-          },
-          {
-            skipResultEncoding: true,
-            authenticatedRelayer: (request) => this.auth.signer(request),
-          },
-        )(request, reply);
-      },
+            throw new CommitmentAccessDeniedError(REVEAL_MESSAGE_ID_MISMATCH);
+          }
+          return this.handleFetchCommitment(
+            message,
+            relayer,
+            logger,
+            this.auth.originTxHash(request),
+          );
+        },
+        {
+          skipResultEncoding: true,
+        },
+      ),
     );
   }
 }

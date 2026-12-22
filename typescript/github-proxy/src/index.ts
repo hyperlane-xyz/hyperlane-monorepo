@@ -1,19 +1,13 @@
-import { DISALLOWED_URL_MSG } from './errors.js';
+const TREE_PATH = '/repos/hyperlane-xyz/hyperlane-registry/git/trees/main';
+const TREE_URL = `https://api.github.com${TREE_PATH}?recursive=true`;
 
-const GITHUB_API_ALLOWLIST = [
-  '/repos/hyperlane-xyz/hyperlane-registry/git/trees/main',
-];
-const GITPUB_API_HOST = 'https://api.github.com';
 export default {
-  async fetch(request, env, _ctx): Promise<Response> {
-    const apiUrlPath = new URL(request.url).pathname;
-    const isAllowed = GITHUB_API_ALLOWLIST.includes(apiUrlPath);
-    if (!isAllowed) {
-      return new Response(DISALLOWED_URL_MSG, { status: 401 });
+  async fetch(request, env): Promise<Response> {
+    if (new URL(request.url).pathname !== TREE_PATH) {
+      return new Response('Origin not allowed', { status: 401 });
     }
 
-    const apiUrl = `${GITPUB_API_HOST}${apiUrlPath}?recursive=true`;
-    return fetch(apiUrl, {
+    return fetch(TREE_URL, {
       method: 'GET',
       headers: {
         'Content-Type': 'application/json',

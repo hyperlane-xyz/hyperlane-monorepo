@@ -257,6 +257,60 @@ void it('serializes the production query surface consistently', async () => {
   }
 });
 
+void it('counts aggregate nodes unless the implicit page limit may hide rows', async () => {
+  const { createScraperProxyApp } = await import('./module.js');
+  const calls: string[] = [];
+  const app = await createScraperProxyApp({
+    async query(sql, values = []) {
+      const total = values[0] === '0x01' ? 501 : 1;
+      const count = Math.min(total, Number(values[1] ?? total));
+      if (sql.startsWith('SELECT COUNT')) {
+        calls.push('count');
+        return [{ count }];
+      }
+      calls.push('nodes');
+      return Array.from({ length: count }, (_, id) => ({ id }));
+    },
+  });
+  try {
+    for (const { tx, limit, total, countOnly, reads } of [
+      { tx: '0x01', limit: 0, total: 0, reads: ['nodes'] },
+      { tx: '0x01', limit: 500, total: 500, reads: ['nodes'] },
+      { tx: '0x01', limit: null, total: 501, reads: ['nodes', 'count'] },
+      { tx: '0x02', limit: null, total: 1, reads: ['nodes'] },
+      {
+        tx: '0x01',
+        limit: null,
+        total: 501,
+        countOnly: true,
+        reads: ['count'],
+      },
+    ]) {
+      calls.length = 0;
+      const query = `query Page($limit: Int, $tx: bytea!) {
+        message_view_aggregate(where: {origin_tx_hash: {_eq: $tx}}, limit: $limit) {
+          aggregate { count }
+          ${countOnly ? '' : 'nodes { id }'}
+        }
+      }`;
+      const response = await app.inject({
+        method: 'POST',
+        url: '/graphql',
+        payload: { query, variables: { limit, tx } },
+      });
+      const result = response.json().data.message_view_aggregate;
+      assert.equal(
+        result.nodes?.length,
+        countOnly ? undefined : Math.min(total, 500),
+      );
+      assert.equal(result.aggregate.count, total);
+      assert.deepEqual(calls, reads);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
 void it('bounds concurrent pathological GraphQL requests', async () => {
   const { MAX_ACTIVE_REQUESTS } = await import('./scraperdb/graphql.js');
   let started = 0;

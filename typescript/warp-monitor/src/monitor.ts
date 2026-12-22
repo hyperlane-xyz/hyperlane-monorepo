@@ -59,7 +59,6 @@ const PRICE_CACHE_EXPIRY_SECONDS = 60 * 60;
 type RouterCollateralSnapshot = {
   nodeId: string;
   routerCollateralBaseUnits: bigint;
-  token: Token;
 };
 
 type PendingDestinationAggregate = {
@@ -425,10 +424,6 @@ export async function updatePendingAndInventoryMetrics(
   );
 }
 
-// Updates the metrics for a single token in a warp route. Always computes the
-// collateralized router snapshot (needed for projected-deficit, a monitor-only
-// metric) but skips emitting shared balance metrics when the route delegates
-// those to a rebalancer.
 async function updateTokenMetrics(
   ctx: SharedMonitorContext,
   route: RouteRuntime,
@@ -437,9 +432,15 @@ async function updateTokenMetrics(
   const logger = getLogger();
   const { warpCore, warpDeployConfig, warpRouteId, skipSharedBalanceMetrics } =
     route;
-  // Non-collateralized supply is only consumed by shared balance metrics.
-  // Pending and inventory collection runs separately for every router node.
-  if (skipSharedBalanceMetrics && !token.isCollateralized()) return null;
+  // Delegated routes need collateral only to compare against pending transfers.
+  // Inventory reads and zero/withdrawn pending series are handled separately.
+  if (
+    skipSharedBalanceMetrics &&
+    (!route.pendingTransfersClient?.supportsPendingTransfers ||
+      !token.isCollateralized())
+  ) {
+    return null;
+  }
 
   let collateralSnapshot: RouterCollateralSnapshot | null = null;
 
@@ -454,7 +455,6 @@ async function updateTokenMetrics(
           collateralSnapshot = {
             nodeId: buildNodeId(token),
             routerCollateralBaseUnits: bridgedSupply,
-            token,
           };
         }
 

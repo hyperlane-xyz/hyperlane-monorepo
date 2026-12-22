@@ -16,14 +16,17 @@ use tokio::time::sleep;
 use tracing::{debug, info, instrument, warn};
 
 use hyperlane_core::{
-    indexed_to_sequence_indexed_array, BackwardCursorProgress, ContractSyncCursor, CursorAction,
-    HyperlaneDomain, HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta,
-    SequenceAwareIndexer, SequenceCoverage, SequenceIndexed,
+    BackwardCursorProgress, ContractSyncCursor, CursorAction, HyperlaneDomain,
+    HyperlaneSequenceAwareIndexerStore, IndexMode, Indexed, LogMeta, SequenceAwareIndexer,
+    SequenceCoverage, SequenceIndexed,
 };
 
 use crate::cursors::Indexable;
 
-use super::{CursorMetrics, LastIndexedSnapshot, MetricsData, TargetSnapshot};
+use super::{
+    sequence_mismatch, sorted_sequence_logs, CursorMetrics, LastIndexedSnapshot, MetricsData,
+    TargetSnapshot,
+};
 
 const MAX_BACKWARD_SYNC_BLOCKING_TIME: Duration = Duration::from_secs(5);
 const INITIAL_SEQUENCE_GAP_BACKOFF: Duration = Duration::from_secs(5);
@@ -588,19 +591,14 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
     async fn update_block_range(
         &mut self,
         logs: Vec<(SequenceIndexed<T>, LogMeta)>,
-        all_log_sequences: &HashSet<u32>,
         range: RangeInclusive<u32>,
         current_indexing_snapshot: TargetSnapshot,
     ) -> Result<bool> {
         // We require no sequence gaps and to build upon the last snapshot.
         // A non-inclusive range is used to allow updates without any logs.
-        let expected_sequences = (current_indexing_snapshot
-            .sequence
-            .saturating_add(1)
-            .saturating_sub(logs.len() as u32)
-            ..(current_indexing_snapshot.sequence.saturating_add(1)))
-            .collect::<HashSet<_>>();
-        if all_log_sequences != &expected_sequences {
+        let end = current_indexing_snapshot.sequence.saturating_add(1);
+        let start = end.saturating_sub(logs.len() as u32);
+        if let Some((actual, expected)) = sequence_mismatch(&logs, start..end) {
             // At startup the snapshot pairs a count with an RPC tip. The forward
             // cursor may since have stored that sequence at its actual, later block.
             if let Some(block) = self
@@ -612,7 +610,7 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
                     self.startup_scan_from = None;
                 }
             }
-            self.rewind_due_to_sequence_gaps(&logs, all_log_sequences, &expected_sequences, &range);
+            self.rewind_due_to_sequence_gaps(&logs, &actual, &expected, &range);
             // A block range can return different subsets on each retry. Keep backing
             // off for this target until stored or contiguous logs advance the cursor.
             let target = current_indexing_snapshot.sequence;
@@ -662,7 +660,6 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
     fn update_sequence_range(
         &mut self,
         logs: Vec<(SequenceIndexed<T>, LogMeta)>,
-        all_log_sequences: &HashSet<u32>,
         range: RangeInclusive<u32>,
         current_indexing_snapshot: TargetSnapshot,
     ) -> Result<Option<HashSet<u32>>> {
@@ -681,20 +678,17 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
         }
 
         // We require that we've gotten all sequences in the range.
-        let expected_sequences = range.clone().collect::<HashSet<_>>();
-        if all_log_sequences != &expected_sequences {
-            // If there are any missing sequences, rewind to just before the last indexed snapshot.
-            // Rewind to the last snapshot.
-            let mut missing_sequences = expected_sequences
-                .difference(all_log_sequences)
+        if let Some((actual, expected)) = sequence_mismatch(&logs, range.clone()) {
+            let mut missing_sequences = expected
+                .difference(&actual)
                 .copied()
                 .collect::<HashSet<_>>();
+            self.rewind_due_to_sequence_gaps(&logs, &actual, &expected, &range);
             // An unexpected-only response is still incomplete for cursor purposes. Keep a
             // stable marker so repeated (or rotating) extra sequences cannot clear backoff.
             if missing_sequences.is_empty() {
-                missing_sequences = expected_sequences.clone();
+                missing_sequences = expected;
             }
-            self.rewind_due_to_sequence_gaps(&logs, all_log_sequences, &expected_sequences, &range);
             return Ok(Some(missing_sequences));
         }
 
@@ -875,29 +869,14 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ContractSyncCursor<T>
             return Ok(());
         };
 
-        // Remove any duplicates, filter out any logs with a higher sequence than our
-        // current snapshot, and sort in ascending order.
-        let logs = indexed_to_sequence_indexed_array(logs)?
-            .into_iter()
-            .unique_by(|(log, _)| log.sequence)
-            .filter(|(log, _)| log.sequence <= current_indexing_snapshot.sequence)
-            .sorted_by_key(|(log, _)| log.sequence)
-            .collect::<Vec<_>>();
+        let logs = sorted_sequence_logs(logs, ..=current_indexing_snapshot.sequence)?;
         let logs_are_empty = logs.is_empty();
         let starts_at_genesis = *range.start() == 0;
-        let all_log_sequences = logs
-            .iter()
-            .map(|(log, _)| log.sequence)
-            .collect::<HashSet<_>>();
-
         let block_progressed = match &self.index_mode {
             IndexMode::Sequence => {
-                if let Some(missing_sequences) = self.update_sequence_range(
-                    logs,
-                    &all_log_sequences,
-                    range,
-                    current_indexing_snapshot.clone(),
-                )? {
+                if let Some(missing_sequences) =
+                    self.update_sequence_range(logs, range, current_indexing_snapshot.clone())?
+                {
                     self.schedule_sequence_gap_retry(
                         current_indexing_snapshot.sequence,
                         missing_sequences,
@@ -908,7 +887,7 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ContractSyncCursor<T>
                 false
             }
             IndexMode::Block => {
-                self.update_block_range(logs, &all_log_sequences, range, current_indexing_snapshot)
+                self.update_block_range(logs, range, current_indexing_snapshot)
                     .await?
             }
         };

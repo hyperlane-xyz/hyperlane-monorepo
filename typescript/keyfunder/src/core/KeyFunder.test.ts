@@ -49,6 +49,29 @@ describe('KeyFunder', () => {
       expect(metricsOutput).to.include('chain="base"} 0');
     });
 
+    it('times out stalled chains without failing successful peers', async () => {
+      const clock = sinon.useFakeTimers();
+      const metrics = new KeyFunderMetrics(undefined);
+      const recordSuccess = sinon.spy(metrics, 'recordChainFundingSuccess');
+      const keyFunder = new KeyFunder(
+        new MultiProvider({}),
+        { version: '1', roles: {}, chains: { ethereum: {}, base: {} } },
+        { logger: pino({ level: 'silent' }), metrics },
+      );
+      const fund = sinon.stub(keyFunder, 'fundChain').resolves();
+      fund.withArgs('base').returns(new Promise<void>(() => {}));
+
+      const result = keyFunder.fundAllChains();
+      await clock.tickAsync(59_999);
+      sinon.assert.notCalled(recordSuccess);
+      await clock.tickAsync(1);
+      await result;
+
+      sinon.assert.calledWithExactly(recordSuccess, 'ethereum', true);
+      sinon.assert.calledWithExactly(recordSuccess, 'base', false);
+      expect(clock.countTimers()).to.equal(0);
+    });
+
     it('rejects when all chains fail', async () => {
       const multiProvider = sinon.createStubInstance(MultiProvider);
       const config: KeyFunderConfig = {

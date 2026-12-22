@@ -17,6 +17,7 @@ import {
 import type { EventDatabase, EventWebSocketServer } from './event-websocket.js';
 import { EVENT_TYPES, type EventType } from './protocol.js';
 import { rawData } from './websocket-data.js';
+import { BroadcastQueue } from './broadcast-queue.js';
 import { EventSource } from './event-source.js';
 
 const hookA = '\\xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -1380,7 +1381,9 @@ for (const route of ['agents', 'messages']) {
         { eventType: 'dispatch', domains: [1], confirmations: 0 },
       ]);
     }
-    await waitUntil(() => snapshotStarted);
+    await waitUntil(
+      () => snapshotStarted && socket.readyState === WebSocket.OPEN,
+    );
     if (route === 'messages')
       assert.equal(await gauge(events, 'messagePendingSetups'), 1);
     await closeAll(socket);
@@ -2987,6 +2990,7 @@ void it('broadcasts UTF-8 text with byte-accurate queue accounting', async (cont
     return messages;
   });
   await Promise.all(received.map((messages) => waitFor(messages, 'ready')));
+  const enqueue = context.mock.method(BroadcastQueue.prototype, 'enqueue');
   const completions = delayServerSendCompletions(context);
   const messageIds = ['06', '07'].map((byte) => `\\x${byte.repeat(32)}`);
   const expected = messageIds.map((messageId) => ({
@@ -3005,6 +3009,8 @@ void it('broadcasts UTF-8 text with byte-accurate queue accounting', async (cont
 
   for (const messageId of messageIds) explore(messageId.slice(2));
   await waitUntil(() => completions.length === 2);
+  const [first, second] = enqueue.mock.calls;
+  assert.equal(first.arguments[1], second.arguments[1]);
   assert.equal(await gauge(events, 'outboundPendingBytes'), 2 * firstBytes);
   assert.equal(await gauge(events, 'queuedMessages', { route: 'messages' }), 2);
   // Both clients queue the same shared buffer; the global budget counts it once.

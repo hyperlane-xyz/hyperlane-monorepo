@@ -13,7 +13,7 @@ use crate::db::ScraperDb;
 
 use super::{generated::raw_message_dispatch, StorableMessage};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RawDispatchForEnrichment {
     pub raw_id: i64,
     pub time_created: TimeDateTime,
@@ -23,9 +23,9 @@ pub struct RawDispatchForEnrichment {
 }
 
 impl RawDispatchForEnrichment {
-    pub fn storable_message(&self, txn_id: Option<i64>) -> StorableMessage {
+    pub fn into_storable_message(self, txn_id: Option<i64>) -> StorableMessage {
         StorableMessage {
-            msg: self.msg.clone(),
+            msg: self.msg,
             txn_id,
             id_override: Some(self.msg_id),
         }
@@ -268,15 +268,15 @@ mod tests {
         };
 
         let candidate = raw_dispatch_to_candidate(raw).unwrap();
-        let storable = candidate.storable_message(Some(7));
-
         assert_eq!(candidate.msg_id, msg_id);
         assert_eq!(candidate.raw_id, 1);
-        assert_eq!(candidate.msg, msg);
         assert_eq!(candidate.meta.address, mailbox);
         assert_eq!(candidate.meta.block_number, 100);
         assert_eq!(candidate.meta.block_hash, block_hash);
         assert_eq!(candidate.meta.transaction_id, tx_hash);
+
+        let storable = candidate.into_storable_message(Some(7));
+        assert_eq!(storable.msg, msg);
         assert_eq!(storable.id_override, Some(msg_id));
         assert_eq!(storable.txn_id, Some(7));
     }

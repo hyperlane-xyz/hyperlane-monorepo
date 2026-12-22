@@ -3,7 +3,7 @@
 //! ANY CHANGES HERE NEED TO BE REFLECTED IN THE TYPESCRIPT SDK.
 
 use std::{
-    cell::OnceCell,
+    cell::LazyCell,
     fmt,
     fmt::{Debug, Display, Formatter},
     marker::PhantomData,
@@ -16,7 +16,10 @@ use serde::{
     Deserialize, Deserializer,
 };
 
-use crate::{config::StrOrInt, utils::hex_or_base58_or_bech32_to_h256, HyperlaneMessage, H256};
+use crate::{
+    config::StrOrInt, utils::hex_or_base58_or_bech32_to_h256, HyperlaneMessage, PendingOperation,
+    H256,
+};
 
 /// Defines a set of patterns for determining if a message should or should not
 /// be relayed. This is useful for determine if a message matches a given set or
@@ -309,6 +312,53 @@ impl ListElement {
             || empty(&self.recipient_address)
     }
 
+    /// Match rules against one message, computing its ID and hex body at most once.
+    pub fn message_matcher(message: &HyperlaneMessage) -> impl Fn(&Self) -> bool + '_ {
+        Self::matcher(
+            message.origin,
+            &message.sender,
+            message.destination,
+            &message.recipient,
+            &message.body,
+            || message.id(),
+        )
+    }
+
+    /// Match rules against one operation, using its own ID and destination domain.
+    pub fn operation_matcher(op: &dyn PendingOperation) -> impl Fn(&Self) -> bool + '_ {
+        Self::matcher(
+            op.origin_domain_id(),
+            op.sender_address(),
+            op.destination_domain().id(),
+            op.recipient_address(),
+            op.body(),
+            || op.id(),
+        )
+    }
+
+    fn matcher<'a>(
+        src_domain: u32,
+        src_addr: &'a H256,
+        dst_domain: u32,
+        dst_addr: &'a H256,
+        body: &'a [u8],
+        message_id: impl FnOnce() -> H256 + 'a,
+    ) -> impl Fn(&Self) -> bool + 'a {
+        let message_id = LazyCell::new(message_id);
+        let body = LazyCell::new(move || hex::encode(body));
+        move |rule| {
+            rule.matches_route(src_domain, src_addr, dst_domain, dst_addr)
+                && match &rule.message_id {
+                    Filter::Wildcard => true,
+                    Filter::Enumerated(ids) => !ids.is_empty() && ids.contains(&message_id),
+                }
+                && rule
+                    .body_regex
+                    .as_ref()
+                    .is_none_or(|regex| regex.0.is_match(&body))
+        }
+    }
+
     fn matches_route(
         &self,
         src_domain: u32,
@@ -398,28 +448,7 @@ impl MatchingList {
         let Some(rules) = &self.0 else {
             return default;
         };
-        // Most lists filter only addresses/domains. Hash and encode the body only
-        // when a candidate rule needs them, once per matching attempt.
-        let message_id = OnceCell::new();
-        let body = OnceCell::new();
-        rules.iter().any(|rule| {
-            rule.matches_route(msg.origin, &msg.sender, msg.destination, &msg.recipient)
-                && match &rule.message_id {
-                    Filter::Wildcard => true,
-                    Filter::Enumerated(ids) => {
-                        !ids.is_empty() && ids.contains(message_id.get_or_init(|| msg.id()))
-                    }
-                }
-                && rule
-                    .body_regex
-                    .as_ref()
-                    .map(|regex| {
-                        regex
-                            .0
-                            .is_match(body.get_or_init(|| hex::encode(&msg.body)))
-                    })
-                    .unwrap_or(true)
-        })
+        rules.iter().any(ListElement::message_matcher(msg))
     }
 
     /// Check if a match info matches any of the rules.

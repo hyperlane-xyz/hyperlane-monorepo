@@ -1,51 +1,51 @@
+use aho_corasick::{AhoCorasick, BuildError};
 use hyperlane_core::HyperlaneMessage;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AddressBlacklist {
-    // A list of addresses that are blocked from being relayed.
-    // Addresses are any length to support different address types.
-    pub blacklist: Vec<Vec<u8>>,
+    blacklist: Vec<Vec<u8>>,
+    matcher: Option<AhoCorasick>,
+}
+
+impl std::fmt::Debug for AddressBlacklist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressBlacklist")
+            .field("blacklist", &self.blacklist)
+            .finish()
+    }
 }
 
 impl AddressBlacklist {
-    pub fn new(blacklist: Vec<Vec<u8>>) -> Self {
-        Self { blacklist }
-    }
-
-    /// Returns true if the message is blocked by the blacklist.
-    /// At the moment, this only checks if the sender, recipient, or body of the
-    /// message contains any of the blocked addresses.
-    pub fn find_blacklisted_address(&self, message: &HyperlaneMessage) -> Option<Vec<u8>> {
-        self.blacklist.iter().find_map(|address| {
-            if is_subsequence(message.sender.as_bytes(), address)
-                || is_subsequence(message.recipient.as_bytes(), address)
-                || is_subsequence(&message.body, address)
-            {
-                // Return the blocked address that was found.
-                Some(address.clone())
-            } else {
-                None
-            }
+    pub fn new(blacklist: Vec<Vec<u8>>) -> Result<Self, BuildError> {
+        if blacklist.is_empty() {
+            return Ok(Self::default());
+        }
+        let matcher = AhoCorasick::new(&blacklist)?;
+        Ok(Self {
+            blacklist,
+            matcher: Some(matcher),
         })
     }
-}
 
-/// Returns true if `needle` is a subsequence of `haystack`.
-fn is_subsequence<T: PartialEq>(mut haystack: &[T], needle: &[T]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-
-    while !haystack.is_empty() {
-        if needle.len() > haystack.len() {
-            return false;
+    /// Return the first configured address found in any one field. Include
+    /// overlapping matches so a shorter address cannot hide an earlier rule.
+    pub fn find_blacklisted_address(&self, message: &HyperlaneMessage) -> Option<&[u8]> {
+        let matcher = self.matcher.as_ref()?;
+        let mut first = self.blacklist.len();
+        for field in [
+            message.sender.as_bytes(),
+            message.recipient.as_bytes(),
+            &message.body,
+        ] {
+            for hit in matcher.find_overlapping_iter(field) {
+                first = first.min(hit.pattern().as_usize());
+                if first == 0 {
+                    return Some(&self.blacklist[0]);
+                }
+            }
         }
-        if haystack.starts_with(needle) {
-            return true;
-        }
-        haystack = &haystack[1..];
+        self.blacklist.get(first).map(Vec::as_slice)
     }
-    false
 }
 
 #[cfg(test)]
@@ -55,69 +55,65 @@ mod test {
     use super::*;
 
     #[test]
-    fn test_is_subsequence() {
-        assert!(is_subsequence(b"hello", b"hello"));
-        assert!(is_subsequence(b"hello", b"he"));
-        assert!(is_subsequence(b"hello", b"lo"));
-        assert!(is_subsequence(b"hello", b""));
-        assert!(is_subsequence(b"hello", b"o"));
-
-        assert!(!is_subsequence(b"hello", b"hello world"));
-        assert!(!is_subsequence(b"hello", b"world"));
-        assert!(!is_subsequence(b"hello", b"world hello"));
+    fn reports_first_rule_across_fields_and_overlapping_matches() {
+        let rules = vec![b"abc".to_vec(), b"ab".to_vec(), vec![0; 20]];
+        let list = AddressBlacklist::new(rules).unwrap();
+        let mut message = HyperlaneMessage {
+            body: b"zabc".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            list.find_blacklisted_address(&message),
+            Some(b"abc".as_slice())
+        );
+        message.body.pop();
+        assert_eq!(
+            list.find_blacklisted_address(&message),
+            Some(b"ab".as_slice())
+        );
     }
 
     #[test]
-    fn test_is_blocked() {
+    fn matches_only_within_a_single_field() {
+        let message = HyperlaneMessage {
+            sender: H256::repeat_byte(1),
+            recipient: H256::repeat_byte(2),
+            body: vec![3; 20],
+            ..Default::default()
+        };
+        for rules in [vec![], vec![vec![1, 2], vec![2, 3], vec![3; 21]]] {
+            assert_eq!(
+                AddressBlacklist::new(rules)
+                    .unwrap()
+                    .find_blacklisted_address(&message),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn matches_variable_length_addresses_anywhere_in_each_field() {
         let blocked = b"blocked";
-        let blocklist = AddressBlacklist::new(vec![blocked.to_vec()]);
+        let list = AddressBlacklist::new(vec![blocked.to_vec()]).unwrap();
+        let mut message = HyperlaneMessage::default();
+        assert!(list.find_blacklisted_address(&message).is_none());
 
-        let bytes_with_subsequence = |subsequence: &[u8], index: usize, len: usize| {
-            let mut bytes = vec![0; len];
-            bytes[index..index + subsequence.len()].copy_from_slice(subsequence);
-            bytes
-        };
-
-        let h256_with_subsequence = |subsequence: &[u8], index: usize| {
-            let bytes = bytes_with_subsequence(subsequence, index, H256::len_bytes());
-            H256::from_slice(&bytes)
-        };
-
-        // Blocked - sender includes the blocked address
-        let message = HyperlaneMessage {
-            sender: h256_with_subsequence(blocked, 0),
-            ..Default::default()
-        };
+        message.sender.as_mut()[..7].copy_from_slice(blocked);
         assert_eq!(
-            blocklist.find_blacklisted_address(&message),
-            Some(blocked.to_vec())
+            list.find_blacklisted_address(&message),
+            Some(blocked.as_slice())
         );
-
-        // Blocked - recipient includes the blocked address
-        let message = HyperlaneMessage {
-            recipient: h256_with_subsequence(blocked, 20),
-            ..Default::default()
-        };
+        message.sender = H256::zero();
+        message.recipient.as_mut()[20..27].copy_from_slice(blocked);
         assert_eq!(
-            blocklist.find_blacklisted_address(&message),
-            Some(blocked.to_vec())
+            list.find_blacklisted_address(&message),
+            Some(blocked.as_slice())
         );
-
-        // Blocked - body includes the blocked address
-        let message = HyperlaneMessage {
-            body: bytes_with_subsequence(blocked, 100 - blocked.len(), 100),
-            ..Default::default()
-        };
+        message.recipient = H256::zero();
+        message.body = b"prefix-blocked".to_vec();
         assert_eq!(
-            blocklist.find_blacklisted_address(&message),
-            Some(blocked.to_vec())
+            list.find_blacklisted_address(&message),
+            Some(blocked.as_slice())
         );
-
-        // Not blocked - sender, recipient, and body do not include the blocked address
-        let message = HyperlaneMessage {
-            body: vec![1; 100],
-            ..Default::default()
-        };
-        assert!(blocklist.find_blacklisted_address(&message).is_none());
     }
 }

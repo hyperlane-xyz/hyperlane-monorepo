@@ -6,6 +6,7 @@ import { type Address, hexToBytes, isAddress, isHex } from 'viem';
 
 import { IRegistry } from '@hyperlane-xyz/registry';
 import {
+  type ChainMap,
   type ChainMetadata,
   HyperlaneCore,
   MultiProvider,
@@ -14,7 +15,12 @@ import {
   type ChainMetadataForAltVM,
   ProtocolType,
 } from '@hyperlane-xyz/provider-sdk';
-import { assert, createServiceLogger, pick } from '@hyperlane-xyz/utils';
+import {
+  assert,
+  concurrentMap,
+  createServiceLogger,
+  pick,
+} from '@hyperlane-xyz/utils';
 
 import packageJson from './package.json' with { type: 'json' };
 import type { ServerConfig } from './src/config.js';
@@ -205,20 +211,9 @@ export class FeeQuotingServer {
     const chainAddresses = await registry.getAddresses();
     assert(chainAddresses, 'Failed to load registry addresses');
 
-    const chainMetadataMap: Record<string, ChainMetadata> = {};
-    const warpConfigs = await Promise.all(
-      this.config.warpRouteIds.map(async (id) => {
-        const config = await registry.getWarpRoute(id);
-        assert(config, `Warp route not found: ${id}`);
-        for (const token of config.tokens) {
-          if (!chainMetadataMap[token.chainName]) {
-            const metadata = await registry.getChainMetadata(token.chainName);
-            assert(metadata, `No chain metadata for: ${token.chainName}`);
-            chainMetadataMap[token.chainName] = metadata;
-          }
-        }
-        return config;
-      }),
+    const { warpConfigs, chainMetadataMap } = await loadWarpRoutes(
+      registry,
+      this.config.warpRouteIds,
     );
 
     const multiProvider = new MultiProvider(chainMetadataMap);
@@ -350,6 +345,27 @@ export class FeeQuotingServer {
       chainMetadata: metadata satisfies ChainMetadataForAltVM,
     };
   }
+}
+
+export async function loadWarpRoutes(registry: IRegistry, routeIds: string[]) {
+  const warpConfigs = await concurrentMap(4, routeIds, async (id) => {
+    const config = await registry.getWarpRoute(id);
+    assert(config, `Warp route not found: ${id}`);
+    return config;
+  });
+
+  const chains = new Set<string>();
+  for (const { tokens } of warpConfigs) {
+    for (const token of tokens) chains.add(token.chainName);
+  }
+
+  const chainMetadataMap: ChainMap<ChainMetadata> = {};
+  await concurrentMap(4, [...chains], async (chain) => {
+    const metadata = await registry.getChainMetadata(chain);
+    assert(metadata, `No chain metadata for: ${chain}`);
+    chainMetadataMap[chain] = metadata;
+  });
+  return { warpConfigs, chainMetadataMap };
 }
 
 export function createApp(logger: Logger): FeeQuotingApp {

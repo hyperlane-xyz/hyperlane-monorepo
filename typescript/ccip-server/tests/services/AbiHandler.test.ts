@@ -1,12 +1,22 @@
+import type { Interface } from '@ethersproject/abi';
 import { expect } from 'chai';
 
+import Fastify from 'fastify';
+import sinon from 'sinon';
+import {
+  Mailbox__factory,
+  OpL2toL1Service__factory,
+} from '@hyperlane-xyz/core';
+import { createAbiHandler } from '../../src/utils/abiHandler.js';
+import type { CcipApp } from '../../src/http.js';
+import { OPStackService } from '../../src/services/OPStackService.js';
 import { VaaPendingError } from '../../src/services/WormholeVaaFetcher.js';
 import {
   AttestationPendingError,
   CommitmentAccessDeniedError,
 } from '../../src/utils/errors.js';
 import { RpcUnavailableError } from '../../src/utils/rpcErrors.js';
-import { respondWithAbiError } from '../utils/abiHandler.js';
+import { captureLogger, respondWithAbiError } from '../utils/abiHandler.js';
 
 const SECRET_HOST = 'secret-host.invalid';
 const SECRET_PATH = 'apikey-SECRET123';
@@ -17,6 +27,44 @@ const ETHERS_SERVER_ERROR =
 const VAA_ID = `2/${'00'.repeat(32)}/7`;
 
 describe('ABI handler error responses', () => {
+  it('rejects incompatible ABI inputs at registration', () => {
+    expect(() =>
+      createAbiHandler(Mailbox__factory, 'owner', async () => '0x'),
+    ).to.throw('Expected a single bytes argument for owner');
+  });
+
+  it('passes the entire decoded message to both OP Stack withdrawal lookups', async () => {
+    // Restore the methods without constructing live RPC providers.
+    const sandbox = sinon.createSandbox();
+    const service = sandbox.createStubInstance(OPStackService);
+    sandbox.restore();
+    const lookup = sandbox
+      .stub(service, 'getWithdrawalAndProofFromMessage')
+      .rejects(new Error('no proof'));
+    const { logger } = captureLogger();
+    const app: CcipApp = Fastify({ loggerInstance: logger });
+    try {
+      service.registerRoutes(app, '');
+      const abi: Interface = OpL2toL1Service__factory.createInterface();
+      for (const name of ['getWithdrawalProof', 'getFinalizeWithdrawalTx']) {
+        const data = abi.encodeFunctionData(name, ['0x1234']);
+        const response = await app.inject({
+          method: 'POST',
+          url: `/${name}`,
+          payload: { data },
+        });
+        expect(response.statusCode).to.equal(500);
+      }
+      expect(lookup.getCalls().map(({ args }) => args[0])).to.deep.equal([
+        '0x1234',
+        '0x1234',
+      ]);
+    } finally {
+      sandbox.restore();
+      await app.close();
+    }
+  });
+
   interface Case {
     name: string;
     error: Error;

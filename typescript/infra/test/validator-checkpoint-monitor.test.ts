@@ -1,6 +1,10 @@
 import { expect } from 'chai';
+import { ethers } from 'ethers';
+import sinon from 'sinon';
 
-import { addressToBytes32 } from '@hyperlane-xyz/utils';
+import { ValidatorAnnounce__factory } from '@hyperlane-xyz/core';
+import { MultiProvider, S3Validator } from '@hyperlane-xyz/sdk';
+import { BaseValidator, addressToBytes32 } from '@hyperlane-xyz/utils';
 import type { Checkpoint } from '@hyperlane-xyz/utils';
 
 import { ValidatorSetName } from '../src/validators/monitorConfig.js';
@@ -9,6 +13,7 @@ import {
   assertFullSnapshotPush,
   buildValidatorMetricsRegistry,
   checkpointMatchesExpected,
+  readChainCheckpoints,
 } from '../scripts/validators/monitor-checkpoints.js';
 
 const VALIDATOR = '0x1111111111111111111111111111111111111111';
@@ -41,6 +46,110 @@ describe('validator checkpoint monitor', () => {
       expect(() =>
         assertFullSnapshotPush(true, undefined, ['ethereum']),
       ).to.throw('--pushMetrics cannot be combined with --set or --chains');
+    });
+  });
+
+  describe('readChainCheckpoints', () => {
+    afterEach(() => sinon.restore());
+
+    const iface = ValidatorAnnounce__factory.createInterface();
+    const method = 'getAnnouncedStorageLocations';
+    const location = 's3://latest/us-east-1';
+
+    function fixture(address: string) {
+      const provider = new ethers.providers.StaticJsonRpcProvider(undefined, 1);
+      const multiProvider = MultiProvider.createTestMultiProvider({ provider });
+      const call = sinon.stub(provider, 'call');
+      const validator = sinon.createStubInstance(S3Validator);
+      const syncer = sinon
+        .stub(S3Validator, 'fromStorageLocation')
+        .resolves(validator);
+      const read = () =>
+        readChainCheckpoints(
+          'test1',
+          [
+            {
+              name: ValidatorSetName.DefaultIsm,
+              validators: {
+                test1: [
+                  { address: OTHER_VALIDATOR, alias: 'peer' },
+                  { address, alias: 'default' },
+                ],
+              },
+            },
+            {
+              name: ValidatorSetName.Renzo,
+              validators: {
+                test1: [{ address: address.toLowerCase(), alias: 'renzo' }],
+              },
+            },
+          ],
+          multiProvider,
+          { validatorAnnounce: VALIDATOR, merkleTreeHook: MERKLE_TREE_HOOK },
+        );
+      return { call, syncer, validator, multiProvider, read };
+    }
+
+    it('batches distinct addresses and verifies the newest location once across sets', async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const { call, syncer, validator, multiProvider, read } = fixture(
+        wallet.address,
+      );
+      call.resolves(
+        iface.encodeFunctionResult(method, [
+          [[], ['s3://old/us-east-1', location]],
+        ]),
+      );
+      const checkpoint = {
+        ...CHECKPOINT,
+        mailbox_domain: multiProvider.getDomainId('test1'),
+      };
+      const messageId = ethers.constants.HashZero;
+      validator.getLatestCheckpointIndex.resolves(INDEX);
+      validator.getCheckpoint.resolves({
+        value: { checkpoint, message_id: messageId },
+        signature: await wallet.signMessage(
+          BaseValidator.messageHash(checkpoint, messageId),
+        ),
+      });
+
+      const rows = await read();
+      sinon.assert.calledOnce(call);
+      expect(call.firstCall.args[0].data).to.equal(
+        iface.encodeFunctionData(method, [[OTHER_VALIDATOR, wallet.address]]),
+      );
+      sinon.assert.calledOnceWithExactly(syncer, location);
+      sinon.assert.calledOnceWithExactly(validator.getCheckpoint, INDEX);
+      expect(
+        rows.map(({ alias, set, status, index }) => [
+          alias,
+          set,
+          status,
+          index,
+        ]),
+      ).to.deep.equal([
+        ['peer', ValidatorSetName.DefaultIsm, 'unreachable', -1],
+        ['default', ValidatorSetName.DefaultIsm, 'ok', INDEX],
+        ['renzo', ValidatorSetName.Renzo, 'ok', INDEX],
+      ]);
+    });
+
+    it('isolates a failing announcement after a rejected batch', async () => {
+      const { call, validator, read } = fixture(VALIDATOR);
+      call.onFirstCall().rejects(new Error('batch rejected'));
+      call.onSecondCall().rejects(new Error('unavailable'));
+      call
+        .onThirdCall()
+        .resolves(iface.encodeFunctionResult(method, [[[location]]]));
+      validator.getLatestCheckpointIndex.resolves(-1);
+
+      expect((await read()).map(({ status }) => status)).to.deep.equal([
+        'unreachable',
+        'none',
+        'none',
+      ]);
+      sinon.assert.callCount(call, 3);
+      sinon.assert.calledOnce(validator.getLatestCheckpointIndex);
     });
   });
 

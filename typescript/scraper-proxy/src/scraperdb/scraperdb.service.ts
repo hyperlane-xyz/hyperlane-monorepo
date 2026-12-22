@@ -12,14 +12,15 @@ import {
   PROVISIONAL_MESSAGE_QUERY,
 } from '../live/provisional-message.js';
 import { isHistoryLookup } from './history-policy.js';
-import { buildByPk, buildCount, buildSelect, type SelectArgs } from './sql.js';
+import {
+  buildByPk,
+  buildCount,
+  buildProvisionalSelect,
+  buildSelect,
+  type SelectArgs,
+} from './sql.js';
 import type { TableName } from './tables.js';
 import type { ScraperDbDatabase, ScraperDbRow } from './database.js';
-
-type AggregateResult = {
-  aggregate: { args: SelectArgs; table: TableName };
-  nodes: ScraperDbRow[];
-};
 
 export interface MessageSelectArgs extends Omit<SelectArgs, 'offset'> {
   confirmations?: number | null;
@@ -178,7 +179,7 @@ export class ScraperDbService {
       'cursor is unsupported with confirmations; paginate canonical history separately',
     );
     // Validate filters before either database query, including recursive limits.
-    buildSelect('message_view', selectArgs);
+    const query = buildProvisionalSelect(selectArgs);
     const ids = messageIds(selectArgs.where);
     const [snapshot] = await this.historyQuery(
       `WITH custom_frontier AS (
@@ -204,20 +205,6 @@ export class ScraperDbService {
       Array.isArray(snapshot.message_ids) && Array.isArray(domains),
       'Invalid confirmation snapshot',
     );
-    // Branches retain every column used by outer filters, ordering, or DISTINCT.
-    const branchArgs = { ...selectArgs, columns: undefined };
-    const canonicalQuery = buildSelect('message_view', branchArgs, {
-      relation: 'canonical_message_view',
-      values: [snapshot.message_ids, snapshot.domains, snapshot.heights],
-    });
-    const projectedQuery = buildSelect('message_view', branchArgs, {
-      relation: 'affected_projection',
-      values: canonicalQuery.values,
-    });
-    const query = buildSelect('message_view', selectArgs, {
-      relation: 'provisional_message_view',
-      values: projectedQuery.values,
-    });
     return this.historyQuery(
       `WITH custom_frontier(domain, height) AS (
         SELECT * FROM unnest($2::integer[], $3::bigint[])
@@ -237,10 +224,13 @@ export class ScraperDbService {
             JOIN custom_frontier frontier ON frontier.domain=dispatch.origin_domain
             WHERE dispatch.msg_id=canonical.msg_id
               AND dispatch.origin_block_height>frontier.height)
-      ), provisional_message_view AS (
-        (${canonicalQuery.sql}) UNION ALL (${projectedQuery.sql})
-      ) ${query.sql}`,
-      query.values,
+      ), ${query.sql}`,
+      [
+        snapshot.message_ids,
+        snapshot.domains,
+        snapshot.heights,
+        ...query.values,
+      ],
       // The projection covers the snapshot's message ids; the canonical branch
       // is bound by the lookup.
       snapshot.message_ids.length <= 1
@@ -257,24 +247,6 @@ export class ScraperDbService {
     const query = buildByPk(table, id, columns);
     const [row] = await this.db.query(query.sql, query.values);
     return row ?? null;
-  }
-
-  async aggregate(
-    table: TableName,
-    args: SelectArgs,
-    columns?: string[],
-  ): Promise<AggregateResult> {
-    const select = columns && buildSelect(table, { ...args, columns });
-    return {
-      aggregate: { args, table },
-      nodes: select
-        ? await this.historyQuery(
-            select.sql,
-            select.values,
-            lookupCharge(table, args),
-          )
-        : [],
-    };
   }
 
   async count(table: TableName, selectArgs: SelectArgs): Promise<number> {
