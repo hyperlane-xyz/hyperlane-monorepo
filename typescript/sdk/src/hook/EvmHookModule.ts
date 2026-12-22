@@ -73,6 +73,7 @@ import { ArbL2ToL1IsmConfig, IsmType, OpStackIsmConfig } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
 import { ChainName, ChainNameOrId } from '../types.js';
+import { pairAggregationMembers } from '../utils/aggregationMembers.js';
 import { normalizeConfig } from '../utils/ism.js';
 import { fetchPackageVersion } from '../utils/contract.js';
 
@@ -146,10 +147,6 @@ function stripIgpVersion(config: unknown): unknown {
 
 function hookConfigsEqual(a: unknown, b: unknown): boolean {
   return deepEquals(stripIgpVersion(a), stripIgpVersion(b));
-}
-
-function hasDuplicateKeys(keys: string[]): boolean {
-  return new Set(keys).size !== keys.length;
 }
 
 // The address of the deployed hook that a config only refers to, if it is one.
@@ -403,7 +400,7 @@ export class EvmHookModule extends HyperlaneModule<
   // that need an update. Members of the target that only refer to a deployed hook (an
   // address, or a CCTP, predicate or unknown hook, which is only an address) are kept
   // unchanged, so they have to be members of the deployed hook. The remaining members
-  // are paired by hook type.
+  // are paired by equal configs first, then by hook type.
   protected async containerSubHooks(
     containerAddress: Address,
     target: AggregationHookConfig,
@@ -416,8 +413,10 @@ export class EvmHookModule extends HyperlaneModule<
 
     const unmatched = await Promise.all(
       onChainAddresses.map(async (address) => {
-        const { type } = await this.reader.deriveHookConfig(address);
-        return { address, key: type };
+        const config: HookConfig = normalizeConfig(
+          await this.reader.deriveHookConfig(address),
+        );
+        return { address, config };
       }),
     );
 
@@ -440,28 +439,21 @@ export class EvmHookModule extends HyperlaneModule<
       unmatched.splice(index, 1);
     }
 
-    const targetKeys = pairedTargets.map(({ type }) => type);
-    if (
-      hasDuplicateKeys(unmatched.map(({ key }) => key)) ||
-      hasDuplicateKeys(targetKeys)
-    ) {
-      return null;
-    }
-
-    const sortedUnmatched = [...unmatched].sort((a, b) =>
-      a.key.localeCompare(b.key),
-    );
-    const sortedTargets = [...pairedTargets].sort((a, b) =>
-      a.type.localeCompare(b.type),
+    const targets = await Promise.all(
+      pairedTargets.map(async (member) => {
+        const config: HookConfig = normalizeConfig(
+          await this.reader.deriveHookConfig(deepCopy(member)),
+        );
+        return { config, target: member };
+      }),
     );
 
-    const subHooks: AggregationSubHook[] = [];
-    for (const [i, { address, key }] of sortedUnmatched.entries()) {
-      const paired = sortedTargets[i];
-      if (paired === undefined || key !== paired.type) return null;
-      subHooks.push({ address, targetConfig: paired });
-    }
-    return subHooks;
+    return pairAggregationMembers({
+      current: unmatched,
+      targets,
+      keyOf: (config) => (typeof config === 'string' ? config : config.type),
+      equals: hookConfigsEqual,
+    });
   }
 
   // Whether updating the hook at `address` to `targetConfig` keeps its address.

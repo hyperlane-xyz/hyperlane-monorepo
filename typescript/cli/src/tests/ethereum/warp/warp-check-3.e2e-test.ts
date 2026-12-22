@@ -5,7 +5,9 @@ import { zeroAddress } from 'viem';
 import { type ERC20Test } from '@hyperlane-xyz/core';
 import { type ChainAddresses } from '@hyperlane-xyz/registry';
 import {
+  type HookConfig,
   HookType,
+  type IsmConfig,
   IsmType,
   TokenType,
   type WarpCoreConfig,
@@ -141,6 +143,113 @@ describe('hyperlane warp check e2e tests', async function () {
 
         expect(output.exitCode).to.equal(0);
         expect(output.text()).to.includes('No violations found');
+      });
+    });
+
+    describe('when using aggregations with two pausable members', () => {
+      // Fixed owners so that the members of both sides order alike when the
+      // owner of the second one is replaced by WRONG_OWNER.
+      const OWNER_A = '0x1111111111111111111111111111111111111111';
+      const OWNER_B = '0x2222222222222222222222222222222222222222';
+      const WRONG_OWNER = '0x3333333333333333333333333333333333333333';
+      const MAX_CAPACITY = (86400n * 10n ** 18n).toString();
+
+      function aggregationIsm(ownerOfB: Address, reversed = false): IsmConfig {
+        const modules: IsmConfig[] = [
+          { type: IsmType.MAILBOX_DEFAULT },
+          { type: IsmType.PAUSABLE, owner: OWNER_A, paused: false },
+          { type: IsmType.PAUSABLE, owner: ownerOfB, paused: false },
+          {
+            type: IsmType.RATE_LIMITED,
+            owner: ownerAddress,
+            maxCapacity: MAX_CAPACITY,
+            duration: 86400n,
+          },
+        ];
+        return {
+          type: IsmType.AGGREGATION,
+          threshold: modules.length,
+          modules: reversed ? [...modules].reverse() : modules,
+        };
+      }
+
+      function aggregationHook(
+        ownerOfB: Address,
+        reversed = false,
+      ): HookConfig {
+        const hooks: HookConfig[] = [
+          { type: HookType.MAILBOX_DEFAULT },
+          { type: HookType.PAUSABLE, owner: OWNER_A, paused: false },
+          { type: HookType.PAUSABLE, owner: ownerOfB, paused: false },
+          {
+            type: HookType.RATE_LIMITED,
+            owner: ownerAddress,
+            maxCapacity: MAX_CAPACITY,
+            duration: 86400n,
+          },
+        ];
+        return {
+          type: HookType.AGGREGATION,
+          hooks: reversed ? [...hooks].reverse() : hooks,
+        };
+      }
+
+      function checkWithDeployConfig(
+        warpDeployConfig: WarpRouteDeployConfig,
+        warpRouteId: string,
+      ) {
+        writeYamlOrJson(
+          combinedWarpCoreConfigPath.replace('-config.yaml', '-deploy.yaml'),
+          warpDeployConfig,
+        );
+        return hyperlaneWarpCheckRaw({ warpRouteId }).stdio('pipe').nothrow();
+      }
+
+      it('should not find any differences when the members are listed in either order', async function () {
+        warpConfig[CHAIN_NAME_3].interchainSecurityModule =
+          aggregationIsm(OWNER_B);
+        warpConfig[CHAIN_NAME_3].hook = aggregationHook(OWNER_B);
+        const { warpConfig: warpDeployConfig, warpRouteId } =
+          await deployAndExportWarpRoute();
+
+        for (const reversed of [false, true]) {
+          warpDeployConfig[CHAIN_NAME_3].interchainSecurityModule =
+            aggregationIsm(OWNER_B, reversed);
+          warpDeployConfig[CHAIN_NAME_3].hook = aggregationHook(
+            OWNER_B,
+            reversed,
+          );
+
+          const output = await checkWithDeployConfig(
+            warpDeployConfig,
+            warpRouteId,
+          );
+
+          expect(output.exitCode).to.equal(0);
+          expect(output.text()).to.includes('No violations found');
+        }
+      });
+
+      it('should find the owner difference of one of the pausable members', async function () {
+        warpConfig[CHAIN_NAME_3].interchainSecurityModule =
+          aggregationIsm(OWNER_B);
+        warpConfig[CHAIN_NAME_3].hook = aggregationHook(OWNER_B);
+        const { warpConfig: warpDeployConfig, warpRouteId } =
+          await deployAndExportWarpRoute();
+
+        warpDeployConfig[CHAIN_NAME_3].interchainSecurityModule =
+          aggregationIsm(WRONG_OWNER, true);
+
+        const output = await checkWithDeployConfig(
+          warpDeployConfig,
+          warpRouteId,
+        );
+
+        expect(output.exitCode).to.equal(1);
+        const text = output.text();
+        expect(text).to.include(`EXPECTED: "${WRONG_OWNER}"\n`);
+        expect(text).to.include(`ACTUAL: "${OWNER_B}"\n`);
+        expect(text).to.not.include(`ACTUAL: "${OWNER_A}"\n`);
       });
     });
 

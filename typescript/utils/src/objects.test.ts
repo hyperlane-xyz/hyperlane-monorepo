@@ -648,6 +648,21 @@ describe('Object utilities', () => {
 
       expect(sortArraysInObject(input)).to.deep.equal(expected);
     });
+
+    it('should sort the arrays of the items before sorting the array', () => {
+      const byJson = (a: unknown, b: unknown): number => {
+        const aJson = JSON.stringify(a);
+        const bJson = JSON.stringify(b);
+        return aJson < bJson ? -1 : aJson > bJson ? 1 : 0;
+      };
+      const input = [{ k: [3, 0] }, { k: [1, 2] }];
+
+      expect(sortArraysInObject(input, byJson)).to.deep.equal([
+        { k: [0, 3] },
+        { k: [1, 2] },
+      ]);
+      expect(input).to.deep.equal([{ k: [3, 0] }, { k: [1, 2] }]);
+    });
   });
 
   describe(keepOnlyDiffObjects.name, () => {

@@ -16,6 +16,7 @@ import {
   ismTreeContainsHybridHookIsm,
   ismTreeContainsMailboxDefaultOrHybrid,
   ismTreeContainsRateLimited,
+  ismTreeStatesRateLimitedRecipient,
   prepareHybridIsmNodesForDeploy,
   resolveDelayedFlowRemoteIsms,
 } from './ism.js';
@@ -140,6 +141,33 @@ describe('typed ISM tree traversal', () => {
     expect(ismTreeContainsRateLimited(tree)).to.be.false;
     expect(ismTreeContainsCompositeRateLimited(tree)).to.be.false;
     expect(ismTreeContainsMailboxDefaultOrHybrid(tree)).to.be.false;
+  });
+
+  it('detects a nested rate limited recipient and ignores trees without one', () => {
+    const withRecipient = aggregationOf(
+      { type: IsmType.PAUSABLE, owner: OWNER, paused: false },
+      {
+        type: IsmType.RATE_LIMITED,
+        maxCapacity: '86400',
+        duration: 86400n,
+        recipient: WARP_ROUTER,
+      },
+    );
+    const withoutRecipient = aggregationOf({
+      type: IsmType.RATE_LIMITED,
+      maxCapacity: '86400',
+      duration: 86400n,
+    });
+
+    expect(ismTreeStatesRateLimitedRecipient(withRecipient)).to.be.true;
+    expect(ismTreeStatesRateLimitedRecipient(withoutRecipient)).to.be.false;
+    expect(
+      ismTreeStatesRateLimitedRecipient({
+        type: IsmType.PAUSABLE,
+        owner: OWNER,
+        paused: false,
+      }),
+    ).to.be.false;
   });
 
   it('finds mailbox-incompatible ISMs through SDK containers', () => {

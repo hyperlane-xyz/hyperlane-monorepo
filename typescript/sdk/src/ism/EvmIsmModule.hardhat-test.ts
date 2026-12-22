@@ -49,6 +49,7 @@ import { EvmIsmReader } from './EvmIsmReader.js';
 import { HyperlaneIsmFactory } from './HyperlaneIsmFactory.js';
 import {
   AggregationIsmConfig,
+  AmountRoutingIsmConfig,
   BlacklistIsmConfig,
   DelayedFlowRouterHookIsmConfig,
   DomainRoutingIsmConfig,
@@ -911,6 +912,743 @@ describe('EvmIsmModule', async () => {
       // expect the ISM address to be the same
       expect(eqAddress(initialIsmAddress, ism.serialize().deployedIsm)).to.be
         .true;
+    });
+
+    describe('aggregations with members of the same type', () => {
+      const ownableInterface = PausableIsm__factory.createInterface();
+
+      function pausableModule(
+        owner: Address,
+        paused = false,
+      ): PausableIsmConfig {
+        return { type: IsmType.PAUSABLE, owner, paused };
+      }
+
+      function relayerModule(): TrustedRelayerIsmConfig {
+        return { type: IsmType.TRUSTED_RELAYER, relayer: randomAddress() };
+      }
+
+      async function pausedOf(pausableIsm: Address): Promise<boolean> {
+        return PausableIsm__factory.connect(
+          pausableIsm,
+          multiProvider.getProvider(chain),
+        ).paused();
+      }
+
+      async function sendIsmTxs(txs: AnnotatedEV5Transaction[]) {
+        for (const tx of txs) {
+          await multiProvider.sendTransaction(chain, tx);
+        }
+      }
+
+      async function expectDeployedConfig(
+        ism: EvmIsmModule,
+        config: IsmConfig,
+      ) {
+        expect(normalizeConfig(await ism.read())).to.deep.equal(
+          normalizeConfig(config),
+        );
+      }
+
+      function rateLimitedModule(
+        owner: Address,
+        recipient?: Address,
+      ): RateLimitedIsmConfig {
+        return recipient === undefined
+          ? {
+              type: IsmType.RATE_LIMITED,
+              maxCapacity: '86400',
+              duration: 86400n,
+              owner,
+            }
+          : {
+              type: IsmType.RATE_LIMITED,
+              maxCapacity: '86400',
+              duration: 86400n,
+              owner,
+              recipient,
+            };
+      }
+
+      function aggregationOf(...modules: IsmConfig[]): AggregationIsmConfig {
+        return {
+          type: IsmType.AGGREGATION,
+          modules,
+          threshold: modules.length,
+        };
+      }
+
+      async function modulesOf(aggregation: Address): Promise<Address[]> {
+        const [modules] = await StaticAggregationIsm__factory.connect(
+          aggregation,
+          multiProvider.getProvider(chain),
+        ).modulesAndThreshold(hre.ethers.constants.AddressZero);
+        return [...modules].sort();
+      }
+
+      // the address of the member of an aggregation ISM of `type` owned by `owner`
+      async function moduleOwnedBy(
+        aggregation: Address,
+        type: typeof IsmType.PAUSABLE | typeof IsmType.RATE_LIMITED,
+        owner: Address,
+      ): Promise<Address> {
+        const reader = new EvmIsmReader(multiProvider, chain);
+        for (const address of await modulesOf(aggregation)) {
+          const config = await reader.deriveIsmConfig(address);
+          if (
+            config.type === type &&
+            'owner' in config &&
+            typeof config.owner === 'string' &&
+            eqAddress(config.owner, owner)
+          ) {
+            return address;
+          }
+        }
+        throw new Error(`No ${type} module owned by ${owner}`);
+      }
+
+      async function recipientOf(rateLimitedIsm: Address): Promise<Address> {
+        return RateLimitedIsm__factory.connect(
+          rateLimitedIsm,
+          multiProvider.getProvider(chain),
+        ).recipient();
+      }
+
+      it('keeps an aggregation with two pausable modules when the same config is applied in either order', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const modules: IsmConfig[] = [
+          { type: IsmType.TRUSTED_RELAYER, relayer: randomAddress() },
+          pausableModule(randomAddress()),
+          pausableModule(signerAddress),
+        ];
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(...modules),
+        );
+        const modulesBefore = await modulesOf(initialIsmAddress);
+
+        await expectTxsAndUpdate(ism, aggregationOf(...modules), 0);
+        await expectTxsAndUpdate(
+          ism,
+          aggregationOf(...[...modules].reverse()),
+          0,
+        );
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+        expect(await modulesOf(initialIsmAddress)).to.deep.equal(modulesBefore);
+      });
+
+      it('transfers the ownership of one of two pausable modules in place', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const ownerA = randomAddress();
+        const ownerC = randomAddress();
+        const relayer: TrustedRelayerIsmConfig = {
+          type: IsmType.TRUSTED_RELAYER,
+          relayer: randomAddress(),
+        };
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            pausableModule(ownerA),
+            pausableModule(signerAddress),
+          ),
+        );
+        const modulesBefore = await modulesOf(initialIsmAddress);
+        const moduleA = await moduleOwnedBy(
+          initialIsmAddress,
+          IsmType.PAUSABLE,
+          ownerA,
+        );
+        const moduleB = await moduleOwnedBy(
+          initialIsmAddress,
+          IsmType.PAUSABLE,
+          signerAddress,
+        );
+
+        const target = aggregationOf(
+          pausableModule(ownerC),
+          relayer,
+          pausableModule(ownerA),
+        );
+        const txs = await ism.update(target);
+        testConfig = target;
+
+        expect(txs).to.have.length(1);
+        expect(txs[0].to).to.equal(moduleB);
+        expect(txs[0].data).to.equal(
+          ownableInterface.encodeFunctionData('transferOwnership', [ownerC]),
+        );
+        for (const tx of txs) {
+          await multiProvider.sendTransaction(chain, tx);
+        }
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+        expect(await modulesOf(initialIsmAddress)).to.deep.equal(modulesBefore);
+        expect(
+          await moduleOwnedBy(initialIsmAddress, IsmType.PAUSABLE, ownerC),
+        ).to.equal(moduleB);
+        expect(
+          await moduleOwnedBy(initialIsmAddress, IsmType.PAUSABLE, ownerA),
+        ).to.equal(moduleA);
+        await expectTxsAndUpdate(ism, target, 0);
+      });
+
+      it('redeploys an aggregation when two pausable modules both change owner', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const relayer: TrustedRelayerIsmConfig = {
+          type: IsmType.TRUSTED_RELAYER,
+          relayer: randomAddress(),
+        };
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            pausableModule(signerAddress),
+            pausableModule(randomAddress()),
+          ),
+        );
+
+        const target = aggregationOf(
+          relayer,
+          pausableModule(randomAddress()),
+          pausableModule(randomAddress()),
+        );
+        await expectTxsAndUpdate(ism, target, 0);
+        testConfig = target;
+
+        expect(ism.serialize().deployedIsm).to.not.equal(initialIsmAddress);
+      });
+
+      it('keeps an aggregation with two rate limited modules that state their on-chain recipient', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const ownerA = randomAddress();
+        const recipient = randomAddress();
+        const relayer: TrustedRelayerIsmConfig = {
+          type: IsmType.TRUSTED_RELAYER,
+          relayer: randomAddress(),
+        };
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            rateLimitedModule(signerAddress, recipient),
+            rateLimitedModule(ownerA, recipient),
+          ),
+        );
+        const modulesBefore = await modulesOf(initialIsmAddress);
+
+        await expectTxsAndUpdate(
+          ism,
+          aggregationOf(
+            rateLimitedModule(ownerA, recipient),
+            relayer,
+            rateLimitedModule(signerAddress, recipient),
+          ),
+          0,
+        );
+        // read() omits the recipient of a rate limited ISM
+        testConfig = aggregationOf(
+          relayer,
+          rateLimitedModule(signerAddress),
+          rateLimitedModule(ownerA),
+        );
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+        expect(await modulesOf(initialIsmAddress)).to.deep.equal(modulesBefore);
+      });
+
+      it('transfers the ownership of one of two rate limited modules in place', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const ownerA = randomAddress();
+        const ownerC = randomAddress();
+        const recipient = randomAddress();
+        const relayer: TrustedRelayerIsmConfig = {
+          type: IsmType.TRUSTED_RELAYER,
+          relayer: randomAddress(),
+        };
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            rateLimitedModule(ownerA, recipient),
+            rateLimitedModule(signerAddress, recipient),
+          ),
+        );
+        const modulesBefore = await modulesOf(initialIsmAddress);
+        const moduleB = await moduleOwnedBy(
+          initialIsmAddress,
+          IsmType.RATE_LIMITED,
+          signerAddress,
+        );
+
+        const target = aggregationOf(
+          rateLimitedModule(ownerC, recipient),
+          relayer,
+          rateLimitedModule(ownerA, recipient),
+        );
+        const txs = await ism.update(target);
+
+        expect(txs).to.have.length(1);
+        expect(txs[0].to).to.equal(moduleB);
+        expect(txs[0].data).to.equal(
+          ownableInterface.encodeFunctionData('transferOwnership', [ownerC]),
+        );
+        for (const tx of txs) {
+          await multiProvider.sendTransaction(chain, tx);
+        }
+        await expectTxsAndUpdate(ism, target, 0);
+        // read() omits the recipient of a rate limited ISM
+        testConfig = aggregationOf(
+          relayer,
+          rateLimitedModule(ownerA),
+          rateLimitedModule(ownerC),
+        );
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+        expect(await modulesOf(initialIsmAddress)).to.deep.equal(modulesBefore);
+        expect(
+          await moduleOwnedBy(initialIsmAddress, IsmType.RATE_LIMITED, ownerC),
+        ).to.equal(moduleB);
+      });
+
+      it('redeploys an aggregation when a rate limited module states another recipient', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const relayer: TrustedRelayerIsmConfig = {
+          type: IsmType.TRUSTED_RELAYER,
+          relayer: randomAddress(),
+        };
+        const newRecipient = randomAddress();
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            pausableModule(signerAddress),
+            rateLimitedModule(signerAddress, randomAddress()),
+          ),
+        );
+
+        await expectTxsAndUpdate(
+          ism,
+          aggregationOf(
+            relayer,
+            pausableModule(signerAddress),
+            rateLimitedModule(signerAddress, newRecipient),
+          ),
+          0,
+        );
+        // read() omits the recipient of a rate limited ISM
+        testConfig = aggregationOf(
+          relayer,
+          pausableModule(signerAddress),
+          rateLimitedModule(signerAddress),
+        );
+
+        const deployedIsm = ism.serialize().deployedIsm;
+        expect(deployedIsm).to.not.equal(initialIsmAddress);
+        const rateLimited = await moduleOwnedBy(
+          deployedIsm,
+          IsmType.RATE_LIMITED,
+          signerAddress,
+        );
+        expect(eqAddress(await recipientOf(rateLimited), newRecipient)).to.be
+          .true;
+      });
+
+      it('keeps an aggregation with a rate limited module when the target omits the recipient', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const relayer: TrustedRelayerIsmConfig = {
+          type: IsmType.TRUSTED_RELAYER,
+          relayer: randomAddress(),
+        };
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            pausableModule(signerAddress),
+            rateLimitedModule(signerAddress, randomAddress()),
+          ),
+        );
+        const target = aggregationOf(
+          rateLimitedModule(signerAddress),
+          relayer,
+          pausableModule(signerAddress),
+        );
+
+        await expectTxsAndUpdate(ism, target, 0);
+        testConfig = target;
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+      });
+
+      it('returns the pause of the pausable module that the signer does not own', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const ownerX = randomAddress();
+        const relayer = relayerModule();
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            pausableModule(ownerX),
+            pausableModule(signerAddress),
+          ),
+        );
+        const moduleA = await moduleOwnedBy(
+          initialIsmAddress,
+          IsmType.PAUSABLE,
+          ownerX,
+        );
+        const moduleB = await moduleOwnedBy(
+          initialIsmAddress,
+          IsmType.PAUSABLE,
+          signerAddress,
+        );
+
+        const txs = await ism.update(
+          aggregationOf(
+            pausableModule(signerAddress),
+            relayer,
+            pausableModule(ownerX, true),
+          ),
+        );
+
+        expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
+          {
+            to: moduleA,
+            data: PausableIsm__factory.createInterface().encodeFunctionData(
+              'pause',
+            ),
+          },
+        ]);
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+        expect(await pausedOf(moduleA)).to.be.false;
+        expect(await pausedOf(moduleB)).to.be.false;
+      });
+
+      it('pauses and unpauses the pausable module that the signer owns', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const ownerX = randomAddress();
+        const relayer = relayerModule();
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            pausableModule(ownerX),
+            pausableModule(signerAddress),
+          ),
+        );
+        const moduleA = await moduleOwnedBy(
+          initialIsmAddress,
+          IsmType.PAUSABLE,
+          ownerX,
+        );
+        const moduleB = await moduleOwnedBy(
+          initialIsmAddress,
+          IsmType.PAUSABLE,
+          signerAddress,
+        );
+
+        await expectTxsAndUpdate(
+          ism,
+          aggregationOf(
+            pausableModule(signerAddress, true),
+            relayer,
+            pausableModule(ownerX),
+          ),
+          0,
+        );
+        expect(await pausedOf(moduleB)).to.be.true;
+        expect(await pausedOf(moduleA)).to.be.false;
+
+        await expectTxsAndUpdate(
+          ism,
+          aggregationOf(
+            relayer,
+            pausableModule(ownerX),
+            pausableModule(signerAddress),
+          ),
+          0,
+        );
+        expect(await pausedOf(moduleB)).to.be.false;
+        expect(await pausedOf(moduleA)).to.be.false;
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+      });
+
+      interface DuplicateModuleCase {
+        name: string;
+        module: (owner: Address) => IsmConfig;
+        // the module as another author would write it, which normalizes alike
+        rewrite?: (module: IsmConfig) => IsmConfig;
+        // a change that the module can be updated to in place
+        change?: (module: IsmConfig) => IsmConfig;
+      }
+
+      const shuffledValidators = (module: IsmConfig): IsmConfig =>
+        typeof module !== 'string' &&
+        (module.type === IsmType.MESSAGE_ID_MULTISIG ||
+          module.type === IsmType.MERKLE_ROOT_MULTISIG)
+          ? {
+              type: module.type,
+              threshold: module.threshold,
+              validators: [...module.validators]
+                .reverse()
+                .map((validator) => `0x${validator.slice(2).toUpperCase()}`),
+            }
+          : module;
+
+      const duplicateModuleCases: DuplicateModuleCase[] = [
+        {
+          name: 'messageId multisig',
+          module: () => ({
+            type: IsmType.MESSAGE_ID_MULTISIG,
+            threshold: 2,
+            validators: [randomAddress(), randomAddress(), randomAddress()],
+          }),
+          rewrite: shuffledValidators,
+        },
+        {
+          name: 'merkleRoot multisig',
+          module: () => ({
+            type: IsmType.MERKLE_ROOT_MULTISIG,
+            threshold: 2,
+            validators: [randomAddress(), randomAddress(), randomAddress()],
+          }),
+          rewrite: shuffledValidators,
+        },
+        { name: 'trusted relayer', module: () => relayerModule() },
+        {
+          name: 'domain routing',
+          module: (owner) => ({
+            type: IsmType.ROUTING,
+            owner,
+            domains: {
+              [TestChainName.test1]: relayerModule(),
+              [TestChainName.test2]: relayerModule(),
+            },
+          }),
+          change: (module) => {
+            assert(
+              typeof module !== 'string' && module.type === IsmType.ROUTING,
+              'Expected a routing module',
+            );
+            return {
+              type: IsmType.ROUTING,
+              owner: module.owner,
+              domains: {
+                [TestChainName.test1]: module.domains[TestChainName.test1],
+                [TestChainName.test2]: relayerModule(),
+              },
+            };
+          },
+        },
+        {
+          name: 'blacklist',
+          module: (owner) => ({
+            type: IsmType.BLACKLIST,
+            owner,
+            blacklistedIds: [randomBytes32()],
+          }),
+          change: (module) => {
+            assert(
+              typeof module !== 'string' && module.type === IsmType.BLACKLIST,
+              'Expected a blacklist module',
+            );
+            return {
+              type: IsmType.BLACKLIST,
+              owner: module.owner,
+              blacklistedIds: [...module.blacklistedIds, randomBytes32()],
+            };
+          },
+        },
+      ];
+
+      for (const c of duplicateModuleCases) {
+        it(`keeps an aggregation with two ${c.name} modules in either order${c.change ? ' and updates one in place' : ''}`, async () => {
+          const signerAddress = await multiProvider.getSignerAddress(chain);
+          const pausable = pausableModule(signerAddress);
+          const first = c.module(signerAddress);
+          const second = c.module(signerAddress);
+          const { ism, initialIsmAddress } = await createIsm(
+            aggregationOf(pausable, first, second),
+          );
+          const modulesBefore = await modulesOf(initialIsmAddress);
+          const rewrite = c.rewrite ?? ((module: IsmConfig) => module);
+
+          await expectTxsAndUpdate(
+            ism,
+            aggregationOf(pausable, first, second),
+            0,
+          );
+          await expectTxsAndUpdate(
+            ism,
+            aggregationOf(rewrite(second), rewrite(first), pausable),
+            0,
+          );
+          expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+
+          if (c.change) {
+            const changed = aggregationOf(pausable, first, c.change(second));
+            await sendIsmTxs(await ism.update(changed));
+            testConfig = changed;
+            await expectDeployedConfig(ism, changed);
+            expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+          }
+          expect(await modulesOf(initialIsmAddress)).to.deep.equal(
+            modulesBefore,
+          );
+        });
+      }
+
+      it('keeps a nested aggregation of two pausable modules in reversed order and updates one in place', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const ownerX = randomAddress();
+        const ownerZ = randomAddress();
+        const relayer = relayerModule();
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            relayer,
+            aggregationOf(
+              pausableModule(ownerX),
+              pausableModule(signerAddress),
+            ),
+          ),
+        );
+        const modulesBefore = await modulesOf(initialIsmAddress);
+
+        await expectTxsAndUpdate(
+          ism,
+          aggregationOf(
+            aggregationOf(
+              pausableModule(signerAddress),
+              pausableModule(ownerX),
+            ),
+            relayer,
+          ),
+          0,
+        );
+
+        const read = await ism.read();
+        assert(
+          typeof read !== 'string' && read.type === IsmType.AGGREGATION,
+          'Expected an aggregation ISM',
+        );
+        const nested = read.modules.find(
+          (module) =>
+            typeof module !== 'string' && module.type === IsmType.AGGREGATION,
+        );
+        assert(
+          typeof nested === 'object' &&
+            'address' in nested &&
+            typeof nested.address === 'string',
+          'Expected a nested aggregation with an address',
+        );
+        const moduleB = await moduleOwnedBy(
+          nested.address,
+          IsmType.PAUSABLE,
+          signerAddress,
+        );
+
+        const target = aggregationOf(
+          relayer,
+          aggregationOf(pausableModule(ownerZ), pausableModule(ownerX)),
+        );
+        const txs = await ism.update(target);
+        expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
+          {
+            to: moduleB,
+            data: ownableInterface.encodeFunctionData('transferOwnership', [
+              ownerZ,
+            ]),
+          },
+        ]);
+        await sendIsmTxs(txs);
+        testConfig = target;
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+        expect(await modulesOf(initialIsmAddress)).to.deep.equal(modulesBefore);
+      });
+
+      it('keeps a routing ISM whose domain ISM is an aggregation of two pausable modules in reversed order', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const modules = [
+          relayerModule(),
+          pausableModule(randomAddress()),
+          pausableModule(signerAddress),
+        ];
+        const routingOf = (
+          domainModules: IsmConfig[],
+        ): DomainRoutingIsmConfig => ({
+          type: IsmType.ROUTING,
+          owner: signerAddress,
+          domains: { [TestChainName.test1]: aggregationOf(...domainModules) },
+        });
+        const { ism, initialIsmAddress } = await createIsm(routingOf(modules));
+
+        await expectTxsAndUpdate(ism, routingOf([...modules].reverse()), 0);
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+      });
+
+      it('keeps two amount routing modules in reversed order and updates a pausable module in one of them in place', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const ownerX = randomAddress();
+        const ownerZ = randomAddress();
+        const relayer = relayerModule();
+        const amountRoutingOf = (
+          threshold: number,
+          lowerIsm: IsmConfig,
+          upperIsm: IsmConfig,
+        ): AmountRoutingIsmConfig => ({
+          type: IsmType.AMOUNT_ROUTING,
+          threshold,
+          lowerIsm,
+          upperIsm,
+        });
+        const withOwner = (owner: Address) =>
+          aggregationOf(
+            amountRoutingOf(100, relayer, pausableModule(ownerX)),
+            amountRoutingOf(200, relayer, pausableModule(owner)),
+          );
+        const { ism, initialIsmAddress } = await createIsm(
+          withOwner(signerAddress),
+        );
+        const modulesBefore = await modulesOf(initialIsmAddress);
+        const reversed = withOwner(signerAddress);
+        reversed.modules.reverse();
+
+        await expectTxsAndUpdate(ism, reversed, 0);
+
+        const target = withOwner(ownerZ);
+        const txs = await ism.update(target);
+        expect(txs).to.have.length(1);
+        expect(txs[0].data).to.equal(
+          ownableInterface.encodeFunctionData('transferOwnership', [ownerZ]),
+        );
+        await sendIsmTxs(txs);
+        testConfig = target;
+
+        expect(ism.serialize().deployedIsm).to.equal(initialIsmAddress);
+        expect(await modulesOf(initialIsmAddress)).to.deep.equal(modulesBefore);
+      });
+
+      it('redeploys the aggregation when the validators of one of two multisig modules change', async () => {
+        const signerAddress = await multiProvider.getSignerAddress(chain);
+        const multisigOf = (validators: Address[]): IsmConfig => ({
+          type: IsmType.MESSAGE_ID_MULTISIG,
+          threshold: 1,
+          validators,
+        });
+        const kept = multisigOf([randomAddress(), randomAddress()]);
+        const { ism, initialIsmAddress } = await createIsm(
+          aggregationOf(
+            pausableModule(signerAddress),
+            kept,
+            multisigOf([randomAddress(), randomAddress()]),
+          ),
+        );
+
+        const target = aggregationOf(
+          pausableModule(signerAddress),
+          kept,
+          multisigOf([randomAddress(), randomAddress()]),
+        );
+        await expectTxsAndUpdate(ism, target, 0);
+        testConfig = target;
+
+        expect(ism.serialize().deployedIsm).to.not.equal(initialIsmAddress);
+        await expectDeployedConfig(ism, target);
+      });
     });
 
     it('transfers ownership in-place on ownership change', async () => {
