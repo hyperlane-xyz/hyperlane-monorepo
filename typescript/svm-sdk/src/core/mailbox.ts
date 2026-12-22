@@ -44,7 +44,7 @@ import {
   fetchMailboxProgramVersion,
 } from './mailbox-query.js';
 import { DEFAULT_COMPUTE_UNITS } from '../constants.js';
-import type { SvmMailboxConfig } from './types.js';
+import type { SvmMailboxWriterChainConfig } from './types.js';
 
 // Default protocol fee values for mailbox initialization.
 const DEFAULT_MAX_PROTOCOL_FEE = 1_000_000_000n;
@@ -112,7 +112,7 @@ export class SvmMailboxWriter
   implements ArtifactWriter<MailboxOnChain, DeployedMailboxAddress>
 {
   constructor(
-    private readonly config: SvmMailboxConfig,
+    private readonly chainConfig: SvmMailboxWriterChainConfig,
     rpc: SvmRpc,
     private readonly svmSigner: SvmSigner,
   ) {
@@ -128,7 +128,7 @@ export class SvmMailboxWriter
     const mailboxConfig = artifact.config;
 
     const { programAddress, receipts: deployReceipts } = await resolveProgram(
-      this.config.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
     );
@@ -140,7 +140,7 @@ export class SvmMailboxWriter
     }
 
     const initData: MailboxInitData = {
-      localDomain: this.config.domainId,
+      localDomain: this.chainConfig.domainId,
       defaultIsm: parseAddress(mailboxConfig.defaultIsm.deployed.address),
       maxProtocolFee: DEFAULT_MAX_PROTOCOL_FEE,
       protocolFee: {
@@ -171,7 +171,7 @@ export class SvmMailboxWriter
         config: { ...mailboxConfig, owner: this.svmSigner.signer.address },
         deployed: {
           address: programAddress,
-          domainId: this.config.domainId,
+          domainId: this.chainConfig.domainId,
         },
       },
       receipts,
@@ -196,12 +196,12 @@ export class SvmMailboxWriter
     // Mirror warp/IGP writer ordering: upgrade before config mutations.
     // No `upgradingToVersion` ratchet needed — mailbox has no
     // version-gated config instructions today.
-    if (hasProgramBytes(this.config.program)) {
+    if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
         programId,
         current.config.contractVersion,
         expected.contractVersion,
-        this.config.program.programBytes,
+        this.chainConfig.program.programBytes,
         this.svmSigner,
         this.rpc,
         `mailbox ${programId}`,

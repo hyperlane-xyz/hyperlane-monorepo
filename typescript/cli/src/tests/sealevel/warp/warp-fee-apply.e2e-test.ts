@@ -265,9 +265,10 @@ describe('hyperlane warp fee apply CLI e2e tests (Sealevel)', function () {
     const coreConfig = readYamlOrJson(warpCorePath) as WarpCoreConfig;
     const token = coreConfig.tokens.find((t) => t.chainName === CHAIN_NAME);
     assert(token?.addressOrDenom, 'Token not found in warp core config');
-    const onChain = await new SvmWarpArtifactManager(rpc, {
-      chainName: CHAIN_NAME,
-    }).readWarpToken(token.addressOrDenom);
+    const onChain = await new SvmWarpArtifactManager(
+      { chainName: CHAIN_NAME },
+      rpc,
+    ).readWarpToken(token.addressOrDenom);
     expect(onChain.config.fee).to.be.undefined;
   });
 
@@ -318,21 +319,22 @@ describe('hyperlane warp fee apply CLI e2e tests (Sealevel)', function () {
       (t) => t.chainName === CHAIN_NAME,
     )?.addressOrDenom;
     assert(tokenAddr, 'Token not found in warp core config');
-    const warpAfterDeploy = await new SvmWarpArtifactManager(rpc, {
-      chainName: CHAIN_NAME,
-    }).readWarpToken(tokenAddr);
+    const warpAfterDeploy = await new SvmWarpArtifactManager(
+      { chainName: CHAIN_NAME },
+      rpc,
+    ).readWarpToken(tokenAddr);
     const feeProgramAddr = warpAfterDeploy.config.fee?.deployed?.address;
     assert(feeProgramAddr, 'Expected fee program after deploy');
 
     const feeManager = new SvmFeeArtifactManager(
-      rpc,
-      { knownRoutersPerDomain: {} },
       {
+        chainName: CHAIN_NAME,
         domainId:
           TEST_CHAIN_METADATA_BY_PROTOCOL.sealevel.CHAIN_NAME_1.domainId,
-        chainName: CHAIN_NAME,
+        salt: DEFAULT_FEE_SALT,
       },
-      DEFAULT_FEE_SALT,
+      rpc,
+      { knownRoutersPerDomain: {} },
     );
     const feeBeforeApply = await feeManager.readFee(feeProgramAddr, {
       knownRoutersPerDomain: {},

@@ -25,7 +25,12 @@ import {
   getExtendAddressLookupTableInstruction,
   getFreezeAddressLookupTableInstruction,
 } from '../instructions/address-lookup-table.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  AnnotatedSvmTransaction,
+  SvmChainConfig,
+  SvmReceipt,
+  SvmRpc,
+} from '../types.js';
 
 /**
  * Max addresses appended per extend transaction. Stays well under the
@@ -117,6 +122,7 @@ export class SvmAddressLookupTableWriter
   implements ArtifactWriter<SvmAltConfig, SvmDeployedAlt>
 {
   constructor(
+    protected readonly chainConfig: SvmChainConfig,
     rpc: SvmRpc,
     private readonly svmSigner: SvmSigner,
   ) {

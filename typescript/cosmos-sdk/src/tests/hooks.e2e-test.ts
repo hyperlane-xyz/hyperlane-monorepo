@@ -24,6 +24,7 @@ import { type CosmosNativeSigner } from '../clients/signer.js';
 import { CosmosHookArtifactManager } from '../hook/hook-artifact-manager.js';
 import { CosmosIsmArtifactManager } from '../ism/ism-artifact-manager.js';
 import { CosmosMailboxArtifactManager } from '../mailbox/mailbox-artifact-manager.js';
+import { TEST_COSMOS_CHAIN_METADATA } from '../testing/constants.js';
 import { createSigner } from '../testing/utils.js';
 
 chai.use(chaiAsPromised);
@@ -46,7 +47,10 @@ describe('Cosmos Hooks Artifact API (e2e)', function () {
     const rpcUrls = cosmosSigner.getRpcUrls();
 
     // Setup: Create ISM and mailbox using artifact managers
-    const ismArtifactManager = new CosmosIsmArtifactManager(rpcUrls);
+    const ismArtifactManager = new CosmosIsmArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
+      rpcUrls,
+    });
     const ismWriter = ismArtifactManager.createWriter(
       AltVM.IsmType.TEST_ISM,
       cosmosSigner,
@@ -56,6 +60,7 @@ describe('Cosmos Hooks Artifact API (e2e)', function () {
     });
 
     const mailboxArtifactManager = new CosmosMailboxArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
       rpcUrls,
       domainId,
     });
@@ -81,9 +86,10 @@ describe('Cosmos Hooks Artifact API (e2e)', function () {
 
     // Create hook artifact manager
     artifactManager = new CosmosHookArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
       rpcUrls,
-      mailboxAddress,
       nativeTokenDenom: denom,
+      addresses: { mailbox: mailboxAddress },
     });
   });
 

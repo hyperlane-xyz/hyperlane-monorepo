@@ -45,7 +45,7 @@ import {
 export class StarknetIsmArtifactManager implements IRawIsmArtifactManager {
   private readonly provider: StarknetProvider;
 
-  constructor(chainMetadata: ChainMetadataForAltVM) {
+  constructor(private readonly chainMetadata: ChainMetadataForAltVM) {
     this.provider = StarknetProvider.connect(chainMetadata);
   }
 
@@ -106,7 +106,11 @@ export class StarknetIsmArtifactManager implements IRawIsmArtifactManager {
       messageIdMultisigIsm: (starknetSigner) =>
         new StarknetMessageIdMultisigIsmWriter(this.provider, starknetSigner),
       domainRoutingIsm: (starknetSigner) =>
-        new StarknetRoutingIsmWriter(this.provider, starknetSigner),
+        new StarknetRoutingIsmWriter(
+          { chainName: this.chainMetadata.name },
+          this.provider,
+          starknetSigner,
+        ),
     };
     const writer = writers[type];
     assert(writer, `Unsupported Starknet ISM type: ${type}`);

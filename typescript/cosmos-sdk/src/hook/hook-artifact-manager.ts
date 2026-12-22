@@ -19,6 +19,7 @@ import { LazyAsync, assert } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { setupPostDispatchExtension } from '../hyperlane/post_dispatch/query.js';
+import { type CosmosChainConfig } from '../utils/types.js';
 
 import { type CosmosHookQueryClient, getHookType } from './hook-query.js';
 import { CosmosIgpHookReader, CosmosIgpHookWriter } from './igp-hook.js';
@@ -26,6 +27,16 @@ import {
   CosmosMerkleTreeHookReader,
   CosmosMerkleTreeHookWriter,
 } from './merkle-tree-hook.js';
+
+export type CosmosHookArtifactManagerChainConfig = CosmosChainConfig &
+  Readonly<{
+    rpcUrls: [string, ...string[]];
+    nativeTokenDenom: string;
+    addresses: Readonly<{
+      // Required only on deployments
+      mailbox?: string;
+    }>;
+  }>;
 
 /**
  * Cosmos Hook Artifact Manager implementing IRawHookArtifactManager.
@@ -42,12 +53,7 @@ export class CosmosHookArtifactManager implements IRawHookArtifactManager {
   private readonly query = new LazyAsync(() => this.createQuery());
 
   constructor(
-    private readonly config: {
-      rpcUrls: [string, ...string[]];
-      // Required only on deployments
-      mailboxAddress?: string;
-      nativeTokenDenom: string;
-    },
+    private readonly chainConfig: CosmosHookArtifactManagerChainConfig,
   ) {}
 
   /**
@@ -62,7 +68,7 @@ export class CosmosHookArtifactManager implements IRawHookArtifactManager {
    * Creates a Cosmos query client with PostDispatch extension.
    */
   private async createQuery(): Promise<CosmosHookQueryClient> {
-    const cometClient = await connectComet(this.config.rpcUrls[0]);
+    const cometClient = await connectComet(this.chainConfig.rpcUrls[0]);
     return QueryClient.withExtensions(cometClient, setupPostDispatchExtension);
   }
 
@@ -182,20 +188,23 @@ export class CosmosHookArtifactManager implements IRawHookArtifactManager {
     }> = {
       [AltVM.HookType.MERKLE_TREE]: () => {
         assert(
-          this.config.mailboxAddress,
+          this.chainConfig.addresses.mailbox,
           `Mailbox needs to be defined to deploy a ${AltVM.HookType.MERKLE_TREE} hook`,
         );
         return new CosmosMerkleTreeHookWriter(
           query,
           signer,
-          this.config.mailboxAddress,
+          this.chainConfig.addresses.mailbox,
         );
       },
       [AltVM.HookType.INTERCHAIN_GAS_PAYMASTER]: () => {
         return new CosmosIgpHookWriter(
+          {
+            chainName: this.chainConfig.chainName,
+            nativeTokenDenom: this.chainConfig.nativeTokenDenom,
+          },
           query,
           signer,
-          this.config.nativeTokenDenom,
         );
       },
     };

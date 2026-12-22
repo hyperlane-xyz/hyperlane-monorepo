@@ -29,7 +29,11 @@ import {
 import { StarknetProvider } from '../clients/provider.js';
 import { StarknetSigner } from '../clients/signer.js';
 import { normalizeStarknetAddressSafe } from '../contracts.js';
-import { type StarknetAnnotatedTx, type StarknetTxReceipt } from '../types.js';
+import {
+  type StarknetAnnotatedTx,
+  type StarknetChainConfig,
+  type StarknetTxReceipt,
+} from '../types.js';
 import {
   getEnrollRemoteRouterTx,
   getSetTokenHookTx,
@@ -132,6 +136,7 @@ export abstract class StarknetWarpTokenWriterBase<
   implements ArtifactWriter<C, DeployedWarpAddress>
 {
   constructor(
+    protected readonly chainConfig: StarknetChainConfig,
     provider: StarknetProvider,
     protected readonly signer: StarknetSigner,
   ) {

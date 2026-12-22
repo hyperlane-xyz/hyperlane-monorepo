@@ -12,7 +12,10 @@ import { assert } from '@hyperlane-xyz/utils';
 
 import { SvmSigner } from '../clients/signer.js';
 import { SvmOffchainQuotedLinearFeeWriter } from '../fee/offchain-quoted-linear-fee.js';
-import { DEFAULT_FEE_SALT, type SvmFeeWriterConfig } from '../fee/types.js';
+import {
+  DEFAULT_FEE_SALT,
+  type SvmFeeWriterChainConfig,
+} from '../fee/types.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
 import { ethAddressHexFromPrivateKey } from '../quote-signing.js';
 import { createRpc } from '../rpc.js';
@@ -31,8 +34,11 @@ const ROUTER_B = '0x' + 'bb'.repeat(32);
 describe('SVM Warp Quote Reader E2E', function () {
   this.timeout(180_000);
 
-  const writerConfig: SvmFeeWriterConfig = {
+  const writerConfig: SvmFeeWriterChainConfig = {
+    chainName: TEST_SVM_CHAIN_METADATA.name,
     program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+    domainId: TEST_SVM_CHAIN_METADATA.domainId,
+    salt: DEFAULT_FEE_SALT,
   };
 
   let rpc: ReturnType<typeof createRpc>;
@@ -58,9 +64,7 @@ describe('SVM Warp Quote Reader E2E', function () {
     const feeWriter = new SvmOffchainQuotedLinearFeeWriter(
       writerConfig,
       rpc,
-      TEST_SVM_CHAIN_METADATA.domainId,
       txSigner,
-      DEFAULT_FEE_SALT,
     );
     const [deployed] = await feeWriter.create({
       config: {

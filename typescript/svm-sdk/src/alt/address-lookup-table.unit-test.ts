@@ -10,6 +10,7 @@ import {
 import { assert } from '@hyperlane-xyz/utils';
 
 import type { SvmSigner } from '../clients/signer.js';
+import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
 import type { SvmRpc } from '../types.js';
 
 import {
@@ -91,7 +92,7 @@ class StubWriter extends SvmAddressLookupTableWriter {
   constructor(
     private readonly current: ArtifactDeployed<SvmAltConfig, SvmDeployedAlt>,
   ) {
-    super(stubRpc(), stubSigner());
+    super({ chainName: TEST_SVM_CHAIN_METADATA.name }, stubRpc(), stubSigner());
   }
   override async read(): Promise<
     ArtifactDeployed<SvmAltConfig, SvmDeployedAlt>
@@ -103,7 +104,11 @@ class StubWriter extends SvmAddressLookupTableWriter {
 describe('SvmAddressLookupTableWriter — 256-address cap', () => {
   describe('create()', () => {
     it('rejects when the deduped address set exceeds 256', async () => {
-      const writer = new SvmAddressLookupTableWriter(stubRpc(), stubSigner());
+      const writer = new SvmAddressLookupTableWriter(
+        { chainName: TEST_SVM_CHAIN_METADATA.name },
+        stubRpc(),
+        stubSigner(),
+      );
       const addresses = makeAddresses(257);
       await expect(
         writer.create({
@@ -118,7 +123,11 @@ describe('SvmAddressLookupTableWriter — 256-address cap', () => {
       // input can still reach create() with the shape, so the runtime
       // guard must fire before any rpc call.
       const config: SvmAltConfig = JSON.parse('{"frozen":true,"addresses":[]}');
-      const writer = new SvmAddressLookupTableWriter(stubRpc(), stubSigner());
+      const writer = new SvmAddressLookupTableWriter(
+        { chainName: TEST_SVM_CHAIN_METADATA.name },
+        stubRpc(),
+        stubSigner(),
+      );
       await expect(
         writer.create({ artifactState: ArtifactState.NEW, config }),
       ).to.be.rejectedWith(/Cannot create a frozen ALT with no addresses/);
@@ -129,7 +138,11 @@ describe('SvmAddressLookupTableWriter — 256-address cap', () => {
       // The next step (rpc.getSlot) trips the stubRpc, proving the cap
       // assertion did not fire.
       const unique = makeAddresses(50);
-      const writer = new SvmAddressLookupTableWriter(stubRpc(), stubSigner());
+      const writer = new SvmAddressLookupTableWriter(
+        { chainName: TEST_SVM_CHAIN_METADATA.name },
+        stubRpc(),
+        stubSigner(),
+      );
       const raw = Array.from({ length: 300 }, (_, i) => {
         const address = unique[i % 50];
         assert(address, 'Expected generated address');

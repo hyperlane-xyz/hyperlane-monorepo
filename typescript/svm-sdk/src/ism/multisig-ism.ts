@@ -28,7 +28,6 @@ import {
   eqOptionalAddress,
   isEmptyAddress,
   isZeroishAddress,
-  type NonEmptyArray,
   nonEmptyArray,
   normalizeConfig,
   retryAsync,
@@ -55,7 +54,7 @@ import type { SvmSigner } from '../clients/signer.js';
 import type {
   AnnotatedSvmTransaction,
   SvmDeployedIsm,
-  SvmProgramTarget,
+  SvmIsmWriterChainConfig,
   SvmReceipt,
   SvmRpc,
 } from '../types.js';
@@ -95,10 +94,6 @@ type RoutingMessageIdMultisigIsmArtifact = ArtifactDeployed<
   RoutingMessageIdMultisigIsmArtifactConfig,
   SvmDeployedIsm
 >;
-
-export type SvmRoutingMessageIdMultisigIsmWriterConfig = Readonly<{
-  program: SvmProgramTarget;
-}>;
 
 /**
  * Mirrors the program's per-domain ValidatorsAndThreshold::validate()
@@ -242,7 +237,7 @@ export class SvmRoutingMessageIdMultisigIsmReader implements ArtifactReader<
 > {
   constructor(
     protected readonly rpc: SvmRpc,
-    protected readonly knownDomainIds: NonEmptyArray<number>,
+    protected readonly knownDomainIds: readonly number[],
   ) {}
 
   async read(address: string): Promise<RoutingMessageIdMultisigIsmArtifact> {
@@ -301,12 +296,11 @@ export class SvmRoutingMessageIdMultisigIsmWriter
     ArtifactWriter<RoutingMessageIdMultisigIsmArtifactConfig, SvmDeployedIsm>
 {
   constructor(
-    private readonly writerConfig: SvmRoutingMessageIdMultisigIsmWriterConfig,
+    private readonly chainConfig: SvmIsmWriterChainConfig,
     rpc: SvmRpc,
     private readonly svmSigner: SvmSigner,
-    knownDomainIds: NonEmptyArray<number>,
   ) {
-    super(rpc, knownDomainIds);
+    super(rpc, chainConfig.knownDomainIds);
   }
 
   /**
@@ -350,7 +344,7 @@ export class SvmRoutingMessageIdMultisigIsmWriter
     );
 
     const { programAddress, receipts } = await resolveProgram(
-      this.writerConfig.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
     );

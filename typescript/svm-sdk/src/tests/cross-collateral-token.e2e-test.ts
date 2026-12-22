@@ -62,9 +62,13 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
       },
     };
     const igpWriter = new SvmIgpHookWriter(
-      { program: { programId: igpProgramId }, domainId: 1 },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: igpProgramId },
+        domainId: 1,
+        salt: DEFAULT_IGP_SALT,
+      },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
     await igpWriter.create({
@@ -86,6 +90,7 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
     // Initialize mailbox — CC init reads localDomain from the outbox PDA
     const mailboxWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programId: mailboxAddress },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -114,6 +119,7 @@ describe('SVM Cross-Collateral Warp Token E2E Tests', function () {
 
     writer = new SvmCrossCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: {
           programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCrossCollateral,
         },

@@ -17,6 +17,7 @@ import { LazyAsync, assert } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { setupInterchainSecurityExtension } from '../hyperlane/interchain_security/query.js';
+import { type CosmosChainConfig } from '../utils/types.js';
 
 import { type CosmosIsmQueryClient, getIsmType } from './ism-query.js';
 import {
@@ -30,6 +31,11 @@ import {
   CosmosRoutingIsmRawWriter,
 } from './routing-ism.js';
 import { CosmosTestIsmReader, CosmosTestIsmWriter } from './test-ism.js';
+
+export type CosmosIsmArtifactManagerChainConfig = CosmosChainConfig &
+  Readonly<{
+    rpcUrls: string[];
+  }>;
 
 /**
  * Cosmos ISM Artifact Manager implementing IRawIsmArtifactManager.
@@ -46,8 +52,10 @@ export class CosmosIsmArtifactManager implements IRawIsmArtifactManager {
   private readonly query = new LazyAsync(() => this.createQuery());
   private readonly rpcUrl: string;
 
-  constructor(rpcUrls: string[]) {
-    const [rpcUrl] = rpcUrls;
+  constructor(
+    private readonly chainConfig: CosmosIsmArtifactManagerChainConfig,
+  ) {
+    const [rpcUrl] = chainConfig.rpcUrls;
     assert(rpcUrl, `${CosmosIsmArtifactManager.name} got no rpcUrls`);
     this.rpcUrl = rpcUrl;
   }
@@ -224,6 +232,7 @@ export class CosmosIsmArtifactManager implements IRawIsmArtifactManager {
         >;
       case AltVM.IsmType.ROUTING:
         return new CosmosRoutingIsmRawWriter(
+          { chainName: this.chainConfig.chainName },
           query,
           signer,
         ) as unknown as ArtifactWriter<

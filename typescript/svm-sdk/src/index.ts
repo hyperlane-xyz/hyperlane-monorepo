@@ -15,6 +15,7 @@ export type {
   SvmDeployedIsm as SealevelDeployedIsm,
   SvmDeployedHook as SealevelDeployedHook,
   SvmDeployedIgpHook as SealevelDeployedIgpHook,
+  SvmIsmWriterChainConfig as SealevelIsmWriterChainConfig,
 } from './types.js';
 export type { SolanaRpcClient } from './rpc.js';
 
@@ -33,7 +34,6 @@ export {
   SvmRoutingMessageIdMultisigIsmReader as SealevelRoutingMessageIdMultisigIsmReader,
   SvmRoutingMessageIdMultisigIsmWriter as SealevelRoutingMessageIdMultisigIsmWriter,
 } from './ism/multisig-ism.js';
-export type { SvmRoutingMessageIdMultisigIsmWriterConfig as SealevelRoutingMessageIdMultisigIsmWriterConfig } from './ism/multisig-ism.js';
 
 // Program bytes (auto-generated from compiled .so binaries)
 export { HYPERLANE_SVM_PROGRAM_BYTES } from './hyperlane/program-bytes.js';
@@ -114,7 +114,7 @@ export {
   SvmValidatorAnnounceWriter as SealevelValidatorAnnounceWriter,
 } from './core/validator-announce.js';
 export type {
-  SvmMailboxConfig as SealevelMailboxConfig,
+  SvmMailboxWriterChainConfig as SealevelMailboxWriterChainConfig,
   SvmValidatorAnnounceConfig as SealevelValidatorAnnounceConfig,
 } from './core/types.js';
 

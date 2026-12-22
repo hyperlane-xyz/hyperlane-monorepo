@@ -14,7 +14,7 @@ import {
 
 import { type AnyAleoNetworkClient } from '../clients/base.js';
 import { type AleoSigner } from '../clients/signer.js';
-import { AleoIsmType } from '../utils/types.js';
+import { type AleoChainConfig, AleoIsmType } from '../utils/types.js';
 
 import { getIsmType } from './ism-query.js';
 import {
@@ -48,7 +48,10 @@ function aleoIsmTypeToAltVmType(aleoType: AleoIsmType): AltVM.IsmType {
 }
 
 export class AleoIsmArtifactManager implements IRawIsmArtifactManager {
-  constructor(private readonly aleoClient: AnyAleoNetworkClient) {}
+  constructor(
+    private readonly chainConfig: AleoChainConfig,
+    private readonly aleoClient: AnyAleoNetworkClient,
+  ) {}
 
   async readIsm(address: string): Promise<DeployedRawIsmArtifact> {
     const aleoIsmType = await getIsmType(this.aleoClient, address);
@@ -111,6 +114,7 @@ export class AleoIsmArtifactManager implements IRawIsmArtifactManager {
         >;
       case AltVM.IsmType.ROUTING:
         return new AleoRoutingIsmRawWriter(
+          { chainName: this.chainConfig.chainName },
           this.aleoClient,
           signer,
         ) as unknown as ArtifactWriter<

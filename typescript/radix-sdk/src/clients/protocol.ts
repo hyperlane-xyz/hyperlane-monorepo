@@ -65,7 +65,11 @@ export class RadixProtocolProvider implements ProtocolProvider {
     chainMetadata: ChainMetadataForAltVM,
   ): IRawIsmArtifactManager {
     const { gateway, base } = this.configureNetworkConnection(chainMetadata);
-    return new RadixIsmArtifactManager(gateway, base);
+    return new RadixIsmArtifactManager(
+      { chainName: chainMetadata.name },
+      gateway,
+      base,
+    );
   }
 
   createHookArtifactManager(
@@ -81,10 +85,13 @@ export class RadixProtocolProvider implements ProtocolProvider {
     const mailboxAddress = context?.mailbox || '';
 
     return new RadixHookArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        nativeTokenDenom,
+        addresses: { mailbox: mailboxAddress },
+      },
       gateway,
       base,
-      mailboxAddress,
-      nativeTokenDenom,
     );
   }
 
@@ -93,7 +100,11 @@ export class RadixProtocolProvider implements ProtocolProvider {
     _context?: { mailbox?: string },
   ): IRawWarpArtifactManager {
     const { gateway, base } = this.configureNetworkConnection(chainMetadata);
-    return new RadixWarpArtifactManager(gateway, base);
+    return new RadixWarpArtifactManager(
+      { chainName: chainMetadata.name },
+      gateway,
+      base,
+    );
   }
 
   createMailboxArtifactManager(
@@ -101,7 +112,11 @@ export class RadixProtocolProvider implements ProtocolProvider {
   ): IRawMailboxArtifactManager {
     const { gateway, base, domainId } =
       this.configureNetworkConnection(chainMetadata);
-    return new RadixMailboxArtifactManager(gateway, base, domainId);
+    return new RadixMailboxArtifactManager(
+      { chainName: chainMetadata.name, domainId },
+      gateway,
+      base,
+    );
   }
 
   createValidatorAnnounceArtifactManager(

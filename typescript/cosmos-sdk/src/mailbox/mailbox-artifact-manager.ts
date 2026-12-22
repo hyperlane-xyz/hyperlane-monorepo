@@ -16,9 +16,16 @@ import { LazyAsync } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { setupCoreExtension } from '../hyperlane/core/query.js';
+import { type CosmosChainConfig } from '../utils/types.js';
 
 import { type CosmosMailboxQueryClient } from './mailbox-query.js';
 import { CosmosMailboxReader, CosmosMailboxWriter } from './mailbox.js';
+
+export type CosmosMailboxArtifactManagerChainConfig = CosmosChainConfig &
+  Readonly<{
+    rpcUrls: [string, ...string[]];
+    domainId: number;
+  }>;
 
 /**
  * Cosmos Mailbox Artifact Manager implementing IRawMailboxArtifactManager.
@@ -34,17 +41,14 @@ export class CosmosMailboxArtifactManager implements IRawMailboxArtifactManager 
   private readonly query = new LazyAsync(() => this.createQuery());
 
   constructor(
-    private readonly config: {
-      rpcUrls: [string, ...string[]];
-      domainId: number;
-    },
+    private readonly chainConfig: CosmosMailboxArtifactManagerChainConfig,
   ) {}
 
   /**
    * Creates a Cosmos query client with Core extension.
    */
   private async createQuery(): Promise<CosmosMailboxQueryClient> {
-    const cometClient = await connectComet(this.config.rpcUrls[0]);
+    const cometClient = await connectComet(this.chainConfig.rpcUrls[0]);
     return QueryClient.withExtensions(cometClient, setupCoreExtension);
   }
 
@@ -96,27 +100,36 @@ export class CosmosMailboxArtifactManager implements IRawMailboxArtifactManager 
       read: async (address: string) => {
         const query = await this.query.get();
         const writer = new CosmosMailboxWriter(
+          {
+            chainName: this.chainConfig.chainName,
+            domainId: this.chainConfig.domainId,
+          },
           query,
           signer,
-          this.config.domainId,
         );
         return writer.read(address);
       },
       create: async (artifact) => {
         const query = await this.query.get();
         const writer = new CosmosMailboxWriter(
+          {
+            chainName: this.chainConfig.chainName,
+            domainId: this.chainConfig.domainId,
+          },
           query,
           signer,
-          this.config.domainId,
         );
         return writer.create(artifact);
       },
       update: async (artifact) => {
         const query = await this.query.get();
         const writer = new CosmosMailboxWriter(
+          {
+            chainName: this.chainConfig.chainName,
+            domainId: this.chainConfig.domainId,
+          },
           query,
           signer,
-          this.config.domainId,
         );
         return writer.update(artifact);
       },

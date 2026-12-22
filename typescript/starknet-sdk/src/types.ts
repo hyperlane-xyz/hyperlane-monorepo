@@ -28,6 +28,13 @@ export type StarknetDeployTx = AnnotatedTx & {
 
 export type StarknetAnnotatedTx = StarknetInvokeTx | StarknetDeployTx;
 
+/**
+ * Chain-scoped data passed as the first constructor parameter of writers.
+ */
+export type StarknetChainConfig = Readonly<{
+  chainName: string;
+}>;
+
 export type StarknetTxReceipt = TxReceipt & {
   transactionHash: string;
   receipt?: GetTransactionReceiptResponse;

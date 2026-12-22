@@ -90,6 +90,7 @@ describe('SVM Mailbox E2E Tests', function () {
     // BPF upgrade authority. Existing tests share this single deployment.
     mailboxWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -286,8 +287,11 @@ describe('SVM Mailbox E2E Tests', function () {
   describe('Mailbox Artifact Manager', () => {
     it('should read mailbox via artifact manager', async () => {
       const manager = new SvmMailboxArtifactManager(
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          domainId: TEST_SVM_CHAIN_METADATA.domainId,
+        },
         rpc,
-        TEST_SVM_CHAIN_METADATA.domainId,
       );
 
       const artifact = await manager.readMailbox(mailboxAddress);
@@ -297,8 +301,11 @@ describe('SVM Mailbox E2E Tests', function () {
 
     it('should create readers and writers', () => {
       const manager = new SvmMailboxArtifactManager(
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          domainId: TEST_SVM_CHAIN_METADATA.domainId,
+        },
         rpc,
-        TEST_SVM_CHAIN_METADATA.domainId,
       );
 
       const reader = manager.createReader('mailbox');

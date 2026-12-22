@@ -16,7 +16,10 @@ import { eqAddressCosmos } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import {
+  type AnnotatedEncodeObject,
+  type CosmosChainConfig,
+} from '../utils/types.js';
 
 import { type CosmosHookQueryClient, getIgpHookConfig } from './hook-query.js';
 import {
@@ -79,6 +82,11 @@ export class CosmosIgpHookReader implements ArtifactReader<
   }
 }
 
+export type CosmosHookWriterChainConfig = CosmosChainConfig &
+  Readonly<{
+    nativeTokenDenom: string;
+  }>;
+
 /**
  * Writer for Cosmos IGP (Interchain Gas Paymaster) Hook.
  * Handles deployment and updates of IGP hooks.
@@ -88,9 +96,9 @@ export class CosmosIgpHookWriter
   implements ArtifactWriter<IgpHookConfig, DeployedHookAddress>
 {
   constructor(
+    private readonly chainConfig: CosmosHookWriterChainConfig,
     query: CosmosHookQueryClient,
     private readonly signer: CosmosNativeSigner,
-    private readonly denom: string,
   ) {
     super(query);
   }
@@ -104,7 +112,10 @@ export class CosmosIgpHookWriter
     const receipts: DeliverTxResponse[] = [];
 
     // Create the IGP hook
-    const createTx = getCreateIgpTx(this.signer.getSignerAddress(), this.denom);
+    const createTx = getCreateIgpTx(
+      this.signer.getSignerAddress(),
+      this.chainConfig.nativeTokenDenom,
+    );
 
     const createReceipt = await this.signer.sendAndConfirmTransaction(createTx);
     const address = getNewContractAddress(createReceipt);
