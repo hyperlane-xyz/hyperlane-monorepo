@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { existsSync, rmSync } from 'fs';
-import { Connection, PublicKey } from '@solana/web3.js';
+import { Connection } from '@solana/web3.js';
 import { createKeyPairSignerFromPrivateKeyBytes } from '@solana/kit';
 
 import { type HttpServer } from '@hyperlane-xyz/http-registry-server';
@@ -47,6 +47,11 @@ import {
   LocalKitSignerBackend,
   startSignerServer,
 } from '../../helpers/http-signer-backends.js';
+import {
+  expectNoSecrets as expectNoSecretsIn,
+  latestSignatures as latestAccountSignatures,
+  paidTransactions as paidAccountTransactions,
+} from '../../helpers/altvm-submit-test-factory.js';
 
 const CHAIN_METADATA = TEST_CHAIN_METADATA_BY_PROTOCOL.sealevel.CHAIN_NAME_1;
 const CHAIN_NAME = CHAIN_METADATA.name;
@@ -245,64 +250,28 @@ describe('hyperlane warp apply with a routingSender submitter (Sealevel E2E test
       .nothrow();
   }
 
-  async function latestSignatures(): Promise<Array<string | undefined>> {
-    return Promise.all(
-      [tokenOwner, feeOwner, DEPLOYER].map(async (account) => {
-        const [latest] = await connection.getSignaturesForAddress(
-          new PublicKey(account),
-          { limit: 1 },
-        );
-        return latest?.signature;
-      }),
-    );
+  function latestSignatures(): Promise<Array<string | undefined>> {
+    return latestAccountSignatures(connection, [
+      tokenOwner,
+      feeOwner,
+      DEPLOYER,
+    ]);
   }
 
   /** The transactions `account` paid for since the signature `until`. */
-  async function paidTransactions(
+  function paidTransactions(
     account: string,
     until: string | undefined,
   ): Promise<Array<{ programs: string[] }>> {
-    const signatures = await connection.getSignaturesForAddress(
-      new PublicKey(account),
-      { until },
-    );
-    const transactions: Array<{ feePayer: string; programs: string[] }> = [];
-    for (const { signature } of signatures) {
-      const response = await connection.getTransaction(signature, {
-        commitment: 'confirmed',
-        maxSupportedTransactionVersion: 0,
-      });
-      assert(response, `Expected transaction ${signature} to be confirmed`);
-      const accountKeys = response.transaction.message.getAccountKeys({
-        accountKeysFromLookups: response.meta?.loadedAddresses,
-      });
-      const feePayer = accountKeys.get(0);
-      assert(feePayer, `Expected transaction ${signature} to have a fee payer`);
-      transactions.push({
-        feePayer: feePayer.toBase58(),
-        programs: response.transaction.message.compiledInstructions.map(
-          ({ programIdIndex }) => {
-            const program = accountKeys.get(programIdIndex);
-            assert(program, `Expected the programs of ${signature}`);
-            return program.toBase58();
-          },
-        ),
-      });
-    }
-    for (const { feePayer } of transactions) {
-      expect(feePayer).to.equal(account);
-    }
-    return transactions.map(({ programs }) => ({ programs }));
+    return paidAccountTransactions(connection, account, until);
   }
 
   function expectNoSecrets(output: string): void {
-    for (const secret of [
+    expectNoSecretsIn(output, [
       TOKEN_OWNER_KEY.slice(2),
       FEE_OWNER_KEY.slice(2),
       SIGNER_TOKEN,
-    ]) {
-      expect(output.includes(secret)).to.equal(false);
-    }
+    ]);
   }
 
   it('sends the txs of each owner with the privateKey or HTTP signer of its child', async () => {

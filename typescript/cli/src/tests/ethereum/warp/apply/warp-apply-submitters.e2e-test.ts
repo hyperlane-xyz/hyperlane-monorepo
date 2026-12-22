@@ -1737,7 +1737,7 @@ describe('hyperlane warp apply with submitters', async function () {
 
       expect(res.exitCode).to.equal(0);
       // A separate fee submission would write its own fee receipts file
-      expect(res.text()).not.to.include('Fee transaction receipts');
+      expect(res.text()).not.to.match(/-fee-\d+-receipts\.json/);
 
       const scheduledCalls = readFileSubmitterEntries<CallData>(
         FEE_BUCKET_MERGED_OUTPUT_PATH,

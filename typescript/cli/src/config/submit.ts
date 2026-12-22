@@ -1,8 +1,8 @@
 import { confirm } from '@inquirer/prompts';
 import { BigNumber, type Signer, utils as ethersUtils } from 'ethers';
-import { stringify as yamlStringify } from 'yaml';
 import { z } from 'zod';
 
+import { type TransactionWithMetadata } from '@hyperlane-xyz/provider-sdk/module';
 import {
   type AnnotatedEV5Transaction,
   type ChainName,
@@ -11,63 +11,24 @@ import {
   EV5JsonRpcTxSubmitter,
   type EV5TransactionWithMetadata,
   type MultiProvider,
+  type ProtocolTransactionWithMetadata,
 } from '@hyperlane-xyz/sdk';
 import {
   ProtocolType,
   assert,
   eqAddress,
   errorToString,
+  isEVMLike,
+  isNullish,
+  isValidAddress,
   isValidAddressEvm,
 } from '@hyperlane-xyz/utils';
 
-import {
-  type CommandContext,
-  type WriteCommandContext,
-} from '../context/types.js';
-import { getSubmitterByStrategy } from '../deploy/warp.js';
-import { logGray, logRed, logTable } from '../logger.js';
-import { writeSubmitResults } from '../submitters/results.js';
-import {
-  indentYamlOrJson,
-  readYamlOrJson,
-  writeYamlOrJson,
-} from '../utils/files.js';
-
-export async function runSubmit({
-  context,
-  chain,
-  transactions,
-  receiptsFilepath,
-  strategyPath,
-}: {
-  context: WriteCommandContext;
-  chain: ChainName;
-  transactions: EV5TransactionWithMetadata[];
-  receiptsFilepath: string;
-  strategyPath?: string;
-}) {
-  const { submitter } = await getSubmitterByStrategy<ProtocolType>({
-    chain,
-    context,
-    strategyUrl: strategyPath,
-  });
-
-  try {
-    const transactionReceipts = await submitter.submit(...transactions);
-    writeSubmitResults({
-      receiptsDir: receiptsFilepath,
-      chain,
-      label: submitter.txSubmitterType,
-      result: transactionReceipts,
-    });
-  } catch (error) {
-    logRed(
-      `⛔️ Failed to submit ${transactions.length} transactions:`,
-      errorToString(error),
-    );
-    throw new Error('Failed to submit transactions.');
-  }
-}
+import { type CommandContext } from '../context/types.js';
+import { logGray, logTable } from '../logger.js';
+import { writeReceipts } from '../submitters/results.js';
+import { isRecord } from '../submitters/types.js';
+import { readYamlOrJson } from '../utils/files.js';
 
 interface ExternalSubmissionPlan {
   chain: ChainName;
@@ -296,18 +257,25 @@ export async function runExternalSubmit({
 
     try {
       const receipts = await submitter.submit(...plan.transactions);
-      writeSubmissionResults(receiptsFilepath, plan.chain, 'jsonRpc', receipts);
+      writeReceipts({
+        receiptsDir: receiptsFilepath,
+        chain: plan.chain,
+        protocol: context.multiProvider.getProtocol(plan.chain),
+        label: 'jsonRpc',
+        receipts,
+      });
     } catch (error) {
       if (
         error instanceof EV5JsonRpcSubmissionError &&
         error.submittedTransactions.length > 0
       ) {
-        writeSubmissionResults(
-          receiptsFilepath,
-          plan.chain,
-          'jsonRpc-partial',
-          error.submittedTransactions,
-        );
+        writeReceipts({
+          receiptsDir: receiptsFilepath,
+          chain: plan.chain,
+          protocol: context.multiProvider.getProtocol(plan.chain),
+          label: 'jsonRpc-partial',
+          receipts: error.submittedTransactions,
+        });
       }
       throw error;
     }
@@ -417,38 +385,124 @@ export async function prepareExternalSubmission({
   );
 }
 
-function writeSubmissionResults(
-  receiptsFilepath: string,
-  chain: ChainName,
-  label: string,
-  results: unknown[],
-): void {
-  logGray(
-    '🧾 Transaction results:\n\n',
-    indentYamlOrJson(yamlStringify(results, null, 2), 4),
-  );
-  const receiptPath = `${receiptsFilepath}/${chain}-${label}-${Date.now()}-receipts.json`;
-  writeYamlOrJson(receiptPath, results, 'json');
-}
+type TransactionFileChainResolver = Pick<
+  MultiProvider,
+  'getChainName' | 'getProtocol'
+>;
 
-export function getTransactions(
-  transactionsFilepath: string,
-  multiProvider: ChainNameResolver,
-): EV5TransactionWithMetadata[] {
+function readTransactionsFile(transactionsFilepath: string): unknown[] {
   const transactions = readYamlOrJson<unknown>(transactionsFilepath.trim());
   assert(
     Array.isArray(transactions),
     'Transactions file must contain an array',
   );
+  return transactions;
+}
+
+/**
+ * The chain of a transactions file entry: the `chain` of a transaction with
+ * its metadata, or the `chainId` of a raw EVM transaction.
+ */
+function getEntryChain(
+  entry: unknown,
+  index: number,
+  multiProvider: ChainNameResolver,
+): ChainName {
+  assert(
+    isRecord(entry),
+    `Transaction ${index + 1} of the transactions file is not an object`,
+  );
+  const { chain, chainId } = entry;
+  const chainNameOrId =
+    typeof chain === 'string'
+      ? chain
+      : typeof chainId === 'number'
+        ? chainId
+        : undefined;
+  assert(
+    !isNullish(chainNameOrId),
+    `Transaction ${index + 1} of the transactions file has neither a chain nor a chainId`,
+  );
+  return multiProvider.getChainName(chainNameOrId);
+}
+
+/**
+ * The chains the transactions of a transactions file are sent on, one per
+ * transaction, without parsing the transactions.
+ */
+export function getTransactionChains(
+  transactionsFilepath: string,
+  multiProvider: ChainNameResolver,
+): ChainName[] {
+  return readTransactionsFile(transactionsFilepath).map((entry, index) =>
+    getEntryChain(entry, index, multiProvider),
+  );
+}
+
+const AltVmTransactionFileEntrySchema = z.strictObject({
+  chain: z.string(),
+  sender: z.string().optional(),
+  annotation: z.string().optional(),
+  transaction: z.record(z.string(), z.unknown()),
+});
+
+/**
+ * An AltVM entry of a transactions file: a transaction with its metadata,
+ * whose transaction, in the printable form the chain's file submitter
+ * writes, the chain's signer reads when sending it.
+ */
+function parseAltVmTransactionFileEntry(
+  entry: unknown,
+  index: number,
+  chain: ChainName,
+  protocol: ProtocolType,
+): TransactionWithMetadata {
+  assert(
+    isRecord(entry) && 'chain' in entry && 'transaction' in entry,
+    `Transaction ${index + 1} on ${chain} (${protocol}) is not a {chain, sender, annotation, transaction} entry. Regenerate the transactions file with a file submitter`,
+  );
+  const { sender, annotation, transaction } =
+    AltVmTransactionFileEntrySchema.parse(entry);
+  assert(
+    isNullish(sender) || isValidAddress(sender, protocol),
+    `Transaction ${index + 1} on ${chain} has the sender ${sender}, which is not a valid ${protocol} address`,
+  );
+  return { chain, sender, annotation, transaction };
+}
+
+/**
+ * Reads the transactions of a transactions file. On EVM chains an entry is a
+ * raw transaction or a transaction with its metadata; on AltVM chains it must
+ * be a transaction with its metadata.
+ */
+export function getTransactions(
+  transactionsFilepath: string,
+  multiProvider: TransactionFileChainResolver,
+): ProtocolTransactionWithMetadata<ProtocolType>[] {
   const FileTransactionSchema = z.custom<
     AnnotatedEV5Transaction & { chainId: number }
   >(
     isAnnotatedEvmTransaction,
     'Transactions file contains an invalid EVM transaction',
   );
-  return z
-    .array(transactionFileEntrySchema(FileTransactionSchema, multiProvider))
-    .parse(transactions);
+  const evmEntrySchema = transactionFileEntrySchema(
+    FileTransactionSchema,
+    multiProvider,
+  );
+
+  const transactions: ProtocolTransactionWithMetadata<ProtocolType>[] = [];
+  for (const [index, entry] of readTransactionsFile(
+    transactionsFilepath,
+  ).entries()) {
+    const chain = getEntryChain(entry, index, multiProvider);
+    const protocol = multiProvider.getProtocol(chain);
+    transactions.push(
+      isEVMLike(protocol)
+        ? evmEntrySchema.parse(entry)
+        : parseAltVmTransactionFileEntry(entry, index, chain, protocol),
+    );
+  }
+  return transactions;
 }
 
 function isAnnotatedEvmTransaction(
