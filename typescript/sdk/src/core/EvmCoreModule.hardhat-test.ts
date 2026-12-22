@@ -1,17 +1,20 @@
 import { SignerWithAddress } from '@nomiclabs/hardhat-ethers/signers.js';
-import { expect } from 'chai';
+import chai, { expect } from 'chai';
+import chaiAsPromised from 'chai-as-promised';
 import { constants } from 'ethers';
 import hre from 'hardhat';
+import sinon from 'sinon';
 
 import {
   Mailbox__factory,
+  ProxyAdmin,
   ProxyAdmin__factory,
   QuotedCalls__factory,
   TestRecipient__factory,
   TimelockController__factory,
   ValidatorAnnounce__factory,
 } from '@hyperlane-xyz/core';
-import { eqAddress, objMap } from '@hyperlane-xyz/utils';
+import { assert, eqAddress, objMap } from '@hyperlane-xyz/utils';
 
 import { TestChainName } from '../consts/testChains.js';
 import { HookConfig, HookType } from '../hook/types.js';
@@ -19,13 +22,20 @@ import { HyperlaneIsmFactory } from '../ism/HyperlaneIsmFactory.js';
 import { IsmConfig, IsmType } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { contractDouble } from '../test/contractDouble.js';
 import { randomAddress, testCoreConfig } from '../test/testUtils.js';
 import { normalizeConfig } from '../utils/ism.js';
 
 import { EvmCoreModule } from './EvmCoreModule.js';
 import { HyperlaneCoreDeployer } from './HyperlaneCoreDeployer.js';
 import { PERMIT2_ADDRESS } from './contracts.js';
-import { CoreConfig, CoreConfigHookFieldKey } from './types.js';
+import {
+  CoreConfig,
+  CoreConfigHookFieldKey,
+  shouldDeployQuotedCalls,
+} from './types.js';
+
+chai.use(chaiAsPromised);
 
 describe('EvmCoreModule', async () => {
   const CHAIN = TestChainName.test4;
@@ -319,6 +329,78 @@ describe('EvmCoreModule', async () => {
 
       expect(updateTxs.length).to.equal(0);
       expect(evmCoreModuleInstance.serialize().quotedCalls).to.be.undefined;
+    });
+
+    it('should not deploy quotedCalls when the on-chain read fails', async () => {
+      const { quotedCalls: _, ...addresses } = evmCoreModule.serialize();
+      const evmCoreModuleInstance = new EvmCoreModule(multiProvider, {
+        chain: CHAIN,
+        config,
+        addresses,
+      });
+      expect(shouldDeployQuotedCalls(config)).to.be.true;
+
+      const nonceBefore = await signer.getTransactionCount();
+      const deploySpy = sinon.spy(
+        HyperlaneCoreDeployer.prototype,
+        'deployQuotedCalls',
+      );
+      const connectStub = sinon.stub(ProxyAdmin__factory, 'connect').returns(
+        contractDouble<ProxyAdmin>({
+          owner: () =>
+            Promise.reject(new Error('ProxyAdmin owner read failed')),
+        }),
+      );
+
+      try {
+        await expect(evmCoreModuleInstance.update(config)).to.be.rejectedWith(
+          'ProxyAdmin owner read failed',
+        );
+        expect(deploySpy.notCalled).to.be.true;
+      } finally {
+        connectStub.restore();
+        deploySpy.restore();
+      }
+
+      expect(await signer.getTransactionCount()).to.equal(nonceBefore);
+      expect(evmCoreModuleInstance.serialize().quotedCalls).to.be.undefined;
+    });
+
+    it('should deploy missing quotedCalls once when enabled', async () => {
+      const { quotedCalls: _, ...addresses } = evmCoreModule.serialize();
+      const evmCoreModuleInstance = new EvmCoreModule(multiProvider, {
+        chain: CHAIN,
+        config,
+        addresses,
+      });
+      const expectedConfig: CoreConfig = await evmCoreModuleInstance.read();
+      expect(shouldDeployQuotedCalls(expectedConfig)).to.be.true;
+
+      const deploySpy = sinon.spy(
+        HyperlaneCoreDeployer.prototype,
+        'deployQuotedCalls',
+      );
+
+      try {
+        await evmCoreModuleInstance.update(expectedConfig);
+        expect(deploySpy.calledOnce).to.be.true;
+
+        const { quotedCalls } = evmCoreModuleInstance.serialize();
+        assert(quotedCalls, 'Expected quotedCalls to be deployed');
+        const qc = QuotedCalls__factory.connect(
+          quotedCalls,
+          multiProvider.getProvider(CHAIN),
+        );
+        expect(await qc.PERMIT2()).to.equal(PERMIT2_ADDRESS);
+
+        await evmCoreModuleInstance.update(expectedConfig);
+        expect(deploySpy.calledOnce).to.be.true;
+        expect(evmCoreModuleInstance.serialize().quotedCalls).to.equal(
+          quotedCalls,
+        );
+      } finally {
+        deploySpy.restore();
+      }
     });
 
     it('should update a mutable Ism', async () => {
