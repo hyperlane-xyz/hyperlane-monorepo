@@ -7,7 +7,7 @@ import {EndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/EndpointV2
 import {ILayerZeroEndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {PacketV1Codec} from "@layerzerolabs/lz-evm-protocol-v2/contracts/messagelib/libs/PacketV1Codec.sol";
-import {ExecutorConfig, SetDefaultExecutorConfigParam} from "@layerzerolabs/lz-evm-messagelib-v2/contracts/SendLibBase.sol";
+import {SendLibBase, ExecutorConfig, SetDefaultExecutorConfigParam} from "@layerzerolabs/lz-evm-messagelib-v2/contracts/SendLibBase.sol";
 import {UlnConfig, SetDefaultUlnConfigParam} from "@layerzerolabs/lz-evm-messagelib-v2/contracts/uln/UlnBase.sol";
 import {ReceiveUlnBase} from "@layerzerolabs/lz-evm-messagelib-v2/contracts/uln/ReceiveUlnBase.sol";
 import {SendUln302} from "@layerzerolabs/lz-evm-messagelib-v2/contracts/uln/uln302/SendUln302.sol";
@@ -219,6 +219,27 @@ contract HyperlaneUln302WorkerTest is Test {
         dst.mailbox.process("", jobs.verify);
         dst.mailbox.process(jobs.payload, jobs.execute);
         assertEq(dst.oft.balanceOf(RECIPIENT), 1 ether);
+    }
+
+    function test_firstJobRequiresPrefunding() public {
+        address executor = makeAddr("executor");
+        vm.mockCall(executor, "", abi.encode(0));
+        _setExecutor(executor);
+        vm.deal(address(src.worker), 0);
+        SendParam memory params = _params(0);
+        MessagingFee memory fee = src.oft.quoteSend(params, false);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                SendLibBase.LZ_MessageLib_InvalidAmount.selector,
+                fee.nativeFee,
+                0
+            )
+        );
+        src.oft.send{value: fee.nativeFee}(params, fee, payable(address(this)));
+        assertEq(src.mailbox.nonce(), 0);
+        vm.deal(address(src.worker), fee.nativeFee);
+        _send(0);
+        assertEq(sendLib.fees(address(src.worker)), fee.nativeFee);
     }
 
     function test_dvnOnlyCommitsWithoutExecuting() public {

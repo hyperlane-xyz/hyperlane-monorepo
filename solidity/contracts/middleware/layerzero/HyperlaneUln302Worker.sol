@@ -28,7 +28,14 @@ import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 
 /// @title HyperlaneUln302Worker
-/// @notice LayerZero V2 executor and DVN that uses Hyperlane to verify and deliver packets.
+/// @notice LayerZero V2 executor and DVN for one local OApp.
+/// @dev Enroll each remote worker and EID by domain. Prefund sending workers.
+/// In DVN mode, configure Hyperlane as the sole required DVN with no optional
+/// quorum on both ULN302 libraries. VERIFY votes and commits atomically.
+/// The verification ISM determines finality. LayerZero confirmations are ignored.
+/// Execution requires a working payload URL, positive lzReceive gas and zero
+/// call value. Compose and ordered execution are unsupported.
+/// Native drops require an enabled IGP cap and a relayer that funds Mailbox.process.
 // Router already enumerates enrolled domains through domains().
 // solhint-disable-next-line hyperlane/enumerable-domain-mapping
 contract HyperlaneUln302Worker is
@@ -105,6 +112,8 @@ contract HyperlaneUln302Worker is
         _disableInitializers();
     }
 
+    /// @notice Prefund the worker before its first send. LayerZero credits fees
+    /// only after assignJob returns.
     receive() external payable {}
 
     function initialize(
@@ -486,6 +495,8 @@ contract HyperlaneUln302Worker is
         if (
             committed == bytes32(0) || committed == bytes32(type(uint256).max)
         ) {
+            // If delivery reverts, this commit rolls back too. Anyone can
+            // commit separately after quorum to unblock later nonces.
             _receiveUln(origin.srcEid).commitVerification(
                 body.header(),
                 keccak256(metadata)
