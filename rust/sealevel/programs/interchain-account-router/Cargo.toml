@@ -36,7 +36,7 @@ hyperlane-sealevel-connection-client = { path = "../../libraries/hyperlane-seale
 hyperlane-sealevel-fee = { path = "../hyperlane-sealevel-fee", features = ["no-entrypoint"] }
 hyperlane-sealevel-igp = { path = "../hyperlane-sealevel-igp", features = ["no-entrypoint"] }
 hyperlane-sealevel-multisig-ism-message-id = { path = "../ism/multisig-ism-message-id", features = ["no-entrypoint"] }
-hyperlane-sealevel-test-ism = { path = "../ism/test-ism", features = ["test-client"] }
+hyperlane-sealevel-test-ism = { path = "../ism/test-ism", features = ["test-client", "no-entrypoint"] }
 hyperlane-sealevel-token-lib = { path = "../../libraries/hyperlane-sealevel-token" }
 hyperlane-sealevel-token-native = { path = "../hyperlane-sealevel-token-native", features = ["no-entrypoint"] }
 hyperlane-test-utils = { path = "../../libraries/test-utils" }
