@@ -38,7 +38,9 @@ import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Own
 /// The verification ISM determines finality. LayerZero confirmations are ignored.
 /// Execution requires a working payload URL, positive lzReceive gas and zero
 /// call value. Compose and ordered execution are unsupported.
-/// Native drops require an enabled IGP cap and a relayer that funds Mailbox.process.
+/// Native drops require an enabled IGP cap. The relayer must verify funding
+/// on the origin and attach the requested value to Mailbox.process, even
+/// if the packet was already delivered or skipped.
 contract HyperlaneUln302Worker is
     ILayerZeroDVN,
     ILayerZeroExecutor,
@@ -96,7 +98,6 @@ contract HyperlaneUln302Worker is
     error UnsupportedOption(uint8 optionType);
     error NativeValueNotSupported();
     error InvalidReceiveGas(uint256 gas);
-    error PacketClearedWithNativeDrop();
 
     // ============ Modifiers ============
 
@@ -457,7 +458,7 @@ contract HyperlaneUln302Worker is
         bytes calldata body
     ) internal override {
         if (body.messageType() == LayerZeroWorkerMessage.MessageType.EXECUTE) {
-            // After lzReceive, forward the value attached to Mailbox.process.
+            // The body specifies the minimum. Only Mailbox.process supplies funds.
             (address payable recipient, uint128 minimum) = body.nativeDrop();
             require(msg.value >= minimum, "Insufficient native drop");
 
@@ -497,13 +498,8 @@ contract HyperlaneUln302Worker is
             body.header()
         );
 
-        if (cleared) {
-            // A skipped or previously delivered packet did not execute here.
-            // Keep a funded drop pending instead of paying it without delivery.
-            (, uint128 minimum) = body.nativeDrop();
-            if (minimum != 0) revert PacketClearedWithNativeDrop();
-            return;
-        }
+        // Skip repeat delivery. The Mailbox still calls _handle for the native drop.
+        if (cleared) return;
 
         if (
             committed == bytes32(0) || committed == bytes32(type(uint256).max)

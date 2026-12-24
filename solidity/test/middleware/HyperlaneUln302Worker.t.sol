@@ -5,7 +5,7 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {EndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/EndpointV2.sol";
 import {EndpointV2Alt} from "@layerzerolabs/lz-evm-protocol-v2/contracts/EndpointV2Alt.sol";
-import {ILayerZeroEndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+import {ILayerZeroEndpointV2, Origin} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {PacketV1Codec} from "@layerzerolabs/lz-evm-protocol-v2/contracts/messagelib/libs/PacketV1Codec.sol";
 import {SendLibBase, ExecutorConfig, SetDefaultExecutorConfigParam} from "@layerzerolabs/lz-evm-messagelib-v2/contracts/SendLibBase.sol";
@@ -408,9 +408,37 @@ contract HyperlaneUln302WorkerTest is Test {
         assertEq(DROP_RECIPIENT.balance, DROP);
     }
 
-    function test_skippedPacketCannotPayDrop() public {
-        MetadataValueHook hook = new MetadataValueHook();
-        src.mailbox.setRequiredHook(address(hook));
+    function deliverPacket(bytes calldata payload) external {
+        dst.endpoint.lzReceive(
+            Origin(SRC_EID, address(src.oft).addressToBytes32(), 1),
+            address(dst.oft),
+            bytes32(payload[:32]),
+            payload[32:],
+            ""
+        );
+    }
+
+    function test_deliveredPacketPaysDropOnce() public {
+        src.mailbox.setRequiredHook(address(new MetadataValueHook()));
+        Jobs memory jobs = _send(DROP);
+        dst.mailbox.process("", jobs.verify);
+        this.deliverPacket(jobs.payload);
+        assertEq(dst.oft.balanceOf(RECIPIENT), 1 ether);
+
+        vm.expectRevert("Insufficient native drop");
+        dst.mailbox.process(jobs.payload, jobs.execute);
+        assertFalse(dst.mailbox.delivered(keccak256(jobs.execute)));
+
+        dst.mailbox.process{value: DROP}(jobs.payload, jobs.execute);
+        assertEq(dst.oft.balanceOf(RECIPIENT), 1 ether);
+        assertEq(DROP_RECIPIENT.balance, DROP);
+
+        vm.expectRevert("Mailbox: already delivered");
+        dst.mailbox.process{value: DROP}(jobs.payload, jobs.execute);
+    }
+
+    function test_skippedPacketPaysDrop() public {
+        src.mailbox.setRequiredHook(address(new MetadataValueHook()));
         Jobs memory jobs = _send(DROP);
         dst.endpoint.skip(
             address(dst.oft),
@@ -419,13 +447,10 @@ contract HyperlaneUln302WorkerTest is Test {
             1
         );
 
-        vm.expectRevert(
-            HyperlaneUln302Worker.PacketClearedWithNativeDrop.selector
-        );
         dst.mailbox.process{value: DROP}(jobs.payload, jobs.execute);
         assertEq(dst.oft.balanceOf(RECIPIENT), 0);
-        assertEq(DROP_RECIPIENT.balance, 0);
-        assertFalse(dst.mailbox.delivered(keccak256(jobs.execute)));
+        assertEq(DROP_RECIPIENT.balance, DROP);
+        assertTrue(dst.mailbox.delivered(keccak256(jobs.execute)));
     }
 
     function test_skippedPacketWithoutDropCanBeMarkedDelivered() public {
