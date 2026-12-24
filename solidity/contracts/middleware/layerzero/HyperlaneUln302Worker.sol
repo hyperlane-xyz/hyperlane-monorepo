@@ -36,11 +36,15 @@ import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Own
 /// 255 (NIL_DVN_COUNT), optionalDVNThreshold to 0 and optionalDVNs to [].
 /// A count of 0 inherits the library's default optional DVNs.
 /// The verification ISM determines finality. LayerZero confirmations are ignored.
+/// EXECUTE has no Hyperlane origin proof; the relayer must check its origin
+/// dispatch. Pausing the verification ISM does not stop committed packets.
+/// A nilified packet cannot receive another vote from this one-shot VERIFY.
 /// Execution requires a working payload URL, positive lzReceive gas and zero
-/// call value. Compose and ordered execution are unsupported.
-/// Native drops require an enabled IGP cap. The relayer must verify funding
-/// on the origin and attach the requested value to Mailbox.process, even
-/// if the packet was already delivered or skipped.
+/// call value. Block SEND_AND_CALL at the OApp; compose and ordered execution
+/// are unsupported. IGP overhead must cover processing beyond lzReceive gas.
+/// Native drops require an enabled IGP cap. The relayer must match the
+/// trusted IGP's NativeDropRequested event to the dispatch ID and amount,
+/// then fund Mailbox.process even if the packet was delivered or skipped.
 contract HyperlaneUln302Worker is
     ILayerZeroDVN,
     ILayerZeroExecutor,
