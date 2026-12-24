@@ -2,8 +2,8 @@
 pragma solidity >=0.8.24;
 
 // ============ Internal Imports ============
-import {PayloadIsm, IPayloadRecipient} from "./PayloadIsm.sol";
-import {WorkerMessage} from "./libs/WorkerMessage.sol";
+import {LayerZeroPayloadIsm, IPayloadRecipient} from "./LayerZeroPayloadIsm.sol";
+import {LayerZeroWorkerMessage} from "./libs/LayerZeroWorkerMessage.sol";
 import {TypeCasts} from "../../libs/TypeCasts.sol";
 import {ReentrancyGuardTransient} from "../../libs/ReentrancyGuardTransient.sol";
 import {IRoutingIsm} from "../../interfaces/isms/IRoutingIsm.sol";
@@ -11,6 +11,7 @@ import {IInterchainSecurityModule} from "../../interfaces/IInterchainSecurityMod
 import {Router} from "../../client/Router.sol";
 import {StandardHookMetadata} from "../../hooks/libs/StandardHookMetadata.sol";
 import {Message} from "../../libs/Message.sol";
+import {ReverseMappingLib} from "../../libs/ReverseMapping.sol";
 
 // ============ External Imports ============
 import {IOAppCore} from "@layerzerolabs/oapp-evm/contracts/oapp/interfaces/IOAppCore.sol";
@@ -30,14 +31,14 @@ import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Own
 /// @title HyperlaneUln302Worker
 /// @notice LayerZero V2 executor and DVN for one local OApp.
 /// @dev Enroll each remote worker and EID by domain. Prefund sending workers.
-/// In DVN mode, configure Hyperlane as the sole required DVN with no optional
-/// quorum on both ULN302 libraries. VERIFY votes and commits atomically.
+/// In DVN mode, VERIFY votes and commits atomically. In the OApp config on
+/// both ULN302 libraries, set Hyperlane as the sole required DVN, optionalDVNCount to
+/// 255 (NIL_DVN_COUNT), optionalDVNThreshold to 0 and optionalDVNs to [].
+/// A count of 0 inherits the library's default optional DVNs.
 /// The verification ISM determines finality. LayerZero confirmations are ignored.
 /// Execution requires a working payload URL, positive lzReceive gas and zero
 /// call value. Compose and ordered execution are unsupported.
 /// Native drops require an enabled IGP cap and a relayer that funds Mailbox.process.
-// Router already enumerates enrolled domains through domains().
-// solhint-disable-next-line hyperlane/enumerable-domain-mapping
 contract HyperlaneUln302Worker is
     ILayerZeroDVN,
     ILayerZeroExecutor,
@@ -48,7 +49,8 @@ contract HyperlaneUln302Worker is
     ReentrancyGuardTransient
 {
     using Message for bytes;
-    using WorkerMessage for bytes;
+    using LayerZeroWorkerMessage for bytes;
+    using ReverseMappingLib for ReverseMappingLib.Uint32ReverseMappingStorage;
 
     // ============ Constants ============
 
@@ -64,10 +66,9 @@ contract HyperlaneUln302Worker is
     uint32 public localEid;
     ILayerZeroEndpointV2 public endpoint;
 
-    mapping(uint32 eid => uint32 domain) public eidToDomain;
-    mapping(uint32 domain => uint32 eid) public domainToEid;
+    ReverseMappingLib.Uint32ReverseMappingStorage private remoteEids;
 
-    PayloadIsm public payloadIsm;
+    LayerZeroPayloadIsm public payloadIsm;
     IOAppCore public oapp;
 
     // ============ Events ============
@@ -85,6 +86,7 @@ contract HyperlaneUln302Worker is
     error OnlySendLib();
     error WrongOApp(address oapp);
     error UnsupportedLibrary(address lib);
+    error UnsupportedNativeTokenEndpoint(address nativeToken);
     error UnknownEid(uint32 eid);
     error WrongSrcEid(uint32 domain, uint32 srcEid);
     error WrongDstEid(uint32 dstEid);
@@ -119,7 +121,7 @@ contract HyperlaneUln302Worker is
     function initialize(
         address owner_,
         IOAppCore oapp_,
-        PayloadIsm payloadIsm_,
+        LayerZeroPayloadIsm payloadIsm_,
         address hook_,
         address ism_
     ) external initializer {
@@ -133,6 +135,11 @@ contract HyperlaneUln302Worker is
 
         oapp = oapp_;
         endpoint = oapp_.endpoint();
+        // Send library withdrawals must replenish the native balance used for dispatch.
+        address nativeToken = endpoint.nativeToken();
+        if (nativeToken != address(0)) {
+            revert UnsupportedNativeTokenEndpoint(nativeToken);
+        }
         localEid = endpoint.eid();
 
         if (localEid == 0) {
@@ -146,6 +153,7 @@ contract HyperlaneUln302Worker is
     // ============ LayerZero executor ============
 
     /// @inheritdoc ILayerZeroExecutor
+    /// @dev SendUln302.quote calls this via _quote to price EXECUTE.
     function getFee(
         uint32 dstEid,
         address sender,
@@ -158,6 +166,7 @@ contract HyperlaneUln302Worker is
     }
 
     /// @inheritdoc ILayerZeroExecutor
+    /// @dev SendUln302.send calls this via _payExecutor to dispatch EXECUTE.
     function assignJob(
         uint32 dstEid,
         address sender,
@@ -170,6 +179,7 @@ contract HyperlaneUln302Worker is
     // ============ LayerZero DVN ============
 
     /// @inheritdoc ILayerZeroDVN
+    /// @dev SendUln302.quote calls this via _getFees to price VERIFY.
     function getFee(
         uint32 dstEid,
         uint64,
@@ -183,11 +193,12 @@ contract HyperlaneUln302Worker is
             _dvnDispatch(
                 dstEid,
                 options,
-                new bytes(WorkerMessage.VERIFY_LENGTH)
+                new bytes(LayerZeroWorkerMessage.VERIFY_LENGTH)
             ).fee;
     }
 
     /// @inheritdoc ILayerZeroDVN
+    /// @dev SendUln302.send calls this via _assignJobs to dispatch VERIFY.
     function assignJob(
         AssignJobParam calldata param,
         bytes calldata options
@@ -211,7 +222,7 @@ contract HyperlaneUln302Worker is
             revert InvalidHeader();
         }
 
-        bytes memory body = WorkerMessage.formatVerify(
+        bytes memory body = LayerZeroWorkerMessage.formatVerify(
             header,
             param.payloadHash
         );
@@ -251,10 +262,9 @@ contract HyperlaneUln302Worker is
             revert InvalidReceiveGas(gas);
         }
 
-        bytes memory body = WorkerMessage.formatExecute(
+        bytes memory body = LayerZeroWorkerMessage.formatExecute(
             _packetHeader(dstEid, quoting),
             uint64(gas),
-            uint64(block.number),
             drop.recipient,
             drop.amount
         );
@@ -323,7 +333,7 @@ contract HyperlaneUln302Worker is
         bytes calldata header
     ) internal pure returns (uint32 src, uint32 dst) {
         if (
-            header.length != WorkerMessage.HEADER_LENGTH ||
+            header.length != LayerZeroWorkerMessage.HEADER_LENGTH ||
             PacketV1Codec.version(header) != PacketV1Codec.PACKET_VERSION
         ) {
             revert InvalidHeader();
@@ -415,7 +425,10 @@ contract HyperlaneUln302Worker is
     function route(
         bytes calldata message
     ) public view returns (IInterchainSecurityModule) {
-        if (message.body().messageType() == WorkerMessage.MessageType.VERIFY) {
+        if (
+            message.body().messageType() ==
+            LayerZeroWorkerMessage.MessageType.VERIFY
+        ) {
             return
                 address(_interchainSecurityModule) == address(0)
                     ? mailbox.defaultIsm()
@@ -443,7 +456,7 @@ contract HyperlaneUln302Worker is
         bytes32,
         bytes calldata body
     ) internal override {
-        if (body.messageType() == WorkerMessage.MessageType.EXECUTE) {
+        if (body.messageType() == LayerZeroWorkerMessage.MessageType.EXECUTE) {
             // After lzReceive, forward the value attached to Mailbox.process.
             (address payable recipient, uint128 minimum) = body.nativeDrop();
             require(msg.value >= minimum, "Insufficient native drop");
@@ -525,7 +538,7 @@ contract HyperlaneUln302Worker is
         if (dst != localEid) {
             revert WrongDstEid(dst);
         }
-        if (src == 0 || domainToEid[domain] != src) {
+        if (src == 0 || domainToEid(domain) != src) {
             revert WrongSrcEid(domain, src);
         }
 
@@ -574,6 +587,19 @@ contract HyperlaneUln302Worker is
         super._enrollRemoteRouter(_domain, _router);
     }
 
+    function _unenrollRemoteRouter(uint32 domain) internal override {
+        super._unenrollRemoteRouter(domain);
+        _unenrollRemoteEid(domain);
+    }
+
+    function domainToEid(uint32 domain) public view returns (uint32) {
+        return remoteEids.reverseKeyOf(domain);
+    }
+
+    function eidToDomain(uint32 eid) external view returns (uint32) {
+        return remoteEids.keyOf(eid).key;
+    }
+
     /// @notice Bind enrolled Hyperlane domains to their LayerZero EIDs, paired by index.
     function enrollRemoteEids(
         uint32[] calldata _domains,
@@ -591,36 +617,30 @@ contract HyperlaneUln302Worker is
 
             _mustHaveRemoteRouter(domain);
 
-            uint32 oldEid = domainToEid[domain];
+            uint32 oldEid = domainToEid(domain);
             if (oldEid == eid) {
                 continue;
             }
-            if (oldEid != 0 || domainToEid[eidToDomain[eid]] == eid) {
+            if (oldEid != 0) {
                 revert ConflictingEid(domain, eid);
             }
 
-            domainToEid[domain] = eid;
-            eidToDomain[eid] = domain;
-
+            remoteEids.assign(domain, eid);
             emit DestinationConfigured(domain, eid);
         }
     }
 
-    /// @notice Clear both directions of each EID binding, even after router unenrollment.
+    /// @notice Clear EID bindings without removing the remote routers.
     function unenrollRemoteEids(uint32[] calldata _domains) external onlyOwner {
         for (uint256 i; i < _domains.length; ++i) {
-            uint32 domain = _domains[i];
-            uint32 eid = domainToEid[domain];
-
-            if (eid == 0) {
-                continue;
-            }
-
-            delete eidToDomain[eid];
-            delete domainToEid[domain];
-
-            emit DestinationRemoved(domain, eid);
+            _unenrollRemoteEid(_domains[i]);
         }
+    }
+
+    function _unenrollRemoteEid(uint32 domain) internal {
+        if (domainToEid(domain) == 0) return;
+        uint32 eid = remoteEids.remove(domain);
+        emit DestinationRemoved(domain, eid);
     }
 
     function transferOwnership(
@@ -674,12 +694,9 @@ contract HyperlaneUln302Worker is
         }
     }
 
-    function _domainForEid(uint32 _eid) internal view returns (uint32 domain) {
-        domain = eidToDomain[_eid];
-
-        // An unknown EID also maps to domain zero. Only a matching configured EID is valid.
-        if (_eid == 0 || domainToEid[domain] != _eid) {
-            revert UnknownEid(_eid);
-        }
+    function _domainForEid(uint32 _eid) internal view returns (uint32) {
+        ReverseMappingLib.ReverseEntry memory entry = remoteEids.keyOf(_eid);
+        if (!entry.assigned) revert UnknownEid(_eid);
+        return entry.key;
     }
 }

@@ -11,7 +11,7 @@ interface IPayloadRecipient {
 }
 
 /// @notice Supplies PacketSent's GUID and message bytes to the worker during Mailbox.process.
-contract PayloadIsm is AbstractCcipReadIsm {
+contract LayerZeroPayloadIsm is AbstractCcipReadIsm {
     using Message for bytes;
 
     /// @dev All OApp legs on this chain share the URLs fixed at deployment.
@@ -20,7 +20,7 @@ contract PayloadIsm is AbstractCcipReadIsm {
             bytes memory url = bytes(urls_[i]);
             require(
                 url.length != 0 && url[0] > 0x20,
-                "PayloadIsm: invalid URL"
+                "LayerZeroPayloadIsm: invalid URL"
             );
         }
 
@@ -41,7 +41,7 @@ contract PayloadIsm is AbstractCcipReadIsm {
     ) external returns (bool) {
         require(
             msg.sender == message.recipientAddress(),
-            "PayloadIsm: only recipient"
+            "LayerZeroPayloadIsm: only recipient"
         );
 
         IPayloadRecipient(msg.sender).execute(metadata, message);

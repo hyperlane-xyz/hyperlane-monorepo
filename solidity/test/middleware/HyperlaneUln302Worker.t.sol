@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {Test, Vm} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {EndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/EndpointV2.sol";
+import {EndpointV2Alt} from "@layerzerolabs/lz-evm-protocol-v2/contracts/EndpointV2Alt.sol";
 import {ILayerZeroEndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {PacketV1Codec} from "@layerzerolabs/lz-evm-protocol-v2/contracts/messagelib/libs/PacketV1Codec.sol";
@@ -18,9 +19,10 @@ import {MessagingFee, SendParam} from "@layerzerolabs/oapp-evm/contracts/oft/int
 
 import {Mailbox} from "contracts/Mailbox.sol";
 import {IMailbox} from "contracts/interfaces/IMailbox.sol";
+import {ReverseMappingLib} from "contracts/libs/ReverseMapping.sol";
 import {TypeCasts} from "contracts/libs/TypeCasts.sol";
 import {HyperlaneUln302Worker} from "contracts/middleware/layerzero/HyperlaneUln302Worker.sol";
-import {PayloadIsm} from "contracts/middleware/layerzero/PayloadIsm.sol";
+import {LayerZeroPayloadIsm} from "contracts/middleware/layerzero/LayerZeroPayloadIsm.sol";
 import {TestInterchainGasPaymaster} from "contracts/test/TestInterchainGasPaymaster.sol";
 import {TestIsm} from "contracts/test/TestIsm.sol";
 import {TestPostDispatchHook} from "contracts/test/TestPostDispatchHook.sol";
@@ -104,7 +106,7 @@ contract HyperlaneUln302WorkerTest is Test {
             (
                 address(this),
                 side.oft,
-                new PayloadIsm(urls),
+                new LayerZeroPayloadIsm(urls),
                 address(0),
                 address(0)
             )
@@ -213,8 +215,92 @@ contract HyperlaneUln302WorkerTest is Test {
         return (PacketV1Codec.header(packet), PacketV1Codec.payload(packet));
     }
 
+    function test_rejectsErc20FeeEndpoint() public {
+        address token = address(src.oft);
+        EndpointV2Alt endpoint = new EndpointV2Alt(
+            SRC_EID,
+            address(this),
+            token
+        );
+        WorkerOFT oft = new WorkerOFT(address(endpoint));
+        HyperlaneUln302Worker implementation = new HyperlaneUln302Worker(
+            address(src.mailbox)
+        );
+        bytes memory init = abi.encodeCall(
+            HyperlaneUln302Worker.initialize,
+            (
+                address(this),
+                oft,
+                src.worker.payloadIsm(),
+                address(0),
+                address(0)
+            )
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HyperlaneUln302Worker.UnsupportedNativeTokenEndpoint.selector,
+                token
+            )
+        );
+        new ERC1967Proxy(address(implementation), init);
+    }
+
+    function test_unenrollRouterReleasesEid() public {
+        uint32 domain = dst.mailbox.localDomain();
+        uint32[] memory domains = new uint32[](1);
+        uint32[] memory eids = new uint32[](1);
+        domains[0] = 10;
+        eids[0] = DST_EID;
+        bytes32 router = address(dst.worker).addressToBytes32();
+        src.worker.enrollRemoteRouter(domains[0], router);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ReverseMappingLib.ReverseKeyAssignedToAnotherKey.selector,
+                DST_EID,
+                domain
+            )
+        );
+        src.worker.enrollRemoteEids(domains, eids);
+
+        vm.expectEmit(address(src.worker));
+        emit HyperlaneUln302Worker.DestinationRemoved(domain, DST_EID);
+        src.worker.unenrollRemoteRouter(domain);
+        assertEq(src.worker.domainToEid(domain), 0);
+        assertEq(src.worker.eidToDomain(DST_EID), 0);
+
+        src.worker.enrollRemoteRouter(domain, router);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HyperlaneUln302Worker.UnknownEid.selector,
+                DST_EID
+            )
+        );
+        src.oft.quoteSend(_params(0), false);
+        src.worker.enrollRemoteEids(domains, eids);
+        assertEq(src.worker.eidToDomain(DST_EID), domains[0]);
+    }
+
+    function test_eidReplacementRequiresExplicitRemoval() public {
+        uint32[] memory domains = src.worker.domains();
+        uint32[] memory eids = new uint32[](1);
+        eids[0] = DST_EID + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HyperlaneUln302Worker.ConflictingEid.selector,
+                domains[0],
+                eids[0]
+            )
+        );
+        src.worker.enrollRemoteEids(domains, eids);
+        src.worker.unenrollRemoteEids(domains);
+        src.worker.enrollRemoteEids(domains, eids);
+        assertEq(src.worker.domainToEid(domains[0]), eids[0]);
+        assertEq(src.worker.eidToDomain(DST_EID), 0);
+    }
+
     function test_plainTransfer() public {
         Jobs memory jobs = _send(0);
+        assertEq(jobs.execute.length, 77 + 126); // Hyperlane header + EXECUTE body
         assertEq(src.mailbox.nonce(), 2);
         dst.mailbox.process("", jobs.verify);
         dst.mailbox.process(jobs.payload, jobs.execute);
@@ -363,10 +449,10 @@ contract HyperlaneUln302WorkerTest is Test {
     function test_executionRequiresMailboxAndPayloadIsm() public {
         Jobs memory jobs = _send(0);
         dst.mailbox.process("", jobs.verify);
-        PayloadIsm payloadIsm = dst.worker.payloadIsm();
+        LayerZeroPayloadIsm payloadIsm = dst.worker.payloadIsm();
         vm.expectRevert("MailboxClient: sender not mailbox");
         dst.worker.verify(jobs.payload, jobs.execute);
-        vm.expectRevert("PayloadIsm: only recipient");
+        vm.expectRevert("LayerZeroPayloadIsm: only recipient");
         payloadIsm.verify(jobs.payload, jobs.execute);
         vm.expectRevert("Only payload ISM");
         dst.worker.execute(jobs.payload, jobs.execute);
