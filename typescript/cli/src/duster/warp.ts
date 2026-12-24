@@ -3,13 +3,22 @@ import { BigNumber } from 'ethers';
 import { TokenStandard, type MultiProvider } from '@hyperlane-xyz/sdk';
 import { assert, isEVMLike } from '@hyperlane-xyz/utils';
 
+import { DEFAULT_LOCAL_REGISTRY } from '../commands/options.js';
 import { type CommandContext } from '../context/types.js';
 import { log, logBlue, logGreen, warnYellow } from '../logger.js';
 import { readYamlOrJson, tryReadJson, writeJson } from '../utils/files.js';
 import { getWarpCoreConfigOrExit } from '../utils/warp.js';
 
-import { formatNativeUnits, parseNativeUnits } from './codec.js';
+import { parseNativeUnits } from './codec.js';
 import { WarpRecipientDuster } from './engine.js';
+import {
+  type WarpDustFileChainConfig,
+  type WarpDustFileConfig,
+  formatDustActionMessages,
+  parseWarpDustFileConfig,
+  resolveDefaultDusterCachePath,
+  runDusterPollLoop,
+} from './runner.js';
 import {
   type WarpDustAction,
   type WarpDustChainAdapter,
@@ -17,24 +26,7 @@ import {
   type WarpDustPersistedState,
 } from './types.js';
 
-export interface WarpDustFileChainConfig {
-  dustAmount?: string;
-  maxRecipientBalance?: string;
-  topUp?: boolean;
-  minTransferAmount?: string;
-  allowedOrigins?: number[];
-  minSenderReserve?: string;
-  maxBlockRange?: number;
-  confirmations?: number;
-  lookbackBlocks?: number;
-}
-
-export interface WarpDustFileConfig {
-  cooldownSec?: number;
-  maxDustsPerRecipient?: number;
-  includeNativeRoutes?: boolean;
-  chains?: Record<string, WarpDustFileChainConfig>;
-}
+export type { WarpDustFileChainConfig, WarpDustFileConfig };
 
 export interface RunWarpDustArgs {
   context: CommandContext;
@@ -93,6 +85,28 @@ function createEvmChainAdapter(
       const bal = await signer.getBalance();
       return BigInt(bal.toString());
     },
+    async estimateTransferFeeWei(to: string, amountWei: bigint) {
+      if (dryRun) return 0n;
+      const signer = multiProvider.getSigner(chain);
+      const from = await signer.getAddress();
+      const tx = {
+        from,
+        to,
+        value: BigNumber.from(amountWei.toString()),
+      };
+      const [feeData, gasLimit] = await Promise.all([
+        provider.getFeeData(),
+        provider.estimateGas(tx).catch(() => BigNumber.from(21_000)),
+      ]);
+      const effectiveGas = gasLimit.gt(21_000)
+        ? gasLimit
+        : BigNumber.from(21_000);
+      const feePerGas =
+        feeData.maxFeePerGas ??
+        feeData.gasPrice ??
+        (await provider.getGasPrice());
+      return BigInt(effectiveGas.mul(feePerGas).toString());
+    },
     async sendNativeDust(to: string, amountWei: bigint) {
       const receipt = await multiProvider.sendTransaction(chain, {
         to,
@@ -103,21 +117,14 @@ function createEvmChainAdapter(
   };
 }
 
-function logDustActions(actions: WarpDustAction[]): void {
-  for (const action of actions) {
-    if (action.reason === 'dusted') {
-      logGreen(
-        `[${action.chain}] Dusted ${action.recipient} with ${formatNativeUnits(action.dustSentWei)} native gas (tx: ${action.dustTxHash}, warpTx: ${action.sourceTxHash})`,
-      );
-    } else if (action.reason === 'dry-run') {
-      logBlue(
-        `[${action.chain}] [DRY-RUN] Would dust ${action.recipient} with ${formatNativeUnits(action.dustSentWei)} native gas (balance: ${formatNativeUnits(action.recipientBalanceWei)}, warpTx: ${action.sourceTxHash})`,
-      );
-    } else if (action.reason === 'insufficient-sender-balance') {
-      warnYellow(
-        `[${action.chain}] Insufficient duster wallet balance to send ${formatNativeUnits(action.dustSentWei)} to ${action.recipient}`,
-      );
-    }
+function logDustActions(
+  actions: WarpDustAction[],
+  decimalsByChain: Record<string, number>,
+): void {
+  for (const entry of formatDustActionMessages(actions, decimalsByChain)) {
+    if (entry.level === 'green') logGreen(entry.message);
+    else if (entry.level === 'blue') logBlue(entry.message);
+    else warnYellow(entry.message);
   }
 }
 
@@ -133,7 +140,7 @@ export async function runWarpRouteDuster(args: RunWarpDustArgs): Promise<void> {
     args;
 
   const fileConfig: WarpDustFileConfig = configPath
-    ? (readYamlOrJson(configPath) as WarpDustFileConfig)
+    ? parseWarpDustFileConfig(readYamlOrJson(configPath))
     : {};
 
   const warpCoreConfig =
@@ -170,9 +177,11 @@ export async function runWarpRouteDuster(args: RunWarpDustArgs): Promise<void> {
 
   const policies: Record<string, WarpDustChainPolicy> = {};
   const adapters: Record<string, WarpDustChainAdapter> = {};
+  const decimalsByChain: Record<string, number> = {};
 
   for (const [chain, routers] of routersByChain) {
     const decimals = getNativeDecimals(context.multiProvider, chain);
+    decimalsByChain[chain] = decimals;
     const override = fileConfig.chains?.[chain];
     policies[chain] = {
       routers,
@@ -210,45 +219,41 @@ export async function runWarpRouteDuster(args: RunWarpDustArgs): Promise<void> {
       maxDustsPerRecipient:
         fileConfig.maxDustsPerRecipient ?? args.maxDustsPerRecipient,
       dryRun,
+      onChainError: (chain, err) => {
+        warnYellow(`[${chain}] Warp duster poll error: ${String(err)}`);
+      },
     },
     adapters,
   );
 
-  if (cachePath) {
-    const cached = tryReadJson<WarpDustPersistedState>(cachePath);
-    if (cached) duster.hydrate(cached);
-  }
+  const effectiveCachePath =
+    cachePath ??
+    resolveDefaultDusterCachePath(
+      DEFAULT_LOCAL_REGISTRY,
+      policies,
+      warpRouteId,
+    );
 
-  const saveCache = () => {
-    if (cachePath) writeJson(cachePath, duster.state);
-  };
+  const cached = tryReadJson<WarpDustPersistedState>(effectiveCachePath);
+  if (cached) duster.hydrate(cached);
 
   log(
     `Monitoring warp route recipients across chains: ${Object.keys(policies).join(', ')}`,
   );
-  const initialActions = await duster.pollAll();
-  logDustActions(initialActions);
-  saveCache();
 
-  if (once) return;
-
-  await new Promise<void>((resolve) => {
-    const timer = setInterval(async () => {
-      try {
-        const actions = await duster.pollAll();
-        logDustActions(actions);
-        saveCache();
-      } catch (err) {
-        warnYellow(`Warp duster poll error: ${String(err)}`);
-      }
-    }, args.intervalMs);
-
-    const stop = () => {
-      clearInterval(timer);
-      saveCache();
-      resolve();
-    };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
+  await runDusterPollLoop({
+    intervalMs: args.intervalMs,
+    once,
+    dryRun,
+    pollTick: async () => {
+      const actions = await duster.pollAll();
+      logDustActions(actions, decimalsByChain);
+    },
+    saveCache: () => {
+      writeJson(effectiveCachePath, duster.state);
+    },
+    onError: (err) => {
+      warnYellow(`Warp duster poll error: ${String(err)}`);
+    },
   });
 }

@@ -31,6 +31,8 @@ export interface WarpDustEngineOptions {
   dryRun?: boolean;
   /** Clock provider for deterministic testing */
   now?: () => number;
+  /** Optional error reporter invoked when polling an individual chain fails */
+  onChainError?: (chain: string, error: unknown) => void;
 }
 
 export interface WarpDustRawLog {
@@ -83,6 +85,7 @@ export interface WarpDustAction {
   transferAmount: bigint;
   recipientBalanceWei: bigint;
   dustSentWei: bigint;
+  plannedDustWei?: bigint;
   reason: WarpDustDecisionReason;
   sourceTxHash: string;
   dustTxHash?: string;
@@ -98,5 +101,6 @@ export interface WarpDustChainAdapter {
   }): Promise<WarpDustRawLog[]>;
   getNativeBalance(address: string): Promise<bigint>;
   getSenderBalance(): Promise<bigint>;
+  estimateTransferFeeWei?(to: string, amountWei: bigint): Promise<bigint>;
   sendNativeDust(to: string, amountWei: bigint): Promise<string>;
 }

@@ -19,6 +19,16 @@ const DEFAULT_CONFIRMATIONS = 1;
 const DEFAULT_LOOKBACK_BLOCKS = 100;
 const MAX_PROCESSED_EVENT_CACHE = 10_000;
 
+export function formatDusterCursorKey(
+  chain: string,
+  routers: readonly string[],
+): string {
+  const normalized = [
+    ...new Set(routers.map((r) => r.toLowerCase())),
+  ].sort();
+  return `${chain}:${normalized.join(',')}`;
+}
+
 export class WarpRecipientDuster {
   private readonly chains: Record<string, WarpDustChainPolicy>;
   private readonly adapters: Record<string, WarpDustChainAdapter>;
@@ -26,6 +36,7 @@ export class WarpRecipientDuster {
   private readonly maxDustsPerRecipient: number;
   private readonly dryRun: boolean;
   private readonly now: () => number;
+  private readonly onChainError?: (chain: string, error: unknown) => void;
 
   private readonly lastProcessedBlock = new Map<string, number>();
   private readonly processedEvents = new Set<string>();
@@ -45,14 +56,15 @@ export class WarpRecipientDuster {
       options.maxDustsPerRecipient ?? DEFAULT_MAX_DUSTS_PER_RECIPIENT;
     this.dryRun = options.dryRun ?? false;
     this.now = options.now ?? (() => Date.now());
+    this.onChainError = options.onChainError;
   }
 
   public hydrate(state: Partial<WarpDustPersistedState>): void {
-    for (const [chain, block] of Object.entries(
+    for (const [cursorKey, block] of Object.entries(
       state.lastProcessedBlock ?? {},
     )) {
-      if (Number.isInteger(block) && block >= 0) {
-        this.lastProcessedBlock.set(chain, block);
+      if (Number.isInteger(block) && block >= -1) {
+        this.lastProcessedBlock.set(cursorKey, block);
       }
     }
     for (const id of state.processedEvents ?? []) {
@@ -84,8 +96,12 @@ export class WarpRecipientDuster {
   public async pollAll(): Promise<WarpDustAction[]> {
     const actions: WarpDustAction[] = [];
     for (const chain of Object.keys(this.chains)) {
-      const chainActions = await this.pollChain(chain);
-      actions.push(...chainActions);
+      try {
+        const chainActions = await this.pollChain(chain);
+        actions.push(...chainActions);
+      } catch (err) {
+        this.onChainError?.(chain, err);
+      }
     }
     return actions;
   }
@@ -114,7 +130,8 @@ export class WarpRecipientDuster {
     const safeHead = headBlock - confirmations;
     if (safeHead < 0) return [];
 
-    const prevCursor = this.lastProcessedBlock.get(chain);
+    const cursorKey = formatDusterCursorKey(chain, policy.routers);
+    const prevCursor = this.lastProcessedBlock.get(cursorKey);
     const startBlock =
       prevCursor !== undefined
         ? prevCursor + 1
@@ -125,6 +142,7 @@ export class WarpRecipientDuster {
     const normalizedRouters = [
       ...new Set(policy.routers.map((r) => r.toLowerCase())),
     ];
+    let earliestRetryBlock: number | undefined;
 
     for (let from = startBlock; from <= safeHead; from += maxRange) {
       const to = Math.min(from + maxRange - 1, safeHead);
@@ -138,16 +156,37 @@ export class WarpRecipientDuster {
       for (const rawLog of rawLogs) {
         const decoded = decodeReceivedTransferLog(rawLog);
         if (!decoded) continue;
-        const action = await this.evaluateAndDust(
-          chain,
-          policy,
-          adapter,
-          decoded,
-        );
-        actions.push(action);
+        try {
+          const action = await this.evaluateAndDust(
+            chain,
+            policy,
+            adapter,
+            decoded,
+          );
+          actions.push(action);
+          if (action.reason === 'insufficient-sender-balance') {
+            earliestRetryBlock =
+              earliestRetryBlock === undefined
+                ? decoded.blockNumber
+                : Math.min(earliestRetryBlock, decoded.blockNumber);
+          }
+        } catch (err) {
+          const retryCursor =
+            (earliestRetryBlock !== undefined
+              ? Math.min(earliestRetryBlock, decoded.blockNumber)
+              : decoded.blockNumber) - 1;
+          if (prevCursor === undefined || retryCursor > prevCursor) {
+            this.lastProcessedBlock.set(cursorKey, retryCursor);
+          }
+          throw err;
+        }
       }
 
-      this.lastProcessedBlock.set(chain, to);
+      const nextCursor =
+        earliestRetryBlock !== undefined ? earliestRetryBlock - 1 : to;
+      if (prevCursor === undefined || nextCursor > prevCursor) {
+        this.lastProcessedBlock.set(cursorKey, nextCursor);
+      }
     }
 
     return actions;
@@ -204,28 +243,27 @@ export class WarpRecipientDuster {
     const recipientKey = `${chain}:${event.recipient}`;
     const history = this.recipientHistory.get(recipientKey);
     const nowMs = this.now();
-    if (history) {
-      if (history.count >= this.maxDustsPerRecipient) {
-        this.processedEvents.add(event.eventId);
-        return {
-          ...base,
-          recipientBalanceWei: 0n,
-          dustSentWei: 0n,
-          reason: 'recipient-cap-reached',
-        };
-      }
-      if (
-        this.cooldownMs > 0 &&
-        nowMs - history.lastDustedAtMs < this.cooldownMs
-      ) {
-        this.processedEvents.add(event.eventId);
-        return {
-          ...base,
-          recipientBalanceWei: 0n,
-          dustSentWei: 0n,
-          reason: 'cooldown-active',
-        };
-      }
+    if ((history?.count ?? 0) >= this.maxDustsPerRecipient) {
+      this.processedEvents.add(event.eventId);
+      return {
+        ...base,
+        recipientBalanceWei: 0n,
+        dustSentWei: 0n,
+        reason: 'recipient-cap-reached',
+      };
+    }
+    if (
+      history &&
+      this.cooldownMs > 0 &&
+      nowMs - history.lastDustedAtMs < this.cooldownMs
+    ) {
+      this.processedEvents.add(event.eventId);
+      return {
+        ...base,
+        recipientBalanceWei: 0n,
+        dustSentWei: 0n,
+        reason: 'cooldown-active',
+      };
     }
 
     return this.executeDustIfNeeded(
@@ -286,17 +324,24 @@ export class WarpRecipientDuster {
         ...base,
         recipientBalanceWei,
         dustSentWei: plannedDustWei,
+        plannedDustWei,
         reason: 'dry-run',
       };
     }
 
     const senderBalanceWei = await adapter.getSenderBalance();
+    const estimatedFeeWei =
+      (await adapter.estimateTransferFeeWei?.(
+        base.recipient,
+        plannedDustWei,
+      )) ?? 0n;
     const reserveWei = policy.minSenderReserveWei ?? 0n;
-    if (senderBalanceWei < plannedDustWei + reserveWei) {
+    if (senderBalanceWei < plannedDustWei + estimatedFeeWei + reserveWei) {
       return {
         ...base,
         recipientBalanceWei,
         dustSentWei: 0n,
+        plannedDustWei,
         reason: 'insufficient-sender-balance',
       };
     }
@@ -315,6 +360,7 @@ export class WarpRecipientDuster {
       ...base,
       recipientBalanceWei,
       dustSentWei: plannedDustWei,
+      plannedDustWei,
       reason: 'dusted',
       dustTxHash,
     };

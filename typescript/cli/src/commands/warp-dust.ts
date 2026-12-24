@@ -3,12 +3,9 @@ import { runWarpRouteDuster } from '../duster/warp.js';
 import { logCommandHeader } from '../logger.js';
 
 import {
-  DEFAULT_LOCAL_REGISTRY,
   stringArrayOptionConfig,
   warpRouteIdCommandOption,
 } from './options.js';
-
-const DEFAULT_DUSTER_CACHE = `${DEFAULT_LOCAL_REGISTRY}/warp-duster-cache.json`;
 
 export const dustCommand: CommandModuleWithWriteContext<{
   warpRouteId?: string;
@@ -102,7 +99,7 @@ export const dustCommand: CommandModuleWithWriteContext<{
     cache: {
       type: 'string',
       description: 'Path to persistent duster cursor & recipient history JSON',
-      default: DEFAULT_DUSTER_CACHE,
+      defaultDescription: '~/.hyperlane/warp-duster-cache-<route>.json',
     },
     'dry-run': {
       type: 'boolean',

@@ -8,7 +8,10 @@ import {
   formatNativeUnits,
   parseNativeUnits,
 } from './codec.js';
-import { WarpRecipientDuster } from './engine.js';
+import {
+  WarpRecipientDuster,
+  formatDusterCursorKey,
+} from './engine.js';
 import {
   type WarpDustChainAdapter,
   type WarpDustRawLog,
@@ -70,8 +73,12 @@ function createMockAdapter(init: {
   logs?: WarpDustRawLog[];
   balances?: Record<string, bigint>;
   senderBalance?: bigint;
+  transferFeeWei?: bigint;
+  failOnGetLogs?: boolean;
 }) {
   let headBlock = init.headBlock ?? 505;
+  let failOnGetLogs = init.failOnGetLogs ?? false;
+  const transferFeeWei = init.transferFeeWei ?? 0n;
   const logs = [...(init.logs ?? [])];
   const balances = new Map<string, bigint>(
     Object.entries(init.balances ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
@@ -85,6 +92,7 @@ function createMockAdapter(init: {
       return headBlock;
     },
     async getLogs({ addresses, topic0, fromBlock, toBlock }) {
+      if (failOnGetLogs) throw new Error('RPC getLogs timeout');
       queriedRanges.push({ fromBlock, toBlock });
       const addrSet = new Set(addresses.map((a) => a.toLowerCase()));
       return logs.filter(
@@ -101,8 +109,11 @@ function createMockAdapter(init: {
     async getSenderBalance() {
       return senderBalance;
     },
+    async estimateTransferFeeWei() {
+      return transferFeeWei;
+    },
     async sendNativeDust(to: string, amountWei: bigint) {
-      senderBalance -= amountWei;
+      senderBalance -= amountWei + transferFeeWei;
       const prev = balances.get(to.toLowerCase()) ?? 0n;
       balances.set(to.toLowerCase(), prev + amountWei);
       const txHash = `0xdust${String(sentTxs.length + 1).padStart(60, '0')}`;
@@ -118,6 +129,12 @@ function createMockAdapter(init: {
     balances,
     setHeadBlock(next: number) {
       headBlock = next;
+    },
+    setSenderBalance(next: bigint) {
+      senderBalance = next;
+    },
+    setFailOnGetLogs(next: boolean) {
+      failOnGetLogs = next;
     },
     pushLog(log: WarpDustRawLog) {
       logs.push(log);
@@ -358,9 +375,12 @@ describeFn('WarpRecipientDuster Engine (#4595)', () => {
     // Safe head is 110, start is 100 => chunks [100..103], [104..107], [108..110]
     assert.equal(mock.queriedRanges.length, 3);
 
-    // Hydrate into a new instance and verify cursor & duplicate-event prevention
+    // Hydrate into a new instance and verify router-scoped cursor & duplicate-event prevention
     const persisted = dryDuster.state;
-    assert.equal(persisted.lastProcessedBlock.base, 110);
+    assert.equal(
+      persisted.lastProcessedBlock[formatDusterCursorKey('base', [ROUTER_ARB])],
+      110,
+    );
 
     // Sender reserve check: sender has 0.015, reserve requires 0.01 + 0.01 = 0.02 -> insufficient
     const reserveDuster = new WarpRecipientDuster(
@@ -379,5 +399,177 @@ describeFn('WarpRecipientDuster Engine (#4595)', () => {
     );
     const reserveActions = await reserveDuster.pollAll();
     assert.equal(reserveActions[0]?.reason, 'insufficient-sender-balance');
+  });
+
+  itFn('scopes persisted cursors by router set so Route B does not skip lookback after Route A', async () => {
+    const routerB = '0x2222222222222222222222222222222222222222';
+    const dustWei = parseNativeUnits('0.001');
+    const mock = createMockAdapter({
+      headBlock: 500,
+      logs: [
+        buildReceivedLog({
+          router: routerB,
+          recipient: RECIPIENT_BOB,
+          blockNumber: 495,
+          txHash: `0x${'9'.repeat(64)}`,
+        }),
+      ],
+    });
+
+    const routeADuster = new WarpRecipientDuster(
+      {
+        chains: {
+          arbitrum: { routers: [ROUTER_ARB], dustAmountWei: dustWei, confirmations: 0 },
+        },
+      },
+      { arbitrum: mock.adapter },
+    );
+    await routeADuster.pollAll();
+
+    // Hydrate Route A's state into Route B on the same chain: Route B must still run lookback!
+    const routeBDuster = new WarpRecipientDuster(
+      {
+        chains: {
+          arbitrum: {
+            routers: [routerB],
+            dustAmountWei: dustWei,
+            lookbackBlocks: 10,
+            confirmations: 0,
+          },
+        },
+      },
+      { arbitrum: mock.adapter },
+    );
+    routeBDuster.hydrate(routeADuster.state);
+
+    const actionsB = await routeBDuster.pollAll();
+    assert.equal(actionsB.length, 1);
+    assert.equal(actionsB[0]?.reason, 'dusted');
+    assert.equal(actionsB[0]?.recipient, RECIPIENT_BOB);
+  });
+
+  itFn('isolates per-chain RPC failures in pollAll and retries failed chain on recovery', async () => {
+    const dustWei = parseNativeUnits('0.001');
+    const brokenMock = createMockAdapter({
+      headBlock: 300,
+      failOnGetLogs: true,
+      logs: [buildReceivedLog({ recipient: RECIPIENT_ALICE, blockNumber: 298 })],
+    });
+    const healthyMock = createMockAdapter({
+      headBlock: 300,
+      logs: [
+        buildReceivedLog({
+          recipient: RECIPIENT_BOB,
+          blockNumber: 298,
+          txHash: `0x${'7'.repeat(64)}`,
+        }),
+      ],
+    });
+    const errors: string[] = [];
+
+    const duster = new WarpRecipientDuster(
+      {
+        onChainError: (chain, err) => errors.push(`${chain}:${String(err)}`),
+        chains: {
+          brokenChain: { routers: [ROUTER_ARB], dustAmountWei: dustWei, confirmations: 0 },
+          healthyChain: { routers: [ROUTER_ARB], dustAmountWei: dustWei, confirmations: 0 },
+        },
+      },
+      { brokenChain: brokenMock.adapter, healthyChain: healthyMock.adapter },
+    );
+
+    const firstPass = await duster.pollAll();
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /^brokenChain:.*RPC getLogs timeout/);
+    assert.equal(firstPass.length, 1);
+    assert.equal(firstPass[0]?.chain, 'healthyChain');
+    assert.equal(firstPass[0]?.reason, 'dusted');
+
+    // Once brokenChain RPC recovers, its preserved work is dusted
+    brokenMock.setFailOnGetLogs(false);
+    const secondPass = await duster.pollAll();
+    assert.equal(secondPass.length, 1);
+    assert.equal(secondPass[0]?.chain, 'brokenChain');
+    assert.equal(secondPass[0]?.reason, 'dusted');
+  });
+
+  itFn('retains retryable cursor for underfunded events, includes tx fee in reserve, and enforces zero payout cap', async () => {
+    const dustWei = parseNativeUnits('0.01');
+    const feeWei = parseNativeUnits('0.0005');
+    // Sender has 0.0205: enough for 1 payout (0.01 + 0.0005 + 0.01 reserve), leaving 0.0100 (< 0.0205 needed for 2nd)
+    const mock = createMockAdapter({
+      headBlock: 110,
+      senderBalance: parseNativeUnits('0.0205'),
+      transferFeeWei: feeWei,
+      logs: [
+        buildReceivedLog({
+          recipient: RECIPIENT_ALICE,
+          blockNumber: 105,
+          txHash: `0x${'1'.repeat(64)}`,
+          logIndex: 0,
+        }),
+        buildReceivedLog({
+          recipient: RECIPIENT_BOB,
+          blockNumber: 105,
+          txHash: `0x${'2'.repeat(64)}`,
+          logIndex: 1,
+        }),
+      ],
+    });
+
+    const duster = new WarpRecipientDuster(
+      {
+        chains: {
+          base: {
+            routers: [ROUTER_ARB],
+            dustAmountWei: dustWei,
+            minSenderReserveWei: parseNativeUnits('0.01'),
+            lookbackBlocks: 10,
+            confirmations: 0,
+          },
+        },
+      },
+      { base: mock.adapter },
+    );
+
+    const first = await duster.pollAll();
+    assert.equal(first[0]?.reason, 'dusted');
+    assert.equal(first[1]?.reason, 'insufficient-sender-balance');
+    assert.equal(first[1]?.dustSentWei, 0n);
+    assert.equal(first[1]?.plannedDustWei, dustWei);
+    // Cursor is pinned at 104 (before block 105) even though headBlock was 110
+    assert.equal(
+      duster.state.lastProcessedBlock[formatDusterCursorKey('base', [ROUTER_ARB])],
+      104,
+    );
+
+    // Top up sender and advance head way past lookback: Bob is dusted, Alice is not double-dusted
+    mock.setSenderBalance(parseNativeUnits('0.05'));
+    mock.setHeadBlock(200);
+    const second = await duster.pollAll();
+    assert.deepEqual(
+      second.map((a) => [a.recipient, a.reason]),
+      [
+        [RECIPIENT_ALICE, 'duplicate-event'],
+        [RECIPIENT_BOB, 'dusted'],
+      ],
+    );
+    assert.equal(mock.sentTxs.length, 2);
+
+    // Zero payout cap blocks recipients without prior history
+    const zeroCapMock = createMockAdapter({
+      headBlock: 50,
+      logs: [buildReceivedLog({ recipient: RECIPIENT_ALICE, blockNumber: 49 })],
+    });
+    const zeroCapDuster = new WarpRecipientDuster(
+      {
+        maxDustsPerRecipient: 0,
+        chains: { base: { routers: [ROUTER_ARB], dustAmountWei: dustWei, confirmations: 0 } },
+      },
+      { base: zeroCapMock.adapter },
+    );
+    const zeroCapActions = await zeroCapDuster.pollAll();
+    assert.equal(zeroCapActions[0]?.reason, 'recipient-cap-reached');
+    assert.equal(zeroCapMock.sentTxs.length, 0);
   });
 });
