@@ -408,6 +408,54 @@ mod tests {
         );
     }
 
+    /// Both directions report where they start before any range has been indexed.
+    #[tokio::test]
+    async fn starting_position_is_reported_on_instantiation() {
+        let domain = HyperlaneDomain::new_test_domain("start");
+        let mut indexer = MockSequenceAwareIndexerMock::<H256>::new();
+        indexer
+            .expect_latest_sequence_count_and_tip()
+            .returning(|| Ok((Some(10), 1000)));
+        let mut store = MockDb::<H256>::new();
+        store
+            .expect_retrieve_sequence_coverage()
+            .returning(|| Ok(None));
+        let metrics = Arc::new(mock_cursor_metrics());
+
+        let _cursor = ForwardBackwardSequenceAwareSyncCursor::new(
+            &domain,
+            metrics.clone(),
+            Arc::new(indexer),
+            Arc::new(store),
+            20,
+            0,
+            IndexMode::Sequence,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("test cursor initialization");
+
+        for (cursor_type, sequence) in [("forward_sequenced", 9), ("backward_sequenced", 10)] {
+            let labels = [H256::name(), "start", cursor_type];
+            assert_eq!(
+                metrics
+                    .cursor_current_block
+                    .with_label_values(&labels)
+                    .get(),
+                1000,
+                "{cursor_type}"
+            );
+            assert_eq!(
+                metrics
+                    .cursor_current_sequence
+                    .with_label_values(&labels)
+                    .get(),
+                sequence,
+                "{cursor_type}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn coverage_skips_only_verified_history() {
         use hyperlane_core::SequenceCoverage;

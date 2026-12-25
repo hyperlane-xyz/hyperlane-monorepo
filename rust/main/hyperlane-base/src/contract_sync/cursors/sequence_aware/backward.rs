@@ -153,7 +153,7 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
         };
         let MetricsData { domain, metrics } = metrics_data;
 
-        Self {
+        let cursor = Self {
             chunk_size,
             latest_sequence_querier,
             sequence_floor: 0,
@@ -173,7 +173,9 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> BackwardSequenceAware
             sequence_gap_retries: 0,
             sequence_gap_retry_at: None,
             sequence_gap_state: None,
-        }
+        };
+        cursor.update_metrics();
+        cursor
     }
 
     /// Get the last indexed sequence or 0 if no logs have been indexed yet.
