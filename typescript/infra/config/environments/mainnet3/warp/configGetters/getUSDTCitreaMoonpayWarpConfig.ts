@@ -1,17 +1,11 @@
 import {
   ChainMap,
-  ChainName,
   CrossCollateralTokenConfig,
-  HookConfig,
-  HookType,
   HypTokenRouterConfig,
-  IsmConfig,
-  IsmType,
   TokenType,
 } from '@hyperlane-xyz/sdk';
 import { addressToBytes32, assert } from '@hyperlane-xyz/utils';
 
-import fastpathIsms from '../../fastpath/isms.json' with { type: 'json' };
 import { awIcas } from '../../governance/ica/aw.js';
 import { awSafes } from '../../governance/safe/aw.js';
 import { WARP_FEES_TURNKEY_OWNER } from '../../governance/utils.js';
@@ -24,25 +18,14 @@ import { WarpRouteIds } from '../warpIds.js';
 import {
   buildCrossCollateralRoutingFee,
   getMoonpayCrossCollateralRouters,
-  MOONPAY_ROUTE_CHAINS,
+  getMoonpayRouting,
+  MOONPAY_ROUTE_CHAINS as ROUTE_CHAINS,
 } from './moonpay.js';
 import {
   getRebalancingBridgesConfigFor,
   REBALANCER,
   type RebalancingConfig,
 } from './utils.js';
-
-const FASTPATH_CHAINS = [
-  'arbitrum',
-  'base',
-  'bsc',
-  'citrea',
-  'ethereum',
-  'katana',
-  'polygon',
-] as const;
-type FastpathChain = (typeof FASTPATH_CHAINS)[number];
-const FASTPATH_ISM_ADDRESSES = fastpathIsms as Record<FastpathChain, string>;
 
 const ownersByChain = {
   arbitrum: awIcas.arbitrum,
@@ -74,26 +57,7 @@ type CrossCollateralLocalRebalancingConfig = Required<
   >
 >;
 
-const ROUTE_CHAINS = MOONPAY_ROUTE_CHAINS;
-
 const EVM_CHAINS = ['arbitrum', 'base', 'ethereum', 'polygon'] as const;
-
-const CCTP_CHAINS = [...EVM_CHAINS, 'arc'] as const;
-
-function getCctpFastRouteAddresses(): ChainMap<string> {
-  const route = getRegistry().getWarpRoute(WarpRouteIds.MainnetCCTPV2Fast);
-  assert(route, 'Mainnet CCTP v2 fast route not found in registry');
-
-  return Object.fromEntries(
-    CCTP_CHAINS.map((chain) => {
-      const token = route.tokens.find(({ chainName }) => chainName === chain);
-      assert(token?.addressOrDenom, `Missing fast route address for ${chain}`);
-      return [chain, token.addressOrDenom];
-    }),
-  );
-}
-
-const CCTP_FAST_ROUTE_ADDRESSES = getCctpFastRouteAddresses();
 
 function getUsdcCrossCollateralRouters(): Record<string, string[]> {
   return getMoonpayCrossCollateralRouters([WarpRouteIds.USDCCitreaMoonpay]);
@@ -149,84 +113,11 @@ function getAtomicLocalRebalancingConfig(
   );
 }
 
-function buildDefaultIsm(owner: string): IsmConfig {
-  return {
-    type: IsmType.FALLBACK_ROUTING,
-    domains: {},
-    owner,
-  };
-}
-
-function isCctpChain(chain: ChainName): chain is (typeof CCTP_CHAINS)[number] {
-  return CCTP_CHAINS.some((candidate) => candidate === chain);
-}
-
-function buildRemoteIsm(
-  local: (typeof ROUTE_CHAINS)[number],
-  remote: (typeof ROUTE_CHAINS)[number],
-  owner: string,
-): IsmConfig {
-  if (isCctpChain(local) && isCctpChain(remote)) {
-    return CCTP_FAST_ROUTE_ADDRESSES[local];
-  }
-
-  const fastpathIsm = FASTPATH_ISM_ADDRESSES[local as FastpathChain];
-  if (fastpathIsm && FASTPATH_CHAINS.includes(remote as FastpathChain)) {
-    return fastpathIsm;
-  }
-
-  return buildDefaultIsm(owner);
-}
-
-function buildInterchainSecurityModule(
-  local: (typeof ROUTE_CHAINS)[number],
-  owner: string,
-): IsmConfig {
-  return {
-    type: IsmType.AGGREGATION,
-    threshold: 1,
-    modules: [
-      {
-        type: IsmType.ROUTING,
-        owner,
-        domains: Object.fromEntries(
-          ROUTE_CHAINS.filter((remote) => remote !== local).map((remote) => [
-            remote,
-            buildRemoteIsm(local, remote, owner),
-          ]),
-        ),
-      } as const,
-      buildDefaultIsm(owner),
-    ],
-  } as const;
-}
-
-function buildHook(local: ChainName, owner: string) {
-  const fastAddress = isCctpChain(local)
-    ? CCTP_FAST_ROUTE_ADDRESSES[local]
-    : undefined;
-  return {
-    type: HookType.FALLBACK_ROUTING,
-    owner,
-    domains: fastAddress
-      ? Object.fromEntries(
-          CCTP_CHAINS.filter((remote) => remote !== local).map((remote) => [
-            remote,
-            {
-              type: HookType.AGGREGATION,
-              hooks: [{ type: HookType.MAILBOX_DEFAULT }, fastAddress],
-            } as const satisfies HookConfig,
-          ]),
-        )
-      : {},
-    fallback: { type: HookType.MAILBOX_DEFAULT },
-  } as const;
-}
-
 export async function getUSDTCitreaMoonpayWarpConfig(
   routerConfig: ChainMap<RouterConfigWithoutOwner>,
   _abacusWorksEnvOwnerConfig: ChainMap<{ owner: string }>,
 ): Promise<ChainMap<HypTokenRouterConfig>> {
+  const { buildHook, buildInterchainSecurityModule } = getMoonpayRouting();
   const oftRebalancingConfigByChain = getRebalancingBridgesConfigFor(
     [...EVM_CHAINS, 'bsc'],
     [WarpRouteIds.USDTOft, WarpRouteIds.EclipseUSDT],

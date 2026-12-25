@@ -3,11 +3,13 @@ import sinon from 'sinon';
 
 import {
   DEFAULT_ROUTER_KEY,
+  IsmType,
   TokenStandard,
   WarpRouteDeployConfigSchema,
 } from '@hyperlane-xyz/sdk';
 import { addressToBytes32, assert } from '@hyperlane-xyz/utils';
 
+import fastpathIsms from '../config/environments/mainnet3/fastpath/isms.json' with { type: 'json' };
 import { getUSDCCitreaMoonpayWarpConfig } from '../config/environments/mainnet3/warp/configGetters/getUSDCCitreaMoonpayWarpConfig.js';
 import { getUSDTCitreaMoonpayWarpConfig } from '../config/environments/mainnet3/warp/configGetters/getUSDTCitreaMoonpayWarpConfig.js';
 import { getUSDGRobinhoodMoonpayWarpConfig } from '../config/environments/mainnet3/warp/configGetters/getUSDGRobinhoodMoonpayWarpConfig.js';
@@ -88,6 +90,35 @@ function expectQuotedFeesToUseTurnkey(value: unknown): void {
     expectQuotedFeesToUseTurnkey(nested);
   }
 }
+
+describe('Moonpay production routing', () => {
+  it('prefers CCTP, then the local Fastpath ISM, then mailbox fallback for both tokens', async () => {
+    const routerConfig = getRouterConfig();
+    const baseCctp = getRegistry()
+      .getWarpRoute(WarpRouteIds.MainnetCCTPV2Fast)
+      ?.tokens.find((token) => token.chainName === 'base')?.addressOrDenom;
+    assert(baseCctp, 'Missing Base CCTP fast router');
+
+    for (const config of [
+      await getUSDCCitreaMoonpayWarpConfig(routerConfig),
+      await getUSDTCitreaMoonpayWarpConfig(routerConfig, {}),
+    ]) {
+      const domains = 'interchainSecurityModule.modules.0.domains';
+      expect(config.base).to.have.nested.property(
+        `${domains}.ethereum`,
+        baseCctp,
+      );
+      expect(config.base).to.have.nested.property(
+        `${domains}.bsc`,
+        fastpathIsms.base,
+      );
+      expect(config.base).to.have.nested.property(
+        `${domains}.robinhood.type`,
+        IsmType.FALLBACK_ROUTING,
+      );
+    }
+  });
+});
 
 describe('Moonpay production rebalancing', () => {
   it('uses the Eclipse USDC route for Arc rebalancing', async () => {

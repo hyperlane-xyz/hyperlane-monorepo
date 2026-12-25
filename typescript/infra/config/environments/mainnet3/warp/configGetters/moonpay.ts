@@ -2,12 +2,17 @@ import {
   ChainMap,
   ChainName,
   DEFAULT_ROUTER_KEY,
+  HookConfig,
+  HookType,
+  IsmConfig,
+  IsmType,
   TokenFeeConfigInput,
   TokenFeeType,
 } from '@hyperlane-xyz/sdk';
-import { addressToBytes32, assert } from '@hyperlane-xyz/utils';
+import { addressToBytes32, assert, pick } from '@hyperlane-xyz/utils';
 
 import { getDomainId, getRegistry } from '../../../../registry.js';
+import fastpathIsmAddresses from '../../fastpath/isms.json' with { type: 'json' };
 import { WarpRouteIds } from '../warpIds.js';
 import { getCrossCollateralTargetRoutersByChain } from './utils.js';
 
@@ -23,6 +28,93 @@ export const MOONPAY_ROUTE_CHAINS = [
   'polygon',
   'robinhood',
 ] as const satisfies readonly ChainName[];
+
+type MoonpayChain = (typeof MOONPAY_ROUTE_CHAINS)[number];
+const CCTP_CHAINS = ['arbitrum', 'arc', 'base', 'ethereum', 'polygon'];
+// Deploying an ISM on another chain doesn't enable it for MoonPay.
+const fastpathIsms: Partial<ChainMap<string>> = pick(fastpathIsmAddresses, [
+  'arbitrum',
+  'base',
+  'bsc',
+  'citrea',
+  'ethereum',
+  'katana',
+  'polygon',
+]);
+
+function buildDefaultIsm(owner: string): IsmConfig {
+  return { type: IsmType.FALLBACK_ROUTING, domains: {}, owner };
+}
+
+export function getMoonpayRouting() {
+  const route = getRegistry().getWarpRoute(WarpRouteIds.MainnetCCTPV2Fast);
+  assert(route, 'Mainnet CCTP v2 fast route not found in registry');
+  const cctp = new Map(
+    CCTP_CHAINS.map((chain) => {
+      const token = route.tokens.find(({ chainName }) => chainName === chain);
+      assert(token?.addressOrDenom, `Missing fast route address for ${chain}`);
+      return [chain, token.addressOrDenom] as const;
+    }),
+  );
+
+  function buildRemoteIsm(
+    local: MoonpayChain,
+    remote: MoonpayChain,
+    owner: string,
+  ): IsmConfig {
+    const fastRoute = cctp.get(local);
+    if (fastRoute && cctp.has(remote)) return fastRoute;
+
+    const fastpath = fastpathIsms[local];
+    if (fastpath && fastpathIsms[remote]) return fastpath;
+
+    return buildDefaultIsm(owner);
+  }
+
+  function buildInterchainSecurityModule(
+    local: MoonpayChain,
+    owner: string,
+  ): IsmConfig {
+    return {
+      type: IsmType.AGGREGATION,
+      threshold: 1,
+      modules: [
+        {
+          type: IsmType.ROUTING,
+          owner,
+          domains: Object.fromEntries(
+            MOONPAY_ROUTE_CHAINS.filter((remote) => remote !== local).map(
+              (remote) => [remote, buildRemoteIsm(local, remote, owner)],
+            ),
+          ),
+        },
+        buildDefaultIsm(owner),
+      ],
+    };
+  }
+
+  function buildHook(local: MoonpayChain, owner: string): HookConfig {
+    const fastRoute = cctp.get(local);
+    return {
+      type: HookType.FALLBACK_ROUTING,
+      owner,
+      domains: fastRoute
+        ? Object.fromEntries(
+            CCTP_CHAINS.filter((remote) => remote !== local).map((remote) => [
+              remote,
+              {
+                type: HookType.AGGREGATION,
+                hooks: [{ type: HookType.MAILBOX_DEFAULT }, fastRoute],
+              } satisfies HookConfig,
+            ]),
+          )
+        : {},
+      fallback: { type: HookType.MAILBOX_DEFAULT },
+    };
+  }
+
+  return { buildHook, buildInterchainSecurityModule };
+}
 
 export function getMoonpayUsdgRouter(): string | undefined {
   const route = getRegistry().getWarpRoute(WarpRouteIds.USDGRobinhoodMoonpay);
