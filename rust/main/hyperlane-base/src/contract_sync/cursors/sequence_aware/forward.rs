@@ -92,7 +92,7 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ForwardSequenceAwareS
         };
         let MetricsData { domain, metrics } = metrics_data;
 
-        Self {
+        let cursor = Self {
             chunk_size,
             latest_sequence_querier,
             store,
@@ -106,7 +106,9 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ForwardSequenceAwareS
             domain,
             metrics,
             caught_up: false,
-        }
+        };
+        cursor.update_position_metrics();
+        cursor
     }
 
     /// Get the last indexed sequence or 0 if no logs have been indexed yet.
@@ -439,7 +441,16 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ForwardSequenceAwareS
 
     // Updates the cursor metrics.
     fn update_metrics(&self, max_sequence: i64) {
-        let mut labels = hashmap! {
+        self.update_position_metrics();
+        self.metrics
+            .cursor_max_sequence
+            .with_label_values(&[T::name(), self.domain.name()])
+            .set(max_sequence);
+    }
+
+    // Updates the metrics for the block and sequence the cursor is at.
+    fn update_position_metrics(&self) {
+        let labels = hashmap! {
             "event_type" => T::name(),
             "chain" => self.domain.name(),
             "cursor_type" => "forward_sequenced",
@@ -456,12 +467,6 @@ impl<T: Debug + Clone + Sync + Send + Indexable + 'static> ForwardSequenceAwareS
             .cursor_current_sequence
             .with(&labels)
             .set(sequence as i64);
-
-        labels.remove("cursor_type");
-        self.metrics
-            .cursor_max_sequence
-            .with(&labels)
-            .set(max_sequence);
     }
 }
 

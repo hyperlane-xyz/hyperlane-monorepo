@@ -105,7 +105,7 @@ impl<T: Indexable + Sync + Send + Debug + 'static> RateLimitedContractSyncCursor
 
         let index_start_height: u32 = index_start_height as u32;
 
-        Ok(Self {
+        let cursor = Self {
             indexer,
             store,
             tip,
@@ -118,7 +118,11 @@ impl<T: Indexable + Sync + Send + Debug + 'static> RateLimitedContractSyncCursor
             domain: domain.to_owned(),
             idle_sleep_duration,
             configured_interval,
-        })
+        };
+        // Report the starting position right away: a cursor configured to start above the
+        // tip has no range to index, so it would otherwise not be visible in the metrics.
+        cursor.update_metrics().await;
+        Ok(cursor)
     }
 
     /// Wait based on how close we are to the tip and update the tip,
@@ -455,6 +459,41 @@ pub(crate) mod test {
             assert_eq!(cursor.sync_state.start_block, expected);
             assert_eq!(cursor.sync_state.next_block, expected);
         }
+    }
+
+    /// A cursor that starts above the tip only sleeps, so `update` never reports its position.
+    #[tokio::test]
+    async fn start_above_tip_is_reported_on_instantiation() {
+        let mut indexer = MockIndexer::<MockIndexable>::new();
+        indexer
+            .expect_get_finalized_block_number()
+            .returning(|| Ok(100));
+        let metrics = Arc::new(mock_cursor_metrics());
+        let mut cursor = RateLimitedContractSyncCursor::new(
+            Arc::new(indexer),
+            metrics.clone(),
+            &HyperlaneDomain::new_test_domain("test"),
+            Arc::new(MockDb::new()),
+            CHUNK_SIZE,
+            5_000,
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("test cursor initialization");
+
+        cursor.last_tip_update = Instant::now() - Duration::from_secs(31);
+        assert!(matches!(
+            cursor.next_action().await.unwrap().0,
+            CursorAction::Sleep(_)
+        ));
+        let current_block = metrics.cursor_current_block.with_label_values(&[
+            MockIndexable::name(),
+            "test",
+            "forward_rate_limited",
+        ]);
+        assert_eq!(current_block.get(), 4_999);
     }
 
     #[tokio::test]
