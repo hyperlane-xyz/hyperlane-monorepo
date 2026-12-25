@@ -189,7 +189,10 @@ describe('Moonpay production USDG rollout', () => {
       .to.have.property('allowedRebalancers')
       .that.deep.equals([REBALANCER]);
     WarpRouteDeployConfigSchema.parse(config);
-    expect(config.robinhood).not.to.have.property('interchainSecurityModule');
+    // TEMPORARY solanamainnet override; other origins use the mailbox default.
+    expect(config.robinhood)
+      .to.have.nested.property('interchainSecurityModule.domains')
+      .that.has.all.keys('solanamainnet');
     expect(config.robinhood).not.to.have.property('remoteRouters');
     expect(config.robinhood).to.have.nested.property(
       `tokenFee.feeContracts.arc.${DEFAULT_ROUTER_KEY}.bps`,
@@ -238,7 +241,10 @@ describe('Moonpay production USDG rollout', () => {
     registerUsdg(true);
     const config = await getUSDGRobinhoodMoonpayWarpConfig(getRouterConfig());
     WarpRouteDeployConfigSchema.parse(config);
-    expect(config.robinhood).not.to.have.property('interchainSecurityModule');
+    // TEMPORARY solanamainnet override; other origins use the mailbox default.
+    expect(config.robinhood)
+      .to.have.nested.property('interchainSecurityModule.domains')
+      .that.has.all.keys('solanamainnet');
     expect(Object.keys(config)).to.deep.equal(['robinhood']);
     expect(config.robinhood)
       .to.have.property('allowedRebalancers')

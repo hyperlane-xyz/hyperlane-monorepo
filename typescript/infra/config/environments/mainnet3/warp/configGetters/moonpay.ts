@@ -42,6 +42,18 @@ const fastpathIsms: Partial<ChainMap<string>> = pick(fastpathIsmAddresses, [
   'polygon',
 ]);
 
+// TEMPORARY: solanamainnet default ISM (3/4) lost quorum on 2026-12-25 with
+// Mitosis and Eclipse validators stalled. Route-level 2/2 of the remaining live
+// validators (AW + DSRV) until the default solanamainnet set is rotated.
+export const SOLANA_ORIGIN_ISM: IsmConfig = {
+  type: IsmType.MESSAGE_ID_MULTISIG,
+  validators: [
+    '0xa5962efa3ec138bf7ca8f7fde86b7ee32e24bf03', // Abacus Works
+    '0xd90ea26ff731d967c5ea660851f7d63cb04ab820', // DSRV
+  ],
+  threshold: 2,
+};
+
 function buildDefaultIsm(owner: string): IsmConfig {
   return { type: IsmType.FALLBACK_ROUTING, domains: {}, owner };
 }
@@ -62,6 +74,8 @@ export function getMoonpayRouting() {
     remote: MoonpayChain,
     owner: string,
   ): IsmConfig {
+    if (remote === 'solanamainnet') return SOLANA_ORIGIN_ISM;
+
     const fastRoute = cctp.get(local);
     if (fastRoute && cctp.has(remote)) return fastRoute;
 
