@@ -1,9 +1,22 @@
-import { IsmType } from '@hyperlane-xyz/sdk';
+import {
+  ChainMetadataManager,
+  type CompositeIsmConfig,
+  CompositeIsmConfigSchema,
+  IsmType,
+} from '@hyperlane-xyz/sdk';
+import { readJson } from '@hyperlane-xyz/utils/fs';
 
 import { Contexts } from '../../config/contexts.js';
 import { multisigIsms } from '../../config/multisigIsm.js';
-import { getChains } from '../../config/registry.js';
-import { multisigIsmConfigPath } from '../../src/utils/sealevel.js';
+import { getChainMetadata, getChains } from '../../config/registry.js';
+import {
+  getDefaultIsmType,
+  LEGACY_MULTISIG_MAX_THRESHOLD,
+  getMultisigRoutingNode,
+  ismConfigPath,
+  SvmIsmType,
+} from '../../src/utils/svm-ism.js';
+import { loadCoreProgramIds } from '../../src/utils/sealevel.js';
 import { writeAndFormatJsonAtPath } from '../../src/utils/utils.js';
 import { getArgs, withWrite } from '../agent-utils.js';
 
@@ -16,13 +29,27 @@ async function main() {
     local,
     context = Contexts.Hyperlane,
     write,
+    type: requestedType,
   } = await withWrite(getArgs())
+    .option('type', {
+      choices: Object.values(SvmIsmType),
+      describe:
+        'Override the ISM type detected from the configured default_ism',
+    })
     .describe('context', 'write multisig ISM config to context')
     .choices('context', [Contexts.Hyperlane, Contexts.ReleaseCandidate])
     .alias('x', 'context')
     .describe('local', 'local chain')
     .choices('local', getChains())
     .demandOption('local').argv;
+
+  const type =
+    requestedType ??
+    (await getDefaultIsmType(
+      new ChainMetadataManager(getChainMetadata()),
+      local,
+      loadCoreProgramIds(environment, local).default_ism,
+    ));
 
   const config = multisigIsms(
     environment,
@@ -32,15 +59,13 @@ async function main() {
     Contexts.Hyperlane,
   );
 
-  // Cap any thresholds to 4 due to the Sealevel transaction size limit.
+  // Cap legacy multisig thresholds to 4 due to the Sealevel transaction size limit.
   // Any higher than 4 at the moment will cause warp route synthetic deliveries to fail.
   // Example message Solana -> Eclipse that mints a synthetic:
   // https://explorer.eclipse.xyz/tx/3wcMvqZZjQon9o8nD49e3ci16AUJopZRLAfsAfs16ZrxgoNLoboNvrbV1hQHbnN3KXrWSqHmKnmM28mUvh5Un5Hd/inspect.
   // At the time, the Solana threshold was 3. Taking the max tx size of 1232 and the tx's size 1121,
   // we can find the number of additional signatures to be: floor((1232 - 1121)/65) = floor(1.707) = 1.
   // So the total number of signatures is 3 + 1 = 4.
-
-  const MAX_THRESHOLD = 4;
 
   for (const chain of Object.keys(config)) {
     // `multisigIsms` already restricts origins to the environment's supported
@@ -52,24 +77,37 @@ async function main() {
       continue;
     }
 
-    if (config[chain].threshold > MAX_THRESHOLD) {
+    if (
+      type === SvmIsmType.Multisig &&
+      config[chain].threshold > LEGACY_MULTISIG_MAX_THRESHOLD
+    ) {
       console.warn(
-        `Threshold for ${chain} is ${config[chain].threshold}. Capping to ${MAX_THRESHOLD}.`,
+        `Threshold for ${chain} is ${config[chain].threshold}. Capping to ${LEGACY_MULTISIG_MAX_THRESHOLD}.`,
       );
-      config[chain].threshold = MAX_THRESHOLD;
+      config[chain].threshold = LEGACY_MULTISIG_MAX_THRESHOLD;
     }
   }
 
+  const filepath = ismConfigPath(environment, local, type, context);
+  let output: typeof config | CompositeIsmConfig = config;
+  if (type === SvmIsmType.Composite) {
+    const composite = CompositeIsmConfigSchema.parse(readJson(filepath));
+    // Adding or removing origins requires an explicit policy change.
+    const { domains } = getMultisigRoutingNode(composite.root);
+    for (const [origin, node] of Object.entries(domains)) {
+      const update = config[origin];
+      if (!update) continue;
+      node.threshold = update.threshold;
+      node.validators = update.validators;
+    }
+    output = CompositeIsmConfigSchema.parse(composite);
+  }
+
   if (write) {
-    // write to the context directory
-    // we use the `hyperlane` context for all config generation
-    // but when deploying new SVM ISMS, we deploy/configure a new "release candidate" ISM
-    // before promoting it to the `hyperlane` context and setting it as the default ISM
-    const filepath = multisigIsmConfigPath(environment, context, local);
     console.log(`Writing config to ${filepath}`);
-    await writeAndFormatJsonAtPath(filepath, config);
+    await writeAndFormatJsonAtPath(filepath, output);
   } else {
-    console.log(JSON.stringify(config, null, 2));
+    console.log(JSON.stringify(output, null, 2));
   }
 }
 

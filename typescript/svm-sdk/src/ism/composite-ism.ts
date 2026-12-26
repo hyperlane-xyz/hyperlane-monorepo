@@ -28,12 +28,20 @@ import {
 
 import {
   decodeCompositeIsmStorageAccount,
+  decodeIsmNode,
   decodeDomainIsmStorageAccount,
   type IsmNode,
 } from '../accounts/composite-ism.js';
+import {
+  decodeDiscriminatorPrefixed,
+  readOptionAddress,
+} from '../codecs/account-data.js';
+import { ByteCursor } from '../codecs/binary.js';
+import { PROGRAM_INSTRUCTION_DISCRIMINATOR } from '../constants.js';
 import { encodeH160, encodeH256 } from '../codecs/shared.js';
 import { resolveProgram } from '../deploy/resolve-program.js';
 import {
+  CompositeIsmInstructionKind,
   getInitializeCompositeIsmInstruction,
   getPauseCompositeIsmInstruction,
   getRemoveCompositeIsmDomainInstruction,
@@ -141,6 +149,44 @@ function ismNodeToArtifactConfig(
         domains: convertDomainsToArtifactConfig(domains),
       };
   }
+}
+
+/** Decode a composite ISM admin instruction for governance review. */
+export function decodeCompositeIsmInstruction(data: Uint8Array) {
+  const cursor = new ByteCursor(data);
+  const kind = decodeDiscriminatorPrefixed(
+    cursor,
+    PROGRAM_INSTRUCTION_DISCRIMINATOR,
+    (c) => c.readU8(),
+  );
+  let args: Record<string, unknown>;
+  switch (kind) {
+    case CompositeIsmInstructionKind.Initialize:
+    case CompositeIsmInstructionKind.UpdateConfig:
+      args = { root: ismNodeToArtifactConfig(decodeIsmNode(cursor), {}) };
+      break;
+    case CompositeIsmInstructionKind.SetDomainIsm:
+      args = {
+        domain: cursor.readU32LE(),
+        ism: ismNodeToArtifactConfig(decodeIsmNode(cursor), {}),
+      };
+      break;
+    case CompositeIsmInstructionKind.RemoveDomainIsm:
+      args = { domain: cursor.readU32LE() };
+      break;
+    case CompositeIsmInstructionKind.TransferOwnership:
+      args = { newOwner: readOptionAddress(cursor) };
+      break;
+    case CompositeIsmInstructionKind.GetOwner:
+    case CompositeIsmInstructionKind.Pause:
+    case CompositeIsmInstructionKind.Unpause:
+      args = {};
+      break;
+    default:
+      throw new Error(`Unknown composite ISM instruction ${kind}`);
+  }
+  assert(cursor.remaining() === 0, 'Trailing composite ISM instruction data');
+  return { kind, args };
 }
 
 function convertDomainsToArtifactConfig(

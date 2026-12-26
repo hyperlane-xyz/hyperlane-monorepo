@@ -3,8 +3,15 @@ use std::{collections::HashMap, path::PathBuf};
 use account_utils::DiscriminatorDecode;
 use borsh::{BorshDeserialize, BorshSerialize};
 use clap::{Args, Subcommand};
+use hyperlane_sealevel_composite_ism::{
+    accounts::CompositeIsmAccount, instruction::Instruction as CompositeIsmInstruction,
+    storage_pda_seeds,
+};
 use hyperlane_sealevel_mailbox::instruction::Instruction as MailboxInstruction;
-use hyperlane_sealevel_multisig_ism_message_id::instruction::Instruction as MultisigIsmInstruction;
+use hyperlane_sealevel_multisig_ism_message_id::{
+    access_control_pda_seeds, accounts::AccessControlAccount,
+    instruction::Instruction as MultisigIsmInstruction,
+};
 use solana_client::rpc_client::RpcClient;
 use solana_loader_v3_interface::state::UpgradeableLoaderState;
 use solana_program::pubkey;
@@ -101,7 +108,34 @@ pub fn process_squads_cmd(ctx: Context, cmd: SquadsCmd) {
                 &verify.env_args.environment,
                 &verify.chain,
             );
-            let mut core_programs = vec![
+            let default_ism = core_program_ids.default_ism;
+            let (storage, _) = Pubkey::find_program_address(storage_pda_seeds!(), &default_ism);
+            let (access_control, _) =
+                Pubkey::find_program_address(access_control_pda_seeds!(), &default_ism);
+            let accounts = client
+                .get_multiple_accounts_with_commitment(&[access_control, storage], ctx.commitment)
+                .expect("Failed to query default ISM accounts")
+                .value;
+            let is_composite = if let Some(account) = accounts[0]
+                .as_ref()
+                .filter(|a| a.owner == default_ism && !a.data.is_empty())
+            {
+                AccessControlAccount::fetch_data(&mut &account.data[..])
+                    .expect("Invalid multisig ISM")
+                    .expect("Uninitialized multisig ISM");
+                false
+            } else {
+                let account = accounts[1].as_ref().expect("Unknown default ISM");
+                assert_eq!(account.owner, default_ism);
+                CompositeIsmAccount::fetch_data(&mut &account.data[..])
+                    .expect("Invalid composite ISM")
+                    .expect("Uninitialized composite ISM")
+                    .root
+                    .expect("Missing composite root");
+                true
+            };
+            let core_programs = vec![
+                ProgramIdWithMetadata::new("Default ISM".into(), default_ism),
                 ProgramIdWithMetadata::new("Mailbox".into(), core_program_ids.mailbox),
                 ProgramIdWithMetadata::new(
                     "Validator Announce".into(),
@@ -109,16 +143,6 @@ pub fn process_squads_cmd(ctx: Context, cmd: SquadsCmd) {
                 ),
                 ProgramIdWithMetadata::new("IGP program".into(), core_program_ids.igp_program_id),
             ];
-            if let Some(id) = core_program_ids.multisig_ism_message_id {
-                core_programs.push(ProgramIdWithMetadata::new(
-                    "Multisig ISM Message ID".into(),
-                    id,
-                ));
-            }
-            if let Some(id) = core_program_ids.composite_ism {
-                core_programs.push(ProgramIdWithMetadata::new("Composite ISM".into(), id));
-            }
-
             // Chain -> (Label, Owner)
             let chain_owner_lookups: HashMap<String, Vec<(Pubkey, String)>> = CHAIN_CORE_OWNERS
                 .iter()
@@ -164,7 +188,13 @@ pub fn process_squads_cmd(ctx: Context, cmd: SquadsCmd) {
                     verify.tx_pubkeys.len()
                 );
                 if let Some(account) = account {
-                    parse_tx_account(account.clone(), &pubkey_classifier);
+                    parse_tx_account(
+                        account.clone(),
+                        &pubkey_classifier,
+                        &client,
+                        default_ism,
+                        is_composite,
+                    );
                 } else {
                     println!("Account not found");
                 }
@@ -173,7 +203,28 @@ pub fn process_squads_cmd(ctx: Context, cmd: SquadsCmd) {
     }
 }
 
-fn parse_tx_account(account: Account, pubkey_classifier: &PubkeyClassifier) {
+fn is_multisig_ism(client: &RpcClient, program_id: &Pubkey) -> bool {
+    let (access_control, _) = Pubkey::find_program_address(access_control_pda_seeds!(), program_id);
+    client
+        .get_account_with_commitment(&access_control, client.commitment())
+        .expect("Failed to query multisig ISM access control")
+        .value
+        .is_some_and(|account| {
+            account.owner == *program_id
+                && matches!(
+                    AccessControlAccount::fetch_data(&mut &account.data[..]),
+                    Ok(Some(_))
+                )
+        })
+}
+
+fn parse_tx_account(
+    account: Account,
+    pubkey_classifier: &PubkeyClassifier,
+    client: &RpcClient,
+    default_ism: Pubkey,
+    is_composite: bool,
+) {
     let mut data = account.data.as_slice();
     let discriminator = &data[..8];
     if discriminator != VAULT_TRANSACTION_DISCRIMINATOR {
@@ -248,6 +299,34 @@ fn parse_tx_account(account: Account, pubkey_classifier: &PubkeyClassifier) {
             continue;
         }
 
+        // A separate multisig can still receive validator proposals. Its instruction
+        // discriminator is shared with composite ISMs, so verify the target PDA.
+        let is_default = *program_id == default_ism;
+        if is_default && is_composite {
+            match CompositeIsmInstruction::decode(&instruction.data) {
+                Ok(ix) => println!("\tComposite ISM instruction: {:?}", ix),
+                Err(err) => println!("Invalid composite ISM instruction: {:?}", err),
+            }
+            continue;
+        }
+
+        if let Ok(ix) = MultisigIsmInstruction::decode(&instruction.data) {
+            if is_default || is_multisig_ism(client, program_id) {
+                println!("\tMultisig ISM instruction: {:?}", ix);
+                if let MultisigIsmInstruction::TransferOwnership(new_owner) = ix {
+                    println!(
+                        "\tTransfer ownership to {}",
+                        new_owner.map_or("None".into(), |owner| pubkey_classifier.classify(&owner))
+                    );
+                }
+                continue;
+            }
+        }
+        if is_default {
+            println!("Invalid multisig ISM instruction");
+            continue;
+        }
+
         // Try to parse as a MailboxInstruction
         if let Ok(instruction) = MailboxInstruction::try_from_slice(&instruction.data) {
             println!("\tMailbox instruction: {:?}", instruction);
@@ -260,17 +339,6 @@ fn parse_tx_account(account: Account, pubkey_classifier: &PubkeyClassifier) {
             continue;
         }
 
-        // Else, try to parse as a MultisigIsmInstruction
-        if let Ok(instruction) = MultisigIsmInstruction::decode(&instruction.data) {
-            println!("\tMultisig ISM instruction: {:?}", instruction);
-            if let MultisigIsmInstruction::TransferOwnership(new_owner) = instruction {
-                println!(
-                    "\tTransfer ownership to {}",
-                    new_owner.map_or("None".into(), |owner| pubkey_classifier.classify(&owner))
-                );
-            }
-            continue;
-        }
         println!("\n ⚠️ Unknown instruction! ⚠️");
     }
 }
@@ -436,4 +504,32 @@ pub struct MultisigMessageAddressTableLookup {
     pub writable_indexes: Vec<u8>,
     /// List of indexes used to load readonly accounts.
     pub readonly_indexes: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use solana_client::rpc_request::RpcRequest;
+
+    #[test]
+    fn identifies_multisig_only_by_initialized_target_owned_access_control() {
+        let target = Pubkey::new_unique();
+        let probe = |owner: Pubkey, initialized: bool| {
+            // AccountData initialized flag, bump seed, and None for owner.
+            let data = bs58::encode([u8::from(initialized), 254, 0]).into_string();
+            let response = json!({"context": {"slot": 1}, "value": {
+                "owner": owner.to_string(), "data": [data, "base58"],
+                "lamports": 1, "executable": false, "rentEpoch": 0
+            }});
+            let client = RpcClient::new_mock_with_mocks(
+                "succeeds",
+                HashMap::from([(RpcRequest::GetAccountInfo, response)]),
+            );
+            is_multisig_ism(&client, &target)
+        };
+        assert!(probe(target, true));
+        assert!(!probe(target, false));
+        assert!(!probe(Pubkey::new_unique(), true));
+    }
 }

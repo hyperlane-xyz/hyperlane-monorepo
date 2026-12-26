@@ -780,10 +780,6 @@ function assertCompositeIsmNodeSupportedAsMailboxDefault(
         assertCompositeIsmNodeSupportedAsMailboxDefault(subIsm, context);
       }
       return;
-    case CompositeIsmNodeType.AMOUNT_ROUTING:
-      assertCompositeIsmNodeSupportedAsMailboxDefault(node.lower, context);
-      assertCompositeIsmNodeSupportedAsMailboxDefault(node.upper, context);
-      return;
     case CompositeIsmNodeType.ROUTING:
     case CompositeIsmNodeType.FALLBACK_ROUTING:
       if (!node.domains) return;
@@ -791,10 +787,11 @@ function assertCompositeIsmNodeSupportedAsMailboxDefault(
         assertCompositeIsmNodeSupportedAsMailboxDefault(domainIsm, context);
       }
       return;
+    case CompositeIsmNodeType.AMOUNT_ROUTING:
     case CompositeIsmNodeType.RATE_LIMITED:
       assert(
         false,
-        `A compositeIsm 'rateLimited' node is only supported on a warp route, but one was configured for ${context}. Remove the rateLimited node.`,
+        `A compositeIsm '${node.type}' node is only supported on a warp route, but one was configured for ${context}. Remove the ${node.type} node.`,
       );
     case CompositeIsmNodeType.TRUSTED_RELAYER:
     case CompositeIsmNodeType.MULTISIG_MESSAGE_ID:
@@ -846,8 +843,8 @@ function assertIsmConfigSupportedAsMailboxDefault(
  * Validates every expanded ISM and composite node before using an artifact as
  * a mailbox default ISM. UNDERIVED address references are intentionally opaque.
  *
- * A rate-limited node reads a transfer amount from a fixed offset of a warp
- * TokenMessage body, so it cannot safely validate arbitrary mailbox traffic.
+ * Amount routing and rate limiting read a transfer amount from a fixed warp
+ * TokenMessage offset, so neither can validate arbitrary mailbox traffic.
  * Keep both recursive switches exhaustive so future ISM variants must declare
  * their mailbox compatibility before compiling.
  */

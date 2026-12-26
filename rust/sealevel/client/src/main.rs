@@ -132,10 +132,17 @@ enum HyperlaneSealevelCmd {
 
 #[derive(Args)]
 pub struct EnvironmentArgs {
-    #[arg(long)]
+    #[arg(long, value_parser = parse_environment)]
     environment: String,
     #[arg(long)]
     environments_dir: PathBuf,
+}
+
+fn parse_environment(value: &str) -> Result<String, &'static str> {
+    if value.eq_ignore_ascii_case("devnet") {
+        return Err("use --environment testnet4 for solanadevnet");
+    }
+    Ok(value.to_owned())
 }
 
 #[derive(Args)]
@@ -1591,6 +1598,33 @@ fn process_validator_announce_cmd(ctx: Context, cmd: ValidatorAnnounceCmd) {
             } else {
                 println!("Validator not yet announced");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EnvironmentArgs, Parser};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: EnvironmentArgs,
+    }
+
+    #[test]
+    fn environment_argument_rejects_legacy_devnet() {
+        let parse = |value: &str| {
+            TestCli::try_parse_from(["client", "--environment", value, "--environments-dir", "."])
+        };
+        for value in ["devnet", "DeVnEt"] {
+            let error = parse(value).err().expect("devnet should be rejected");
+            assert!(error
+                .to_string()
+                .contains("use --environment testnet4 for solanadevnet"));
+        }
+        for value in ["testnet4", "mainnet3", "local-e2e"] {
+            assert_eq!(parse(value).unwrap().args.environment, value);
         }
     }
 }
