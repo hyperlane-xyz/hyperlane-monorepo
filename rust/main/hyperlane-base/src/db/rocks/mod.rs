@@ -166,6 +166,11 @@ const ROCKSDB_INFO_LOG_FILE_COUNT: usize = 10;
 const ROCKSDB_INFO_LOG_FILE_SIZE: usize = 16 * 1024 * 1024;
 
 impl DB {
+    /// Opens an existing offline RocksDB snapshot with writes disabled.
+    pub fn open_snapshot(db_path: &Path) -> Result<Self> {
+        Ok(Rocks::open_for_read_only(&Options::default(), db_path, false)?.into())
+    }
+
     /// Opens db at `db_path` and creates if missing
     #[tracing::instrument(err)]
     pub fn from_path(db_path: &Path) -> Result<DB> {
