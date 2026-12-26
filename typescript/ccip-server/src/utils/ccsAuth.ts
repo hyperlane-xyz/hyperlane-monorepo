@@ -95,6 +95,8 @@ interface CcsIdentity {
   messageId?: string;
   /** Origin transaction hash covered by a POST (v2) signature; absent for GET. */
   originTxHash?: string;
+  /** Lowercased lookup sender covered by a POST (v2) signature; absent for GET. */
+  sender?: string;
 }
 
 /**
@@ -144,6 +146,13 @@ export class CcsAuth {
     return originTxHash;
   }
 
+  /** The lowercased lookup sender covered by a POST (v2) signature. */
+  sender(request: CcipRequest): string {
+    const sender = this.identities.get(request)?.sender;
+    assert(sender, 'Missing authenticated CCS sender');
+    return sender;
+  }
+
   private verifyV2(body: unknown): CcsIdentity {
     const parsed = V2CredentialsSchema.safeParse(body);
     if (!parsed.success) {
@@ -176,6 +185,7 @@ export class CcsAuth {
       signer,
       messageId: credentials.message_id.toLowerCase(),
       originTxHash: credentials.origin_tx_hash,
+      sender: credentials.sender.toLowerCase(),
     };
   }
 

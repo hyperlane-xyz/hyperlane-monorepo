@@ -12,7 +12,13 @@ import {
   WormholeIsmConfig,
   offchainLookupRequestHash,
 } from '@hyperlane-xyz/sdk';
-import { WithAddress, ensure0x, messageId } from '@hyperlane-xyz/utils';
+import {
+  WithAddress,
+  assert,
+  ensure0x,
+  eqAddress,
+  messageId,
+} from '@hyperlane-xyz/utils';
 
 import type {
   CcipReadMetadataBuildResult,
@@ -146,6 +152,10 @@ export class OffchainLookupMetadataBuilder implements MetadataBuilder {
       string[],
       Uint8Array,
     ];
+    assert(
+      eqAddress(sender, ism.address),
+      `Offchain lookup sender ${sender} is not the queried ISM ${ism.address}`,
+    );
 
     const baseResult: Omit<CcipReadMetadataBuildResult, 'metadata'> = {
       type: ism.type,

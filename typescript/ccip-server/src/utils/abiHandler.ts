@@ -64,6 +64,14 @@ export function originTxHint(request: CcipRequest<AbiRoute>) {
     : undefined;
 }
 
+/**
+ * Creates a Fastify handler that reads the call data from the body, path or
+ * query, decodes its single `bytes` argument with the given Typechain contract
+ * factory and function name, rejects it with HTTP 400 unless it is the
+ * canonical ABI encoding of the decoded call, calls the service method with
+ * the decoded message, and returns `{ data }` with the result ABI-encoded
+ * unless `skipResultEncoding` is set.
+ */
 export function createAbiHandler<
   Factory extends {
     createInterface(): Interface;
@@ -112,6 +120,13 @@ export function createAbiHandler<
       }
 
       const [message] = iface.decodeFunctionData(fragment, data);
+      if (
+        iface.encodeFunctionData(fragment, [message]).toLowerCase() !==
+        data.toLowerCase()
+      ) {
+        handlerLogger.warn(logContext, 'Non-canonical callData in request');
+        return reply.code(400).send({ error: 'Non-canonical callData' });
+      }
       const result = await serviceMethod(message, handlerLogger, request);
       const encoded = skipResultEncoding
         ? result
@@ -128,10 +143,12 @@ export function createAbiHandler<
         return reply.code(400).send({ error: error.message });
       }
       const message = redactErrorMessage(error);
+      // Expected polling state: keep the response contract and request metrics,
+      // but avoid repeatedly serializing calldata and stacks at error level.
       if (error instanceof AttestationPendingError) {
-        // Expected polling state: keep the response contract and request metrics,
-        // but avoid repeatedly serializing calldata and stacks at error level.
         handlerLogger.debug({ error: message }, 'CCTP attestation pending');
+      } else if (error instanceof LookupPendingError) {
+        handlerLogger.debug({ error: message }, 'Lookup pending');
       } else {
         handlerLogger.error(
           {

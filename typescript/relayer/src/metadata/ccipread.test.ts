@@ -26,6 +26,8 @@ import { OffchainLookupMetadataBuilder } from './ccipread.js';
 import { testTransactionReceipt } from './testUtils.js';
 
 const ISM_ADDRESS = '0x' + 'ab'.repeat(20);
+const OTHER_ISM_ADDRESS = '0x' + 'cd'.repeat(20);
+const SENDER_MISMATCH_ERROR = `Offchain lookup sender ${utils.getAddress(OTHER_ISM_ADDRESS)} is not the queried ISM ${ISM_ADDRESS}`;
 const OWNER = '0x' + '11'.repeat(20);
 const HOOK_ADDRESS = '0x' + '22'.repeat(20);
 const SENDER = '0x' + '44'.repeat(20);
@@ -71,6 +73,12 @@ describe('OffchainLookupMetadataBuilder', () => {
     request: ExpectedRequest;
     /** Whether the first fetch rejects, so the builder tries the next URL. */
     firstFetchRejects?: boolean;
+    /** The `sender` of the ISM's OffchainLookup revert; the queried ISM by default. */
+    lookupSender?: string;
+    /** The address of the queried ISM in its derived config; `ISM_ADDRESS` by default. */
+    ismAddress?: string;
+    /** The error the build rejects with, before any signing or fetching. */
+    error?: string;
   }
 
   const cases: Case[] = [
@@ -137,10 +145,42 @@ describe('OffchainLookupMetadataBuilder', () => {
       urls: [POST_URL],
       request: ExpectedRequest.UnsignedPost,
     },
+    {
+      name: 'rejects a lookup from another sender before signing or fetching',
+      callData: revealCallData,
+      urls: [POST_URL],
+      request: ExpectedRequest.None,
+      lookupSender: utils.getAddress(OTHER_ISM_ADDRESS),
+      error: SENDER_MISMATCH_ERROR,
+    },
+    {
+      name: 'rejects a lookup from another sender before fetching a data URL',
+      callData: revealCallData,
+      urls: [GET_URL],
+      request: ExpectedRequest.None,
+      lookupSender: utils.getAddress(OTHER_ISM_ADDRESS),
+      error: SENDER_MISMATCH_ERROR,
+    },
+    {
+      name: 'signs and fetches a lookup from the queried ISM configured in lower case',
+      callData: revealCallData,
+      urls: [POST_URL],
+      request: ExpectedRequest.SignedPost,
+      ismAddress: ISM_ADDRESS,
+    },
+    {
+      name: 'signs and fetches a lookup from the queried ISM configured in checksummed case',
+      callData: revealCallData,
+      urls: [POST_URL],
+      request: ExpectedRequest.SignedPost,
+      ismAddress: utils.getAddress(ISM_ADDRESS),
+    },
   ];
 
   for (const c of cases) {
     it(c.name, async () => {
+      const lookupSender = c.lookupSender ?? ISM_ADDRESS;
+      const ismAddress = c.ismAddress ?? ISM_ADDRESS;
       const multiProvider = MultiProvider.createTestMultiProvider();
       const provider = new providers.JsonRpcProvider();
       const signer = new Wallet('0x' + '01'.repeat(32), provider);
@@ -164,7 +204,7 @@ describe('OffchainLookupMetadataBuilder', () => {
       const revertData =
         AbstractCcipReadIsm__factory.createInterface().encodeErrorResult(
           'OffchainLookup',
-          [ISM_ADDRESS, c.urls, callData, '0x00000000', '0x'],
+          [lookupSender, c.urls, callData, '0x00000000', '0x'],
         );
       sandbox
         .stub(provider, 'call')
@@ -187,7 +227,7 @@ describe('OffchainLookupMetadataBuilder', () => {
         type: IsmType.OFFCHAIN_LOOKUP,
         owner: OWNER,
         urls: c.urls,
-        address: ISM_ADDRESS,
+        address: ismAddress,
       };
       const builder = new OffchainLookupMetadataBuilder(
         new HyperlaneCore({}, multiProvider),
@@ -199,10 +239,21 @@ describe('OffchainLookupMetadataBuilder', () => {
         hook: { type: HookType.MERKLE_TREE, address: HOOK_ADDRESS },
       });
 
+      if (c.error !== undefined) {
+        const error = await build.then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        expect(error).to.be.instanceOf(Error).with.property('message', c.error);
+        sinon.assert.notCalled(signMessage);
+        sinon.assert.notCalled(fetchStub);
+        return;
+      }
+
       if (c.request === ExpectedRequest.None) {
         expect(await build).to.deep.equal({
           type: IsmType.OFFCHAIN_LOOKUP,
-          ismAddress: ISM_ADDRESS,
+          ismAddress,
           urls: c.urls,
         });
         sinon.assert.notCalled(signMessage);
@@ -212,7 +263,7 @@ describe('OffchainLookupMetadataBuilder', () => {
 
       expect(await build).to.deep.equal({
         type: IsmType.OFFCHAIN_LOOKUP,
-        ismAddress: ISM_ADDRESS,
+        ismAddress,
         urls: c.urls,
         metadata: METADATA,
       });
@@ -221,7 +272,7 @@ describe('OffchainLookupMetadataBuilder', () => {
       sinon.assert.callCount(fetchStub, c.firstFetchRejects ? 2 : 1);
       const getUrl = GET_URL.replace(
         '{sender}',
-        utils.getAddress(ISM_ADDRESS),
+        utils.getAddress(lookupSender),
       ).replace('{data}', callData);
       const [url, init] = fetchStub.firstCall.args;
       if (c.request === ExpectedRequest.Get) {
@@ -247,7 +298,7 @@ describe('OffchainLookupMetadataBuilder', () => {
           : ['sender', 'data', 'origin_tx_hash'],
       );
       expect(body).to.include({
-        sender: utils.getAddress(ISM_ADDRESS),
+        sender: utils.getAddress(lookupSender),
         data: callData,
         origin_tx_hash: testTransactionReceipt().transactionHash,
       });
