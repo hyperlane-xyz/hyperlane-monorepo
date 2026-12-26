@@ -36,6 +36,16 @@ export const agentSpecificChainMetadataOverrides: ChainMap<
       minPriorityFeePerGas: 11 * 10 ** 5,
     },
   },
+  ethereum: {
+    transactionOverrides: {
+      // The lander's gas escalator raises maxFeePerGas but not the tip. When the
+      // RPC's eth_maxPriorityFeePerGas estimate is near-zero (~0.0001 gwei), the
+      // head-of-line tx is submitted with an effectively zero tip and never mines,
+      // freezing the EOA nonce and backing up the submit queue (incident 2026-12-04,
+      // PD Q1BRCIRODCLDHE). Floor the tip so ethereum txs stay mineable.
+      minPriorityFeePerGas: 1 * 10 ** 9, // 1 gwei tip floor
+    },
+  },
   eni: {
     transactionOverrides: {
       // ENI is Cosmos EVM (Ethermint) with a fixed 99 gwei base fee.
