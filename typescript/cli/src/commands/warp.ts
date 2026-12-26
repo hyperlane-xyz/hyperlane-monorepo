@@ -72,6 +72,7 @@ import {
 } from './options.js';
 import { type MessageOptionsArgTypes, messageSendOptions } from './send.js';
 import { altCommand } from './warp-alt.js';
+import { dustCommand } from './warp-dust.js';
 import { quoteCommand } from './warp-quote.js';
 
 /**
@@ -88,6 +89,7 @@ export const warpCommand: CommandModule = {
       .command(check)
       .command(combine)
       .command(deploy)
+      .command(dustCommand)
       .command(fork)
       .command(getFees)
       .command(init)
