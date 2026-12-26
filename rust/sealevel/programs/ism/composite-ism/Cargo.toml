@@ -24,6 +24,7 @@ account-utils = { path = "../../../libraries/account-utils" }
 ecdsa-signature = { path = "../../../libraries/ecdsa-signature" }
 hyperlane-core = { path = "../../../../main/hyperlane-core" }
 hyperlane-sealevel-interchain-security-module-interface = { path = "../../../libraries/interchain-security-module-interface" }
+hyperlane-warp-route = { path = "../../../../main/applications/hyperlane-warp-route" }
 hyperlane-sealevel-mailbox = { path = "../../mailbox", features = ["no-entrypoint"] }
 multisig-ism = { path = "../../../libraries/multisig-ism" }
 package-versioned = { path = "../../../libraries/package-versioned" }

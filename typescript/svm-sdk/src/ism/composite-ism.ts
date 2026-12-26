@@ -3,6 +3,7 @@ import {
   generateKeyPairSigner,
   isAddress,
   type Address,
+  type Instruction,
   type TransactionSigner,
 } from '@solana/kit';
 
@@ -42,6 +43,10 @@ import {
   getUnpauseCompositeIsmInstruction,
   getUpdateCompositeIsmConfigInstruction,
 } from '../instructions/composite-ism.js';
+import {
+  MAX_ROUTING_MESSAGE_ID_MULTISIG_THRESHOLD,
+  MAX_ROUTING_MESSAGE_ID_MULTISIG_VALIDATORS_PER_DOMAIN,
+} from '../instructions/multisig-ism-message-id.js';
 import { deriveCompositeIsmStoragePda } from '../pda.js';
 import { fetchAccountDataRaw } from '../rpc.js';
 import {
@@ -282,7 +287,6 @@ function containsFallbackRoutingNode(
   }
 }
 
-const ARTIFACT_U64_MAX = 2n ** 64n - 1n;
 const ARTIFACT_U256_MAX = 2n ** 256n - 1n;
 
 function isValidDecimalStringBoundedBy(value: string, max: bigint): boolean {
@@ -301,7 +305,7 @@ function isValidDecimalStringBoundedBy(value: string, max: bigint): boolean {
  * before resolveProgram() so an invalid tree is rejected before a program is
  * deployed on-chain.
  */
-export function assertValidCompositeIsmArtifact(
+function assertValidCompositeIsmStructure(
   config: CompositeIsmArtifactConfig,
   programId?: Address,
 ): void {
@@ -315,6 +319,73 @@ export function assertValidCompositeIsmArtifact(
     { routingFound: false },
     programId,
   );
+}
+
+/**
+ * Structure plus the writer-only `multisigMessageId` caps on every node, for
+ * trees written in full. Neither the Rust program nor the SDK schema enforces
+ * the caps.
+ */
+export function assertValidCompositeIsmArtifact(
+  config: CompositeIsmArtifactConfig,
+  programId?: Address,
+): void {
+  assertValidCompositeIsmStructure(config, programId);
+  assertCompositeIsmNodeWithinTransactionCaps(config.root, 'root');
+}
+
+/**
+ * The routing multisig ISM's per-domain caps, applied to every
+ * `multisigMessageId` node. They only constrain what is written, so they are
+ * not applied to nodes already on chain.
+ */
+function assertCompositeIsmNodeWithinTransactionCaps(
+  node: CompositeIsmNodeArtifactConfig,
+  path: string,
+): void {
+  switch (node.type) {
+    case CompositeIsmNodeType.MULTISIG_MESSAGE_ID:
+      assert(
+        node.validators.length <=
+          MAX_ROUTING_MESSAGE_ID_MULTISIG_VALIDATORS_PER_DOMAIN,
+        `Composite ISM multisigMessageId at ${path} has ${node.validators.length} validators, above the enforced cap of ${MAX_ROUTING_MESSAGE_ID_MULTISIG_VALIDATORS_PER_DOMAIN}`,
+      );
+      assert(
+        node.threshold <= MAX_ROUTING_MESSAGE_ID_MULTISIG_THRESHOLD,
+        `Composite ISM multisigMessageId at ${path} threshold (${node.threshold}) is above the enforced cap of ${MAX_ROUTING_MESSAGE_ID_MULTISIG_THRESHOLD}`,
+      );
+      break;
+    case CompositeIsmNodeType.AGGREGATION:
+      node.subIsms.forEach((sub, i) =>
+        assertCompositeIsmNodeWithinTransactionCaps(
+          sub,
+          `${path}.subIsms[${i}]`,
+        ),
+      );
+      break;
+    case CompositeIsmNodeType.AMOUNT_ROUTING:
+      assertCompositeIsmNodeWithinTransactionCaps(node.lower, `${path}.lower`);
+      assertCompositeIsmNodeWithinTransactionCaps(node.upper, `${path}.upper`);
+      break;
+    case CompositeIsmNodeType.ROUTING:
+    case CompositeIsmNodeType.FALLBACK_ROUTING:
+      for (const [domain, domainNode] of Object.entries(node.domains ?? {})) {
+        assertCompositeIsmNodeWithinTransactionCaps(
+          domainNode,
+          compositeIsmDomainPath(domain),
+        );
+      }
+      break;
+    case CompositeIsmNodeType.TRUSTED_RELAYER:
+    case CompositeIsmNodeType.RATE_LIMITED:
+    case CompositeIsmNodeType.PAUSABLE:
+    case CompositeIsmNodeType.TEST:
+      break;
+  }
+}
+
+function compositeIsmDomainPath(domain: string | number): string {
+  return `domains[${domain}]`;
 }
 
 /** A domain map key must be a canonical (no leading zeros, no sign) base-10 u32. */
@@ -402,9 +473,9 @@ function assertValidCompositeIsmArtifactNode(
       break;
     case CompositeIsmNodeType.RATE_LIMITED:
       assert(
-        isValidDecimalStringBoundedBy(node.maxCapacity, ARTIFACT_U64_MAX) &&
+        isValidDecimalStringBoundedBy(node.maxCapacity, ARTIFACT_U256_MAX) &&
           BigInt(node.maxCapacity) > 0n,
-        `rateLimited.maxCapacity (${node.maxCapacity}) must be a non-zero base-10 integer string not exceeding u64::MAX`,
+        `rateLimited.maxCapacity (${node.maxCapacity}) must be a non-zero base-10 integer string not exceeding u256::MAX`,
       );
       assert(
         isAddress(node.mailbox) && !isEmptyAddress(node.mailbox),
@@ -470,6 +541,20 @@ function assertValidCompositeIsmArtifactNode(
   }
 }
 
+function assertCompositeIsmRootInstructionFitsSizeLimit(
+  instruction: Instruction,
+  feePayer: Address,
+  action: 'initialize' | 'update',
+): void {
+  const size = estimateTransactionWireSize(feePayer, [instruction]);
+  assert(
+    size <= SOLANA_MAX_TRANSACTION_SIZE,
+    `Composite ISM root config instruction (${size} bytes) exceeds Solana's ` +
+      `${SOLANA_MAX_TRANSACTION_SIZE}-byte transaction size limit — the ISM tree ` +
+      `is too large to ${action} in a single instruction.`,
+  );
+}
+
 /**
  * Prebuilds the root Initialize instruction and every domain SetDomainIsm
  * instruction against a placeholder program address and checks each fits
@@ -490,12 +575,10 @@ export async function assertCompositeIsmFitsSizeLimit(
     payer,
     rootIsmNode,
   );
-  const initSize = estimateTransactionWireSize(payer.address, [initIx]);
-  assert(
-    initSize <= SOLANA_MAX_TRANSACTION_SIZE,
-    `Composite ISM root config instruction (${initSize} bytes) exceeds Solana's ` +
-      `${SOLANA_MAX_TRANSACTION_SIZE}-byte transaction size limit — the ISM tree ` +
-      `is too large to initialize in a single instruction.`,
+  assertCompositeIsmRootInstructionFitsSizeLimit(
+    initIx,
+    payer.address,
+    'initialize',
   );
 
   for (const [domainStr, domainConfig] of Object.entries(
@@ -732,7 +815,7 @@ export class SvmCompositeIsmWriter
   ): Promise<AnnotatedSvmTransaction[]> {
     const programId = artifact.deployed.programId;
     const expected = artifact.config;
-    assertValidCompositeIsmArtifact(expected, programId);
+    assertValidCompositeIsmStructure(expected, programId);
     const current = await this.read(programId);
     const currentOwner = parseAddress(current.config.owner);
 
@@ -742,10 +825,16 @@ export class SvmCompositeIsmWriter
     const currentRootStripped = stripDomains(current.config.root);
     let rootTx: AnnotatedSvmTransaction | undefined;
     if (!deepEqualNode(expectedRootStripped, currentRootStripped)) {
+      assertCompositeIsmNodeWithinTransactionCaps(expectedRootStripped, 'root');
       const ix = await getUpdateCompositeIsmConfigInstruction(
         programId,
         currentOwner,
         artifactConfigToIsmNode(expectedRootStripped),
+      );
+      assertCompositeIsmRootInstructionFitsSizeLimit(
+        ix,
+        currentOwner,
+        'update',
       );
       rootTx = {
         feePayer: currentOwner,
@@ -786,6 +875,10 @@ export class SvmCompositeIsmWriter
       ) {
         continue;
       }
+      assertCompositeIsmNodeWithinTransactionCaps(
+        domainConfig,
+        compositeIsmDomainPath(domain),
+      );
       domainIxs.push({
         instruction: await getSetCompositeIsmDomainInstruction(
           programId,

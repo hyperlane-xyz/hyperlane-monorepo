@@ -3501,6 +3501,7 @@ dependencies = [
  "hyperlane-sealevel-test-ism",
  "hyperlane-sealevel-test-send-receiver",
  "hyperlane-test-utils",
+ "hyperlane-warp-route",
  "multisig-ism",
  "num-derive",
  "num-traits",

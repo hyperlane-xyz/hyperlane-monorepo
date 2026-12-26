@@ -55,8 +55,9 @@ pub enum IsmNode {
 
     /// Token-bucket rate-limited ISM.
     ///
-    /// Reads amount from `body[56..64]` (last 8 bytes of the 32-byte BE u256 in
-    /// TokenMessage format). Enforces a rolling 24-hour transfer limit.
+    /// Reads the full big-endian U256 amount at `body[32..64]` (TokenMessage format)
+    /// and meters it against `max_capacity` in message units (the remote decimals,
+    /// as `RateLimitedIsm.sol` does). Enforces a rolling 24-hour transfer limit.
     ///
     /// `filled_level` and `last_updated` are mutable state fields updated on every
     /// successful `Verify`. Both are normalized to `(max_capacity, 0)` on
@@ -64,17 +65,19 @@ pub enum IsmNode {
     ///
     /// Calling `UpdateConfig` resets the rate limit state.
     ///
-    /// At verify time the process authority PDA (`[b"process_authority"]` under
-    /// the mailbox program ID) must be passed as a signer account.  Only the
-    /// mailbox can sign with this PDA via `invoke_signed`, so `Verify` can only
-    /// succeed when called through `Mailbox.process`.
+    /// At verify time the per-ISM process authority PDA (`[b"process_authority",
+    /// ism_program_id]` under the mailbox program ID, see `derive_process_authority`)
+    /// must be passed as a signer account.  Only the mailbox can sign with this PDA
+    /// via `invoke_signed`, so `Verify` can only succeed when called through
+    /// `Mailbox.process`.
     RateLimited {
-        /// Config: max tokens transferable per 24-hour rolling window.
-        max_capacity: u64,
-        /// Config: if `Some`, only messages to this recipient are accepted.
+        /// Config: max amount, in message units, transferable per 24-hour rolling window.
+        max_capacity: U256,
+        /// Config: the warp router this node meters; only messages to it are accepted.
+        /// Required: config validation rejects `None` and the zero address.
         recipient: Option<H256>,
         /// State: current remaining capacity. Normalized to `max_capacity` on init.
-        filled_level: u64,
+        filled_level: U256,
         /// State: unix timestamp of last deduction. Normalized to `0` on init.
         last_updated: i64,
         /// Config: the mailbox program ID whose process authority PDA must sign.

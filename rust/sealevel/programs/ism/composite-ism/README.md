@@ -52,12 +52,12 @@ variant itself; domain PDAs are created, updated, and closed with
 | Variant | Behavior |
 |---|---|
 | `TrustedRelayer { relayer }` | Accepts if `relayer` is a signer on the transaction. |
-| `MultisigMessageId { validators, threshold }` | ECDSA threshold multisig over `CheckpointWithMessageId`. Validators and threshold are stored inline. |
+| `MultisigMessageId { validators, threshold }` | ECDSA threshold multisig over `CheckpointWithMessageId`. Validators and threshold are stored inline. The Rust client and the svm-sdk cap configs at 24 validators and a threshold of 8 (the program itself only requires `1 ≤ threshold ≤ validators` and no duplicates). |
 | `Aggregation { threshold, sub_isms }` | m-of-n: at least `threshold` sub-ISMs must have metadata provided and must verify. |
 | `AmountRouting { threshold, lower, upper }` | Routes to `upper` if the TokenMessage amount >= threshold, else `lower`. |
 | `Routing` | Routes to the per-domain PDA for the message's origin. Fails with `NoRouteForDomain` if no domain PDA exists for that origin. |
 | `FallbackRouting { fallback_ism }` | Same as `Routing`, but if no domain PDA override exists, delegates to `fallback_ism` via CPI. The fallback can be any deployed Hyperlane ISM, including legacy multisig ISMs. |
-| `RateLimited { max_capacity, recipient }` | Enforces a rolling 24-hour token transfer cap. State (`filled_level`, `last_updated`) is stored inline in the VAM PDA. |
+| `RateLimited { max_capacity, recipient, mailbox }` | Enforces a rolling 24-hour transfer cap on the full U256 TokenMessage amount, in message units (the remote decimals). `max_capacity` is a non-zero U256; `recipient` (the warp router) and `mailbox` (whose process authority must sign `Verify`) are required. State (`filled_level`, `last_updated`) is stored inline in the node: in the VAM PDA for a root-tree node, or in the domain PDA for a node inside a domain ISM. |
 | `Pausable { paused }` | Emergency circuit breaker. Rejects all messages when `paused = true`. |
 | `Test { accept }` | Always accepts or always rejects. Testing only. |
 
@@ -183,6 +183,7 @@ These are validated by the BPF scale tests in `tests/functional_big_isms.rs`
 | Heap | 32 KB per BPF invocation | 50-sub-ISM Aggregation fits comfortably |
 | Call depth | 64 BPF frames | 16 levels of nested Aggregation: 17 frames |
 | `Verify` metadata tx size | 1,232 bytes (Solana packet limit) | See note below |
+| `Initialize` / `UpdateConfig` / `SetDomainIsm` tx size | 1,232 bytes (Solana packet limit) | The Rust client and the svm-sdk writer check each transaction against it before deploying or sending; tooling caps `MultisigMessageId` nodes at 24 validators and a threshold of 8, which keeps these transactions well under the limit |
 
 **Transaction size is the binding constraint for deep multisig trees.** A
 `Routing → Aggregation(3-of-3)[Aggregation(3-of-3)[MultisigMessageId(3v,3)] ×3]`

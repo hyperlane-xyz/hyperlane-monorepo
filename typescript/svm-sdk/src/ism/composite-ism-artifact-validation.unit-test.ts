@@ -205,12 +205,25 @@ describe('assertValidCompositeIsmArtifact', () => {
     ).to.throw(/mailbox/);
   });
 
-  it('rejects a rateLimited maxCapacity above u64::MAX', () => {
+  it('accepts a rateLimited maxCapacity above u128::MAX', () => {
     expect(() =>
       assertValidCompositeIsmArtifact(
         config({
           type: 'rateLimited',
-          maxCapacity: (2n ** 64n).toString(),
+          maxCapacity: (2n ** 128n).toString(),
+          mailbox: OWNER,
+          recipient: RECIPIENT,
+        }),
+      ),
+    ).to.not.throw();
+  });
+
+  it('rejects a rateLimited maxCapacity above u256::MAX', () => {
+    expect(() =>
+      assertValidCompositeIsmArtifact(
+        config({
+          type: 'rateLimited',
+          maxCapacity: (2n ** 256n).toString(),
           mailbox: OWNER,
           recipient: RECIPIENT,
         }),
@@ -371,5 +384,117 @@ describe('assertValidCompositeIsmArtifact', () => {
         parseAddress(OWNER),
       ),
     ).to.not.throw();
+  });
+
+  describe('multisigMessageId caps', () => {
+    function multisig(
+      validatorCount: number,
+      threshold: number,
+    ): CompositeIsmNodeArtifactConfig {
+      return {
+        type: 'multisigMessageId',
+        threshold,
+        validators: Array.from(
+          { length: validatorCount },
+          (_, i) => '0x' + (i + 1).toString(16).padStart(40, '0'),
+        ),
+      };
+    }
+
+    it('accepts 24 validators with a threshold of 8 on every node', () => {
+      expect(() =>
+        assertValidCompositeIsmArtifact(
+          config({
+            type: 'aggregation',
+            threshold: 2,
+            subIsms: [
+              multisig(24, 8),
+              {
+                type: 'amountRouting',
+                threshold: '100',
+                lower: multisig(24, 8),
+                upper: multisig(24, 8),
+              },
+              { type: 'routing', domains: { '1': multisig(24, 8) } },
+            ],
+          }),
+        ),
+      ).to.not.throw();
+    });
+
+    interface CapCase {
+      name: string;
+      root: CompositeIsmNodeArtifactConfig;
+      error: RegExp;
+    }
+
+    const cases: CapCase[] = [
+      {
+        name: '25 validators at the root',
+        root: multisig(25, 1),
+        error:
+          /^Composite ISM multisigMessageId at root has 25 validators, above the enforced cap of 24$/,
+      },
+      {
+        name: 'a threshold of 9 at the root',
+        root: multisig(24, 9),
+        error:
+          /^Composite ISM multisigMessageId at root threshold \(9\) is above the enforced cap of 8$/,
+      },
+      {
+        name: '25 validators nested in an aggregation',
+        root: {
+          type: 'aggregation',
+          threshold: 1,
+          subIsms: [
+            { type: 'trustedRelayer', relayer: OTHER_PUBKEY },
+            multisig(25, 1),
+          ],
+        },
+        error:
+          /^Composite ISM multisigMessageId at root\.subIsms\[1\] has 25 validators, above the enforced cap of 24$/,
+      },
+      {
+        name: 'a threshold of 9 nested in an amountRouting',
+        root: {
+          type: 'amountRouting',
+          threshold: '100',
+          lower: multisig(1, 1),
+          upper: multisig(24, 9),
+        },
+        error:
+          /^Composite ISM multisigMessageId at root\.upper threshold \(9\) is above the enforced cap of 8$/,
+      },
+      {
+        name: '25 validators in a routing domain',
+        root: { type: 'routing', domains: { '7': multisig(25, 1) } },
+        error:
+          /^Composite ISM multisigMessageId at domains\[7\] has 25 validators, above the enforced cap of 24$/,
+      },
+      {
+        name: 'a threshold of 9 nested in a fallbackRouting domain',
+        root: {
+          type: 'fallbackRouting',
+          fallbackIsm: OTHER_PUBKEY,
+          domains: {
+            '7': {
+              type: 'aggregation',
+              threshold: 1,
+              subIsms: [multisig(24, 9)],
+            },
+          },
+        },
+        error:
+          /^Composite ISM multisigMessageId at domains\[7\]\.subIsms\[0\] threshold \(9\) is above the enforced cap of 8$/,
+      },
+    ];
+
+    for (const c of cases) {
+      it(`rejects ${c.name}`, () => {
+        expect(() => assertValidCompositeIsmArtifact(config(c.root))).to.throw(
+          c.error,
+        );
+      });
+    }
   });
 });

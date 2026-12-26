@@ -94,16 +94,17 @@ The config file is a JSON file representing the root `IsmNode`. The `"type"` fie
 { "type": "pausable", "paused": false }
 ```
 
-**`rateLimited`** — token-bucket rate limiter. Rejects messages once the bucket is empty; the bucket refills over time up to `max_capacity`. `recipient` is an optional H256 address used to restrict which message recipient this node applies to.
+**`rateLimited`** — token-bucket rate limiter. Rejects messages once the bucket is empty; the bucket refills over time up to `max_capacity`. `max_capacity` is in message units (the remote decimals) and is written as a base-10 string (full U256 range); a JSON number is also accepted for values up to u64. `mailbox` is the mailbox program whose process authority must sign `Verify`. `recipient` is the H256 address of the warp router this node meters; the program rejects a missing or zero recipient, in the root tree and in domain ISMs.
 ```json
 {
   "type": "rateLimited",
-  "max_capacity": 10000,
+  "max_capacity": "10000",
+  "mailbox": "E588QtVUvresuXq2KoNEwAmoifCzYGpRBdHByN9KQMbi",
   "recipient": "0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 }
 ```
 
-> `recipient` is optional and may be omitted.  Mutable state (`filled_level`, `last_updated`) is managed on-chain and is never part of the config file.
+> Mutable state (`filled_level`, `last_updated`) is managed on-chain and is never part of the config file.
 
 #### Compound nodes
 
