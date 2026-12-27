@@ -75,6 +75,7 @@ import {
   type WarpRouteDeployConfigMailboxRequired,
   WarpRouteDeployConfigSchema,
   TOKEN_CROSS_COLLATERAL_STANDARDS,
+  TOKEN_STANDARD_TO_PROTOCOL,
   XERC20_STANDARDS,
   WORMHOLE_LEAF_MATCHER,
   altVmChainLookup,
@@ -99,12 +100,14 @@ import {
   materializeCombinedHookIsmWarpConfig,
   normalizeScale,
   pairCombinedHookIsmConfigs,
+  parseTokenConnectionId,
   planWarpRouteHybrids,
   splitWarpCoreAndExtendedConfigs,
   throwIfNotMissingSelector,
   tokenTypeToStandard,
 } from '@hyperlane-xyz/sdk';
 import { mapHybridHookNodes } from '@hyperlane-xyz/sdk/hook/utils';
+import { tokenIdentifiersEqual } from '@hyperlane-xyz/sdk/token/TokenMetadata';
 import { mapHybridIsmNodes } from '@hyperlane-xyz/sdk/utils/ism';
 import {
   type Address,
@@ -1057,16 +1060,12 @@ export async function extendWarpRoute(
 
   // Get the non compatible chains that should not be unenrolled/removed after the extension
   // otherwise the update will generate unenroll transactions
-  const nonCompatibleWarpCoreConfigs: WarpCoreConfig['tokens'] = Object.entries(
-    warpCoreConfigByChain,
-  )
-    .filter(
-      ([chainName]) =>
-        !context.supportedProtocols.includes(
-          context.multiProvider.getProtocol(chainName),
-        ) && !!warpDeployConfig[chainName],
-    )
-    .map(([_, config]) => config);
+  const skippedTokens = warpCoreConfig.tokens.filter(
+    ({ chainName }) =>
+      !context.supportedProtocols.includes(
+        context.multiProvider.getProtocol(chainName),
+      ) && !!warpDeployConfig[chainName],
+  );
 
   const filteredExtendedChains = Object.keys(filteredExtendedConfigs);
   if (filteredExtendedChains.length === 0) {
@@ -1235,17 +1234,51 @@ export async function extendWarpRoute(
     await getWarpCoreConfig(params, mergedRouters, standards);
   WarpCoreConfigSchema.parse(updatedWarpCoreConfig);
 
-  // Re-add the non compatible chains to the warp core config so that expanding the config
-  // to get the proper remote routers and gas config works as expected
-  updatedWarpCoreConfig.tokens.push(...nonCompatibleWarpCoreConfigs);
-
-  // Preserve metadata fields from existing config that generateTokenConfigs doesn't include
-  // (e.g. logoURI, coinGeckoId, igpTokenAddressOrDenom, scale).
-  // Spread order ensures generated fields (address, decimals, connections) take precedence.
+  // The deploy config manages one router per chain. Other records on that
+  // chain still belong to the route and keep their own metadata and edges.
+  const supportedSiblings = warpCoreConfig.tokens.filter(
+    (token) =>
+      filteredExistingConfigs[token.chainName] &&
+      warpCoreConfigByChain[token.chainName] !== token,
+  );
+  const multiRouter = supportedSiblings.length > 0;
+  const retainedTargets = multiRouter
+    ? warpCoreConfig.tokens.filter(
+        ({ chainName }) => warpDeployConfig[chainName],
+      )
+    : skippedTokens;
   updatedWarpCoreConfig.tokens = updatedWarpCoreConfig.tokens.map((token) => {
     const existingToken = warpCoreConfigByChain[token.chainName];
-    return existingToken ? { ...existingToken, ...token } : token;
+    const merged = { ...existingToken, ...token };
+    if (!existingToken || !retainedTargets.length || !token.connections)
+      return merged;
+    // For a multi-router chain the generated mesh cannot describe the old
+    // directed graph. Only connections to newly deployed routers are new.
+    const generated = multiRouter
+      ? token.connections.filter(({ token: id }) =>
+          Boolean(newDeployedContracts[parseTokenConnectionId(id).chainName]),
+        )
+      : token.connections;
+    const retainedConnections = (existingToken.connections ?? []).filter(
+      (connection) => {
+        const target = parseTokenConnectionId(connection.token);
+        return retainedTargets.some(
+          ({ chainName, standard, addressOrDenom }) =>
+            chainName === target.chainName &&
+            TOKEN_STANDARD_TO_PROTOCOL[standard] === target.protocol &&
+            tokenIdentifiersEqual(addressOrDenom, target.addressOrDenom),
+        );
+      },
+    );
+    return {
+      ...merged,
+      connections: [...generated, ...retainedConnections],
+    };
   });
+  // Chain-keyed consumers take the last router on a chain. Keep the same
+  // managed router last when putting its siblings back into the artifact.
+  updatedWarpCoreConfig.tokens.unshift(...supportedSiblings);
+  updatedWarpCoreConfig.tokens.push(...skippedTokens);
 
   // Preserve top-level options if no updates
   if (warpCoreConfig.options) {
