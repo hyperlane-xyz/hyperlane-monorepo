@@ -18,6 +18,10 @@ inputs:
     description: 'Optional regex of changed files to ignore before checking (e.g., "\.md$").'
     required: false
     default: ''
+  disable_renames:
+    description: 'Count a renamed file as a deletion at its old path and an addition at its new path.'
+    required: false
+    default: 'false'
 outputs:
   has_changes:
     description: 'Whether the specified path has any changes'
@@ -37,8 +41,13 @@ runs:
         PATH_PATTERN: ${{ inputs.path_pattern }}
         PATH_PATTERN_ONLY: ${{ inputs.path_pattern_only }}
         EXCLUDE_PATTERN: ${{ inputs.exclude_pattern }}
+        DISABLE_RENAMES: ${{ inputs.disable_renames }}
       run: |
-        CHANGED_FILES=$(git diff "$BASE_SHA"..."$HEAD_SHA" --name-only)
+        diff_options=(--name-only)
+        if [[ "$DISABLE_RENAMES" == "true" ]]; then
+          diff_options+=(--no-renames)
+        fi
+        CHANGED_FILES=$(git diff "${diff_options[@]}" "$BASE_SHA"..."$HEAD_SHA")
         if [[ -n "$EXCLUDE_PATTERN" ]]; then
           RELEVANT_FILES=$(grep -vE "$EXCLUDE_PATTERN" <<< "$CHANGED_FILES" || true)
         else
