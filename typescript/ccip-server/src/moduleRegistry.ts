@@ -28,6 +28,12 @@ export const moduleRegistry: Record<string, ServiceFactory> = {
       return OPStackService.create(name);
     },
   },
+  scroll: {
+    async create(name) {
+      const { ScrollService } = await import('./services/ScrollService.js');
+      return ScrollService.create(name);
+    },
+  },
   wormhole: {
     async create(name) {
       const { WormholeVaaService } =

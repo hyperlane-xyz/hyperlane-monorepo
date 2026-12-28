@@ -41,6 +41,14 @@ export enum UnhandledErrorReason {
   LAYERZERO_PACKET_AMBIGUOUS = 'layerzero_packet_ambiguous',
   LAYERZERO_RECEIVE_NOT_READY = 'layerzero_receive_not_ready',
 
+  // Scroll errors
+  SCROLL_ROUTE_NOT_CONFIGURED = 'scroll_route_not_configured',
+  SCROLL_PUBLICATION_NOT_FOUND = 'scroll_publication_not_found',
+  SCROLL_PUBLICATION_AMBIGUOUS = 'scroll_publication_ambiguous',
+  SCROLL_PROOF_PENDING = 'scroll_proof_pending',
+  SCROLL_PROOF_UNAVAILABLE = 'scroll_proof_unavailable',
+  SCROLL_PROOF_MISMATCH = 'scroll_proof_mismatch',
+
   // Generic fallback
   UNKNOWN = 'unknown',
 }
