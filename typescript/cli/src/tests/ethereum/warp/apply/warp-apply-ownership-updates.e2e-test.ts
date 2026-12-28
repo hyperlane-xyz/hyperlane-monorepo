@@ -1,7 +1,9 @@
 import { expect } from 'chai';
-import { ethers } from 'ethers';
+import { Wallet, ethers } from 'ethers';
 
 import {
+  Ownable__factory,
+  PausableIsm__factory,
   ProxyAdmin__factory,
   TimelockController__factory,
   TokenRouter__factory,
@@ -9,7 +11,10 @@ import {
 import {
   CANCELLER_ROLE,
   EXECUTOR_ROLE,
+  HookType,
   type HypTokenRouterConfig,
+  type IsmConfig,
+  IsmType,
   PROPOSER_ROLE,
   TokenFeeType,
   TokenType,
@@ -19,6 +24,8 @@ import {
 import {
   type Address,
   ProtocolType,
+  assert,
+  eqAddress,
   normalizeAddress,
 } from '@hyperlane-xyz/utils';
 
@@ -319,5 +326,155 @@ describe('hyperlane warp apply E2E (ownership updates)', async function () {
     expect(normalizeAddress(secondProxyAdminOwner)).to.equal(
       normalizeAddress(proxyAdminOwner),
     );
+  });
+
+  describe('submit-once after a failed batch', () => {
+    const chain = TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2;
+    const deployerAddress = HYP_DEPLOYER_ADDRESS_BY_PROTOCOL.ethereum;
+
+    interface FailedBatchCase {
+      description: string;
+      // Installed by a successful apply before the baseline is taken.
+      setupIsm?: IsmConfig;
+      // Ownable contract whose ownership is moved away from the deployer
+      // out-of-band, so the deployer-signed tx targeting it reverts.
+      hijackedContract: (
+        provider: ethers.providers.Provider,
+        routerAddress: Address,
+      ) => Promise<Address>;
+      failingIsm?: (hijacker: Address) => IsmConfig;
+    }
+
+    const cases: FailedBatchCase[] = [
+      {
+        description:
+          'does not resend the landed main batch when the ownership batch fails',
+        hijackedContract: (provider, routerAddress) =>
+          proxyAdmin(provider, routerAddress),
+      },
+      {
+        description:
+          'does not resend the landed tx of a batch whose later tx fails',
+        setupIsm: {
+          type: IsmType.PAUSABLE,
+          owner: deployerAddress,
+          paused: false,
+        },
+        hijackedContract: (provider, routerAddress) =>
+          TokenRouter__factory.connect(
+            routerAddress,
+            provider,
+          ).interchainSecurityModule(),
+        failingIsm: (hijacker) => ({
+          type: IsmType.PAUSABLE,
+          owner: hijacker,
+          paused: true,
+        }),
+      },
+    ];
+
+    for (const c of cases) {
+      it(`submit-once: ${c.description}`, async function () {
+        // Fresh per test: an ethers v5 provider never reports a lower block
+        // number than it has seen, which would skew the block scan below
+        // after the snapshot revert.
+        const provider = new ethers.providers.JsonRpcProvider(
+          TEST_CHAIN_METADATA_BY_PROTOCOL.ethereum.CHAIN_NAME_2.rpcUrl,
+        );
+        const deployer = new Wallet(HYP_KEY_BY_PROTOCOL.ethereum, provider);
+        const routerAddress = evmWarpCommands.getDeployedWarpAddress(
+          chain,
+          DEFAULT_EVM_WARP_CORE_PATH,
+        );
+        const router = TokenRouter__factory.connect(routerAddress, provider);
+
+        if (c.setupIsm) {
+          const setupConfig = fixture.getDeployConfig();
+          setupConfig[chain].interchainSecurityModule = c.setupIsm;
+          writeYamlOrJson(DEFAULT_EVM_WARP_DEPLOY_PATH, setupConfig);
+          const setupApply = await evmWarpCommands
+            .applyRaw({
+              warpRouteId: DEFAULT_EVM_WARP_ID,
+              hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
+            })
+            .nothrow();
+          expect(setupApply.exitCode).to.equal(0);
+        }
+
+        const hijacked = await c.hijackedContract(provider, routerAddress);
+        const hijacker = randomAddress();
+        await (
+          await Ownable__factory.connect(hijacked, deployer).transferOwnership(
+            hijacker,
+          )
+        ).wait();
+
+        const ismBefore = await router.interchainSecurityModule();
+
+        const applyConfig = fixture.getDeployConfig();
+        applyConfig[chain].hook = { type: HookType.MERKLE_TREE };
+        if (c.failingIsm) {
+          applyConfig[chain].interchainSecurityModule = c.failingIsm(hijacker);
+        }
+        writeYamlOrJson(DEFAULT_EVM_WARP_DEPLOY_PATH, applyConfig);
+
+        const nonceBefore = await provider.getTransactionCount(deployerAddress);
+        const blockBefore = await provider.getBlockNumber();
+
+        const apply = await evmWarpCommands
+          .applyRaw({
+            warpRouteId: DEFAULT_EVM_WARP_ID,
+            hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
+          })
+          .nothrow();
+        expect(apply.exitCode).to.not.equal(0);
+
+        const blockAfter = await provider.getBlockNumber();
+        const deployerTxs: ethers.providers.TransactionReceipt[] = [];
+        for (let n = blockBefore + 1; n <= blockAfter; n++) {
+          const block = await provider.getBlockWithTransactions(n);
+          for (const tx of block.transactions) {
+            if (!eqAddress(tx.from, deployerAddress)) continue;
+            deployerTxs.push(await provider.getTransactionReceipt(tx.hash));
+          }
+        }
+
+        // Planning deploys the new hook once; the main batch then lands a
+        // single setHook. setHook is idempotent, so a resent batch would land
+        // it again and show up here.
+        expect(deployerTxs).to.have.lengthOf(2);
+        const [hookDeployment, setHook] = deployerTxs;
+        expect(hookDeployment.status).to.equal(1);
+        const newHook = hookDeployment.contractAddress;
+        assert(newHook, 'Expected the first deployer tx to deploy the hook');
+        expect(setHook.status).to.equal(1);
+        expect(eqAddress(setHook.to, routerAddress)).to.be.true;
+        const setHookTx = await provider.getTransaction(
+          setHook.transactionHash,
+        );
+        expect(setHookTx.data).to.equal(
+          router.interface.encodeFunctionData('setHook', [newHook]),
+        );
+        expect(await provider.getTransactionCount(deployerAddress)).to.equal(
+          nonceBefore + 2,
+        );
+
+        expect(eqAddress(await router.hook(), newHook)).to.be.true;
+        expect(eqAddress(await router.interchainSecurityModule(), ismBefore)).to
+          .be.true;
+        if (c.failingIsm) {
+          // The later tx of the batch (pause) must not have landed.
+          expect(
+            await PausableIsm__factory.connect(hijacked, provider).paused(),
+          ).to.be.false;
+        }
+        expect(
+          eqAddress(
+            await Ownable__factory.connect(hijacked, provider).owner(),
+            hijacker,
+          ),
+        ).to.be.true;
+      });
+    }
   });
 });
