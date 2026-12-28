@@ -42,6 +42,7 @@ describe('RadixTokenAdapter.populateTransferTx', () => {
     },
     { decimals: 18, atomicAmount: 0n, expectedAmount: '0' },
     { decimals: 18, atomicAmount: 1000000000000000000n, expectedAmount: '1' },
+    { decimals: 0, atomicAmount: 5n, expectedAmount: '5' },
   ]) {
     it(`preserves ${atomicAmount} atomic units with ${decimals} decimals`, async () => {
       const provider = sinon.createStubInstance(RadixProvider);
