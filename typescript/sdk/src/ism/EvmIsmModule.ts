@@ -38,11 +38,14 @@ import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
 import { ChainName, ChainNameOrId } from '../types.js';
+import { pairAggregationMembers } from '../utils/aggregationMembers.js';
 import { throwIfNotMissingSelector } from '../utils/contract.js';
 import {
   canonicalizeRemoteIsms,
   collapseMatchingCombinedHookIsmNodes,
+  collectIsmTreeNodes,
   isCombinedHookIsmNode,
+  ismTreeStatesRateLimitedRecipient,
   normalizeConfig,
   resolveCombinedHookIsmNodesToAddress,
 } from '../utils/ism.js';
@@ -108,6 +111,12 @@ type IsmModuleAddresses = {
 };
 
 type ContainerSubModuleEntry = { address: Address; targetConfig: IsmConfig };
+
+function isRateLimitedIsmConfig(
+  config: IsmConfig,
+): config is RateLimitedIsmConfig {
+  return typeof config !== 'string' && config.type === IsmType.RATE_LIMITED;
+}
 
 export class EvmIsmModule extends HyperlaneModule<
   ProtocolType.Ethereum,
@@ -237,7 +246,13 @@ export class EvmIsmModule extends HyperlaneModule<
       );
     }
     normalizedTargetConfig = normalizeConfig(normalizedTargetConfig);
-    let currentConfig = await this.read();
+    let currentConfig =
+      typeof this.args.config === 'string'
+        ? await this.read()
+        : await this.deriveCurrentIsmConfig(
+            this.args.addresses.deployedIsm,
+            normalizedTargetConfig,
+          );
     for (const address of opaqueCombinedHookIsmAddresses) {
       currentConfig = collapseMatchingCombinedHookIsmNodes(
         currentConfig,
@@ -1011,37 +1026,24 @@ export class EvmIsmModule extends HyperlaneModule<
       );
       if (onChainAddresses.length !== target.modules.length) return null;
 
-      const onChainTyped = await Promise.all(
-        onChainAddresses.map(async (addr) => {
-          const cfg = await this.reader.deriveIsmConfig(addr);
-          return { address: addr, key: this.ismConfigSortKey(cfg) };
+      const deployedModules = await Promise.all(
+        onChainAddresses.map(async (address) => {
+          const config: IsmConfig = normalizeConfig(
+            await this.deriveCurrentIsmConfig(address, target),
+          );
+          return { address, config };
         }),
       );
 
-      const targetTyped = target.modules.map((targetConfig) => ({
-        targetConfig,
-        key: this.ismConfigSortKey(targetConfig),
-      }));
-
-      if (
-        this.hasDuplicateSortKeys(onChainTyped.map(({ key }) => key)) ||
-        this.hasDuplicateSortKeys(targetTyped.map(({ key }) => key))
-      ) {
-        return null;
-      }
-
-      onChainTyped.sort((a, b) => a.key.localeCompare(b.key));
-      targetTyped.sort((a, b) => a.key.localeCompare(b.key));
-
-      const subModules: ContainerSubModuleEntry[] = [];
-      for (const [i, { address, key }] of onChainTyped.entries()) {
-        if (key !== targetTyped[i].key) return null;
-        subModules.push({
-          address,
-          targetConfig: targetTyped[i].targetConfig,
-        });
-      }
-      return subModules;
+      return pairAggregationMembers({
+        current: deployedModules,
+        targets: target.modules.map((targetConfig) => {
+          const config: IsmConfig = normalizeConfig(targetConfig);
+          return { config, target: targetConfig };
+        }),
+        keyOf: (config) => this.ismConfigSortKey(config),
+        equals: deepEquals,
+      });
     } else if (
       typeof target !== 'string' &&
       current.type === IsmType.AMOUNT_ROUTING &&
@@ -1069,11 +1071,11 @@ export class EvmIsmModule extends HyperlaneModule<
     address: Address,
     targetConfig: IsmConfig,
   ): Promise<boolean> {
-    const normalizedCurrentConfig = normalizeConfig(
-      await this.reader.deriveIsmConfig(address),
-    );
-    const normalizedTargetConfig = normalizeConfig(
+    const normalizedTargetConfig: IsmConfig = normalizeConfig(
       await this.reader.deriveIsmConfig(targetConfig),
+    );
+    const normalizedCurrentConfig: IsmConfig = normalizeConfig(
+      await this.deriveCurrentIsmConfig(address, normalizedTargetConfig),
     );
 
     if (deepEquals(normalizedCurrentConfig, normalizedTargetConfig)) {
@@ -1195,7 +1197,28 @@ export class EvmIsmModule extends HyperlaneModule<
     return typeof config === 'string' ? config : config.type;
   }
 
-  private hasDuplicateSortKeys(keys: string[]): boolean {
-    return new Set(keys).size !== keys.length;
+  // The reader omits the recipient of a RATE_LIMITED ISM, an immutable constructor
+  // arg. When the target states recipients, they are read on-chain so that a deployed
+  // ISM compares equal to a target that states its recipient.
+  private async deriveCurrentIsmConfig(
+    address: Address,
+    target: IsmConfig,
+  ): Promise<IsmConfig> {
+    const current = await this.reader.deriveIsmConfig(address);
+    if (!ismTreeStatesRateLimitedRecipient(target)) return current;
+
+    const provider = this.multiProvider.getProvider(this.chain);
+    for (const node of collectIsmTreeNodes(current, isRateLimitedIsmConfig)) {
+      const nodeAddress = 'address' in node ? node.address : undefined;
+      assert(
+        typeof nodeAddress === 'string',
+        `Missing address of a derived ${IsmType.RATE_LIMITED} ISM under ${address} on ${this.chain}`,
+      );
+      node.recipient = await RateLimitedIsm__factory.connect(
+        nodeAddress,
+        provider,
+      ).recipient();
+    }
+    return current;
   }
 }

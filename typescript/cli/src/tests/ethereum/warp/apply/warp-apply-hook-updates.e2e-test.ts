@@ -33,6 +33,7 @@ import {
   HYP_KEY_BY_PROTOCOL,
   REGISTRY_PATH,
   TEST_CHAIN_NAMES_BY_PROTOCOL,
+  WARP_APPLY_NO_UPDATES_MESSAGE,
 } from '../../../constants.js';
 
 describe('hyperlane warp apply E2E (hook updates)', async function () {
@@ -214,7 +215,7 @@ describe('hyperlane warp apply E2E (hook updates)', async function () {
         DEFAULT_EVM_WARP_DEPLOY_PATH,
         warpDeployConfigWithHook(hook),
       );
-      await evmWarpCommands.applyRaw({
+      return evmWarpCommands.applyRaw({
         warpRouteId: DEFAULT_EVM_WARP_ID,
         hypKey: HYP_KEY_BY_PROTOCOL.ethereum,
       });
@@ -233,15 +234,17 @@ describe('hyperlane warp apply E2E (hook updates)', async function () {
       return { address, hook };
     }
 
-    // The hook of the router as an aggregation, with the address of each
-    // member by its type.
+    // The hook of the router as an aggregation, with the sorted addresses of
+    // its members by their type, and the address of each owned member by its
+    // lowercased owner.
     async function readRouterAggregation() {
       const { address, hook } = await readRouterHook();
       assert(
         hook.type === HookType.AGGREGATION,
         `Expected an aggregation hook on ${chain}, got ${hook.type}`,
       );
-      const members: Record<string, Address> = {};
+      const members: Record<string, Address[]> = {};
+      const membersByOwner: Record<string, Address> = {};
       for (const member of hook.hooks) {
         assert(
           typeof member !== 'string' &&
@@ -249,9 +252,31 @@ describe('hyperlane warp apply E2E (hook updates)', async function () {
             typeof member.address === 'string',
           'Expected the members of the aggregation to have an address',
         );
-        members[member.type] = member.address;
+        members[member.type] = [
+          ...(members[member.type] ?? []),
+          member.address,
+        ].sort();
+        if ('owner' in member && typeof member.owner === 'string') {
+          membersByOwner[`${member.type}:${member.owner.toLowerCase()}`] =
+            member.address;
+        }
       }
-      return { address, hook, members };
+      return { address, hook, members, membersByOwner };
+    }
+
+    function pausableMemberOwnedBy(
+      aggregation: Awaited<ReturnType<typeof readRouterAggregation>>,
+      owner: Address,
+    ): Address {
+      const address =
+        aggregation.membersByOwner[
+          `${HookType.PAUSABLE}:${owner.toLowerCase()}`
+        ];
+      assert(
+        address,
+        `Expected a ${HookType.PAUSABLE} member owned by ${owner}`,
+      );
+      return address;
     }
 
     it('keeps the hook when the same hook config is applied twice', async () => {
@@ -288,6 +313,58 @@ describe('hyperlane warp apply E2E (hook updates)', async function () {
       const after = await readRouterAggregation();
       expect(after.address).to.equal(before.address);
       expect(after.members).to.deep.equal(before.members);
+    });
+
+    it('keeps the aggregation hook and its members when a config with two pausable members is applied in either order', async () => {
+      const deployer = HYP_DEPLOYER_ADDRESS_BY_PROTOCOL.ethereum;
+      const members: HookConfig[] = [
+        { type: HookType.MAILBOX_DEFAULT },
+        pausableMember(randomAddress()),
+        pausableMember(deployer),
+        rateLimitedMember(deployer),
+      ];
+      await deployWithHook(aggregationOf(...members));
+      const before = await readRouterAggregation();
+
+      for (const hook of [
+        aggregationOf(...members),
+        aggregationOf(...[...members].reverse()),
+      ]) {
+        const output = await applyWithHook(hook);
+        expect(output.text()).to.include(WARP_APPLY_NO_UPDATES_MESSAGE);
+      }
+
+      const after = await readRouterAggregation();
+      expect(after.address).to.equal(before.address);
+      expect(after.members).to.deep.equal(before.members);
+    });
+
+    it('transfers the ownership of one of two pausable members of an aggregation hook in place', async () => {
+      const deployer = HYP_DEPLOYER_ADDRESS_BY_PROTOCOL.ethereum;
+      const ownerA = randomAddress();
+      const ownerC = randomAddress();
+      const aggregationWith = (ownerOfB: Address) =>
+        aggregationOf(
+          { type: HookType.MAILBOX_DEFAULT },
+          pausableMember(ownerA),
+          pausableMember(ownerOfB),
+          rateLimitedMember(deployer),
+        );
+      await deployWithHook(aggregationWith(deployer));
+      const before = await readRouterAggregation();
+      const memberA = pausableMemberOwnedBy(before, ownerA);
+      const memberB = pausableMemberOwnedBy(before, deployer);
+
+      await applyWithHook(aggregationWith(ownerC));
+
+      const after = await readRouterAggregation();
+      expect(after.address).to.equal(before.address);
+      expect(after.members).to.deep.equal(before.members);
+      expect(pausableMemberOwnedBy(after, ownerC)).to.equal(memberB);
+      expect(pausableMemberOwnedBy(after, ownerA)).to.equal(memberA);
+
+      const rerun = await applyWithHook(aggregationWith(ownerC));
+      expect(rerun.text()).to.include(WARP_APPLY_NO_UPDATES_MESSAGE);
     });
 
     it('updates only the owner of a rate limited member of an aggregation hook in place', async () => {

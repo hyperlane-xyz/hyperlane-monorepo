@@ -1,6 +1,5 @@
 import {
   Address,
-  WithAddress,
   addressToBytes32,
   assert,
   deepEquals,
@@ -129,6 +128,15 @@ function ismTreeSome(
 
 export function ismTreeContainsRateLimited(ism: IsmConfig): boolean {
   return ismTreeSome(ism, (node) => node.type === IsmType.RATE_LIMITED);
+}
+
+/** True if a `rateLimitedIsm` node of the tree states its recipient. */
+export function ismTreeStatesRateLimitedRecipient(ism: IsmConfig): boolean {
+  return ismTreeSome(
+    ism,
+    (node) =>
+      node.type === IsmType.RATE_LIMITED && node.recipient !== undefined,
+  );
 }
 
 /**
@@ -858,64 +866,4 @@ export function multisigIsmVerificationCost(m: number, n: number): number {
   return multisigIsmVerifyCosts[`${n}`][`${m}`];
 }
 
-// Function to recursively remove 'address' properties and lowercase string properties
-export function normalizeConfig(obj: WithAddress<any>): any {
-  return sortArraysInConfig(lowerCaseConfig(obj));
-}
-
-function lowerCaseConfig(obj: any): any {
-  if (Array.isArray(obj)) {
-    return obj.map(normalizeConfig);
-  } else if (obj !== null && typeof obj === 'object') {
-    const newObj: any = {};
-    for (const key in obj) {
-      if (key !== 'address' && key !== 'ownerOverrides') {
-        newObj[key] = key === 'type' ? obj[key] : normalizeConfig(obj[key]);
-      }
-    }
-    return newObj;
-  } else if (typeof obj === 'string') {
-    return obj.toLowerCase();
-  }
-
-  return obj;
-}
-
-// write a function that will go through an object and sort any arrays it finds
-export function sortArraysInConfig(config: any): any {
-  // Check if the current object is an array
-  if (Array.isArray(config)) {
-    return config.map(sortArraysInConfig);
-  }
-  // Check if it's an object and not null
-  else if (typeof config === 'object' && config !== null) {
-    const sortedConfig: any = {};
-    for (const key in config) {
-      if (
-        (key === 'validators' || key === 'blacklistedIds') &&
-        Array.isArray(config[key])
-      ) {
-        sortedConfig[key] = [...config[key]].sort();
-      }
-      // if key is modules or hooks, sort the objects in the array by their 'type' property
-      else if (
-        (key === 'modules' || key === 'hooks') &&
-        Array.isArray(config[key])
-      ) {
-        sortedConfig[key] = [...config[key]].sort((a: any, b: any) => {
-          const aKey = typeof a === 'object' && a !== null ? a.type : String(a);
-          const bKey = typeof b === 'object' && b !== null ? b.type : String(b);
-          if (aKey < bKey) return -1;
-          if (aKey > bKey) return 1;
-          return 0;
-        });
-      } else {
-        // Recursively apply sorting to other fields
-        sortedConfig[key] = sortArraysInConfig(config[key]);
-      }
-    }
-    return sortedConfig;
-  }
-
-  return config;
-}
+export { normalizeConfig } from '@hyperlane-xyz/utils';

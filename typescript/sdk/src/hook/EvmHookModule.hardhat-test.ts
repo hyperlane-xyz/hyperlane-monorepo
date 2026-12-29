@@ -1366,14 +1366,15 @@ describe('EvmHookModule', async () => {
         ).hooks(hre.ethers.constants.AddressZero);
       }
 
-      // the member addresses of an aggregation hook keyed by the hook type
+      // the sorted member addresses of an aggregation hook keyed by the hook type
       async function membersOf(
         aggregation: Address,
-      ): Promise<Record<string, Address>> {
+      ): Promise<Record<string, Address[]>> {
         const reader = new EvmHookReader(multiProvider, chain);
-        const members: Record<string, Address> = {};
+        const members: Record<string, Address[]> = {};
         for (const address of await hooksOf(aggregation)) {
-          members[(await reader.deriveHookConfig(address)).type] = address;
+          const { type } = await reader.deriveHookConfig(address);
+          members[type] = [...(members[type] ?? []), address].sort();
         }
         return members;
       }
@@ -1389,12 +1390,51 @@ describe('EvmHookModule', async () => {
       }
 
       function memberOfType(
-        members: Record<string, Address>,
+        members: Record<string, Address[]>,
         type: HookType,
       ): Address {
-        const address = members[type];
-        assert(address, `Missing ${type} member`);
+        const addresses = members[type] ?? [];
+        assert(
+          addresses.length === 1,
+          `Expected one ${type} member, got ${addresses.length}`,
+        );
+        const [address] = addresses;
         return address;
+      }
+
+      // the address of the member of an aggregation hook of `type` owned by `owner`
+      async function memberOwnedBy(
+        aggregation: Address,
+        type: HookType,
+        owner: Address,
+      ): Promise<Address> {
+        const reader = new EvmHookReader(multiProvider, chain);
+        for (const address of await hooksOf(aggregation)) {
+          const config = await reader.deriveHookConfig(address);
+          if (
+            config.type === type &&
+            'owner' in config &&
+            typeof config.owner === 'string' &&
+            eqAddress(config.owner, owner)
+          ) {
+            return address;
+          }
+        }
+        throw new Error(`No ${type} member owned by ${owner}`);
+      }
+
+      async function pausableMemberOwnedBy(
+        aggregation: Address,
+        owner: Address,
+      ): Promise<Address> {
+        return memberOwnedBy(aggregation, HookType.PAUSABLE, owner);
+      }
+
+      async function pausedOf(pausableHook: Address): Promise<boolean> {
+        return PausableHook__factory.connect(
+          pausableHook,
+          multiProvider.getProvider(chain),
+        ).paused();
       }
 
       async function sendTxs(
@@ -1816,26 +1856,279 @@ describe('EvmHookModule', async () => {
         expect(hook.serialize().deployedHook).to.not.equal(initialHookAddress);
       });
 
-      it('redeploys the aggregation when members of the same type cannot be told apart', async () => {
-        const otherOwner = randomAddress();
+      it('keeps an aggregation with two pausable members when the same config is applied in either order', async () => {
+        const ownerA = randomAddress();
+        const members: HookConfig[] = [
+          { type: HookType.MAILBOX_DEFAULT },
+          pausableMember(ownerA),
+          pausableMember(signerAddress),
+          rateLimitedMember(signerAddress),
+        ];
         const { hook, initialHookAddress } = await createHook(
-          aggregationOf(
-            pausableMember(signerAddress),
-            pausableMember(otherOwner),
-          ),
+          aggregationOf(...members),
         );
+        const membersBefore = await membersOf(initialHookAddress);
 
+        await expectTxsAndUpdate(hook, aggregationOf(...members), 0);
         await expectTxsAndUpdate(
           hook,
-          aggregationOf(
-            pausableMember(randomAddress()),
-            pausableMember(otherOwner),
-          ),
+          aggregationOf(...[...members].reverse()),
           0,
         );
 
+        expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
+        expect(await membersOf(initialHookAddress)).to.deep.equal(
+          membersBefore,
+        );
+      });
+
+      it('transfers the ownership of one of two pausable members in place', async () => {
+        const ownerA = randomAddress();
+        const ownerC = randomAddress();
+        const { hook, initialHookAddress } = await createHook(
+          aggregationOf(
+            { type: HookType.MAILBOX_DEFAULT },
+            pausableMember(ownerA),
+            pausableMember(signerAddress),
+          ),
+        );
+        const membersBefore = await membersOf(initialHookAddress);
+        const memberA = await pausableMemberOwnedBy(initialHookAddress, ownerA);
+        const memberB = await pausableMemberOwnedBy(
+          initialHookAddress,
+          signerAddress,
+        );
+
+        const target = aggregationOf(
+          pausableMember(ownerC),
+          { type: HookType.MAILBOX_DEFAULT },
+          pausableMember(ownerA),
+        );
+        const txs = await hook.update(target);
+
+        expect(txs).to.have.length(1);
+        expect(txs[0].to).to.equal(memberB);
+        expect(txs[0].data).to.equal(
+          ownableInterface.encodeFunctionData('transferOwnership(address)', [
+            ownerC,
+          ]),
+        );
+        await sendTxs(txs);
+
+        expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
+        expect(await membersOf(initialHookAddress)).to.deep.equal(
+          membersBefore,
+        );
+        expect(
+          await pausableMemberOwnedBy(initialHookAddress, ownerC),
+        ).to.equal(memberB);
+        expect(
+          await pausableMemberOwnedBy(initialHookAddress, ownerA),
+        ).to.equal(memberA);
+        expect(await freshModule(hook, target).update(target)).to.have.length(
+          0,
+        );
+      });
+
+      it('redeploys the aggregation when two pausable members both change owner', async () => {
+        const { hook, initialHookAddress } = await createHook(
+          aggregationOf(
+            pausableMember(signerAddress),
+            pausableMember(randomAddress()),
+          ),
+        );
+
+        const target = aggregationOf(
+          pausableMember(randomAddress()),
+          pausableMember(randomAddress()),
+        );
+        await expectTxsAndUpdate(hook, target, 0);
+        testConfig = target;
+
         expect(hook.serialize().deployedHook).to.not.equal(initialHookAddress);
       });
+
+      for (const owned of [false, true]) {
+        it(`pauses and unpauses the pausable member that the signer ${owned ? 'owns' : 'does not own'}`, async () => {
+          const ownerX = randomAddress();
+          const ownerOfChanged = owned ? signerAddress : ownerX;
+          const ownerOfOther = owned ? ownerX : signerAddress;
+          const { hook, initialHookAddress } = await createHook(
+            aggregationOf(
+              { type: HookType.MAILBOX_DEFAULT },
+              pausableMember(ownerOfChanged),
+              pausableMember(ownerOfOther),
+            ),
+          );
+          const changed = await pausableMemberOwnedBy(
+            initialHookAddress,
+            ownerOfChanged,
+          );
+          const other = await pausableMemberOwnedBy(
+            initialHookAddress,
+            ownerOfOther,
+          );
+          const pausableInterface = PausableHook__factory.createInterface();
+
+          const pauseTxs = await hook.update(
+            aggregationOf(
+              pausableMember(ownerOfOther),
+              { type: HookType.MAILBOX_DEFAULT },
+              pausableMember(ownerOfChanged, true),
+            ),
+          );
+          expect(pauseTxs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
+            {
+              to: changed,
+              data: pausableInterface.encodeFunctionData('pause'),
+            },
+          ]);
+          expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
+          if (!owned) return;
+
+          await sendTxs(pauseTxs);
+          expect(await pausedOf(changed)).to.be.true;
+          expect(await pausedOf(other)).to.be.false;
+
+          const unpaused = aggregationOf(
+            { type: HookType.MAILBOX_DEFAULT },
+            pausableMember(ownerOfChanged),
+            pausableMember(ownerOfOther),
+          );
+          // a module that has not read the members before they were paused
+          const unpauseTxs = await freshModule(hook, unpaused).update(unpaused);
+          expect(
+            unpauseTxs.map(({ to, data }) => ({ to, data })),
+          ).to.deep.equal([
+            {
+              to: changed,
+              data: pausableInterface.encodeFunctionData('unpause'),
+            },
+          ]);
+          await sendTxs(unpauseTxs);
+          expect(await pausedOf(changed)).to.be.false;
+          expect(await pausedOf(other)).to.be.false;
+          expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
+        });
+      }
+
+      interface DuplicateMemberCase {
+        type: HookType;
+        member: () => Exclude<HookConfig, Address>;
+        // whether an owner change of one of the members is applied in place
+        owned: boolean;
+      }
+
+      const duplicateMemberCases: DuplicateMemberCase[] = [
+        {
+          type: HookType.INTERCHAIN_GAS_PAYMASTER,
+          member: () => {
+            const config = randomHookConfig(
+              0,
+              1,
+              HookType.INTERCHAIN_GAS_PAYMASTER,
+            );
+            assert(typeof config !== 'string', 'Expected an IGP config');
+            return config;
+          },
+          owned: true,
+        },
+        {
+          type: HookType.PROTOCOL_FEE,
+          member: () => {
+            const config = randomHookConfig(0, 1, HookType.PROTOCOL_FEE);
+            assert(
+              typeof config !== 'string',
+              'Expected a protocol fee config',
+            );
+            return config;
+          },
+          owned: true,
+        },
+        {
+          type: HookType.RATE_LIMITED,
+          member: () => rateLimitedMember(randomAddress()),
+          owned: true,
+        },
+        {
+          type: HookType.MERKLE_TREE,
+          member: () => ({ type: HookType.MERKLE_TREE }),
+          owned: false,
+        },
+        {
+          type: HookType.ROUTING,
+          member: () => ({
+            type: HookType.ROUTING,
+            owner: randomAddress(),
+            domains: { [TestChainName.test1]: { type: HookType.MERKLE_TREE } },
+          }),
+          owned: true,
+        },
+        {
+          type: HookType.FALLBACK_ROUTING,
+          member: () => ({
+            type: HookType.FALLBACK_ROUTING,
+            owner: randomAddress(),
+            fallback: { type: HookType.MERKLE_TREE },
+            domains: { [TestChainName.test1]: { type: HookType.MERKLE_TREE } },
+          }),
+          owned: true,
+        },
+      ];
+
+      for (const c of duplicateMemberCases) {
+        it(`keeps an aggregation with two ${c.type} members in either order${c.owned ? ' and transfers the ownership of one in place' : ''}`, async () => {
+          const first = c.member();
+          const second = c.member();
+          const { hook, initialHookAddress } = await createHook(
+            aggregationOf({ type: HookType.MAILBOX_DEFAULT }, first, second),
+          );
+          const membersBefore = await membersOf(initialHookAddress);
+
+          await expectTxsAndUpdate(
+            hook,
+            aggregationOf({ type: HookType.MAILBOX_DEFAULT }, first, second),
+            0,
+          );
+          await expectTxsAndUpdate(
+            hook,
+            aggregationOf(second, first, { type: HookType.MAILBOX_DEFAULT }),
+            0,
+          );
+          expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
+
+          if (c.owned) {
+            const changed: Exclude<HookConfig, Address> = deepCopy(second);
+            assert(
+              'owner' in changed && typeof changed.owner === 'string',
+              `Expected an owned ${c.type} member`,
+            );
+            const changedMember = await memberOwnedBy(
+              initialHookAddress,
+              c.type,
+              changed.owner,
+            );
+            const newOwner = randomAddress();
+            changed.owner = newOwner;
+            const txs = await hook.update(
+              aggregationOf({ type: HookType.MAILBOX_DEFAULT }, first, changed),
+            );
+            expect(txs.map(({ to, data }) => ({ to, data }))).to.deep.equal([
+              {
+                to: changedMember,
+                data: ownableInterface.encodeFunctionData(
+                  'transferOwnership(address)',
+                  [newOwner],
+                ),
+              },
+            ]);
+            expect(hook.serialize().deployedHook).to.equal(initialHookAddress);
+          }
+          expect(await membersOf(initialHookAddress)).to.deep.equal(
+            membersBefore,
+          );
+        });
+      }
 
       it('keeps a member given as the address of a deployed member', async () => {
         const newOwner = randomAddress();
@@ -3056,8 +3349,6 @@ describe('EvmHookModule', async () => {
             pausableMember(randomAddress()),
             pausableMember(randomAddress()),
           );
-          // members of the same type cannot be told apart, so the nested
-          // aggregation can only be kept as a whole
           const config = aggregationOf(
             nestedConfig,
             rateLimitedMember(signerAddress),
@@ -3069,14 +3360,9 @@ describe('EvmHookModule', async () => {
             HookType.AGGREGATION,
           );
           const nestedHooks = await hooksOf(nested);
-          // members of the same type are compared in the order of their addresses
-          const deployedNested = await new EvmHookReader(
-            multiProvider,
-            chain,
-          ).deriveHookConfig(nested);
 
           const txs = await hook.update(
-            aggregationOf(deployedNested, rateLimitedMember(newOwner)),
+            aggregationOf(nestedConfig, rateLimitedMember(newOwner)),
           );
           expect(txs).to.have.length(1);
           await sendTxs(txs);

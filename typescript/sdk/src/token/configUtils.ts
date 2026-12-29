@@ -11,6 +11,7 @@ import {
   TransformObjectTransformer,
   addressToBytes32,
   assert,
+  canonicalConfigKey,
   deepCopy,
   intersection,
   isAddressEvm,
@@ -990,6 +991,12 @@ const sortArraysInConfigToCheck = (a: any, b: any): number => {
   if (a.type && b.type) {
     if (a.type < b.type) return -1;
     if (a.type > b.type) return 1;
+    // Members of the same type, e.g. two pausable members of an aggregation,
+    // are ordered by their content: the derived side lists them by address.
+    const aKey = canonicalConfigKey(a);
+    const bKey = canonicalConfigKey(b);
+    if (aKey < bKey) return -1;
+    if (aKey > bKey) return 1;
     return 0;
   }
 

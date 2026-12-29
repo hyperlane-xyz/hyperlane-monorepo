@@ -264,6 +264,9 @@ export function getWarpId(tokenSymbol: string, chains: string[]): string {
 
 export const TEST_TOKEN_SYMBOL = 'TST';
 
+export const WARP_APPLY_NO_UPDATES_MESSAGE =
+  'Warp config is the same as target. No updates needed.';
+
 export const DEFAULT_EVM_WARP_ID = getWarpId('ETH', [
   TEST_CHAIN_NAMES_BY_PROTOCOL.ethereum.CHAIN_NAME_2,
 ]);

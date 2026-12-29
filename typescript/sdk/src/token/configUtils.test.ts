@@ -10,8 +10,8 @@ import {
   ResolvedTokenFeeConfigInput,
   TokenFeeType,
 } from '../fee/types.js';
-import { HookType } from '../hook/types.js';
-import { IsmType } from '../ism/types.js';
+import { type HookConfig, HookType } from '../hook/types.js';
+import { type IsmConfig, IsmType } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
 import { DestinationGas, RemoteRouters } from '../router/types.js';
 import { test1, test2, test3 } from '../consts/testChains.js';
@@ -651,6 +651,85 @@ describe('configUtils', () => {
       expect(
         announced.xERC20?.extraBridges?.map(({ lockbox }) => lockbox),
       ).to.eql([LOWER_A, LOWER_B]);
+    });
+
+    it('orders same-type aggregation members by their content', () => {
+      const OWNER_A = '0x1111111111111111111111111111111111111111';
+      const OWNER_B = '0x2222222222222222222222222222222222222222';
+      const config = (
+        modules: IsmConfig[],
+        hooks: HookConfig[],
+      ): HypTokenRouterConfig => ({
+        type: TokenType.synthetic,
+        mailbox: ADDRESS,
+        owner: ADDRESS,
+        interchainSecurityModule: {
+          type: IsmType.AGGREGATION,
+          threshold: modules.length,
+          modules,
+        },
+        hook: { type: HookType.AGGREGATION, hooks },
+      });
+
+      // As the reader reports them, ordered by member address.
+      const derived = transformConfigToCheck(
+        config(
+          [
+            {
+              type: IsmType.PAUSABLE,
+              owner: OWNER_B,
+              paused: false,
+              address: '0x000000000000000000000000000000000000000a',
+            },
+            {
+              type: IsmType.PAUSABLE,
+              owner: OWNER_A,
+              paused: false,
+              address: '0x000000000000000000000000000000000000000b',
+            },
+          ],
+          [
+            {
+              type: HookType.PAUSABLE,
+              owner: OWNER_B,
+              paused: false,
+              address: '0x000000000000000000000000000000000000000c',
+            },
+            {
+              type: HookType.PAUSABLE,
+              owner: OWNER_A,
+              paused: false,
+              address: '0x000000000000000000000000000000000000000d',
+            },
+          ],
+        ),
+      );
+      const declared = transformConfigToCheck(
+        config(
+          [
+            { type: IsmType.PAUSABLE, owner: OWNER_A, paused: false },
+            { type: IsmType.PAUSABLE, owner: OWNER_B, paused: false },
+          ],
+          [
+            { type: HookType.PAUSABLE, owner: OWNER_A, paused: false },
+            { type: HookType.PAUSABLE, owner: OWNER_B, paused: false },
+          ],
+        ),
+      );
+
+      expect(derived).to.eql(declared);
+      const ism = declared.interchainSecurityModule;
+      assert(
+        typeof ism === 'object' && ism.type === IsmType.AGGREGATION,
+        'Expected an aggregation ISM',
+      );
+      expect(
+        ism.modules.map((module) =>
+          typeof module === 'object' && 'owner' in module
+            ? module.owner
+            : undefined,
+        ),
+      ).to.eql([OWNER_A, OWNER_B]);
     });
 
     it('normalizes plain number scale to {numerator, denominator} bigint', () => {
