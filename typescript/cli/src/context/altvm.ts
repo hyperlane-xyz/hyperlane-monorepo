@@ -11,6 +11,7 @@ import {
   type AnnotatedTx,
   type TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
+import { isHttpSignerUrl } from '@hyperlane-xyz/sdk';
 import { assert, ProtocolType } from '@hyperlane-xyz/utils';
 import { SealevelSigner } from '@hyperlane-xyz/sealevel-sdk';
 
@@ -57,6 +58,9 @@ async function loadPrivateKey(
       if (rawConfig.privateKey) {
         return rawConfig.privateKey;
       }
+      if (rawConfig.signerUrl) {
+        return rawConfig.signerUrl;
+      }
       strategyRequiresKey = protocol !== ProtocolType.Starknet;
     } else {
       unsupportedSubmitterType = rawConfig.type;
@@ -95,6 +99,32 @@ async function loadPrivateKey(
   return fallbackKey;
 }
 
+/**
+ * The signer source a chain is configured with, without prompting: its
+ * strategy jsonRpc privateKey or signerUrl, then its protocol's --key, as
+ * loadPrivateKey resolves them.
+ */
+function getConfiguredSignerSource(
+  keyByProtocol: SignerKeyProtocolMap,
+  strategyConfig: Partial<ExtendedChainSubmissionStrategy>,
+  protocol: ProtocolType,
+  chain: string,
+): string | undefined {
+  const submitter = strategyConfig[chain]?.submitter;
+  if (submitter?.type === JSON_RPC_SUBMITTER_TYPE) {
+    if (submitter.privateKey) return submitter.privateKey;
+    if (submitter.signerUrl) return submitter.signerUrl;
+  }
+  return keyByProtocol[protocol] || undefined;
+}
+
+function assertHttpSigningSupported(protocol: ProtocolType): void {
+  assert(
+    protocol === ProtocolType.Sealevel,
+    `HTTP signing is not supported for ${protocol} chains`,
+  );
+}
+
 async function loadAccountAddress(
   strategyConfig: Partial<ExtendedChainSubmissionStrategy>,
   protocol: ProtocolType,
@@ -118,12 +148,74 @@ async function loadAccountAddress(
   return accountAddress;
 }
 
-type AltVmProtocolRegistry = {
+export type AltVmProtocolRegistry = {
   getProtocolProvider: (
     protocol: ProtocolType,
   ) => Pick<ProtocolProvider, 'createSigner'>;
   hasProtocol: (protocol: ProtocolType) => boolean;
 };
+
+function redactKey(text: string, key: string): string {
+  const unprefixedKey = key.replace(/^0x/i, '');
+  if (!unprefixedKey) return text;
+  const escapedKey = unprefixedKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(escapedKey, 'gi'), '[REDACTED]');
+}
+
+/**
+ * Creates the AltVM signer of a chain from a private key or an HTTP signer
+ * source. `httpClients` is shared across calls so an HTTP signer URL keeps a
+ * single client.
+ */
+export async function createAltVmSignerFromKey({
+  metadata,
+  key,
+  accountAddress,
+  httpClients,
+  protocolRegistry = { getProtocolProvider, hasProtocol },
+}: {
+  metadata: ChainMetadataForAltVM;
+  key: string;
+  accountAddress?: string;
+  httpClients: Map<string, HttpSignerClient>;
+  protocolRegistry?: AltVmProtocolRegistry;
+}): Promise<AltVM.ISigner<AnnotatedTx, TxReceipt>> {
+  const source = parseSignerSource(key);
+  switch (source.type) {
+    case SignerSourceType.HTTP: {
+      assertHttpSigningSupported(metadata.protocol);
+      const cacheKey = source.url.href;
+      const client =
+        httpClients.get(cacheKey) ?? new HttpSignerClient(source.url);
+      httpClients.set(cacheKey, client);
+      const remoteSigner = await HttpRemoteKitSigner.create(
+        metadata.name,
+        source.expectedAddress,
+        client,
+      );
+      return SealevelSigner.connectWithSigner(metadata, remoteSigner);
+    }
+    case SignerSourceType.PRIVATE_KEY:
+      try {
+        return await protocolRegistry
+          .getProtocolProvider(metadata.protocol)
+          .createSigner(metadata, {
+            privateKey: source.privateKey,
+            accountAddress,
+          });
+      } catch (error: unknown) {
+        // The protocol SDKs may quote an invalid key in their errors.
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `Failed to create the ${metadata.protocol} signer of chain ${metadata.name} from its private key: ${redactKey(message, source.privateKey)}`,
+        );
+      }
+    default: {
+      const _exhaustive: never = source;
+      throw new Error(`Unhandled signer source: ${String(_exhaustive)}`);
+    }
+  }
+}
 
 export async function createAltVMSigners(
   metadataManager: ChainMetadataManagerLike,
@@ -146,6 +238,18 @@ export async function createAltVMSigners(
       continue;
     }
 
+    // Rejected before any prompt, so the user is not asked for an account
+    // address that cannot be used.
+    const configuredSource = getConfiguredSignerSource(
+      keyByProtocol,
+      strategyConfig,
+      metadata.protocol,
+      chain,
+    );
+    if (configuredSource && isHttpSignerUrl(configuredSource)) {
+      assertHttpSigningSupported(metadata.protocol);
+    }
+
     const accountAddress = await loadAccountAddress(
       strategyConfig,
       metadata.protocol,
@@ -159,41 +263,13 @@ export async function createAltVMSigners(
       chain,
     );
 
-    const source = parseSignerSource(key);
-    switch (source.type) {
-      case SignerSourceType.HTTP: {
-        assert(
-          metadata.protocol === ProtocolType.Sealevel,
-          `HTTP signing is not supported for ${metadata.protocol} chains`,
-        );
-        const cacheKey = source.url.href;
-        const client =
-          httpClients.get(cacheKey) ?? new HttpSignerClient(source.url);
-        httpClients.set(cacheKey, client);
-        const remoteSigner = await HttpRemoteKitSigner.create(
-          chain,
-          source.expectedAddress,
-          client,
-        );
-        signers[chain] = await SealevelSigner.connectWithSigner(
-          metadata,
-          remoteSigner,
-        );
-        break;
-      }
-      case SignerSourceType.PRIVATE_KEY:
-        signers[chain] = await protocolRegistry
-          .getProtocolProvider(metadata.protocol)
-          .createSigner(metadata, {
-            privateKey: source.privateKey,
-            accountAddress,
-          });
-        break;
-      default: {
-        const _exhaustive: never = source;
-        throw new Error(`Unhandled signer source: ${String(_exhaustive)}`);
-      }
-    }
+    signers[chain] = await createAltVmSignerFromKey({
+      metadata,
+      key,
+      accountAddress,
+      httpClients,
+      protocolRegistry,
+    });
   }
 
   return signers;

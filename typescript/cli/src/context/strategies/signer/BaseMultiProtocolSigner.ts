@@ -32,13 +32,18 @@ export abstract class BaseMultiProtocolSigner implements IMultiProtocolSigner {
 
   abstract getSigner(config: SignerConfig): Promise<TypedSigner>;
 
+  /**
+   * The signer source of a config: its privateKey or signerUrl, the private
+   * key or signer URL prompted for an earlier chain, or a prompted one.
+   */
   protected async getPrivateKey(
     config: SignerConfig,
   ): Promise<{ privateKey: string; address?: Address }> {
     let privateKey: string;
     let address: Address | undefined;
-    if (config.privateKey) {
-      privateKey = config.privateKey;
+    const configSource = config.privateKey ?? config.signerUrl;
+    if (configSource) {
+      privateKey = configSource;
       address = config.userAddress;
     } else if (this.defaultProtocolConfig?.privateKey) {
       privateKey = this.defaultProtocolConfig.privateKey;

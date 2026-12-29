@@ -3,14 +3,12 @@ import { Wallet, ethers } from 'ethers';
 import { rmSync } from 'node:fs';
 import { $ } from 'zx';
 
-import {
-  HttpServer,
-  type TransactionSignerBackend,
-} from '@hyperlane-xyz/http-registry-server';
+import { HttpServer } from '@hyperlane-xyz/http-registry-server';
 import { FileSystemRegistry } from '@hyperlane-xyz/registry/fs';
 import { ProtocolType, assert } from '@hyperlane-xyz/utils';
 
 import { writeYamlOrJson } from '../../utils/files.js';
+import { LocalWalletSignerBackend } from '../helpers/http-signer-backends.js';
 import { localTestRunCmdPrefix } from './commands/helpers.js';
 
 import {
@@ -22,41 +20,6 @@ import {
 } from './consts.js';
 
 const TOKEN = 'ab'.repeat(32);
-
-class LocalWalletSignerBackend implements TransactionSignerBackend {
-  constructor(private readonly wallet: Wallet) {}
-
-  async getAccount() {
-    return { address: this.wallet.address, curve: 'secp256k1' as const };
-  }
-
-  async healthCheck(): Promise<void> {}
-
-  async signTransaction(
-    protocol: ProtocolType,
-    unsignedTransaction: Uint8Array,
-  ) {
-    assert(protocol === ProtocolType.Ethereum, 'Expected Ethereum transaction');
-    const parsed = ethers.utils.parseTransaction(unsignedTransaction);
-    const transaction: ethers.providers.TransactionRequest = {
-      type: parsed.type ?? undefined,
-      chainId: parsed.chainId,
-      nonce: parsed.nonce,
-      gasLimit: parsed.gasLimit,
-      gasPrice: parsed.gasPrice,
-      maxFeePerGas: parsed.maxFeePerGas,
-      maxPriorityFeePerGas: parsed.maxPriorityFeePerGas,
-      to: parsed.to ?? undefined,
-      value: parsed.value,
-      data: parsed.data,
-      accessList: parsed.accessList,
-    };
-    const signedTransaction = await this.wallet.signTransaction(transaction);
-    return {
-      signedTransaction: ethers.utils.arrayify(signedTransaction),
-    };
-  }
-}
 
 describe('HTTP signer Anvil e2e', function () {
   this.timeout(DEFAULT_E2E_TEST_TIMEOUT);

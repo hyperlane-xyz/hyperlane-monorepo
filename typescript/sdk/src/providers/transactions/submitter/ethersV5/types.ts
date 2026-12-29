@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { Address, isAddress } from '@hyperlane-xyz/utils';
+import { Address, isAddress, isNullish } from '@hyperlane-xyz/utils';
 
 import {
   ZBigNumberish,
@@ -11,6 +11,11 @@ import {
 import { ChainName } from '../../../../types.js';
 import { isCompliant } from '../../../../utils/schemas.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
+import {
+  ZHttpSignerUrl,
+  ZJsonRpcPrivateKey,
+  bothSignerSettingsMessage,
+} from '../httpSignerUrl.js';
 
 export const EV5GnosisSafeTxSubmitterPropsSchema = z.object({
   chain: ZChainName,
@@ -35,7 +40,9 @@ export const EV5JsonRpcTxSubmitterPropsSchema = z.object({
   chain: ZChainName,
   userAddress: ZHash.optional(),
   accountAddress: ZHash.optional(),
-  privateKey: ZHash.optional(),
+  privateKey: ZJsonRpcPrivateKey.optional(),
+  /** An HTTP signer URL to sign with instead of a privateKey. */
+  signerUrl: ZHttpSignerUrl.optional(),
   extraParams: z.record(z.string(), z.string()).optional(),
 });
 
@@ -48,7 +55,7 @@ export const isJsonRpcSubmitterConfig = isCompliant(
 );
 
 export const EV5ImpersonatedAccountTxSubmitterPropsSchema =
-  EV5JsonRpcTxSubmitterPropsSchema.extend({
+  EV5JsonRpcTxSubmitterPropsSchema.omit({ signerUrl: true }).extend({
     userAddress: ZHash,
   });
 
@@ -56,10 +63,20 @@ export type EV5ImpersonatedAccountTxSubmitterProps = z.infer<
   typeof EV5ImpersonatedAccountTxSubmitterPropsSchema
 >;
 
-const EvmJsonRpcSubmitterMetadataSchema = z.object({
-  type: z.literal(TxSubmitterType.JSON_RPC),
-  ...EV5JsonRpcTxSubmitterPropsSchema.shape,
-});
+const EvmJsonRpcSubmitterMetadataSchema = z
+  .object({
+    type: z.literal(TxSubmitterType.JSON_RPC),
+    ...EV5JsonRpcTxSubmitterPropsSchema.shape,
+  })
+  .superRefine(({ chain, privateKey, signerUrl }, ctx) => {
+    if (!isNullish(privateKey) && !isNullish(signerUrl)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: bothSignerSettingsMessage(chain),
+        path: ['signerUrl'],
+      });
+    }
+  });
 
 const EvmImpersonatedAccountSubmitterMetadataSchema = z.object({
   type: z.literal(TxSubmitterType.IMPERSONATED_ACCOUNT),

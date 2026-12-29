@@ -59,8 +59,20 @@ import {
   WormholeConsistencyType,
   contractDouble,
   testChainMetadata,
+  testCosmosChain,
 } from '@hyperlane-xyz/sdk';
 
+import {
+  AltVMJsonRpcSubmitter,
+  loadProtocolProviders,
+} from '@hyperlane-xyz/deploy-sdk';
+import { type AltVM } from '@hyperlane-xyz/provider-sdk';
+import {
+  type AnnotatedTx,
+  type TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
+
+import { HttpSignerClient } from '../context/strategies/signer/HttpSignerClient.js';
 import { type WriteCommandContext } from '../context/types.js';
 import { EV5FileSubmitter } from '../submitters/EV5FileSubmitter.js';
 import { writeCombinedBundles } from '../submitters/results.js';
@@ -2241,6 +2253,111 @@ describe('getSubmitterByStrategy', () => {
   });
 });
 
+describe('getSubmitterByStrategy on an AltVM chain', () => {
+  const STARKNET_CHAIN = 'starknettest';
+  const STARKNET_KEY = `0x${'0'.repeat(63)}1`;
+  const CHAIN_SIGNER_ACCOUNT =
+    '0x049d36570d4e46f48e99674bd3fcc84644ddd6b96f7c741b1562b82f9e004dc7';
+  const SENDER_ACCOUNT =
+    '0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d';
+  const chainMetadata = {
+    ...testChainMetadata,
+    [STARKNET_CHAIN]: {
+      chainId: '0x534e5f5345504f4c4941',
+      domainId: 5854809,
+      name: STARKNET_CHAIN,
+      protocol: ProtocolType.Starknet,
+      rpcUrls: [{ http: 'http://127.0.0.1:5050' }],
+    },
+  };
+
+  let directory: string;
+  let context: WriteCommandContext;
+  let chainSigner: AltVM.ISigner<AnnotatedTx, TxReceipt>;
+  let submittingSigners: string[];
+
+  before(async () => {
+    await loadProtocolProviders(new Set([ProtocolType.Starknet]));
+  });
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-altvm-'));
+    const stubSigner = { getSignerAddress: () => CHAIN_SIGNER_ACCOUNT };
+    // CAST: test double implementing only the signer method under test.
+    chainSigner = stubSigner as unknown as AltVM.ISigner<
+      AnnotatedTx,
+      TxReceipt
+    >;
+    context = {
+      altVmSigners: { [STARKNET_CHAIN]: chainSigner },
+      altVmProviders: {},
+      chainMetadata,
+      key: {},
+      multiProtocolProvider: new MultiProtocolProvider(chainMetadata),
+      multiProvider: new MultiProvider(chainMetadata),
+      registry: new PartialRegistry({ chainMetadata }),
+      signer: Wallet.createRandom(),
+      skipConfirmation: true,
+      supportedProtocols: [ProtocolType.Starknet],
+    };
+    submittingSigners = [];
+    sinon
+      .stub(AltVMJsonRpcSubmitter.prototype, 'submit')
+      .callsFake(async function (this: AltVMJsonRpcSubmitter) {
+        submittingSigners.push(this.signer.getSignerAddress());
+        return [];
+      });
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function submitThroughStrategy(
+    submitter: Record<string, unknown>,
+  ): Promise<void> {
+    const strategyUrl = path.join(directory, 'strategy.yaml');
+    writeYamlOrJson(strategyUrl, { [STARKNET_CHAIN]: { submitter } });
+    const { submitter: builder } = await getSubmitterByStrategy({
+      chain: STARKNET_CHAIN,
+      context,
+      strategyUrl,
+    });
+    await builder.submit({
+      chain: STARKNET_CHAIN,
+      sender: SENDER_ACCOUNT,
+      transaction: { contractAddress: SENDER_ACCOUNT, entrypoint: 'noop' },
+    });
+  }
+
+  it('signs a top-level jsonRpc submitter with a privateKey with the chain signer created from it', async () => {
+    await submitThroughStrategy({
+      type: TxSubmitterType.JSON_RPC,
+      privateKey: STARKNET_KEY,
+      accountAddress: CHAIN_SIGNER_ACCOUNT,
+    });
+
+    expect(submittingSigners).to.deep.equal([CHAIN_SIGNER_ACCOUNT]);
+  });
+
+  it('signs a jsonRpc child with a privateKey with a signer of its userAddress account', async () => {
+    await submitThroughStrategy({
+      type: TxSubmitterType.ROUTING_SENDER,
+      submitters: {
+        [SENDER_ACCOUNT]: {
+          type: TxSubmitterType.JSON_RPC,
+          privateKey: STARKNET_KEY,
+          userAddress: SENDER_ACCOUNT,
+        },
+      },
+      fallbackSubmitter: { type: TxSubmitterType.JSON_RPC },
+    });
+
+    expect(submittingSigners).to.deep.equal([SENDER_ACCOUNT]);
+  });
+});
+
 describe('the Safe bundle of each submitter topology', () => {
   const ORIGIN = TestChainName.test1;
   const DESTINATION = TestChainName.test2;
@@ -2308,6 +2425,7 @@ describe('the Safe bundle of each submitter topology', () => {
   let context: WriteCommandContext;
   let safeProposals: SafeProposal[];
   let jsonRpcSubmissions: JsonRpcSubmission[];
+  let jsonRpcSigners: (string | undefined)[];
   let icaInnerCalls: Call[][];
 
   function toCalls(txs: EV5TransactionWithMetadata[]): Call[] {
@@ -2434,6 +2552,7 @@ describe('the Safe bundle of each submitter topology', () => {
         });
       });
     jsonRpcSubmissions = [];
+    jsonRpcSigners = [];
     sinon
       .stub(EV5JsonRpcTxSubmitter.prototype, 'submit')
       .callsFake(async function (
@@ -2441,6 +2560,7 @@ describe('the Safe bundle of each submitter topology', () => {
         ...txs: EV5TransactionWithMetadata[]
       ) {
         jsonRpcSubmissions.push({ chain: this.props.chain, txs: toCalls(txs) });
+        jsonRpcSigners.push(await this.signer?.getAddress());
         return [];
       });
     sinon
@@ -2678,6 +2798,85 @@ describe('the Safe bundle of each submitter topology', () => {
     });
   }
 
+  describe('a jsonRpc submitter with a privateKey', () => {
+    // Deterministic hardhat/anvil account 1.
+    const KEY =
+      '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+    const KEY_ADDRESS = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
+    const keyedJsonRpc = {
+      type: TxSubmitterType.JSON_RPC,
+      chain: ORIGIN,
+      privateKey: KEY,
+    };
+
+    interface KeyedCase {
+      name: string;
+      chain: string;
+      submitter: unknown;
+    }
+
+    const keyedCases: KeyedCase[] = [
+      { name: 'at the top level', chain: ORIGIN, submitter: keyedJsonRpc },
+      {
+        name: 'as the internal submitter of an ICA',
+        chain: DESTINATION,
+        submitter: icaWith(ICA_OWNER, keyedJsonRpc),
+      },
+      {
+        name: 'as the proposer of a timelock',
+        chain: ORIGIN,
+        submitter: {
+          type: TxSubmitterType.TIMELOCK_CONTROLLER,
+          chain: ORIGIN,
+          timelockAddress: TIMELOCK,
+          proposerSubmitter: keyedJsonRpc,
+        },
+      },
+      {
+        name: 'as the proposer of an AccessManager',
+        chain: ORIGIN,
+        submitter: accessManagerWith(keyedJsonRpc),
+      },
+      {
+        name: 'as the proposer of the AccessManager of an ICA',
+        chain: DESTINATION,
+        submitter: icaWith(ACCESS_MANAGER, accessManagerWith(keyedJsonRpc)),
+      },
+      {
+        name: 'as the fallback of a routingSender',
+        chain: ORIGIN,
+        submitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          chain: ORIGIN,
+          submitters: {},
+          fallbackSubmitter: keyedJsonRpc,
+        },
+      },
+    ];
+
+    for (const { name, chain, submitter } of keyedCases) {
+      it(`signs with its privateKey ${name}`, async () => {
+        const strategyUrl = path.join(directory, 'strategy.yaml');
+        writeYamlOrJson(strategyUrl, { [chain]: { submitter } });
+
+        await submitAndBundle(chain, strategyUrl);
+
+        expect(jsonRpcSigners).to.deep.equal([KEY_ADDRESS]);
+      });
+    }
+
+    it('signs with the chain signer without a privateKey', async () => {
+      const strategyUrl = path.join(directory, 'strategy.yaml');
+      writeYamlOrJson(strategyUrl, {
+        [DESTINATION]: { submitter: icaWith(ICA_OWNER, jsonRpc) },
+      });
+
+      await submitAndBundle(DESTINATION, strategyUrl);
+
+      expect(jsonRpcSigners).to.deep.equal([undefined]);
+    });
+  });
+
   it('writes no Safe bundle for a missing submitter', async () => {
     const bundles = await submitAndBundle(ORIGIN);
 
@@ -2694,6 +2893,17 @@ describe('routingSender warp apply submission', () => {
   const CHAIN = TestChainName.test1;
   const OWNER_A = '0x7232Ad76d905ae9D8D00379359DDa744a7A21C46';
   const OWNER_B = '0x32e02dDB233958834fcB5E93b11E254F8D1EAd1b';
+  // Deterministic hardhat/anvil accounts 1 and 2.
+  const KEY_1 =
+    '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+  const KEY_1_ADDRESS = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
+  const KEY_2 =
+    '0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a';
+  const KEY_2_ADDRESS = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
+
+  function keyedJsonRpc(privateKey: string) {
+    return { type: TxSubmitterType.JSON_RPC, privateKey };
+  }
 
   type SubmitParams = Parameters<typeof runWarpRouteApply>[0];
 
@@ -2748,6 +2958,23 @@ describe('routingSender warp apply submission', () => {
     const fileChild = {
       type: CustomTxSubmitterType.FILE,
       filepath: './a.json',
+    };
+    // The route's token on CHAIN, so that CHAIN is not extended by the apply.
+    const deployedToken: WarpCoreConfig['tokens'][number] = {
+      chainName: CHAIN,
+      standard: TokenStandard.EvmHypNative,
+      decimals: 18,
+      symbol: 'ETH',
+      name: 'Ether',
+      addressOrDenom: '0x3333333333333333333333333333333333333333',
+    };
+    const duplicateRouting = {
+      type: TxSubmitterType.ROUTING_SENDER,
+      submitters: {
+        [OWNER_A]: fileChild,
+        [OWNER_A.toLowerCase()]: fileChild,
+      },
+      fallbackSubmitter: fileChild,
     };
 
     interface StrategyCase {
@@ -2806,7 +3033,12 @@ describe('routingSender warp apply submission', () => {
           [CHAIN]: entry(),
         });
         const check = () =>
-          assertValidRoutingSenderStrategy(multiProvider, strategy, [CHAIN]);
+          assertValidRoutingSenderStrategy(
+            multiProvider,
+            strategy,
+            [CHAIN],
+            [],
+          );
 
         if (expectedError) {
           expect(check).to.throw(expectedError);
@@ -2815,6 +3047,262 @@ describe('routingSender warp apply submission', () => {
         }
       });
     }
+
+    it('ignores the main routingSender submitter of an extended chain, which submits through the deployer', () => {
+      const strategy = ExtendedChainSubmissionStrategySchema.parse({
+        [CHAIN]: { submitter: duplicateRouting },
+      });
+
+      expect(() =>
+        assertValidRoutingSenderStrategy(
+          multiProvider,
+          strategy,
+          [CHAIN],
+          [CHAIN],
+        ),
+      ).to.not.throw();
+    });
+
+    it('checks the routingSender feeSubmitter of an extended chain', () => {
+      const strategy = ExtendedChainSubmissionStrategySchema.parse({
+        [CHAIN]: {
+          submitter: { type: TxSubmitterType.JSON_RPC },
+          feeSubmitter: duplicateRouting,
+        },
+      });
+
+      expect(() =>
+        assertValidRoutingSenderStrategy(
+          multiProvider,
+          strategy,
+          [CHAIN],
+          [CHAIN],
+        ),
+      ).to.throw(
+        `routingSender submitter on ${CHAIN} has duplicate submitters for ${OWNER_A} and ${OWNER_A.toLowerCase()}`,
+      );
+    });
+
+    it('does not ask the HTTP signers of the main submitter of an extended chain before warp apply plans anything', async () => {
+      writeStrategy({
+        submitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          submitters: {
+            [OWNER_A]: {
+              type: TxSubmitterType.JSON_RPC,
+              signerUrl: `http://127.0.0.1:1/#${OWNER_A}`,
+            },
+          },
+          fallbackSubmitter: fileChild,
+        },
+      });
+      const previousToken = process.env.HYP_HTTP_SIGNER_TOKEN;
+      process.env.HYP_HTTP_SIGNER_TOKEN = 'ab'.repeat(32);
+      const getAccount = sinon.spy(HttpSignerClient.prototype, 'getAccount');
+      const planningStarted = new Error('planning started');
+      sinon
+        .stub(params.context.registry, 'getAddresses')
+        .rejects(planningStarted);
+
+      try {
+        await expect(
+          runWarpRouteApply({
+            context: params.context,
+            strategyUrl: params.strategyUrl,
+            receiptsDir: params.receiptsDir,
+            warpCoreConfig: { tokens: [] },
+            warpDeployConfig: {
+              [CHAIN]: {
+                mailbox: '0x2222222222222222222222222222222222222222',
+                owner: OWNER_A,
+                type: TokenType.native,
+              },
+            },
+          }),
+        ).to.be.rejectedWith(planningStarted.message);
+      } finally {
+        if (previousToken === undefined) {
+          delete process.env.HYP_HTTP_SIGNER_TOKEN;
+        } else {
+          process.env.HYP_HTTP_SIGNER_TOKEN = previousToken;
+        }
+      }
+      expect(getAccount.called).to.equal(false);
+    });
+
+    describe('the jsonRpc submitter an extended chain deployer is built from', () => {
+      const previousToken = process.env.HYP_HTTP_SIGNER_TOKEN;
+
+      beforeEach(() => {
+        process.env.HYP_HTTP_SIGNER_TOKEN = 'ab'.repeat(32);
+      });
+
+      afterEach(() => {
+        if (previousToken === undefined) {
+          delete process.env.HYP_HTTP_SIGNER_TOKEN;
+        } else {
+          process.env.HYP_HTTP_SIGNER_TOKEN = previousToken;
+        }
+      });
+
+      interface DeployerCase {
+        name: string;
+        submitter: Record<string, unknown>;
+        signerServerAddress?: string;
+        expectedError: string;
+      }
+
+      const deployerCases: DeployerCase[] = [
+        {
+          name: 'a privateKey that is not the key of its userAddress',
+          submitter: {
+            type: TxSubmitterType.JSON_RPC,
+            privateKey: KEY_1,
+            userAddress: KEY_2_ADDRESS,
+          },
+          expectedError: `${TxSubmitterType.JSON_RPC} submitter on ${CHAIN} has a privateKey for ${KEY_1_ADDRESS}, but its userAddress is ${KEY_2_ADDRESS}`,
+        },
+        {
+          name: 'a signerUrl whose HTTP signer signs as another account',
+          submitter: {
+            type: TxSubmitterType.JSON_RPC,
+            signerUrl: `http://127.0.0.1:1/#${OWNER_A}`,
+          },
+          signerServerAddress: OWNER_B,
+          expectedError: `HTTP signer at http://127.0.0.1:1 signs on ${CHAIN} as ${OWNER_B}, but the signerUrl of a ${TxSubmitterType.JSON_RPC} submitter on ${CHAIN} is for ${OWNER_A}`,
+        },
+      ];
+
+      for (const {
+        name,
+        submitter,
+        signerServerAddress,
+        expectedError,
+      } of deployerCases) {
+        it(`rejects ${name} before warp apply plans or deploys anything`, async () => {
+          writeStrategy({ submitter });
+          const getAccount = sinon
+            .stub(HttpSignerClient.prototype, 'getAccount')
+            .resolves({
+              chain: CHAIN,
+              protocol: ProtocolType.Ethereum,
+              address: signerServerAddress ?? OWNER_A,
+              curve: 'secp256k1',
+            });
+          const getAddresses = sinon.spy(
+            params.context.registry,
+            'getAddresses',
+          );
+
+          await expect(
+            runWarpRouteApply({
+              context: params.context,
+              strategyUrl: params.strategyUrl,
+              receiptsDir: params.receiptsDir,
+              warpCoreConfig: { tokens: [] },
+              warpDeployConfig: {
+                [CHAIN]: {
+                  mailbox: '0x2222222222222222222222222222222222222222',
+                  owner: OWNER_A,
+                  type: TokenType.native,
+                },
+              },
+            }),
+          ).to.be.rejectedWith(expectedError);
+          expect(getAddresses.called).to.equal(false);
+          expect(getAccount.callCount).to.equal(signerServerAddress ? 1 : 0);
+        });
+      }
+    });
+
+    describe('a route chain that warp apply skips', () => {
+      const COSMOS_CHAIN = testCosmosChain.name;
+      const routeChainMetadata = {
+        [CHAIN]: testChainMetadata[CHAIN],
+        [COSMOS_CHAIN]: testCosmosChain,
+      };
+      const cosmosToken: WarpCoreConfig['tokens'][number] = {
+        chainName: COSMOS_CHAIN,
+        standard: TokenStandard.CwHypNative,
+        decimals: 6,
+        symbol: 'ATOM',
+        name: 'Atom',
+        addressOrDenom: 'testcosmos1dwnrgwsf5c9vqjxsax04pdm0mx007yrraj2dgn',
+      };
+      // A keyed deployer and an invalid routingSender, both of which the
+      // preflight would reject on a chain that apply plans.
+      const skippedChainStrategy = {
+        submitter: { type: TxSubmitterType.JSON_RPC, privateKey: KEY_1 },
+        feeSubmitter: duplicateRouting,
+      };
+
+      let routeContext: WriteCommandContext;
+
+      beforeEach(() => {
+        const routeMultiProvider = new MultiProvider(routeChainMetadata);
+        routeMultiProvider.setSharedSigner(signer);
+        routeContext = {
+          altVmSigners: {},
+          altVmProviders: {},
+          chainMetadata: routeChainMetadata,
+          key: {},
+          multiProtocolProvider: new MultiProtocolProvider(routeChainMetadata),
+          multiProvider: routeMultiProvider,
+          registry: new PartialRegistry({ chainMetadata: routeChainMetadata }),
+          signer,
+          skipConfirmation: true,
+          supportedProtocols: [ProtocolType.Ethereum],
+        };
+      });
+
+      function applyRoute(strategy: Record<string, unknown>) {
+        const strategyUrl = path.join(directory, 'route-strategy.yaml');
+        writeYamlOrJson(strategyUrl, strategy);
+        return runWarpRouteApply({
+          context: routeContext,
+          strategyUrl,
+          receiptsDir: directory,
+          warpCoreConfig: { tokens: [deployedToken, cosmosToken] },
+          warpDeployConfig: {
+            [CHAIN]: {
+              mailbox: '0x2222222222222222222222222222222222222222',
+              owner: OWNER_A,
+              type: TokenType.native,
+            },
+            [COSMOS_CHAIN]: {
+              mailbox: '0x2222222222222222222222222222222222222222',
+              owner: OWNER_A,
+              type: TokenType.native,
+            },
+          },
+        });
+      }
+
+      it('does not check its strategy, so warp apply reaches planning', async () => {
+        const planningStarted = new Error('planning started');
+        sinon
+          .stub(routeContext.registry, 'getAddresses')
+          .rejects(planningStarted);
+
+        await expect(
+          applyRoute({ [COSMOS_CHAIN]: skippedChainStrategy }),
+        ).to.be.rejectedWith(planningStarted.message);
+      });
+
+      it('still checks the strategy of the chains warp apply plans', async () => {
+        const getAddresses = sinon.spy(routeContext.registry, 'getAddresses');
+
+        await expect(
+          applyRoute({
+            [CHAIN]: { submitter: duplicateRouting },
+            [COSMOS_CHAIN]: skippedChainStrategy,
+          }),
+        ).to.be.rejectedWith(
+          `routingSender submitter on ${CHAIN} has duplicate submitters for ${OWNER_A} and ${OWNER_A.toLowerCase()}`,
+        );
+        expect(getAddresses.called).to.equal(false);
+      });
+    });
 
     it('ignores the routingSender submitters of chains outside the route', () => {
       const strategy = ExtendedChainSubmissionStrategySchema.parse({
@@ -2831,7 +3319,7 @@ describe('routingSender warp apply submission', () => {
       });
 
       expect(() =>
-        assertValidRoutingSenderStrategy(multiProvider, strategy, [CHAIN]),
+        assertValidRoutingSenderStrategy(multiProvider, strategy, [CHAIN], []),
       ).to.not.throw();
     });
 
@@ -2854,7 +3342,7 @@ describe('routingSender warp apply submission', () => {
           context: params.context,
           strategyUrl: params.strategyUrl,
           receiptsDir: params.receiptsDir,
-          warpCoreConfig: { tokens: [] },
+          warpCoreConfig: { tokens: [deployedToken] },
           warpDeployConfig: {
             [CHAIN]: {
               mailbox: '0x2222222222222222222222222222222222222222',
@@ -2865,6 +3353,39 @@ describe('routingSender warp apply submission', () => {
         }),
       ).to.be.rejectedWith(
         `routingSender submitter on ${CHAIN} has duplicate submitters for ${OWNER_A} and ${OWNER_A.toLowerCase()}`,
+      );
+      expect(getAddresses.called).to.equal(false);
+      expect(updatePhases.called).to.equal(false);
+    });
+
+    it('rejects a jsonRpc child whose privateKey is not its sender key before warp apply plans anything', async () => {
+      writeStrategy({
+        submitter: { type: TxSubmitterType.JSON_RPC },
+        feeSubmitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          submitters: { [KEY_2_ADDRESS]: keyedJsonRpc(KEY_1) },
+          fallbackSubmitter: fileChild,
+        },
+      });
+      const getAddresses = sinon.spy(params.context.registry, 'getAddresses');
+      const updatePhases = sinon.spy(EvmWarpModule.prototype, 'updatePhases');
+
+      await expect(
+        runWarpRouteApply({
+          context: params.context,
+          strategyUrl: params.strategyUrl,
+          receiptsDir: params.receiptsDir,
+          warpCoreConfig: { tokens: [] },
+          warpDeployConfig: {
+            [CHAIN]: {
+              mailbox: '0x2222222222222222222222222222222222222222',
+              owner: OWNER_A,
+              type: TokenType.native,
+            },
+          },
+        }),
+      ).to.be.rejectedWith(
+        `routingSender submitter on ${CHAIN} has a ${TxSubmitterType.JSON_RPC} submitter for ${KEY_2_ADDRESS} whose privateKey is for ${KEY_1_ADDRESS}`,
       );
       expect(getAddresses.called).to.equal(false);
       expect(updatePhases.called).to.equal(false);
@@ -2983,6 +3504,115 @@ describe('routingSender warp apply submission', () => {
         ...Array<string[]>(ROUTING_SENDER_SUBMIT_ATTEMPTS).fill(['0xbf']),
         ['0xa2'],
       ]);
+    });
+
+    describe('with jsonRpc children that have a privateKey', () => {
+      let jsonRpcBatches: string[][];
+
+      beforeEach(() => {
+        jsonRpcBatches = [];
+        sinon
+          .stub(EV5JsonRpcTxSubmitter.prototype, 'submit')
+          .callsFake(async function (
+            this: EV5JsonRpcTxSubmitter,
+            ...txs: EV5TransactionWithMetadata[]
+          ) {
+            assert(this.signer, 'Expected the submitter to have a signer');
+            jsonRpcBatches.push([
+              await this.signer.getAddress(),
+              ...txs.map(({ transaction }) => String(transaction.data)),
+            ]);
+            return [];
+          });
+      });
+
+      it('signs the buckets of the submitter and the feeSubmitter with the privateKey of their sender', async () => {
+        writeStrategy({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [KEY_1_ADDRESS]: keyedJsonRpc(KEY_1),
+              [KEY_2_ADDRESS]: keyedJsonRpc(KEY_2),
+            },
+            fallbackSubmitter: fileSubmitter('fallback'),
+          },
+          feeSubmitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: { [KEY_2_ADDRESS]: keyedJsonRpc(KEY_2) },
+            fallbackSubmitter: fileSubmitter('fee-fallback'),
+          },
+        });
+
+        await submitChainTransactions(
+          params,
+          CHAIN,
+          [tx(KEY_1_ADDRESS, '0xa1'), tx(KEY_2_ADDRESS, '0xb1')],
+          [tx(KEY_2_ADDRESS, '0xbf')],
+          [],
+          false,
+        );
+
+        expect(jsonRpcBatches).to.deep.equal([
+          [KEY_1_ADDRESS, '0xa1'],
+          [KEY_2_ADDRESS, '0xb1'],
+          [KEY_2_ADDRESS, '0xbf'],
+        ]);
+      });
+
+      it('rejects a child whose privateKey is not its sender key before submitting any bucket', async () => {
+        writeStrategy({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: {
+              [KEY_1_ADDRESS]: keyedJsonRpc(KEY_1),
+              [KEY_2_ADDRESS]: keyedJsonRpc(KEY_1),
+            },
+            fallbackSubmitter: fileSubmitter('fallback'),
+          },
+        });
+
+        await expect(
+          submitChainTransactions(
+            params,
+            CHAIN,
+            [tx(KEY_1_ADDRESS, '0xa1'), tx(KEY_2_ADDRESS, '0xb1')],
+            [],
+            [],
+            false,
+          ),
+        ).to.be.rejectedWith(
+          `routingSender submitter on ${CHAIN} has a ${TxSubmitterType.JSON_RPC} submitter for ${KEY_2_ADDRESS} whose privateKey is for ${KEY_1_ADDRESS}`,
+        );
+        expect(jsonRpcBatches).to.deep.equal([]);
+      });
+
+      it('rejects a fallback whose privateKey is not the key of its userAddress before submitting any bucket', async () => {
+        writeStrategy({
+          submitter: {
+            type: TxSubmitterType.ROUTING_SENDER,
+            submitters: { [KEY_1_ADDRESS]: keyedJsonRpc(KEY_1) },
+            fallbackSubmitter: {
+              type: TxSubmitterType.JSON_RPC,
+              privateKey: KEY_1,
+              userAddress: KEY_2_ADDRESS,
+            },
+          },
+        });
+
+        await expect(
+          submitChainTransactions(
+            params,
+            CHAIN,
+            [tx(KEY_1_ADDRESS, '0xa1'), tx(KEY_2_ADDRESS, '0xb1')],
+            [],
+            [],
+            false,
+          ),
+        ).to.be.rejectedWith(
+          `${TxSubmitterType.JSON_RPC} submitter on ${CHAIN} has a privateKey for ${KEY_1_ADDRESS}, but its userAddress is ${KEY_2_ADDRESS}`,
+        );
+        expect(jsonRpcBatches).to.deep.equal([]);
+      });
     });
 
     it('merges the fee payload of a routingSender Safe child into the bundle of its Safe', async () => {

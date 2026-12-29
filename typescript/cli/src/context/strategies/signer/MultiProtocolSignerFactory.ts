@@ -65,15 +65,33 @@ class EvmSignerStrategy extends BaseMultiProtocolSigner {
       );
     }
 
+    const wallet = createWalletWithoutLeakingKey(
+      config.chain,
+      source.privateKey,
+    );
     if (technicalStack === ChainTechnicalStack.ZkSync) {
       return new ZKSyncWallet(source.privateKey);
     }
-
     if (protocol === ProtocolType.Tron) {
       assert(rpcUrls.length > 0, `No RPC URLs for Tron chain ${config.chain}`);
       return new TronWallet(source.privateKey, rpcUrls[0].http);
     }
+    return wallet;
+  }
+}
 
-    return new Wallet(source.privateKey);
+// The errors of an invalid key quote it, so they are replaced by one that
+// names the chain only. Only the key is checked here, so that the errors of
+// the chain-specific wallets keep their own cause.
+function createWalletWithoutLeakingKey(
+  chain: string,
+  privateKey: string,
+): Wallet {
+  try {
+    return new Wallet(privateKey);
+  } catch {
+    throw new Error(
+      `Failed to create the signer of chain ${chain} from its private key`,
+    );
   }
 }

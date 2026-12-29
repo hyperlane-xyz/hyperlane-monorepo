@@ -17,7 +17,10 @@ import {
 
 import { type WriteCommandContext } from '../context/types.js';
 import { validateHookConfigForAltVM } from '../deploy/configValidation.js';
-import { getSubmitterByStrategy } from '../deploy/warp.js';
+import {
+  assertSubmitterStrategySigners,
+  getSubmitterByStrategy,
+} from '../deploy/warp.js';
 import { logCommandHeader, logGray, logGreen } from '../logger.js';
 
 import { validateAndParseHookConfig } from './config.js';
@@ -45,6 +48,10 @@ export async function runHookApply({
   logCommandHeader('Hyperlane Hook Apply');
 
   const { multiProvider, registry } = context;
+
+  // The hook may be redeployed below, so the signers of the submitter are
+  // checked before anything is deployed or sent.
+  await assertSubmitterStrategySigners({ chain, context, strategyUrl });
 
   const { hookConfig, chainAddresses } = await validateAndParseHookConfig({
     configPath,
