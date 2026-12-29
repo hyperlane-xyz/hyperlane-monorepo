@@ -15,7 +15,7 @@ import {
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import { type CosmosTransactionWithMetadata } from '../utils/types.js';
 
 import {
   type CosmosHookQueryClient,
@@ -100,7 +100,7 @@ export class CosmosMerkleTreeHookWriter
 
   async update(
     _artifact: ArtifactDeployed<MerkleTreeHookConfig, DeployedHookAddress>,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     // MerkleTreeHook has no mutable state
     return [];
   }

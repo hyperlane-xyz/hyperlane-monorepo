@@ -3,8 +3,8 @@ import { stringify as yamlStringify } from 'yaml';
 import { type CommandModule } from 'yargs';
 
 import {
-  type AnnotatedEV5Transaction,
   type ChainName,
+  type EV5TransactionWithMetadata,
   EvmXERC20Module,
   type WarpCoreConfig,
   type WarpRouteDeployConfigMailboxRequired,
@@ -92,7 +92,7 @@ const apply: CommandModuleWithWriteContext<
     });
 
     const filteredConfig = filterConfigByChain(warpDeployConfig, chains);
-    const transactions: AnnotatedEV5Transaction[] = [];
+    const transactions: EV5TransactionWithMetadata[] = [];
     const failures: ChainName[] = [];
 
     for (const chainName of Object.keys(filteredConfig)) {
@@ -248,7 +248,7 @@ function getWarpRouteAddress(
 
 async function submitTransactions(
   context: WriteCommandContext,
-  transactions: AnnotatedEV5Transaction[],
+  transactions: EV5TransactionWithMetadata[],
   strategy: string | undefined,
   receipts: string,
 ): Promise<void> {
@@ -259,11 +259,9 @@ async function submitTransactions(
     process.exit(1);
   }
 
-  const chainTransactions = groupBy(transactions, 'chainId');
+  const chainTransactions = groupBy(transactions, 'chain');
 
-  for (const [chainId, txs] of Object.entries(chainTransactions)) {
-    const chain = context.multiProvider.getChainName(chainId);
-
+  for (const [chain, txs] of Object.entries(chainTransactions)) {
     await runSubmit({
       context,
       chain,

@@ -19,7 +19,7 @@ import { fromAleoAddress, getProgramSuffix } from '../utils/helper.js';
 import {
   type AleoChainConfig,
   type AleoReceipt,
-  type AnnotatedAleoTransaction,
+  type AleoTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { getNewHookAddress } from './base.js';
@@ -173,9 +173,9 @@ export class AleoIgpHookWriter
 
   async update(
     artifact: ArtifactDeployed<IgpHookConfig, DeployedHookAddress>,
-  ): Promise<AnnotatedAleoTransaction[]> {
+  ): Promise<AleoTransactionWithMetadata[]> {
     const current = await this.read(artifact.deployed.address);
-    const transactions: AnnotatedAleoTransaction[] = [];
+    const transactions: AleoTransactionWithMetadata[] = [];
 
     // Handle destination gas config updates first
     const currentOverhead = current.config.overhead;
@@ -190,8 +190,10 @@ export class AleoIgpHookWriter
 
     for (const domainId of domainsToRemove) {
       transactions.push({
+        chain: this.chainConfig.chainName,
+        sender: current.config.owner,
         annotation: `Removing destination gas config for domain ${domainId}`,
-        ...getRemoveDestinationGasConfigTx(
+        transaction: getRemoveDestinationGasConfigTx(
           artifact.deployed.address,
           parseInt(domainId),
         ),
@@ -219,8 +221,10 @@ export class AleoIgpHookWriter
 
       if (configChanged) {
         transactions.push({
+          chain: this.chainConfig.chainName,
+          sender: current.config.owner,
           annotation: `Setting destination gas config for domain ${domainId}`,
-          ...getSetDestinationGasConfigTx(artifact.deployed.address, {
+          transaction: getSetDestinationGasConfigTx(artifact.deployed.address, {
             remoteDomainId: parseInt(domainId),
             gasOverhead: gasOverhead.toString(),
             tokenExchangeRate: oracleConfig.tokenExchangeRate,
@@ -233,8 +237,10 @@ export class AleoIgpHookWriter
     // Transfer ownership last if changed
     if (!eqAddressAleo(artifact.config.owner, current.config.owner)) {
       transactions.push({
+        chain: this.chainConfig.chainName,
+        sender: current.config.owner,
         annotation: `Setting IGP hook owner to ${artifact.config.owner}`,
-        ...getSetIgpHookOwnerTx(
+        transaction: getSetIgpHookOwnerTx(
           artifact.deployed.address,
           artifact.config.owner,
         ),

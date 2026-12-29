@@ -12,10 +12,10 @@ import type { MerkleTreeHookConfig } from '@hyperlane-xyz/provider-sdk/hook';
 
 import type { SvmSigner } from '../clients/signer.js';
 import type {
-  AnnotatedSvmTransaction,
   SvmDeployedHook,
   SvmReceipt,
   SvmRpc,
+  SvmTransactionWithMetadata,
 } from '../types.js';
 
 /**
@@ -80,7 +80,7 @@ export class SvmMerkleTreeHookWriter
 
   async update(
     _artifact: ArtifactDeployed<MerkleTreeHookConfig, SvmDeployedHook>,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     return [];
   }
 }

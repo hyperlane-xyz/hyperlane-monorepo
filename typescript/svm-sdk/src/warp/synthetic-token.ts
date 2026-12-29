@@ -43,10 +43,10 @@ import {
 import { deriveAtaPayerPda, deriveSyntheticMintPda } from '../pda.js';
 import { hasProgramBytes } from '../types.js';
 import type {
-  AnnotatedSvmTransaction,
   SvmInstruction,
   SvmReceipt,
   SvmRpc,
+  SvmTransactionWithMetadata,
 } from '../types.js';
 
 import type {
@@ -428,7 +428,7 @@ export class SvmSyntheticTokenWriter
       RawSyntheticWarpArtifactConfig,
       SvmDeployedWarpAddress
     >,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     const programId = parseAddress(artifact.deployed.address);
     const current = await this.read(programId);
 
@@ -437,11 +437,12 @@ export class SvmSyntheticTokenWriter
       `Cannot update synthetic token ${programId}: token has no owner`,
     );
 
-    const txs: AnnotatedSvmTransaction[] = [];
+    const txs: SvmTransactionWithMetadata[] = [];
 
     let upgradingToVersion: string | undefined;
     if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
+        this.chainConfig.chainName,
         programId,
         current.config.contractVersion,
         artifact.config.contractVersion,
@@ -457,6 +458,7 @@ export class SvmSyntheticTokenWriter
     }
 
     const configUpdateTxs = await computeWarpTokenUpdateInstructions(
+      this.chainConfig.chainName,
       current.config,
       artifact.config,
       programId,

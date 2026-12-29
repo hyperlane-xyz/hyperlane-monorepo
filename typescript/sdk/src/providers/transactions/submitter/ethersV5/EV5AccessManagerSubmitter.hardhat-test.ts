@@ -25,7 +25,10 @@ import { TestChainName, test1 } from '../../../../consts/testChains.js';
 import { ChainMetadata } from '../../../../metadata/chainMetadataTypes.js';
 import { deployTestAccessManager } from '../../../../test/accessManager.js';
 import { MultiProvider } from '../../../MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../../../ProviderType.js';
+import {
+  AnnotatedEV5Transaction,
+  EV5TransactionWithMetadata,
+} from '../../../ProviderType.js';
 import { TxSubmitterInterface } from '../TxSubmitterInterface.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
 import { getSubmitter } from '../submitterBuilderGetter.js';
@@ -48,11 +51,13 @@ type EvmReceipt = TransactionReceipt;
 class CapturingSubmitter implements TxSubmitterInterface<ProtocolType.Ethereum> {
   public readonly txSubmitterType: TxSubmitterType = TxSubmitterType.JSON_RPC;
   public readonly submitted: AnnotatedEV5Transaction[] = [];
+  public readonly submittedWithMetadata: EV5TransactionWithMetadata[] = [];
   public submitCalls = 0;
 
-  async submit(...txs: AnnotatedEV5Transaction[]): Promise<EvmReceipt[]> {
+  async submit(...txs: EV5TransactionWithMetadata[]): Promise<EvmReceipt[]> {
     this.submitCalls += 1;
-    this.submitted.push(...txs);
+    this.submittedWithMetadata.push(...txs);
+    this.submitted.push(...txs.map(({ transaction }) => transaction));
     return [];
   }
 }
@@ -113,27 +118,35 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
     recipient: TestRecipient,
     body: string,
     chainId: number = evmChainId,
-  ): AnnotatedEV5Transaction {
+  ): EV5TransactionWithMetadata {
     return {
-      to: recipient.address,
-      data: recipient.interface.encodeFunctionData('handle', [
-        DOMAIN_ID,
-        addressToBytes32(admin.address),
-        body,
-      ]),
-      value: VALUE,
-      chainId,
+      chain: CHAIN,
+      sender: accessManager.address,
+      transaction: {
+        to: recipient.address,
+        data: recipient.interface.encodeFunctionData('handle', [
+          DOMAIN_ID,
+          addressToBytes32(admin.address),
+          body,
+        ]),
+        value: VALUE,
+        chainId,
+      },
     };
   }
 
   function fooBarTx(
     recipient: TestRecipient,
     message: string,
-  ): AnnotatedEV5Transaction {
+  ): EV5TransactionWithMetadata {
     return {
-      to: recipient.address,
-      data: recipient.interface.encodeFunctionData('fooBar', [1, message]),
-      chainId: evmChainId,
+      chain: CHAIN,
+      sender: accessManager.address,
+      transaction: {
+        to: recipient.address,
+        data: recipient.interface.encodeFunctionData('fooBar', [1, message]),
+        chainId: evmChainId,
+      },
     };
   }
 
@@ -281,7 +294,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
       expect(decodedSchedule.name).to.equal('schedule');
       expect(eqAddress(decodedSchedule.args[0], delayedRecipient.address)).to.be
         .true;
-      expect(decodedSchedule.args[1]).to.equal(tx.data);
+      expect(decodedSchedule.args[1]).to.equal(tx.transaction.data);
       expect(decodedSchedule.args[2]).to.equal(0);
 
       expect(deferred).to.have.lengthOf(1);
@@ -294,7 +307,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
       expect(decodedExecute.name).to.equal('execute');
       expect(eqAddress(decodedExecute.args[0], delayedRecipient.address)).to.be
         .true;
-      expect(decodedExecute.args[1]).to.equal(tx.data);
+      expect(decodedExecute.args[1]).to.equal(tx.transaction.data);
 
       await expect(
         admin.sendTransaction(toTxRequest(executeTx)),
@@ -315,13 +328,17 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
         proposer,
         admin.address,
       );
-      const tx: AnnotatedEV5Transaction = {
-        to: immediateRecipient.address,
-        data: immediateRecipient.interface.encodeFunctionData(
-          'setInterchainSecurityModule',
-          [admin.address],
-        ),
-        chainId: evmChainId,
+      const tx: EV5TransactionWithMetadata = {
+        chain: CHAIN,
+        sender: accessManager.address,
+        transaction: {
+          to: immediateRecipient.address,
+          data: immediateRecipient.interface.encodeFunctionData(
+            'setInterchainSecurityModule',
+            [admin.address],
+          ),
+          chainId: evmChainId,
+        },
       };
 
       await expect(submitter.submit(tx)).to.be.rejectedWith(
@@ -348,7 +365,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           const { name, args } = decode(executeTx);
           return [name, args[1]];
         }),
-      ).to.deep.equal([['execute', tx.data]]);
+      ).to.deep.equal([['execute', tx.transaction.data]]);
 
       await increaseTime(EXECUTION_DELAY);
       await (await admin.sendTransaction(toTxRequest(deferred[0]))).wait();
@@ -380,7 +397,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           const { name, args } = decode(executeTx);
           return [name, args[1]];
         }),
-      ).to.deep.equal([['execute', tx.data]]);
+      ).to.deep.equal([['execute', tx.transaction.data]]);
 
       await expect(
         admin.sendTransaction(toTxRequest(deferred[0])),
@@ -414,15 +431,15 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           const { name, args } = decode(tx);
           return [name, args[1]];
         }),
-      ).to.deep.equal([['schedule', unscheduledTx.data]]);
+      ).to.deep.equal([['schedule', unscheduledTx.transaction.data]]);
       expect(
         deferred.map((tx) => {
           const { name, args } = decode(tx);
           return [name, args[1]];
         }),
       ).to.deep.equal([
-        ['execute', scheduledTx.data],
-        ['execute', unscheduledTx.data],
+        ['execute', scheduledTx.transaction.data],
+        ['execute', unscheduledTx.transaction.data],
       ]);
     });
 
@@ -453,20 +470,23 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           return [name, args[1]];
         }),
       ).to.deep.equal([
-        ['execute', delayedTx.data],
-        ['execute', immediateTx.data],
-        ['execute', laterImmediateTx.data],
+        ['execute', delayedTx.transaction.data],
+        ['execute', immediateTx.transaction.data],
+        ['execute', laterImmediateTx.transaction.data],
       ]);
     });
 
     it('should schedule an expired operation again', async () => {
       const tx = fooBarTx(delayedRecipient, 'expired');
       await (await getJsonRpcAccessManagerSubmitter(admin.address)).submit(tx);
-      assert(tx.to && tx.data, 'Expected tx target and data');
+      assert(
+        tx.transaction.to && tx.transaction.data,
+        'Expected tx target and data',
+      );
       const operationId = await accessManager.hashOperation(
         admin.address,
-        tx.to,
-        tx.data,
+        tx.transaction.to,
+        tx.transaction.data,
       );
       await increaseTime(EXECUTION_DELAY + (await accessManager.expiration()));
       expect(await accessManager.getSchedule(operationId)).to.equal(0);
@@ -480,7 +500,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
       );
       const decodedSchedule = decode(scheduleTx);
       expect(decodedSchedule.name).to.equal('schedule');
-      expect(decodedSchedule.args[1]).to.equal(tx.data);
+      expect(decodedSchedule.args[1]).to.equal(tx.transaction.data);
       expect(await accessManager.getSchedule(operationId)).to.be.greaterThan(0);
       expect(deferred.map((executeTx) => decode(executeTx).name)).to.deep.equal(
         ['execute'],
@@ -507,8 +527,8 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           return [name, args[1]];
         }),
       ).to.deep.equal([
-        ['schedule', txs[0].data],
-        ['schedule', txs[2].data],
+        ['schedule', txs[0].transaction.data],
+        ['schedule', txs[2].transaction.data],
       ]);
       expect(proposer.submitted.every((tx) => tx.value === undefined)).to.be
         .true;
@@ -518,9 +538,9 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           return [name, args[1]];
         }),
       ).to.deep.equal([
-        ['execute', txs[0].data],
-        ['execute', txs[1].data],
-        ['execute', txs[2].data],
+        ['execute', txs[0].transaction.data],
+        ['execute', txs[1].transaction.data],
+        ['execute', txs[2].transaction.data],
       ]);
       expect(deferred[0].value).to.be.undefined;
       expect(BigNumber.from(deferred[1].value).eq(VALUE)).to.be.true;
@@ -529,7 +549,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
 
     interface CallOrderCase {
       name: string;
-      buildTxs: () => AnnotatedEV5Transaction[];
+      buildTxs: () => EV5TransactionWithMetadata[];
       expectedProposerCalls: Array<[string, number]>;
       expectedDeferredCalls: number[];
     }
@@ -589,7 +609,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
         ).to.deep.equal(
           testCase.expectedProposerCalls.map(([name, index]) => [
             name,
-            txs[index].data,
+            txs[index].transaction.data,
           ]),
         );
         expect(
@@ -600,7 +620,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
         ).to.deep.equal(
           testCase.expectedDeferredCalls.map((index) => [
             'execute',
-            txs[index].data,
+            txs[index].transaction.data,
           ]),
         );
       });
@@ -623,12 +643,12 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
       );
       const decodedSchedule = decode(scheduleTx);
       expect(decodedSchedule.name).to.equal('schedule');
-      expect(decodedSchedule.args[1]).to.equal(txs[0].data);
+      expect(decodedSchedule.args[1]).to.equal(txs[0].transaction.data);
       expect(await delayedRecipient.lastCallMessage()).to.equal('');
       expect(await immediateRecipient.lastData()).to.equal('0x');
       expect(deferred.map((tx) => decode(tx).args[1])).to.deep.equal([
-        txs[0].data,
-        txs[1].data,
+        txs[0].transaction.data,
+        txs[1].transaction.data,
       ]);
 
       await increaseTime(EXECUTION_DELAY);
@@ -664,7 +684,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           const { name, args } = decode(tx);
           return [name, args[1]];
         }),
-      ).to.deep.equal([['execute', immediateTx.data]]);
+      ).to.deep.equal([['execute', immediateTx.transaction.data]]);
       expect(BigNumber.from(deferred[0].value).eq(VALUE)).to.be.true;
 
       const freshProposer = new CapturingSubmitter();
@@ -681,7 +701,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           const { name, args } = decode(tx);
           return [name, args[1]];
         }),
-      ).to.deep.equal([['execute', immediateTx.data]]);
+      ).to.deep.equal([['execute', immediateTx.transaction.data]]);
       expect(freshDeferred).to.have.lengthOf(0);
     });
 
@@ -711,8 +731,41 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
           const { name, args } = decode(tx);
           return [name, args[1]];
         }),
-      ).to.deep.equal([['execute', immediateTx.data]]);
+      ).to.deep.equal([['execute', immediateTx.transaction.data]]);
       expect(deferred).to.have.lengthOf(0);
+    });
+  });
+
+  describe('proposer transaction metadata', () => {
+    it('should send the proposer transactions from the configured caller', async () => {
+      const proposer = new CapturingSubmitter();
+      const submitter = await getCapturingAccessManagerSubmitter(
+        proposer,
+        admin.address,
+      );
+
+      await submitter.submit(
+        handleTx(immediateRecipient, '0x16'),
+        fooBarTx(delayedRecipient, 'metadata'),
+      );
+
+      expect(
+        proposer.submittedWithMetadata.map(
+          ({ chain, sender, transaction }) => ({
+            chain,
+            sender,
+            name: decode(transaction).name,
+          }),
+        ),
+      ).to.deep.equal([
+        { chain: CHAIN, sender: admin.address, name: 'execute' },
+        { chain: CHAIN, sender: admin.address, name: 'schedule' },
+      ]);
+      expect(
+        proposer.submitted.every(
+          (transaction) => !('annotation' in transaction),
+        ),
+      ).to.be.true;
     });
   });
 
@@ -734,6 +787,12 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
       expect(decode(executeTx).name).to.equal('execute');
       expect(BigNumber.from(executeTx.value).eq(VALUE)).to.be.true;
       expect(executeTx.from).to.be.undefined;
+      expect(
+        proposer.submittedWithMetadata.map(({ chain, sender }) => ({
+          chain,
+          sender,
+        })),
+      ).to.deep.equal([{ chain: CHAIN, sender: undefined }]);
     });
 
     it('should schedule on-chain for a delayed proposer', async () => {
@@ -744,11 +803,14 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
 
       expect(receipts).to.have.lengthOf(1);
       expect(deferred).to.have.lengthOf(1);
-      assert(tx.to && tx.data, 'Expected tx target and data');
+      assert(
+        tx.transaction.to && tx.transaction.data,
+        'Expected tx target and data',
+      );
       const operationId = await accessManager.hashOperation(
         admin.address,
-        tx.to,
-        tx.data,
+        tx.transaction.to,
+        tx.transaction.data,
       );
       expect(await accessManager.getSchedule(operationId)).to.be.greaterThan(0);
     });
@@ -767,7 +829,7 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
 
   interface InvalidInputCase {
     name: string;
-    buildTxs: () => Promise<AnnotatedEV5Transaction[]>;
+    buildTxs: () => Promise<EV5TransactionWithMetadata[]>;
     expectedError: string;
   }
 
@@ -786,12 +848,16 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
       name: 'a call to the AccessManager itself',
       buildTxs: async () => [
         {
-          to: accessManager.address,
-          data: accessManagerInterface.encodeFunctionData('setTargetClosed', [
-            delayedRecipient.address,
-            true,
-          ]),
-          chainId: evmChainId,
+          chain: CHAIN,
+          sender: accessManager.address,
+          transaction: {
+            to: accessManager.address,
+            data: accessManagerInterface.encodeFunctionData('setTargetClosed', [
+              delayedRecipient.address,
+              true,
+            ]),
+            chainId: evmChainId,
+          },
         },
       ],
       expectedError: 'itself are not supported',
@@ -812,7 +878,15 @@ describe(TxSubmitterType.ACCESS_MANAGER, () => {
     {
       name: 'data shorter than a function selector',
       buildTxs: async () => [
-        { to: delayedRecipient.address, data: '0x1234', chainId: evmChainId },
+        {
+          chain: CHAIN,
+          sender: accessManager.address,
+          transaction: {
+            to: delayedRecipient.address,
+            data: '0x1234',
+            chainId: evmChainId,
+          },
+        },
       ],
       expectedError: 'must contain at least a function selector',
     },

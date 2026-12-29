@@ -213,7 +213,7 @@ describe('5a. starknet sdk warp core e2e tests', function () {
       },
     });
     for (const tx of updateTxs) {
-      await genericSigner.sendAndConfirmTransaction(tx);
+      await genericSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     const readToken = await warpWriter.read(tokenAddress);
@@ -264,7 +264,7 @@ describe('5a. starknet sdk warp core e2e tests', function () {
       },
     });
     for (const tx of enrollTxs) {
-      await genericSigner.sendAndConfirmTransaction(tx);
+      await genericSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     const enrolledRead = await warpWriter.read(tokenAddress);
@@ -284,7 +284,7 @@ describe('5a. starknet sdk warp core e2e tests', function () {
       },
     });
     for (const tx of unenrollTxs) {
-      await genericSigner.sendAndConfirmTransaction(tx);
+      await genericSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     const clearedRead = await warpWriter.read(tokenAddress);

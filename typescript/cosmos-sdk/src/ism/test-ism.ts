@@ -15,7 +15,7 @@ import {
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import { type CosmosTransactionWithMetadata } from '../utils/types.js';
 
 import { type CosmosIsmQueryClient, getNoopIsmConfig } from './ism-query.js';
 import { getCreateTestIsmTx } from './ism-tx.js';
@@ -90,7 +90,7 @@ export class CosmosTestIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<TestIsmConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     // NoopIsm has no mutable state
     return [];
   }

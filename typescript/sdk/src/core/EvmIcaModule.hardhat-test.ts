@@ -11,11 +11,14 @@ import {
   Mailbox__factory,
 } from '@hyperlane-xyz/core';
 
+import { normalizeAddressEvm } from '@hyperlane-xyz/utils';
+
 import { TestChainName } from '../consts/testChains.js';
 import { FeeTokenApproval, IcaRouterConfig } from '../ica/types.js';
 import { IsmType } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
+import { randomAddress } from '../test/testUtils.js';
 
 import { EvmIcaModule } from './EvmIcaModule.js';
 
@@ -30,9 +33,9 @@ describe('EvmIcaModule', async () => {
   let feeToken: ERC20Test;
   let feeToken2: ERC20Test;
 
-  async function sendTxs(txs: AnnotatedEV5Transaction[]) {
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(chain, tx);
+  async function sendTxs(txs: EV5TransactionWithMetadata[]) {
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(chain, transaction);
     }
   }
 
@@ -88,6 +91,59 @@ describe('EvmIcaModule', async () => {
 
       const actual = await evmIcaModule.read();
       expect(actual.commitmentIsm).to.deep.contain(config.commitmentIsm);
+    });
+  });
+
+  describe('update senders', async () => {
+    it('sends local router updates from the router owner and remote enrollments on the remote chain from an unknown sender', async () => {
+      const commitmentIsm: IcaRouterConfig['commitmentIsm'] = {
+        type: IsmType.OFFCHAIN_LOOKUP,
+        urls: ['https://example.com'],
+        owner: signer.address,
+      };
+      const evmIcaModule = await EvmIcaModule.create({
+        chain,
+        config: {
+          mailbox: mailbox.address,
+          owner: signer.address,
+          commitmentIsm,
+        },
+        multiProvider,
+      });
+      const { interchainAccountRouter } = evmIcaModule.serialize();
+      const remoteChain = TestChainName.test1;
+      const remoteRouter = randomAddress();
+
+      const txs = await evmIcaModule.update({
+        mailbox: mailbox.address,
+        owner: randomAddress(),
+        commitmentIsm,
+        remoteRouters: {
+          [multiProvider.getDomainId(remoteChain)]: { address: remoteRouter },
+        },
+      });
+
+      expect(
+        txs.map(({ chain: txChain, sender, transaction }) => ({
+          chain: txChain,
+          sender: sender && normalizeAddressEvm(sender),
+          to: transaction.to && normalizeAddressEvm(transaction.to),
+          chainId: transaction.chainId,
+        })),
+      ).to.deep.equal([
+        {
+          chain,
+          sender: normalizeAddressEvm(signer.address),
+          to: normalizeAddressEvm(interchainAccountRouter),
+          chainId: multiProvider.getEvmChainId(chain),
+        },
+        {
+          chain: remoteChain,
+          sender: undefined,
+          to: normalizeAddressEvm(remoteRouter),
+          chainId: multiProvider.getEvmChainId(remoteChain),
+        },
+      ]);
     });
   });
 

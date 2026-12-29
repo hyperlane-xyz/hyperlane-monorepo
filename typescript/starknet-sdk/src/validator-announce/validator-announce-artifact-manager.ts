@@ -20,6 +20,7 @@ import { hash } from 'starknet';
 
 import { StarknetProvider } from '../clients/provider.js';
 import { StarknetSigner } from '../clients/signer.js';
+import { StarknetTransactionWithMetadata } from '../types.js';
 import { getCreateValidatorAnnounceTx } from './validator-announce-tx.js';
 import {
   normalizeStarknetAddressSafe,
@@ -182,7 +183,7 @@ class StarknetValidatorAnnounceWriter
       RawValidatorAnnounceArtifactConfigs['validatorAnnounce'],
       DeployedValidatorAnnounceAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     return [];
   }
 }

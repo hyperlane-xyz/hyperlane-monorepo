@@ -6,3 +6,8 @@ export { StarknetHookArtifactManager } from './hook/hook-artifact-manager.js';
 export { StarknetMailboxArtifactManager } from './mailbox/mailbox-artifact-manager.js';
 export { StarknetValidatorAnnounceArtifactManager } from './validator-announce/validator-announce-artifact-manager.js';
 export { StarknetWarpArtifactManager } from './warp/warp-artifact-manager.js';
+
+export type {
+  StarknetTransaction,
+  StarknetTransactionWithMetadata,
+} from './types.js';

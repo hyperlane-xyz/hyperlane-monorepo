@@ -16,7 +16,7 @@ import { TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { RadixTransactionWithMetadata } from '../utils/types.js';
 
 import { getMultisigIsmConfig } from './ism-query.js';
 import {
@@ -96,7 +96,7 @@ export class RadixMessageIdMultisigIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<MultisigIsmConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     // Multisig ISMs are immutable.
     // To change configuration, a new ISM must be deployed
     return [];
@@ -175,7 +175,7 @@ export class RadixMerkleRootMultisigIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<MultisigIsmConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     // Multisig ISMs are immutable.
     // To change configuration, a new ISM must be deployed
     return [];

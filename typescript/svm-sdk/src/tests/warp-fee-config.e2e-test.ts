@@ -248,7 +248,7 @@ describe('SVM Warp Fee Config E2E Tests', function () {
 
     expect(updateTxs).to.have.length(1);
     for (const tx of updateTxs) {
-      await signer.send({ instructions: tx.instructions });
+      await signer.send({ instructions: tx.transaction.instructions });
     }
 
     const afterUpdate = await writer.read(deployed.deployed.address);
@@ -289,7 +289,7 @@ describe('SVM Warp Fee Config E2E Tests', function () {
 
     expect(updateTxs).to.have.length(1);
     for (const tx of updateTxs) {
-      await signer.send({ instructions: tx.instructions });
+      await signer.send({ instructions: tx.transaction.instructions });
     }
 
     const afterUpdate = await writer.read(deployed.deployed.address);
@@ -332,7 +332,7 @@ describe('SVM Warp Fee Config E2E Tests', function () {
 
     expect(updateTxs).to.have.length(1);
     for (const tx of updateTxs) {
-      await signer.send({ instructions: tx.instructions });
+      await signer.send({ instructions: tx.transaction.instructions });
     }
 
     const afterUpdate = await altWriter.read(deployed.deployed.address);
@@ -374,7 +374,7 @@ describe('SVM Warp Fee Config E2E Tests', function () {
 
     expect(updateTxs).to.have.length(1);
     for (const tx of updateTxs) {
-      await signer.send({ instructions: tx.instructions });
+      await signer.send({ instructions: tx.transaction.instructions });
     }
 
     const afterUpdate = await writer.read(deployed.deployed.address);

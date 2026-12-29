@@ -19,7 +19,7 @@ import { getNewContractExpectedNonce } from '../utils/base-query.js';
 import {
   type AleoChainConfig,
   type AleoReceipt,
-  type AnnotatedAleoTransaction,
+  type AleoTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { getNewIsmAddress } from './base.js';
@@ -144,10 +144,10 @@ export class AleoRoutingIsmRawWriter
 
   async update(
     artifact: ArtifactDeployed<RawRoutingIsmArtifactConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedAleoTransaction[]> {
+  ): Promise<AleoTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
     const currentConfig = await this.read(deployed.address);
-    const transactions: AnnotatedAleoTransaction[] = [];
+    const transactions: AleoTransactionWithMetadata[] = [];
 
     for (const [domainId, expectedIsm] of Object.entries(config.domains)) {
       const domain = parseInt(domainId);
@@ -166,7 +166,11 @@ export class AleoRoutingIsmRawWriter
           ismAddress: expectedIsmAddress,
         });
 
-        transactions.push(transaction);
+        transactions.push({
+          chain: this.chainConfig.chainName,
+          sender: currentConfig.config.owner,
+          transaction,
+        });
       }
     }
 
@@ -180,7 +184,11 @@ export class AleoRoutingIsmRawWriter
           domain,
         );
 
-        transactions.push(transaction);
+        transactions.push({
+          chain: this.chainConfig.chainName,
+          sender: currentConfig.config.owner,
+          transaction,
+        });
       }
     }
 
@@ -190,7 +198,11 @@ export class AleoRoutingIsmRawWriter
         config.owner,
       );
 
-      transactions.push(transaction);
+      transactions.push({
+        chain: this.chainConfig.chainName,
+        sender: currentConfig.config.owner,
+        transaction,
+      });
     }
 
     return transactions;

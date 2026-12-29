@@ -88,7 +88,7 @@ export function warpArtifactTestSuite(
       };
       const txs = await writer.update(target);
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
       return target;
     }
@@ -171,7 +171,7 @@ export function warpArtifactTestSuite(
     expect(txs).to.be.an('array').with.length.greaterThan(0);
 
     for (const tx of txs) {
-      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     // Verify
@@ -233,7 +233,7 @@ export function warpArtifactTestSuite(
     expect(txs).to.be.an('array').with.length.greaterThan(0);
 
     for (const tx of txs) {
-      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     // Verify DOMAIN_2 was unenrolled
@@ -284,7 +284,7 @@ export function warpArtifactTestSuite(
 
     // Execute update
     for (const tx of txs) {
-      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     // Verify gas changed
@@ -343,7 +343,7 @@ export function warpArtifactTestSuite(
 
     // Execute all transactions
     for (const tx of txs) {
-      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+      await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     // Verify router enrollment, ISM, AND ownership transfer succeeded
@@ -423,7 +423,7 @@ export function warpArtifactTestSuite(
 
       // Execute update
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify ISM is now unset
@@ -472,7 +472,7 @@ export function warpArtifactTestSuite(
 
       // Execute update
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify ISM is now set
@@ -550,7 +550,7 @@ export function warpArtifactTestSuite(
 
       // Execute update
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify ISM changed to second address
@@ -683,7 +683,7 @@ export function warpArtifactTestSuite(
 
       // Execute update
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify hook is now unset
@@ -732,7 +732,7 @@ export function warpArtifactTestSuite(
 
       // Execute update
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify hook is now set
@@ -810,7 +810,7 @@ export function warpArtifactTestSuite(
 
       // Execute update
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify hook changed to second address
@@ -922,7 +922,7 @@ export function warpArtifactTestSuite(
 
       // Execute update
       for (const tx of txs) {
-        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx);
+        await ctx.providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Verify hook is now unset (zero address treated as unset)

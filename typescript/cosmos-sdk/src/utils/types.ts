@@ -1,6 +1,7 @@
 import { type EncodeObject } from '@cosmjs/proto-signing';
 
 import { type AltVM } from '@hyperlane-xyz/provider-sdk';
+import type { TransactionWithMetadata } from '@hyperlane-xyz/provider-sdk/module';
 import { type Annotated } from '@hyperlane-xyz/utils';
 
 /**
@@ -8,6 +9,9 @@ import { type Annotated } from '@hyperlane-xyz/utils';
  * This type satisfies the AnnotatedTx interface required by the generic artifact API.
  */
 export type AnnotatedEncodeObject = Annotated<EncodeObject>;
+
+export type CosmosTransactionWithMetadata =
+  TransactionWithMetadata<EncodeObject>;
 
 /**
  * Chain-scoped data passed as the first constructor parameter of artifact

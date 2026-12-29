@@ -33,7 +33,11 @@ import {
   getUpdateFeeParamsInstruction,
 } from '../instructions/fee.js';
 import { deriveFeeAccountPda } from '../pda.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 import { fetchFeeAccount } from './fee-query.js';
 import {
@@ -227,8 +231,8 @@ export abstract class SvmLeafFeeWriter<C extends LeafFeeConfig>
 
   async update(
     artifact: ArtifactDeployed<C, SvmDeployedFee>,
-  ): Promise<AnnotatedSvmTransaction[]> {
-    const txs: AnnotatedSvmTransaction[] = [];
+  ): Promise<SvmTransactionWithMetadata[]> {
+    const txs: SvmTransactionWithMetadata[] = [];
     const expected = artifact.config;
     const { programId, feeAccountPda } = artifact.deployed;
 
@@ -249,16 +253,20 @@ export abstract class SvmLeafFeeWriter<C extends LeafFeeConfig>
       currentResolved.halfAmount !== expectedResolved.halfAmount
     ) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getUpdateFeeParamsInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            expectedResolved,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: `Update ${this.feeType} fee params`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getUpdateFeeParamsInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              expectedResolved,
+            ),
+          ],
+        },
       });
     }
 
@@ -293,17 +301,25 @@ export abstract class SvmLeafFeeWriter<C extends LeafFeeConfig>
         expectedBeneficiary,
       );
       txs.push({
-        feePayer: ownerAddress,
-        instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: ataIx
           ? 'Update fee beneficiary and create ata'
           : 'Update fee beneficiary',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        },
       });
     } else if (ataIx && !ataAlreadyExists) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [ataIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Create beneficiary ata',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [ataIx],
+        },
       });
     }
 
@@ -314,16 +330,20 @@ export abstract class SvmLeafFeeWriter<C extends LeafFeeConfig>
           ? parseAddress(expected.owner)
           : null;
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getTransferFeeOwnershipInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            newOwner,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Transfer fee ownership',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getTransferFeeOwnershipInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              newOwner,
+            ),
+          ],
+        },
       });
     }
 

@@ -145,7 +145,7 @@ echo "unique chainIds: $(jq -r '[.[].chainId] | unique | join(",")' $WORK/transa
 echo "unique safe senders: $(jq -r '[.[].safeAddress] | unique | join(",")' $WORK/transactions.json)"
 ```
 
-The resulting `transactions.json` is the format `/warp-route-check` expects in Step 5 (it `jq`'s `.[].chainId` and `.[].to`).
+The resulting `transactions.json` is an array of raw transactions, a format `/warp-route-check` accepts in Step 5 (it reads each entry's `chainId` and `to`).
 
 ### Step 3 — Hand off to `/warp-route-check`
 

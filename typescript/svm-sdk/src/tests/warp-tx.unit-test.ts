@@ -2,12 +2,14 @@ import { address } from '@solana/kit';
 import { expect } from 'chai';
 import { describe, it } from 'mocha';
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ArtifactState } from '@hyperlane-xyz/provider-sdk/artifact';
 import type { RawNativeWarpArtifactConfig } from '@hyperlane-xyz/provider-sdk/warp';
 
 import { computeWarpTokenUpdateInstructions } from '../warp/warp-tx.js';
 import type { SvmRpc } from '../types.js';
 
+const CHAIN = 'svmtest';
 const OWNER = address('zUeFx6cfxedG2JnFtMKkTXnxgPa5M44tyaF9RrPunCp');
 const PROGRAM = address('2gqSMt66ZABt82TTQgrdxf7tJ4eQpLuYj6N29ieBQrH2');
 const ISM_A = address('11111111111111111111111111111112');
@@ -91,8 +93,9 @@ const testCases: {
 
 describe('computeWarpTokenUpdateInstructions — feePayer', () => {
   for (const { name, current, expected, expectedTxCount } of testCases) {
-    it(`${name}: ${expectedTxCount === 0 ? 'returns no txs' : 'all txs have feePayer set to owner'}`, async () => {
+    it(`${name}: ${expectedTxCount === 0 ? 'returns no txs' : 'all txs have feePayer and sender set to owner'}`, async () => {
       const txs = await computeWarpTokenUpdateInstructions(
+        CHAIN,
         makeConfig(current),
         makeConfig(expected),
         PROGRAM,
@@ -102,8 +105,12 @@ describe('computeWarpTokenUpdateInstructions — feePayer', () => {
       );
 
       expect(txs).to.have.length(expectedTxCount);
-      for (const tx of txs) {
-        expect(tx.feePayer).to.equal(OWNER);
+      for (const { chain, sender, transaction } of txs) {
+        assertTransactionMetadata(
+          { chain, sender, transaction },
+          { chain: CHAIN, sender: OWNER },
+        );
+        expect(transaction.feePayer).to.equal(OWNER);
       }
     });
   }

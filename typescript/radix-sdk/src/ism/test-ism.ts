@@ -16,7 +16,7 @@ import { TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { RadixTransactionWithMetadata } from '../utils/types.js';
 
 import { getTestIsmConfig } from './ism-query.js';
 import { getCreateNoopIsmTx } from './ism-tx.js';
@@ -85,7 +85,7 @@ export class RadixTestIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<TestIsmConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     // NoopIsm has no mutable state
     return [];
   }

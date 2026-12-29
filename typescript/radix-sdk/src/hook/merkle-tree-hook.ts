@@ -16,7 +16,7 @@ import { TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { RadixTransactionWithMetadata } from '../utils/types.js';
 
 import { getMerkleTreeHookConfig } from './hook-query.js';
 import { getCreateMerkleTreeHookTx } from './hook-tx.js';
@@ -87,7 +87,7 @@ export class RadixMerkleTreeHookWriter
 
   async update(
     _artifact: ArtifactDeployed<MerkleTreeHookConfig, DeployedHookAddress>,
-  ): Promise<AnnotatedRadixTransaction[]> {
+  ): Promise<RadixTransactionWithMetadata[]> {
     // MerkleTreeHook has no mutable state
     return [];
   }

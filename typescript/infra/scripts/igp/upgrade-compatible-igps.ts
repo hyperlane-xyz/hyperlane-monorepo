@@ -16,6 +16,7 @@ import {
   ChainNameOrId,
   ContractVerificationInput,
   EV5GnosisSafeTxBuilder,
+  EV5TransactionWithMetadata,
   EvmHookModule,
   HookType,
   IgpConfig,
@@ -588,7 +589,7 @@ async function assertIcaOwner({
 }
 
 function toUpgradeCall(
-  tx: AnnotatedEV5Transaction,
+  { annotation, transaction: tx }: EV5TransactionWithMetadata,
   defaultDescription: string,
 ): UpgradeCall {
   assert(tx.to, `${defaultDescription} is missing a target address`);
@@ -598,7 +599,7 @@ function toUpgradeCall(
     to: tx.to,
     data: tx.data,
     value: tx.value ? BigNumber.from(tx.value) : BigNumber.from(0),
-    description: tx.annotation ?? defaultDescription,
+    description: annotation ?? defaultDescription,
   };
 }
 
@@ -633,7 +634,7 @@ async function buildHookUpdateTransactions({
   addresses: ChainMap<Address>;
   multiProvider: MultiProvider;
   onVerificationInputs?: (inputs: ContractVerificationInput[]) => void;
-}): Promise<AnnotatedEV5Transaction[]> {
+}): Promise<EV5TransactionWithMetadata[]> {
   assert(addresses.mailbox, `[${chain}] missing mailbox address`);
   assert(addresses.proxyAdmin, `[${chain}] missing proxyAdmin address`);
   assert(
@@ -1140,11 +1141,15 @@ async function writeSafeBatchFiles({
     }
 
     const chainId = multiProvider.getEvmChainId(group.chain);
-    const txs: AnnotatedEV5Transaction[] = group.calls.map((call) => ({
-      to: call.to,
-      data: call.data,
-      value: call.value,
-      chainId,
+    const txs: EV5TransactionWithMetadata[] = group.calls.map((call) => ({
+      chain: group.chain,
+      sender: group.safeAddress,
+      transaction: {
+        to: call.to,
+        data: call.data,
+        value: call.value,
+        chainId,
+      },
     }));
     const batch = await builder.submit(...txs);
     const batchSuffix = group.batchCount
@@ -1491,7 +1496,7 @@ async function main() {
       const upgradeIndex = transactions.findIndex(
         (tx) =>
           !!getUpgradeTargetImplementation({
-            tx,
+            tx: tx.transaction,
             proxyAdminAddress: actualProxyAdmin,
             proxyAddress: interchainGasPaymaster,
           }),
@@ -1499,7 +1504,7 @@ async function main() {
       const targetImplementation =
         upgradeIndex >= 0
           ? getUpgradeTargetImplementation({
-              tx: transactions[upgradeIndex],
+              tx: transactions[upgradeIndex].transaction,
               proxyAdminAddress: actualProxyAdmin,
               proxyAddress: interchainGasPaymaster,
             })

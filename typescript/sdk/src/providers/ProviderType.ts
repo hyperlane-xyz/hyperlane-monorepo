@@ -41,6 +41,7 @@ import type {
   AleoTransaction as AleoSDKTransaction,
 } from '@hyperlane-xyz/aleo-sdk/runtime';
 import type { CosmosNativeProvider } from '@hyperlane-xyz/cosmos-sdk/runtime';
+import type { TransactionWithMetadata } from '@hyperlane-xyz/provider-sdk/module';
 import type {
   RadixProvider as RadixSDKProvider,
   RadixSDKReceipt,
@@ -187,6 +188,9 @@ export type ProtocolReceipt<T extends ProtocolType> =
 export type AnnotatedTypedTransaction<T extends ProtocolType> = Annotated<
   ProtocolTransaction<T>
 >;
+
+export type ProtocolTransactionWithMetadata<T extends ProtocolType> =
+  TransactionWithMetadata<ProtocolTransaction<T>>;
 
 /**
  * Providers with discriminated union of type
@@ -414,6 +418,9 @@ export type TypedTransaction =
   | TronTransaction;
 
 export type AnnotatedEV5Transaction = Annotated<EV5Transaction>;
+
+export type EV5TransactionWithMetadata =
+  TransactionWithMetadata<EV5Transaction>;
 
 export type AnnotatedViemTransaction = Annotated<VTransaction>;
 

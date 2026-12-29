@@ -35,7 +35,11 @@ import {
   MailboxArtifactConfig,
   MailboxOnChain,
 } from '@hyperlane-xyz/provider-sdk/mailbox';
-import { AnnotatedTx, TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
+import {
+  AnnotatedTx,
+  TransactionWithMetadata,
+  TxReceipt,
+} from '@hyperlane-xyz/provider-sdk/module';
 import {
   DeployedValidatorAnnounceArtifact,
   IRawValidatorAnnounceArtifactManager,
@@ -248,7 +252,9 @@ export class CoreWriter extends CoreArtifactReader {
 
     const updateTxs = await mailboxWriter.update(updatedMailboxArtifact);
     for (const tx of updateTxs) {
-      const receipt = await this.signer.sendAndConfirmTransaction(tx);
+      const receipt = await this.signer.sendAndConfirmTransaction(
+        tx.transaction,
+      );
       allReceipts.push(receipt);
     }
 
@@ -296,10 +302,10 @@ export class CoreWriter extends CoreArtifactReader {
       MailboxArtifactConfig,
       DeployedMailboxAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<TransactionWithMetadata[]> {
     const { config: expectedConfig, deployed } = expectedArtifact;
     const { address: mailboxAddress } = deployed;
-    const updateTxs: AnnotatedTx[] = [];
+    const updateTxs: TransactionWithMetadata[] = [];
 
     assertIsmSupportedAsMailboxDefault(
       expectedConfig.defaultIsm,
@@ -383,7 +389,7 @@ export class CoreWriter extends CoreArtifactReader {
   private async deployOrUpdateIsm(
     currentIsmArtifact: DeployedIsmArtifact | undefined,
     expectedIsm: Artifact<IsmArtifactConfig, DeployedIsmAddress>,
-  ): Promise<{ address: string; transactions: AnnotatedTx[] }> {
+  ): Promise<{ address: string; transactions: TransactionWithMetadata[] }> {
     const chainName = this.chainMetadata.name;
 
     // If expected is UNDERIVED (just an address reference), use as-is
@@ -413,7 +419,7 @@ export class CoreWriter extends CoreArtifactReader {
     currentHookArtifact: DeployedHookArtifact | undefined,
     expectedHook: Artifact<HookArtifactConfig, DeployedHookAddress>,
     mailboxAddress: string,
-  ): Promise<{ address: string; transactions: AnnotatedTx[] }> {
+  ): Promise<{ address: string; transactions: TransactionWithMetadata[] }> {
     const chainName = this.chainMetadata.name;
 
     // If expected is UNDERIVED (just an address reference), use as-is

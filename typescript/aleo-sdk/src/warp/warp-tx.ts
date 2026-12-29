@@ -24,7 +24,7 @@ import {
 } from '../utils/helper.js';
 import type {
   AleoTransaction,
-  AnnotatedAleoTransaction,
+  AleoTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { getTokenMetadata } from './warp-query.js';
@@ -290,17 +290,19 @@ export function getPostDeploymentUpdateTxs<
  * with desired configuration. Returns transactions for ISM updates, router enrollment/unenrollment,
  * and ownership transfer (always last).
  *
+ * @param chain Name of the chain the transactions are sent on
  * @param expectedArtifactState The desired warp token configuration with deployment address
  * @param currentArtifactState The current on-chain warp token state
  * @returns Array of transactions to execute in order
  */
 export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
+  chain: string,
   expectedArtifactState: ArtifactDeployed<TConfig, DeployedWarpAddress>,
   currentArtifactState: ArtifactDeployed<TConfig, DeployedWarpAddress>,
-): AnnotatedAleoTransaction[] {
+): AleoTransactionWithMetadata[] {
   const { config: expectedConfig, deployed } = expectedArtifactState;
   const { config: currentConfig } = currentArtifactState;
-  const updateTxs: AnnotatedAleoTransaction[] = [];
+  const updateTxs: AleoTransactionWithMetadata[] = [];
 
   // Update ISM if changed
   const currentIsm = currentConfig.interchainSecurityModule?.deployed.address;
@@ -309,8 +311,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
   if (!eqOptionalAddress(currentIsm, newIsm, eqAddressAleo)) {
     const setIsmTx = getSetTokenIsmTx(deployed.address, newIsm);
     updateTxs.push({
+      chain,
+      sender: currentConfig.owner,
       annotation: 'Updating token ISM',
-      ...setIsmTx,
+      transaction: setIsmTx,
     });
   }
 
@@ -321,8 +325,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
   if (!eqOptionalAddress(currentHook, newHook, eqAddressAleo)) {
     const setHookTx = getSetTokenHookTx(deployed.address, newHook);
     updateTxs.push({
+      chain,
+      sender: currentConfig.owner,
       annotation: 'Updating token Hook',
-      ...setHookTx,
+      transaction: setHookTx,
     });
   }
 
@@ -336,8 +342,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
   for (const domainId of routerDiff.toUnenroll) {
     const unenrollTx = getUnenrollRemoteRouterTx(deployed.address, domainId);
     updateTxs.push({
+      chain,
+      sender: currentConfig.owner,
       annotation: `Unenrolling router for domain ${domainId}`,
-      ...unenrollTx,
+      transaction: unenrollTx,
     });
   }
 
@@ -350,8 +358,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
       gas,
     );
     updateTxs.push({
+      chain,
+      sender: currentConfig.owner,
       annotation: `Enrolling/updating router for domain ${domainId}`,
-      ...enrollTx,
+      transaction: enrollTx,
     });
   }
 
@@ -362,8 +372,10 @@ export function getWarpTokenUpdateTxs<TConfig extends RawWarpArtifactConfig>(
       expectedConfig.owner,
     );
     updateTxs.push({
+      chain,
+      sender: currentConfig.owner,
       annotation: 'Setting new token owner',
-      ...setOwnerTx,
+      transaction: setOwnerTx,
     });
   }
 

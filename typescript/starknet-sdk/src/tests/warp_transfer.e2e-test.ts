@@ -8,6 +8,7 @@ import {
 } from '@hyperlane-xyz/provider-sdk/artifact';
 import {
   type AnnotatedTx,
+  type TransactionWithMetadata,
   type TxReceipt,
 } from '@hyperlane-xyz/provider-sdk/module';
 import {
@@ -81,7 +82,7 @@ describe('5b. starknet sdk warp transfer e2e tests', function () {
     warpWriter: {
       update: (
         artifact: ArtifactDeployed<C, DeployedWarpAddress>,
-      ) => Promise<AnnotatedTx[]>;
+      ) => Promise<TransactionWithMetadata[]>;
       read: (
         address: string,
       ) => Promise<ArtifactDeployed<C, DeployedWarpAddress>>;
@@ -102,7 +103,7 @@ describe('5b. starknet sdk warp transfer e2e tests', function () {
       },
     });
     for (const tx of enrollTxs) {
-      await genericSigner.sendAndConfirmTransaction(tx);
+      await genericSigner.sendAndConfirmTransaction(tx.transaction);
     }
 
     const quote = await signer.quoteRemoteTransfer({

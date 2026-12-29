@@ -5,6 +5,8 @@ import { describe, it } from 'mocha';
 
 chai.use(chaiAsPromised);
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
+
 import type { IgpFeeConfig } from '../codecs/igp.js';
 
 import { computeIgpFeeConfigUpdate } from './igp-hook.js';
@@ -19,6 +21,7 @@ const OWNER: Address = parseAddress(
   '2nss3sLwiUCP98rXQ6FciJ35cDeSLu3VEU5mFRa7p43J',
 );
 const DOMAIN_ID = 137;
+const CHAIN = 'solanatestnet';
 const SUPPORTED_VERSION = '1.0.0';
 
 const SIGNER_A = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -32,6 +35,7 @@ function call(args: {
   domainId?: number;
 }) {
   return computeIgpFeeConfigUpdate({
+    chain: CHAIN,
     programId: PROGRAM_ID,
     igpPda: IGP_PDA,
     ownerAddress: OWNER,
@@ -47,6 +51,25 @@ const annotations = (txs: { annotation?: string }[]) =>
   txs.map((t) => t.annotation ?? '');
 
 describe('computeIgpFeeConfigUpdate', () => {
+  it('builds every tx for the chain with the IGP owner as sender and fee payer', async () => {
+    const initTxs = await call({ expectedQuoteSigners: [SIGNER_A] });
+    const diffTxs = await call({
+      expectedQuoteSigners: [SIGNER_B],
+      currentFeeConfig: {
+        signers: [SIGNER_A],
+        domainId: DOMAIN_ID,
+        minIssuedAt: 0n,
+      },
+    });
+    const txs = [...initTxs, ...diffTxs];
+
+    expect(txs).to.have.length(4);
+    for (const tx of txs) {
+      assertTransactionMetadata(tx, { chain: CHAIN, sender: OWNER });
+      expect(tx.transaction.feePayer).to.equal(OWNER);
+    }
+  });
+
   it('returns no txs when both expected and current are undefined', async () => {
     const txs = await call({});
     expect(txs).to.have.length(0);

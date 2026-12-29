@@ -1,7 +1,7 @@
 import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { type ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -268,7 +268,11 @@ describe('Cosmos Hooks Artifact API (e2e)', function () {
       expect(txs).to.be.an('array').with.length(1);
       const [tx] = txs;
       assert(tx, 'Expected an IGP owner update transaction');
-      expect(tx['typeUrl']).to.include('MsgSetIgpOwner');
+      assertTransactionMetadata(tx, {
+        chain: TEST_COSMOS_CHAIN_METADATA.name,
+        sender: cosmosSigner.getSignerAddress(),
+      });
+      expect(tx.transaction['typeUrl']).to.include('MsgSetIgpOwner');
     });
 
     it('should add a new destination gas config', async () => {
@@ -301,7 +305,13 @@ describe('Cosmos Hooks Artifact API (e2e)', function () {
       expect(txs).to.be.an('array').with.length(1);
       const [tx] = txs;
       assert(tx, 'Expected a destination gas config update transaction');
-      expect(tx['typeUrl']).to.include('MsgSetDestinationGasConfig');
+      assertTransactionMetadata(tx, {
+        chain: TEST_COSMOS_CHAIN_METADATA.name,
+        sender: cosmosSigner.getSignerAddress(),
+      });
+      expect(tx.transaction['typeUrl']).to.include(
+        'MsgSetDestinationGasConfig',
+      );
     });
 
     it('should update an existing destination gas config', async () => {
@@ -332,7 +342,13 @@ describe('Cosmos Hooks Artifact API (e2e)', function () {
       expect(txs).to.be.an('array').with.length(1);
       const [tx] = txs;
       assert(tx, 'Expected a destination gas config update transaction');
-      expect(tx['typeUrl']).to.include('MsgSetDestinationGasConfig');
+      assertTransactionMetadata(tx, {
+        chain: TEST_COSMOS_CHAIN_METADATA.name,
+        sender: cosmosSigner.getSignerAddress(),
+      });
+      expect(tx.transaction['typeUrl']).to.include(
+        'MsgSetDestinationGasConfig',
+      );
     });
 
     it('should handle multiple updates at once', async () => {
@@ -377,13 +393,21 @@ describe('Cosmos Hooks Artifact API (e2e)', function () {
         firstTx && secondTx && thirdTx,
         'Expected three update transactions',
       );
-      expect(firstTx['typeUrl']).to.include('MsgSetDestinationGasConfig');
-      expect(secondTx['typeUrl']).to.include('MsgSetDestinationGasConfig');
-      expect(thirdTx['typeUrl']).to.include('MsgSetIgpOwner');
+      expect(firstTx.transaction['typeUrl']).to.include(
+        'MsgSetDestinationGasConfig',
+      );
+      expect(secondTx.transaction['typeUrl']).to.include(
+        'MsgSetDestinationGasConfig',
+      );
+      expect(thirdTx.transaction['typeUrl']).to.include('MsgSetIgpOwner');
 
       // Execute the transactions to verify they work
       for (const tx of txs) {
-        const receipt = await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_COSMOS_CHAIN_METADATA.name,
+          sender: cosmosSigner.getSignerAddress(),
+        });
+        const receipt = await signer.sendAndConfirmTransaction(tx.transaction);
         expect(receipt['code']).to.equal(0);
       }
 

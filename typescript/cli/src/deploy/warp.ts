@@ -57,7 +57,7 @@ import {
   type OpStackIsmConfig,
   type PausableIsmConfig,
   type HypTokenRouterConfig,
-  type ProtocolTransaction,
+  type ProtocolTransactionWithMetadata,
   type RoutingIsmConfig,
   type RoutingMessageIdMultisigIsmConfig,
   type SubmissionStrategy,
@@ -68,7 +68,6 @@ import {
   type TrustedRelayerIsmConfig,
   type TxSubmitterBuilder,
   TxSubmitterType,
-  type TypedAnnotatedTransaction,
   type WarpCoreConfig,
   WarpCoreConfigSchema,
   type WarpRouteDeployConfig,
@@ -108,7 +107,6 @@ import { mapHybridHookNodes } from '@hyperlane-xyz/sdk/hook/utils';
 import { mapHybridIsmNodes } from '@hyperlane-xyz/sdk/utils/ism';
 import {
   type Address,
-  type Annotated,
   addressToBytes32,
   assert,
   eqAddressEvm,
@@ -317,7 +315,7 @@ export async function runWarpRouteDeploy({
       chain,
       context: context,
     });
-    await submitter.submit(...(enrollTxs[chain] as any[]));
+    await submitter.submit(...enrollTxs[chain]);
   };
 
   // Submit EVM chains in parallel (they have independent signers)
@@ -407,9 +405,11 @@ interface CombinedHookIsmMesh {
   ) => WarpRouteDeployConfigMailboxRequired;
 }
 
+type ChainTransactions = ProtocolTransactionWithMetadata<ProtocolType>[];
+
 interface CombinedHookIsmMeshReconciliation {
   addresses: ChainMap<Address>;
-  transactions: ChainMap<TypedAnnotatedTransaction[]>;
+  transactions: ChainMap<ChainTransactions>;
 }
 
 function defineCombinedHookIsmMesh<
@@ -880,7 +880,7 @@ async function materializeCombinedHookIsmMeshesForApply(
   contractVerifier: ContractVerifier,
 ): Promise<{
   config: WarpRouteDeployConfigMailboxRequired;
-  transactions: ChainMap<TypedAnnotatedTransaction[]>;
+  transactions: ChainMap<ChainTransactions>;
 }> {
   return COMBINED_HOOK_ISM_MESHES.reduce(
     async (pending, mesh) => {
@@ -901,7 +901,7 @@ async function materializeCombinedHookIsmMeshesForApply(
         existingAddresses,
         contractVerifier,
       );
-      const mergedTransactions: ChainMap<TypedAnnotatedTransaction[]> =
+      const mergedTransactions: ChainMap<ChainTransactions> =
         Object.fromEntries(
           [
             ...new Set([
@@ -923,7 +923,7 @@ async function materializeCombinedHookIsmMeshesForApply(
     },
     Promise.resolve<{
       config: WarpRouteDeployConfigMailboxRequired;
-      transactions: ChainMap<TypedAnnotatedTransaction[]>;
+      transactions: ChainMap<ChainTransactions>;
     }>({ config: warpDeployConfig, transactions: {} }),
   );
 }
@@ -1280,9 +1280,9 @@ export async function extendWarpRoute(
 }
 
 type WarpApplyTransactions = {
-  txs: ChainMap<TypedAnnotatedTransaction[]>;
-  feeTxs: ChainMap<TypedAnnotatedTransaction[]>;
-  ownershipTxs: ChainMap<TypedAnnotatedTransaction[]>;
+  txs: ChainMap<ChainTransactions>;
+  feeTxs: ChainMap<ChainTransactions>;
+  ownershipTxs: ChainMap<ChainTransactions>;
 };
 
 type SafeTxBuilderPayload = {
@@ -1377,14 +1377,14 @@ async function updateExistingWarpRoute(
     ExplorerLicenseType.MIT,
   );
 
-  const updateTransactions = {} as ChainMap<TypedAnnotatedTransaction[]>;
-  const feeUpdateTransactions = {} as ChainMap<TypedAnnotatedTransaction[]>;
-  const ownershipTransactions = {} as ChainMap<TypedAnnotatedTransaction[]>;
-  const ismUpdateTransactions: ChainMap<TypedAnnotatedTransaction[]> = {};
-  const upgradeTransactions: ChainMap<TypedAnnotatedTransaction[]> = {};
-  const instanceTransactions: ChainMap<TypedAnnotatedTransaction[]> = {};
-  const hookTransactions: ChainMap<TypedAnnotatedTransaction[]> = {};
-  const routerIsmTransactions: ChainMap<TypedAnnotatedTransaction[]> = {};
+  const updateTransactions: ChainMap<ChainTransactions> = {};
+  const feeUpdateTransactions: ChainMap<ChainTransactions> = {};
+  const ownershipTransactions: ChainMap<ChainTransactions> = {};
+  const ismUpdateTransactions: ChainMap<ChainTransactions> = {};
+  const upgradeTransactions: ChainMap<ChainTransactions> = {};
+  const instanceTransactions: ChainMap<ChainTransactions> = {};
+  const hookTransactions: ChainMap<ChainTransactions> = {};
+  const routerIsmTransactions: ChainMap<ChainTransactions> = {};
   const removingHybridChains = new Set<ChainName>();
   // Hybrid leaves resolved by the per-chain pass. They may be newly deployed
   // and therefore are not readable through the router yet.
@@ -2036,21 +2036,12 @@ function submitterProducesPayload(
 
 /**
  * Submits a per-chain batch through the chain's submitter.
- *
- * A submitter is typed for a single protocol, so its submit() expects
- * Annotated<ProtocolTransaction<ProtocolType>>[]. Warp apply collects a
- * heterogeneous TypedAnnotatedTransaction[] that is homogeneous per chain at
- * runtime, but TS can't prove the union-of-annotated vs annotated-of-union
- * equivalence. The element-type assertion below narrows that single boundary
- * (still type-checked against the submit signature — not `any`).
  */
 function submitChainBatch(
   submitter: TxSubmitterBuilder<ProtocolType>,
-  txs: TypedAnnotatedTransaction[],
+  txs: ChainTransactions,
 ): ReturnType<TxSubmitterBuilder<ProtocolType>['submit']> {
-  return submitter.submit(
-    ...(txs as Annotated<ProtocolTransaction<ProtocolType>>[]),
-  );
+  return submitter.submit(...txs);
 }
 
 /**
@@ -2119,9 +2110,9 @@ async function selfRelayReceipts({
 async function submitChainTransactions(
   params: WarpApplyParams,
   chain: ChainName,
-  transactions: TypedAnnotatedTransaction[],
-  feeTxs: TypedAnnotatedTransaction[],
-  ownershipTxs: TypedAnnotatedTransaction[],
+  transactions: ChainTransactions,
+  feeTxs: ChainTransactions,
+  ownershipTxs: ChainTransactions,
   isExtendedChain: boolean,
 ): Promise<ChainTxPayloads> {
   const protocol = params.context.multiProvider.getProtocol(chain);
@@ -2294,9 +2285,9 @@ async function submitChainTransactions(
  */
 async function submitWarpApplyTransactions(
   params: WarpApplyParams,
-  updateTransactions: ChainMap<TypedAnnotatedTransaction[]>,
-  feeUpdateTransactions: ChainMap<TypedAnnotatedTransaction[]> = {},
-  ownershipUpdateTransactions: ChainMap<TypedAnnotatedTransaction[]> = {},
+  updateTransactions: ChainMap<ChainTransactions>,
+  feeUpdateTransactions: ChainMap<ChainTransactions> = {},
+  ownershipUpdateTransactions: ChainMap<ChainTransactions> = {},
 ): Promise<void> {
   const { extendedChains } = getWarpRouteExtensionDetails(
     params.warpCoreConfig,

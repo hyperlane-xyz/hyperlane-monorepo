@@ -9,12 +9,10 @@ import {
   type DeployedHookAddress,
   type RawHookArtifactConfigs,
 } from '@hyperlane-xyz/provider-sdk/hook';
-import {
-  type AnnotatedTx,
-  type TxReceipt,
-} from '@hyperlane-xyz/provider-sdk/module';
+import { type TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 
 import { normalizeStarknetAddressSafe } from '../contracts.js';
+import { type StarknetTransactionWithMetadata } from '../types.js';
 
 export class StarknetUnknownHookReader implements ArtifactReader<
   RawHookArtifactConfigs['unknownHook'],
@@ -59,7 +57,7 @@ export class StarknetUnknownHookWriter
       RawHookArtifactConfigs['unknownHook'],
       DeployedHookAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     return [];
   }
 }

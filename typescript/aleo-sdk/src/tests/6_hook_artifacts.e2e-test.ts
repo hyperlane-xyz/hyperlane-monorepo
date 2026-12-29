@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 import { step } from 'mocha-steps';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { HookType, type ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -252,7 +252,11 @@ describe('6. aleo sdk Hook artifacts e2e tests', async function () {
       // Execute update transactions
       const transactions = await writer.update(updatedArtifact);
       for (const tx of transactions) {
-        await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_ALEO_CHAIN_METADATA.name,
+          sender: aleoSigner.getSignerAddress(),
+        });
+        await signer.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Read and verify update
@@ -311,7 +315,11 @@ describe('6. aleo sdk Hook artifacts e2e tests', async function () {
       // Execute update transactions
       const transactions = await writer.update(updatedArtifact);
       for (const tx of transactions) {
-        await signer.sendAndConfirmTransaction(tx);
+        assertTransactionMetadata(tx, {
+          chain: TEST_ALEO_CHAIN_METADATA.name,
+          sender: aleoSigner.getSignerAddress(),
+        });
+        await signer.sendAndConfirmTransaction(tx.transaction);
       }
 
       // Read and verify removal

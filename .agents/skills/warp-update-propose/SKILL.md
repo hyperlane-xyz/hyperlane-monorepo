@@ -54,7 +54,7 @@ For each file, derive:
 - For EVM Safe batches: the 8-hex safe prefix → resolve to a full safe address by cross-referencing every `GovernanceType` via the existing `getSafesByGovernanceForChain(chain)` helper. The first matching governance type wins.
 - For a **Sealevel** file batch: the chain's Squads `multisigPda` from `squadsConfigs[chain]` — these are the only file batches the Squads propose script (§4b) handles.
 - For any **other** file batch (Cosmos/Starknet/Radix/Aleo, or an EVM `file`-routed owner): there is no auto-propose path — mark it for **explicit human hand-off** (§4b), do not classify it as SVM.
-- Tx count from the file body (parse JSON, count `transactions[]` for EVM Safe batches or `PrintableSvmTransaction[]` for file batches).
+- Tx count from the file body (parse JSON, count `transactions[]` for EVM Safe batches, or the top-level array entries for file batches — each entry is `{ chain, sender?, annotation?, transaction }`, or a bare `PrintableSvmTransaction` in older SVM files; the Squads propose script accepts both).
 
 Files matching neither pattern: list as "skipped" with a clear reason. The propose scripts also skip them, so this is just a visibility pass.
 

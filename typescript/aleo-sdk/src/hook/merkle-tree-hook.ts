@@ -21,7 +21,7 @@ import {
 } from '../utils/helper.js';
 import {
   type AleoReceipt,
-  type AnnotatedAleoTransaction,
+  type AleoTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { getNewHookAddress } from './base.js';
@@ -112,7 +112,7 @@ export class AleoMerkleTreeHookWriter
 
   async update(
     _artifact: ArtifactDeployed<MerkleTreeHookConfig, DeployedHookAddress>,
-  ): Promise<AnnotatedAleoTransaction[]> {
+  ): Promise<AleoTransactionWithMetadata[]> {
     // MerkleTreeHook has no mutable state
     return [];
   }

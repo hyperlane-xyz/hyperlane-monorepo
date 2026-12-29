@@ -35,7 +35,7 @@ The upgrade runs as part of `hyperlane warp apply`: when the expected `contractV
 So the run splits into two groups:
 
 - **Payer-executed immediately:** buffer create/write (+ optional buffer-authority transfer).
-- **Authority transactions (need the upgrade authority signature):** `ExtendProgramChecked` (if any) + the `Upgrade` instruction. These are surfaced as `AnnotatedSvmTransaction`s. If the upgrade authority == the submitter key, `warp apply` submits them; otherwise they are written for the authority to sign (e.g. via a `file` submitter / Squads).
+- **Authority transactions (need the upgrade authority signature):** `ExtendProgramChecked` (if any) + the `Upgrade` instruction. These are surfaced as transactions whose `sender` is the program upgrade authority. If the upgrade authority == the submitter key, `warp apply` submits them; otherwise they are written for the authority to sign (e.g. via a `file` submitter / Squads).
 
 ## Inputs
 

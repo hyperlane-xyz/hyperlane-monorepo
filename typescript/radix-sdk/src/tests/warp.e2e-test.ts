@@ -1,7 +1,7 @@
 import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   ArtifactDeployed,
@@ -175,7 +175,7 @@ describe('Radix Warp Tokens (e2e)', function () {
         expect(txs).to.be.an('array').with.length.greaterThan(0);
 
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify
@@ -239,7 +239,7 @@ describe('Radix Warp Tokens (e2e)', function () {
         expect(txs).to.be.an('array').with.length.greaterThan(0);
 
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify DOMAIN_2 was unenrolled
@@ -292,7 +292,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
         // Execute update
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify gas changed
@@ -350,7 +350,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
         // Execute all transactions
         for (const tx of txs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Verify router enrollment, ISM, AND ownership transfer succeeded
@@ -423,7 +423,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
           // Execute update
           for (const tx of txs) {
-            await providerSdkSigner.sendAndConfirmTransaction(tx);
+            await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
           }
 
           // Verify ISM is now unset
@@ -466,7 +466,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
           // Execute update
           for (const tx of txs) {
-            await providerSdkSigner.sendAndConfirmTransaction(tx);
+            await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
           }
 
           // Verify ISM is now set
@@ -525,7 +525,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
           // Execute update
           for (const tx of txs) {
-            await providerSdkSigner.sendAndConfirmTransaction(tx);
+            await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
           }
 
           // Verify ISM changed to second address
@@ -625,7 +625,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
           // Execute update
           for (const tx of txs) {
-            await providerSdkSigner.sendAndConfirmTransaction(tx);
+            await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
           }
 
           // Verify ISM is now unset (zero address treated as unset)
@@ -702,7 +702,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
         const ownershipTxs = await writer.update(ownershipTransferConfig);
         for (const tx of ownershipTxs) {
-          await providerSdkSigner.sendAndConfirmTransaction(tx);
+          await providerSdkSigner.sendAndConfirmTransaction(tx.transaction);
         }
 
         // Read token to verify ownership transfer
@@ -744,6 +744,12 @@ describe('Radix Warp Tokens (e2e)', function () {
 
         const updateTxs = await writer.update(updatedConfig);
         expect(updateTxs).to.be.an('array').with.length.greaterThan(0);
+        for (const tx of updateTxs) {
+          assertTransactionMetadata(tx, {
+            chain: DEPLOYED_TEST_CHAIN_METADATA.name,
+            sender: newOwnerAddress,
+          });
+        }
 
         // Validate ALL update transactions are encoded for the CURRENT owner (not signer)
         const base = (radixSigner as any).base;
@@ -751,7 +757,7 @@ describe('Radix Warp Tokens (e2e)', function () {
 
         for (const tx of updateTxs) {
           const manifestString = await transactionManifestToString(
-            tx['manifest'],
+            tx.transaction['manifest'],
             networkId,
           );
 
@@ -767,7 +773,9 @@ describe('Radix Warp Tokens (e2e)', function () {
           );
 
           // Execute transaction
-          await otherProviderSdkSigner.sendAndConfirmTransaction(tx);
+          await otherProviderSdkSigner.sendAndConfirmTransaction(
+            tx.transaction,
+          );
         }
 
         // Verify all updates succeeded

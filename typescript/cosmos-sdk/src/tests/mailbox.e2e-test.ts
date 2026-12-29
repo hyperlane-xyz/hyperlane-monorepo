@@ -1,7 +1,7 @@
 import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 
-import { AltVM } from '@hyperlane-xyz/provider-sdk';
+import { AltVM, assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { type ISigner } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -502,11 +502,16 @@ describe('Cosmos Mailbox Artifact API (e2e)', function () {
         expect(txs).to.be.an('array').with.length(1);
         const [tx] = txs;
         assert(tx, `Expected a transaction to update ${name}`);
-        expect(tx['typeUrl']).to.equal(
+        assertTransactionMetadata(tx, {
+          chain: TEST_COSMOS_CHAIN_METADATA.name,
+          sender: cosmosSigner.getSignerAddress(),
+        });
+        expect(tx.annotation).to.be.a('string');
+        expect(tx.transaction['typeUrl']).to.equal(
           MessageRegistry.MsgSetMailbox.proto.type,
         );
 
-        const receipt = await signer.sendAndConfirmTransaction(tx);
+        const receipt = await signer.sendAndConfirmTransaction(tx.transaction);
         expect(receipt['code']).to.equal(0);
 
         const reader = mailboxArtifactManager.createReader('mailbox');

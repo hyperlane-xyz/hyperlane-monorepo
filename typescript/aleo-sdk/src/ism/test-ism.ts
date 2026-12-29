@@ -16,7 +16,7 @@ import { type AleoSigner } from '../clients/signer.js';
 import { getNewContractExpectedNonce } from '../utils/base-query.js';
 import {
   type AleoReceipt,
-  type AnnotatedAleoTransaction,
+  type AleoTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { getNewIsmAddress } from './base.js';
@@ -93,7 +93,7 @@ export class AleoTestIsmWriter
 
   async update(
     _artifact: ArtifactDeployed<TestIsmConfig, DeployedIsmAddress>,
-  ): Promise<AnnotatedAleoTransaction[]> {
+  ): Promise<AleoTransactionWithMetadata[]> {
     return [];
   }
 }

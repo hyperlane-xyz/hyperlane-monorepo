@@ -69,7 +69,10 @@ export const submitCommand: CommandModuleWithWriteContext<{
       !(strategyPath && signerConfigPath),
       '--strategy cannot be combined with --signer-config',
     );
-    const transactions = getTransactions(transactionsPath);
+    const transactions = getTransactions(
+      transactionsPath,
+      context.multiProvider,
+    );
 
     if (signerConfigPath) {
       const signer = await loadExternalEvmSigner(signerConfigPath);
@@ -83,11 +86,9 @@ export const submitCommand: CommandModuleWithWriteContext<{
       process.exit(0);
     }
 
-    const chainTransactions = groupBy(transactions, 'chainId');
+    const chainTransactions = groupBy(transactions, 'chain');
 
-    for (const [chainId, transactions] of Object.entries(chainTransactions)) {
-      const chain = context.multiProvider.getChainName(chainId);
-
+    for (const [chain, transactions] of Object.entries(chainTransactions)) {
       await runSubmit({
         context,
         chain,

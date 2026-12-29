@@ -29,3 +29,4 @@ export {
 } from './submitter.js';
 export { MockProvider } from './test/AltVMMockProvider.js';
 export { MockSigner } from './test/AltVMMockSigner.js';
+export { assertTransactionMetadata } from './test/transaction-metadata.js';

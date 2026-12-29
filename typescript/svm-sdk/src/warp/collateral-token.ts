@@ -32,7 +32,11 @@ import { getTokenInitInstruction } from '../instructions/token.js';
 import { readonlyAccount, writableAccount } from '../instructions/utils.js';
 import { deriveAtaPayerPda, deriveEscrowPda } from '../pda.js';
 import { hasProgramBytes } from '../types.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 import type {
   SvmDeployedWarpAddress,
@@ -263,7 +267,7 @@ export class SvmCollateralTokenWriter
       RawCollateralWarpArtifactConfig,
       SvmDeployedWarpAddress
     >,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     const programId = parseAddress(artifact.deployed.address);
     const current = await this.read(programId);
 
@@ -272,11 +276,12 @@ export class SvmCollateralTokenWriter
       `Cannot update collateral token ${programId}: token has no owner`,
     );
 
-    const txs: AnnotatedSvmTransaction[] = [];
+    const txs: SvmTransactionWithMetadata[] = [];
 
     let upgradingToVersion: string | undefined;
     if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
+        this.chainConfig.chainName,
         programId,
         current.config.contractVersion,
         artifact.config.contractVersion,
@@ -292,6 +297,7 @@ export class SvmCollateralTokenWriter
     }
 
     const configUpdateTxs = await computeWarpTokenUpdateInstructions(
+      this.chainConfig.chainName,
       current.config,
       artifact.config,
       programId,

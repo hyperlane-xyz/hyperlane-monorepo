@@ -56,6 +56,7 @@ import type {
   SvmIsmWriterChainConfig,
   SvmReceipt,
   SvmRpc,
+  SvmTransactionWithMetadata,
 } from '../types.js';
 
 import {
@@ -721,18 +722,18 @@ export class SvmCompositeIsmWriter
 
   async update(
     artifact: ArtifactDeployed<CompositeIsmArtifactConfig, SvmDeployedIsm>,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     const programId = artifact.deployed.programId;
     const expected = artifact.config;
     assertValidCompositeIsmArtifact(expected, programId);
     const current = await this.read(programId);
     const currentOwner = parseAddress(current.config.owner);
 
-    const transactions: AnnotatedSvmTransaction[] = [];
+    const transactions: SvmTransactionWithMetadata[] = [];
 
     const expectedRootStripped = stripDomains(expected.root);
     const currentRootStripped = stripDomains(current.config.root);
-    let rootTx: AnnotatedSvmTransaction | undefined;
+    let rootTx: SvmTransactionWithMetadata | undefined;
     if (!deepEqualNode(expectedRootStripped, currentRootStripped)) {
       const ix = await getUpdateCompositeIsmConfigInstruction(
         programId,
@@ -740,9 +741,13 @@ export class SvmCompositeIsmWriter
         artifactConfigToIsmNode(expectedRootStripped),
       );
       rootTx = {
-        feePayer: currentOwner,
-        instructions: [ix],
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: 'Update composite ISM config',
+        transaction: {
+          feePayer: currentOwner,
+          instructions: [ix],
+        },
       };
     }
 
@@ -808,11 +813,15 @@ export class SvmCompositeIsmWriter
       0,
       COMPOSITE_OVERSIZED_DOMAIN_DETAIL,
     );
-    const domainTxs: AnnotatedSvmTransaction[] = domainIxChunks.map(
+    const domainTxs: SvmTransactionWithMetadata[] = domainIxChunks.map(
       (chunk) => ({
-        feePayer: currentOwner,
-        instructions: chunk.map((c) => c.instruction),
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: chunk.map((c) => c.annotation).join(', '),
+        transaction: {
+          feePayer: currentOwner,
+          instructions: chunk.map((c) => c.instruction),
+        },
       }),
     );
 
@@ -854,9 +863,13 @@ export class SvmCompositeIsmWriter
         expectedOwner,
       );
       transactions.push({
-        feePayer: currentOwner,
-        instructions: [ix],
+        chain: this.chainConfig.chainName,
+        sender: currentOwner,
         annotation: 'Transfer composite ISM ownership',
+        transaction: {
+          feePayer: currentOwner,
+          instructions: [ix],
+        },
       });
     }
 

@@ -20,6 +20,7 @@ import {
   assertSimpleReceipt,
   collectSignerAuthorities,
   combineReceiptProposals,
+  ReceiptFileSchema,
   parseFilename,
   planReceiptProposals,
   resolveWireAddressLookupTables,
@@ -241,6 +242,54 @@ describe('warp-propose-squads', () => {
         VAULT,
       );
       expect(result.ok).to.be.false;
+    });
+  });
+
+  describe('ReceiptFileSchema', () => {
+    const ix = ownerInstruction(VAULT);
+    const printable = {
+      transaction_base58: encodeV0Tx(VAULT, [ix]),
+      instructions: printableInstructionsFrom([ix]),
+      computeUnits: 400_000,
+    };
+    const withMetadata = {
+      chain: 'solanamainnet',
+      sender: VAULT,
+      annotation: 'Set ISM',
+      transaction: printable,
+    };
+
+    interface Case {
+      name: string;
+      entries: unknown[];
+    }
+    const cases: Case[] = [
+      { name: 'printable transactions', entries: [printable] },
+      { name: 'transactions with metadata', entries: [withMetadata] },
+      { name: 'a mix of both formats', entries: [withMetadata, printable] },
+    ];
+
+    for (const c of cases) {
+      it(`parses ${c.name} into printable transactions`, () => {
+        const parsed = ReceiptFileSchema.parse(c.entries);
+
+        expect(parsed).to.deep.equal(c.entries.map(() => printable));
+      });
+    }
+
+    it('rejects a transaction with metadata wrapping a non-printable transaction', () => {
+      const result = ReceiptFileSchema.safeParse([
+        {
+          chain: 'solanamainnet',
+          transaction: { instructions: printable.instructions },
+        },
+      ]);
+
+      expect(result.success).to.be.false;
+    });
+
+    it('rejects an empty receipt', () => {
+      expect(ReceiptFileSchema.safeParse([]).success).to.be.false;
     });
   });
 

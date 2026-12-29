@@ -22,9 +22,12 @@ import {
 } from '../agent-utils.js';
 import { getEnvironmentConfig } from '../core-utils.js';
 
-function serializeTx(tx: Awaited<ReturnType<EvmHookModule['update']>>[number]) {
+function serializeTx({
+  annotation,
+  transaction: tx,
+}: Awaited<ReturnType<EvmHookModule['update']>>[number]) {
   return {
-    annotation: tx.annotation,
+    annotation,
     chainId: tx.chainId,
     to: tx.to,
     data: tx.data,
@@ -125,7 +128,10 @@ async function main() {
 
     if (execute) {
       for (const transaction of transactions) {
-        const receipt = await multiProvider.sendTransaction(chain, transaction);
+        const receipt = await multiProvider.sendTransaction(
+          chain,
+          transaction.transaction,
+        );
         executed.push(receipt.transactionHash);
       }
     }

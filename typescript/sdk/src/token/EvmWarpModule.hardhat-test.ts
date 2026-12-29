@@ -22,9 +22,11 @@ import {
   Mailbox,
   MailboxClient__factory,
   Mailbox__factory,
+  MockPredicateRegistry__factory,
   MockEverclearAdapter,
   MockEverclearAdapter__factory,
   MovableCollateralRouter__factory,
+  PredicateRouterWrapper__factory,
   RoutingFee,
   RoutingFee__factory,
   StaticAggregationIsm__factory,
@@ -68,7 +70,7 @@ import { DerivedHookConfig } from '../hook/types.js';
 import { EvmIsmModule } from '../ism/EvmIsmModule.js';
 import { HyperlaneIsmFactory } from '../ism/HyperlaneIsmFactory.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { RemoteRouters } from '../router/types.js';
 import { contractDouble } from '../test/contractDouble.js';
 import { randomAddress } from '../test/testUtils.js';
@@ -82,6 +84,7 @@ import { convertToBps } from '../fee/utils.js';
 import {
   EvmWarpModule,
   MAX_LEGACY_BRIDGE_APPROVAL_VERSION,
+  WarpUpdatePhases,
 } from './EvmWarpModule.js';
 import {
   EverclearTokenBridgeTokenType,
@@ -95,6 +98,7 @@ import {
   HypTokenRouterConfigSchema,
   WarpRouteDeployConfigMailboxRequired,
   derivedHookAddress,
+  derivedIsmAddress,
   isEverclearTokenBridgeConfig,
   isMovableCollateralTokenConfig,
 } from './types.js';
@@ -103,13 +107,13 @@ chai.use(chaiAsPromised);
 const { expect } = chai;
 
 const routerInstallIndex = (
-  txs: AnnotatedEV5Transaction[],
+  txs: EV5TransactionWithMetadata[],
   router: Address,
   fn: 'setHook' | 'setInterchainSecurityModule',
 ): number => {
   const sighash = MailboxClient__factory.createInterface().getSighash(fn);
   return txs.findIndex(
-    (tx) =>
+    ({ transaction: tx }) =>
       !!tx.to &&
       eqAddress(tx.to, router) &&
       !!tx.data &&
@@ -156,9 +160,9 @@ describe('EvmWarpModule', async () => {
     expect(await deployedToken.owner()).to.equal(signer.address);
   }
 
-  async function sendTxs(txs: AnnotatedEV5Transaction[]) {
-    for (const tx of txs) {
-      await multiProvider.sendTransaction(chain, tx);
+  async function sendTxs(txs: EV5TransactionWithMetadata[]) {
+    for (const { transaction } of txs) {
+      await multiProvider.sendTransaction(chain, transaction);
     }
   }
 
@@ -1020,10 +1024,12 @@ describe('EvmWarpModule', async () => {
         expectedConfig,
       );
       expect(enrollTxs.length).to.equal(1);
+      const enrollData = enrollTxs[0].transaction.data;
+      assert(enrollData, 'Expected enrollCrossCollateralRouters calldata');
       const [enrollDomains, enrollRouters] =
         CrossCollateralRouter__factory.createInterface().decodeFunctionData(
           'enrollCrossCollateralRouters',
-          enrollTxs[0].data!,
+          enrollData,
         );
       expect(enrollDomains.map(Number)).to.deep.equal([destinationDomain]);
       expect(enrollRouters[0].toLowerCase()).to.equal(addRouter.toLowerCase());
@@ -1033,10 +1039,12 @@ describe('EvmWarpModule', async () => {
         expectedConfig,
       );
       expect(unenrollTxs.length).to.equal(1);
+      const unenrollData = unenrollTxs[0].transaction.data;
+      assert(unenrollData, 'Expected unenrollCrossCollateralRouters calldata');
       const [unenrollDomains, unenrollRouters] =
         CrossCollateralRouter__factory.createInterface().decodeFunctionData(
           'unenrollCrossCollateralRouters',
-          unenrollTxs[0].data!,
+          unenrollData,
         );
       expect(unenrollDomains.map(Number)).to.deep.equal([destinationDomain]);
       expect(unenrollRouters[0].toLowerCase()).to.equal(
@@ -1085,10 +1093,12 @@ describe('EvmWarpModule', async () => {
         expectedConfig,
       );
       expect(unenrollTxs.length).to.equal(1);
+      const unenrollData = unenrollTxs[0].transaction.data;
+      assert(unenrollData, 'Expected unenrollCrossCollateralRouters calldata');
       const [unenrollDomains, unenrollRouters] =
         CrossCollateralRouter__factory.createInterface().decodeFunctionData(
           'unenrollCrossCollateralRouters',
-          unenrollTxs[0].data!,
+          unenrollData,
         );
       expect(unenrollDomains.map(Number)).to.deep.equal([
         destinationDomain,
@@ -1143,11 +1153,11 @@ describe('EvmWarpModule', async () => {
         actualConfig,
         expectedConfig,
       );
-      assert(targetTx.data, 'Expected rebalance target calldata');
+      assert(targetTx.transaction.data, 'Expected rebalance target calldata');
       const [, decodedTarget] =
         CrossCollateralRouter__factory.createInterface().decodeFunctionData(
           'addRebalanceTarget(uint32,bytes32)',
-          targetTx.data,
+          targetTx.transaction.data,
         );
       expect(decodedTarget.toLowerCase()).to.equal(target);
 
@@ -1155,11 +1165,14 @@ describe('EvmWarpModule', async () => {
         actualConfig,
         expectedConfig,
       );
-      assert(recipientTx.data, 'Expected rebalance recipient calldata');
+      assert(
+        recipientTx.transaction.data,
+        'Expected rebalance recipient calldata',
+      );
       const [, decodedRecipient] =
         CrossCollateralRouter__factory.createInterface().decodeFunctionData(
           'setRecipient(uint32,bytes32)',
-          recipientTx.data,
+          recipientTx.transaction.data,
         );
       expect(decodedRecipient.toLowerCase()).to.equal(recipient);
     });
@@ -1292,9 +1305,11 @@ describe('EvmWarpModule', async () => {
 
       // Should use standard setDestinationGas (MC overrides _setDestinationGas)
       const gasRouterIface = GasRouter__factory.createInterface();
+      const gasData = gasTxs[0].transaction.data;
+      assert(gasData, 'Expected setDestinationGas calldata');
       const decoded = gasRouterIface.decodeFunctionData(
         'setDestinationGas((uint32,uint256)[])',
-        gasTxs[0].data!,
+        gasData,
       );
       expect(decoded[0].length).to.equal(1);
       expect(decoded[0][0].domain).to.equal(destinationDomain);
@@ -2219,11 +2234,11 @@ describe('EvmWarpModule', async () => {
             );
 
           const revokedTokens = revokeTxs.map((tx) => {
-            assert(tx.data, 'expected revoke calldata');
+            assert(tx.transaction.data, 'expected revoke calldata');
             const [revokedToken] =
               MovableCollateralRouter__factory.createInterface().decodeFunctionData(
                 'approveTokenForBridge(address,address)',
-                tx.data,
+                tx.transaction.data,
               );
             return normalizeAddressEvm(revokedToken);
           });
@@ -2282,15 +2297,15 @@ describe('EvmWarpModule', async () => {
             );
 
           expect(approvalTxs.length).to.equal(1);
-          expect(approvalTxs[0].to).to.equal(
+          expect(approvalTxs[0].transaction.to).to.equal(
             evmERC20WarpModule.serialize().deployedTokenRoute,
           );
 
-          assert(approvalTxs[0].data, 'expected approval calldata');
+          assert(approvalTxs[0].transaction.data, 'expected approval calldata');
           const [token, bridge] =
             MovableCollateralRouter__factory.createInterface().decodeFunctionData(
               'approveTokenForBridge(address,address)',
-              approvalTxs[0].data,
+              approvalTxs[0].transaction.data,
             );
           expect(eqAddress(token, feeToken.address)).to.be.true;
           expect(eqAddress(bridge, allowedBridge)).to.be.true;
@@ -3087,7 +3102,7 @@ describe('EvmWarpModule', async () => {
       const firstTxs = await evmERC20WarpModule.update(expectedConfig);
       const SET_FEE_RECIPIENT_SELECTOR = '0xe74b981b';
       const firstSetFeeRecipientTxs = firstTxs.filter((tx) =>
-        tx.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
+        tx.transaction.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
       );
       expect(firstSetFeeRecipientTxs.length).to.equal(1);
 
@@ -3095,7 +3110,7 @@ describe('EvmWarpModule', async () => {
 
       const secondTxs = await evmERC20WarpModule.update(expectedConfig);
       const secondSetFeeRecipientTxs = secondTxs.filter((tx) =>
-        tx.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
+        tx.transaction.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
       );
       expect(
         secondSetFeeRecipientTxs.length,
@@ -3140,7 +3155,7 @@ describe('EvmWarpModule', async () => {
       const txs = await evmERC20WarpModule.update(secondFeeConfig);
       const SET_FEE_RECIPIENT_SELECTOR = '0xe74b981b';
       const setFeeRecipientTxs = txs.filter((tx) =>
-        tx.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
+        tx.transaction.data?.startsWith(SET_FEE_RECIPIENT_SELECTOR),
       );
 
       expect(
@@ -3300,13 +3315,13 @@ describe('EvmWarpModule', async () => {
       const clearTx = txs.find((tx) =>
         tx.annotation?.includes('Clearing removed CrossCollateralRoutingFee'),
       );
-      expect(clearTx, 'expected orphan clearing tx').to.not.be.undefined;
+      assert(clearTx?.transaction.data, 'expected orphan clearing tx');
 
       // Verify the tx encodes AddressZero for the stale key
       const iface = CrossCollateralRoutingFee__factory.createInterface();
       const decoded = iface.decodeFunctionData(
         'setCrossCollateralRouterFeeContracts',
-        clearTx!.data!,
+        clearTx.transaction.data,
       );
       expect(decoded[1].map((k: string) => k.toLowerCase())).to.deep.equal([
         staleRouterKey.toLowerCase(),
@@ -3442,11 +3457,14 @@ describe('EvmWarpModule', async () => {
         expect(clearTx, 'expected orphan clearing tx for test3').to.not.be
           .undefined;
 
-        assert(clearTx?.data, 'expected clearing tx to carry calldata');
+        assert(
+          clearTx?.transaction.data,
+          'expected clearing tx to carry calldata',
+        );
         const decoded =
           RoutingFee__factory.createInterface().decodeFunctionData(
             'setFeeContract(uint32,address)',
-            clearTx.data,
+            clearTx.transaction.data,
           );
         expect(Number(decoded[0])).to.equal(
           multiProvider.getDomainId(TestChainName.test3),
@@ -3543,8 +3561,8 @@ describe('EvmWarpModule', async () => {
       const txs = warpModule.createSetMaxFeePpmTxs(actual, expected);
 
       expect(txs).to.have.length(1);
-      expect(txs[0].to).to.equal(ROUTE_ADDRESS);
-      expect(txs[0].data).to.equal(
+      expect(txs[0].transaction.to).to.equal(ROUTE_ADDRESS);
+      expect(txs[0].transaction.data).to.equal(
         TokenBridgeCctpV2__factory.createInterface().encodeFunctionData(
           'setMaxFeePpm',
           [130],
@@ -3558,7 +3576,7 @@ describe('EvmWarpModule', async () => {
       const txs = warpModule.createSetMaxFeePpmTxs(actual, expected);
 
       expect(txs).to.have.length(1);
-      expect(txs[0].data).to.equal(
+      expect(txs[0].transaction.data).to.equal(
         TokenBridgeCctpV2__factory.createInterface().encodeFunctionData(
           'setMaxFeePpm',
           [150],
@@ -3576,7 +3594,7 @@ describe('EvmWarpModule', async () => {
       const txs = warpModule.createSetMaxFeePpmTxs(actual, expected);
 
       expect(txs).to.have.length(1);
-      expect(txs[0].data).to.equal(
+      expect(txs[0].transaction.data).to.equal(
         TokenBridgeCctpV2__factory.createInterface().encodeFunctionData(
           'setMaxFeePpm',
           [130],
@@ -3606,7 +3624,7 @@ describe('EvmWarpModule', async () => {
       const txs = warpModule.createSetMaxFeePpmTxs(actual, expected);
 
       expect(txs).to.have.length(1);
-      expect(txs[0].data).to.equal(
+      expect(txs[0].transaction.data).to.equal(
         TokenBridgeCctpV2__factory.createInterface().encodeFunctionData(
           'setMaxFeePpm',
           [200],
@@ -4163,7 +4181,7 @@ describe('EvmWarpModule', async () => {
       expect(
         clearTxs.some(
           (tx) =>
-            tx.data?.startsWith(
+            tx.transaction.data?.startsWith(
               MailboxClient__factory.createInterface().getSighash('setHook'),
             ) ?? false,
         ),
@@ -4238,6 +4256,69 @@ describe('EvmWarpModule', async () => {
       expect(hybrid.maxDelay).to.equal(7200);
     });
 
+    it('sends the hybrid and router ownership transfers from the router owner', async () => {
+      const routerOwner = '0x8000000000000000000000000000000000000008';
+      const newOwner = '0x9000000000000000000000000000000000000009';
+      const ismWithHybridOwner = (owner: Address): IsmConfig => ({
+        type: IsmType.AGGREGATION,
+        threshold: 2,
+        modules: [
+          { type: IsmType.TRUSTED_RELAYER, relayer: signer.address },
+          delayedFlowNode(owner),
+        ],
+      });
+      const warpModule = await createPlainRoute();
+      await sendTxs(
+        await warpModule.update({
+          ...(await warpModule.read()),
+          interchainSecurityModule: delayedFlowIsm(signer.address),
+          hook: delayedFlowHookNode(signer.address),
+        }),
+      );
+      // The ProxyAdmin stays with the deployer.
+      await sendTxs(
+        await warpModule.update({
+          ...(await warpModule.read()),
+          owner: routerOwner,
+          interchainSecurityModule: ismWithHybridOwner(routerOwner),
+          hook: delayedFlowHookNode(routerOwner),
+        }),
+      );
+      const current = await warpModule.read();
+      const hybrid = collectHybridIsmNodes(current.interchainSecurityModule)[0];
+      assert(
+        hybrid && 'address' in hybrid && typeof hybrid.address === 'string',
+        'Expected an installed delayed-flow hybrid',
+      );
+
+      const phases = await warpModule.updatePhases({
+        ...current,
+        owner: newOwner,
+        interchainSecurityModule: ismWithHybridOwner(newOwner),
+        hook: delayedFlowHookNode(newOwner),
+      });
+
+      expect(phases.instanceTxs).to.be.empty;
+      expect(
+        phases.ownershipTxs.map(({ chain: txChain, sender, transaction }) => ({
+          chain: txChain,
+          sender: sender && normalizeAddressEvm(sender),
+          to: transaction.to && normalizeAddressEvm(transaction.to),
+        })),
+      ).to.have.deep.members([
+        {
+          chain,
+          sender: normalizeAddressEvm(routerOwner),
+          to: normalizeAddressEvm(hybrid.address),
+        },
+        {
+          chain,
+          sender: normalizeAddressEvm(routerOwner),
+          to: normalizeAddressEvm(warpModule.serialize().deployedTokenRoute),
+        },
+      ]);
+    });
+
     it('returns hybrid instance mutations before installation and ownership', async () => {
       const warpModule = await createPlainRoute();
       const initialConfig: HypTokenRouterConfig = {
@@ -4247,10 +4328,14 @@ describe('EvmWarpModule', async () => {
       };
       await sendTxs(await warpModule.update(initialConfig));
 
-      const instanceTx: AnnotatedEV5Transaction = {
-        chainId: Number(multiProvider.getChainId(chain)),
-        to: randomAddress(),
-        data: '0x1234',
+      const instanceTx: EV5TransactionWithMetadata = {
+        chain,
+        sender: signer.address,
+        transaction: {
+          chainId: Number(multiProvider.getChainId(chain)),
+          to: randomAddress(),
+          data: '0x1234',
+        },
       };
       const updateStub = sinon
         .stub(EvmIsmModule.prototype, 'updateDeployedInstance')
@@ -4324,6 +4409,257 @@ describe('EvmWarpModule', async () => {
         'Expected delayed-flow hybrid',
       );
       expect(hybrid.owner && eqAddress(hybrid.owner, newOwner)).to.be.true;
+    });
+  });
+
+  describe('update senders', () => {
+    const ROUTER_OWNER = '0x1000000000000000000000000000000000000001';
+    const FEE_OWNER = '0x2000000000000000000000000000000000000002';
+    const ISM_OWNER = '0x3000000000000000000000000000000000000003';
+    const PROXY_ADMIN_OWNER = '0x4000000000000000000000000000000000000004';
+    const NEW_OWNER = '0x5000000000000000000000000000000000000005';
+    const REMOTE_ROUTER = '0x6000000000000000000000000000000000000006';
+    const REMOTE_DOMAIN = 4242;
+    const FEE_PARAMS = { maxFee: 1000000000, halfAmount: 500000000 };
+
+    type SenderSummary = {
+      to: string | undefined;
+      sender: string | undefined;
+    };
+
+    const summarize = (txs: WarpUpdatePhases['txs']): SenderSummary[] =>
+      txs.map(({ chain: txChain, sender, transaction }) => {
+        expect(txChain).to.equal(chain);
+        expect(transaction).to.not.have.property('annotation');
+        return {
+          to: transaction.to && normalizeAddressEvm(transaction.to),
+          sender: sender && normalizeAddressEvm(sender),
+        };
+      });
+
+    // Router, token fee, ISM and ProxyAdmin each end up owned by a different
+    // account, none of them the deployer.
+    async function deployRouteWithDistinctOwners() {
+      const warpModule = await EvmWarpModule.create({
+        chain,
+        config: {
+          ...baseConfig,
+          type: TokenType.native,
+          interchainSecurityModule: ismAddress,
+        },
+        multiProvider,
+        proxyFactoryFactories: ismFactoryAddresses,
+      });
+      const deployed = await warpModule.read();
+      const proxyAdminAddress = deployed.proxyAdmin?.address;
+      assert(proxyAdminAddress, 'Expected a ProxyAdmin');
+      await sendTxs(
+        await warpModule.update(
+          HypTokenRouterConfigSchema.parse({
+            ...deployed,
+            owner: ROUTER_OWNER,
+            proxyAdmin: {
+              address: proxyAdminAddress,
+              owner: PROXY_ADMIN_OWNER,
+            },
+            interchainSecurityModule: {
+              type: IsmType.ROUTING,
+              owner: ISM_OWNER,
+              domains: {},
+            },
+            tokenFee: {
+              type: TokenFeeType.LinearFee,
+              owner: FEE_OWNER,
+              maxFee: FEE_PARAMS.maxFee,
+              halfAmount: FEE_PARAMS.halfAmount,
+            },
+          }),
+        ),
+      );
+
+      const current = await warpModule.read();
+      assert(current.tokenFee, 'Expected a token fee');
+      const expected = HypTokenRouterConfigSchema.parse({
+        ...current,
+        owner: NEW_OWNER,
+        proxyAdmin: { address: proxyAdminAddress, owner: NEW_OWNER },
+        interchainSecurityModule: {
+          type: IsmType.ROUTING,
+          owner: NEW_OWNER,
+          domains: {},
+        },
+        tokenFee: {
+          type: TokenFeeType.LinearFee,
+          owner: NEW_OWNER,
+          maxFee: FEE_PARAMS.maxFee,
+          halfAmount: FEE_PARAMS.halfAmount,
+        },
+        remoteRouters: { [REMOTE_DOMAIN]: { address: REMOTE_ROUTER } },
+      });
+      return {
+        warpModule,
+        expected,
+        router: normalizeAddressEvm(warpModule.serialize().deployedTokenRoute),
+        ism: normalizeAddressEvm(derivedIsmAddress(current)),
+        fee: normalizeAddressEvm(current.tokenFee.address),
+        proxyAdmin: normalizeAddressEvm(proxyAdminAddress),
+      };
+    }
+
+    it('sends every transaction from the current owner of the contract it calls', async () => {
+      const { warpModule, expected, router, ism, fee, proxyAdmin } =
+        await deployRouteWithDistinctOwners();
+
+      const phases = await warpModule.updatePhases(expected);
+
+      expect(phases.upgradeTxs).to.be.empty;
+      expect(phases.instanceTxs).to.be.empty;
+      expect(phases.hookTxs).to.be.empty;
+      expect(summarize(phases.ismTxs)).to.deep.equal([
+        { to: ism, sender: normalizeAddressEvm(ISM_OWNER) },
+      ]);
+      const routerTxs = summarize(phases.txs);
+      expect(routerTxs).to.not.be.empty;
+      expect(routerTxs).to.deep.equal(
+        routerTxs.map(() => ({
+          to: router,
+          sender: normalizeAddressEvm(ROUTER_OWNER),
+        })),
+      );
+      expect(summarize(phases.feeTxs)).to.deep.equal([
+        { to: fee, sender: normalizeAddressEvm(FEE_OWNER) },
+      ]);
+      expect(summarize(phases.ownershipTxs)).to.deep.equal([
+        { to: router, sender: normalizeAddressEvm(ROUTER_OWNER) },
+        { to: proxyAdmin, sender: normalizeAddressEvm(PROXY_ADMIN_OWNER) },
+      ]);
+    });
+
+    it('sends the installation of a newly deployed ISM and hook from the router owner', async () => {
+      const { warpModule, router } = await deployRouteWithDistinctOwners();
+      const current = await warpModule.read();
+
+      const phases = await warpModule.updatePhases(
+        HypTokenRouterConfigSchema.parse({
+          ...current,
+          interchainSecurityModule: {
+            type: IsmType.TRUSTED_RELAYER,
+            relayer: randomAddress(),
+          },
+          hook: { type: HookType.MERKLE_TREE },
+        }),
+      );
+
+      const routerInstall = [
+        { to: router, sender: normalizeAddressEvm(ROUTER_OWNER) },
+      ];
+      expect(summarize(phases.ismTxs)).to.deep.equal(routerInstall);
+      expect(summarize(phases.hookTxs)).to.deep.equal(routerInstall);
+      expect(
+        routerInstallIndex(
+          phases.ismTxs,
+          router,
+          'setInterchainSecurityModule',
+        ),
+      ).to.equal(0);
+      expect(routerInstallIndex(phases.hookTxs, router, 'setHook')).to.equal(0);
+    });
+
+    it('sends an implementation upgrade from the ProxyAdmin owner', async () => {
+      const warpModule = await EvmWarpModule.create({
+        chain,
+        config: { ...baseConfig, type: TokenType.native },
+        multiProvider,
+        proxyFactoryFactories: ismFactoryAddresses,
+      });
+      const deployed = await warpModule.read();
+      const proxyAdminAddress = deployed.proxyAdmin?.address;
+      assert(proxyAdminAddress, 'Expected a ProxyAdmin');
+      await sendTxs(
+        await warpModule.update(
+          HypTokenRouterConfigSchema.parse({
+            ...deployed,
+            owner: ROUTER_OWNER,
+            proxyAdmin: {
+              address: proxyAdminAddress,
+              owner: PROXY_ADMIN_OWNER,
+            },
+          }),
+        ),
+      );
+      const current = await warpModule.read();
+
+      const versionStub = sinon
+        .stub(warpModule.reader, 'fetchPackageVersion')
+        .resolves('6.0.0');
+      const scaleStub = sinon
+        .stub(warpModule.reader, 'fetchScale')
+        .resolves(undefined);
+      try {
+        const phases = await warpModule.updatePhases(
+          HypTokenRouterConfigSchema.parse({
+            ...current,
+            contractVersion: CONTRACTS_PACKAGE_VERSION,
+          }),
+        );
+
+        expect(summarize(phases.upgradeTxs)).to.deep.equal([
+          {
+            to: normalizeAddressEvm(proxyAdminAddress),
+            sender: normalizeAddressEvm(PROXY_ADMIN_OWNER),
+          },
+        ]);
+      } finally {
+        versionStub.restore();
+        scaleStub.restore();
+      }
+    });
+
+    it('sends a predicate wrapper ownership transfer from the wrapper owner', async () => {
+      const WRAPPER_OWNER = '0x7000000000000000000000000000000000000007';
+      const POLICY_ID = 'x-test-policy';
+      const warpModule = await EvmWarpModule.create({
+        chain,
+        config: {
+          ...baseConfig,
+          type: TokenType.collateral,
+          token: token.address,
+          interchainSecurityModule: ismAddress,
+        },
+        multiProvider,
+        proxyFactoryFactories: ismFactoryAddresses,
+      });
+      const router = warpModule.serialize().deployedTokenRoute;
+      const registry = await new MockPredicateRegistry__factory(
+        signer,
+      ).deploy();
+      const wrapper = await new PredicateRouterWrapper__factory(signer).deploy(
+        router,
+        registry.address,
+        POLICY_ID,
+      );
+      await wrapper.transferOwnership(WRAPPER_OWNER);
+      await MailboxClient__factory.connect(router, signer).setHook(
+        wrapper.address,
+      );
+
+      const phases = await warpModule.updatePhases(
+        HypTokenRouterConfigSchema.parse({
+          ...(await warpModule.read()),
+          predicateWrapper: {
+            predicateRegistry: registry.address,
+            policyId: POLICY_ID,
+            owner: NEW_OWNER,
+          },
+        }),
+      );
+
+      expect(summarize(phases.hookTxs)).to.deep.equal([
+        {
+          to: normalizeAddressEvm(wrapper.address),
+          sender: normalizeAddressEvm(WRAPPER_OWNER),
+        },
+      ]);
     });
   });
 

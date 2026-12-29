@@ -18,8 +18,8 @@ import { eqAddressCosmos } from '@hyperlane-xyz/utils';
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
 import {
-  type AnnotatedEncodeObject,
   type CosmosChainConfig,
+  type CosmosTransactionWithMetadata,
 } from '../utils/types.js';
 
 import {
@@ -159,12 +159,13 @@ export class CosmosSyntheticTokenWriter
       RawSyntheticWarpArtifactConfig,
       DeployedWarpAddress
     >,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     // Read current state from chain
     const currentArtifact = await this.read(artifact.deployed.address);
 
     // Generate update transactions
     return getWarpTokenUpdateTxs(
+      this.chainConfig.chainName,
       artifact,
       currentArtifact,
       // The current owner is the only one that can execute the update transactions

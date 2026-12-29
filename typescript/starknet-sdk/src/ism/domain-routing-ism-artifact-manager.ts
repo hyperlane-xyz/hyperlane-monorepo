@@ -12,16 +12,16 @@ import {
   type DeployedIsmAddress,
   type RawIsmArtifactConfigs,
 } from '@hyperlane-xyz/provider-sdk/ism';
-import {
-  type AnnotatedTx,
-  type TxReceipt,
-} from '@hyperlane-xyz/provider-sdk/module';
+import { type TxReceipt } from '@hyperlane-xyz/provider-sdk/module';
 import { assert, eqAddressStarknet } from '@hyperlane-xyz/utils';
 
 import { StarknetProvider } from '../clients/provider.js';
 import { StarknetSigner } from '../clients/signer.js';
 import { normalizeStarknetAddressSafe } from '../contracts.js';
-import { type StarknetChainConfig } from '../types.js';
+import {
+  type StarknetChainConfig,
+  type StarknetTransactionWithMetadata,
+} from '../types.js';
 import { getRoutingIsmConfig } from './ism-query.js';
 import {
   getCreateRoutingIsmTx,
@@ -154,7 +154,7 @@ export class StarknetRoutingIsmWriter
       RawIsmArtifactConfigs['domainRoutingIsm'],
       DeployedIsmAddress
     >,
-  ): Promise<AnnotatedTx[]> {
+  ): Promise<StarknetTransactionWithMetadata[]> {
     const current = await this.read(artifact.deployed.address);
 
     const expectedRoutes = Object.entries(artifact.config.domains).map(
@@ -183,7 +183,7 @@ export class StarknetRoutingIsmWriter
       expectedRoutes.map((route) => [route.domainId, route.ismAddress]),
     );
 
-    const updateTxs: AnnotatedTx[] = [];
+    const updateTxs: StarknetTransactionWithMetadata[] = [];
     const rawProvider = this.signer.getRawProvider();
 
     for (const route of expectedRoutes) {
@@ -193,11 +193,13 @@ export class StarknetRoutingIsmWriter
         !eqAddressStarknet(actualAddress, route.ismAddress)
       ) {
         updateTxs.push({
+          chain: this.chainConfig.chainName,
+          sender: current.config.owner,
           annotation: `Setting routing ISM route ${route.domainId}`,
-          ...(await getSetRoutingIsmRouteTx(rawProvider, {
+          transaction: await getSetRoutingIsmRouteTx(rawProvider, {
             ismAddress: artifact.deployed.address,
             route,
-          })),
+          }),
         });
       }
     }
@@ -205,22 +207,26 @@ export class StarknetRoutingIsmWriter
     for (const [domainId] of actualByDomain) {
       if (!expectedByDomain.has(domainId)) {
         updateTxs.push({
+          chain: this.chainConfig.chainName,
+          sender: current.config.owner,
           annotation: `Removing routing ISM route ${domainId}`,
-          ...(await getRemoveRoutingIsmRouteTx(rawProvider, {
+          transaction: await getRemoveRoutingIsmRouteTx(rawProvider, {
             ismAddress: artifact.deployed.address,
             domainId,
-          })),
+          }),
         });
       }
     }
 
     if (!eqAddressStarknet(current.config.owner, artifact.config.owner)) {
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: current.config.owner,
         annotation: `Updating routing ISM owner`,
-        ...(await getSetRoutingIsmOwnerTx(rawProvider, {
+        transaction: await getSetRoutingIsmOwnerTx(rawProvider, {
           ismAddress: artifact.deployed.address,
           newOwner: artifact.config.owner,
-        })),
+        }),
       });
     }
 

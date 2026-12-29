@@ -31,7 +31,11 @@ import {
   getSetBufferAuthorityInstruction,
 } from '../instructions/loader.js';
 import { compareVersions } from '../version/version-query.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 /**
  * Bytes needed to grow the program-data account for a new binary. Clamps up to
@@ -70,7 +74,8 @@ export function newBinaryFitsAccountLimit(newProgramLen: number): boolean {
  * Handles program upgrade for a warp route token program.
  *
  * Creates the buffer and writes program bytes using the provided signer,
- * then returns transactions that require the upgrade authority to execute.
+ * then returns transactions that require the upgrade authority to execute,
+ * built for `chain` with the upgrade authority as their sender.
  *
  * The extend and upgrade are returned as separate transactions and must land
  * in separate slots: the loader rejects an Upgrade in the same slot the
@@ -87,6 +92,7 @@ export function newBinaryFitsAccountLimit(newProgramLen: number): boolean {
  * @throws If downgrade is attempted, or the program is immutable.
  */
 export async function prepareProgramUpgrade(
+  chain: string,
   programId: Address,
   currentVersion: string | undefined,
   expectedVersion: string | undefined,
@@ -95,7 +101,7 @@ export async function prepareProgramUpgrade(
   rpc: SvmRpc,
   label: string,
 ): Promise<{
-  authorityTransactions: AnnotatedSvmTransaction[];
+  authorityTransactions: SvmTransactionWithMetadata[];
   receipts: SvmReceipt[];
 } | null> {
   if (!expectedVersion) {
@@ -123,7 +129,7 @@ export async function prepareProgramUpgrade(
   );
 
   const receipts: SvmReceipt[] = [];
-  const authorityTransactions: AnnotatedSvmTransaction[] = [];
+  const authorityTransactions: SvmTransactionWithMetadata[] = [];
 
   // Check if the program data account needs extending for the new binary.
   const programDataAddress = await deriveProgramDataAddress(programId);
@@ -173,11 +179,15 @@ export async function prepareProgramUpgrade(
         );
 
     authorityTransactions.push({
-      feePayer: upgradeAuthority,
-      instructions: [extendInstruction],
-      computeUnits: MAX_COMPUTE_UNITS,
+      chain,
+      sender: upgradeAuthority,
       annotation: `Extend ${label}: +${additionalBytes} bytes`,
-      waitForSlotAdvance: true,
+      transaction: {
+        feePayer: upgradeAuthority,
+        instructions: [extendInstruction],
+        computeUnits: MAX_COMPUTE_UNITS,
+        waitForSlotAdvance: true,
+      },
     });
   }
 
@@ -226,12 +236,16 @@ export async function prepareProgramUpgrade(
 
   // Upgrade instruction — requires upgrade authority to sign.
   authorityTransactions.push({
-    feePayer: upgradeAuthority,
-    instructions: finalizeStage.instructions,
-    additionalSigners: finalizeStage.additionalSigners,
-    computeUnits: MAX_COMPUTE_UNITS,
+    chain,
+    sender: upgradeAuthority,
     annotation: `Upgrade ${label}: ${currentVersion ?? 'unknown'} → ${expectedVersion}`,
-    waitForSlotAdvance: true,
+    transaction: {
+      feePayer: upgradeAuthority,
+      instructions: finalizeStage.instructions,
+      additionalSigners: finalizeStage.additionalSigners,
+      computeUnits: MAX_COMPUTE_UNITS,
+      waitForSlotAdvance: true,
+    },
   });
 
   return { authorityTransactions, receipts };

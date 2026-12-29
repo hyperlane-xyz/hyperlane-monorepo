@@ -5,6 +5,8 @@ export * from './clients/stargate.js';
 
 export * from './registry.js';
 
+export type { CosmosTransactionWithMetadata } from './utils/types.js';
+
 export * from './hyperlane/core/messages.js';
 export * from './hyperlane/core/query.js';
 

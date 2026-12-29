@@ -1,10 +1,10 @@
 import { Logger } from 'pino';
 
-import { Annotated, ProtocolType, rootLogger } from '@hyperlane-xyz/utils';
+import { ProtocolType, rootLogger } from '@hyperlane-xyz/utils';
 
 import {
+  ProtocolTransactionWithMetadata,
   ProtocolTypedReceipt,
-  ProtocolTypedTransaction,
 } from '../../../ProviderType.js';
 import { TxSubmitterInterface } from '../TxSubmitterInterface.js';
 import { TxSubmitterType } from '../TxSubmitterTypes.js';
@@ -55,7 +55,7 @@ export class TxSubmitterBuilder<
    * @param txs The transactions to submit
    */
   public async submit(
-    ...txs: Annotated<ProtocolTypedTransaction<TProtocol>['transaction']>[]
+    ...txs: ProtocolTransactionWithMetadata<TProtocol>[]
   ): Promise<
     | ProtocolTypedReceipt<TProtocol>['receipt']
     | ProtocolTypedReceipt<TProtocol>['receipt'][]

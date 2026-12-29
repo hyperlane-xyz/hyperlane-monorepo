@@ -23,7 +23,7 @@ import {
 import {
   type AleoMailboxChainConfig,
   type AleoReceipt,
-  type AnnotatedAleoTransaction,
+  type AleoTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { getMailboxConfig } from './mailbox-query.js';
@@ -206,9 +206,9 @@ export class AleoMailboxWriter
 
   async update(
     artifact: ArtifactDeployed<MailboxOnChain, DeployedMailboxAddress>,
-  ): Promise<AnnotatedAleoTransaction[]> {
+  ): Promise<AleoTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
-    const updateTxs: AnnotatedAleoTransaction[] = [];
+    const updateTxs: AleoTransactionWithMetadata[] = [];
 
     // Read current state
     const currentState = await this.read(deployed.address);
@@ -234,8 +234,10 @@ export class AleoMailboxWriter
       )
     ) {
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentConfig.owner,
         annotation: `Update mailbox default ISM to ${expectedDefaultIsmAddress}`,
-        ...getSetMailboxDefaultIsmTx(
+        transaction: getSetMailboxDefaultIsmTx(
           deployed.address,
           expectedDefaultIsmAddress,
         ),
@@ -251,8 +253,10 @@ export class AleoMailboxWriter
       )
     ) {
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentConfig.owner,
         annotation: `Update mailbox default hook to ${expectedDefaultHookAddress}`,
-        ...getSetMailboxDefaultHookTx(
+        transaction: getSetMailboxDefaultHookTx(
           deployed.address,
           expectedDefaultHookAddress,
         ),
@@ -268,8 +272,10 @@ export class AleoMailboxWriter
       )
     ) {
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentConfig.owner,
         annotation: `Update mailbox required hook to ${expectedRequiredHookAddress}`,
-        ...getSetMailboxRequiredHookTx(
+        transaction: getSetMailboxRequiredHookTx(
           deployed.address,
           expectedRequiredHookAddress,
         ),
@@ -279,8 +285,10 @@ export class AleoMailboxWriter
     // 4. Update owner if changed (do this last to avoid permission issues)
     if (!eqOptionalAddress(currentConfig.owner, config.owner, eqAddressAleo)) {
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentConfig.owner,
         annotation: `Transfer mailbox ownership to ${config.owner}`,
-        ...getSetMailboxOwnerTx(deployed.address, config.owner),
+        transaction: getSetMailboxOwnerTx(deployed.address, config.owner),
       });
     }
 

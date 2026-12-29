@@ -44,7 +44,7 @@ export interface HypReader<M extends ModuleType> {
 export interface HypModule<M extends ModuleType> {
   read(): Promise<Derived<M>>;
   serialize(): Addresses<M>;
-  update(config: Config<M>): Promise<AnnotatedTx[]>;
+  update(config: Config<M>): Promise<TransactionWithMetadata[]>;
 }
 
 export interface ModuleProvider<M extends ModuleType> {

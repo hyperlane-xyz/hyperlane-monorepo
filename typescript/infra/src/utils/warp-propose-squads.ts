@@ -61,7 +61,25 @@ export type PrintableSvmTransaction = z.infer<
   typeof PrintableSvmTransactionSchema
 >;
 
-export const ReceiptFileSchema = z.array(PrintableSvmTransactionSchema).min(1);
+// Entry written by AltVMFileSubmitter: the printable transaction with its
+// metadata. Older receipts hold bare printable transactions.
+const PrintableSvmTransactionWithMetadataSchema = z
+  .object({
+    chain: z.string(),
+    sender: z.string().optional(),
+    annotation: z.string().optional(),
+    transaction: PrintableSvmTransactionSchema,
+  })
+  .transform(({ transaction }) => transaction);
+
+export const ReceiptFileSchema = z
+  .array(
+    z.union([
+      PrintableSvmTransactionWithMetadataSchema,
+      PrintableSvmTransactionSchema,
+    ]),
+  )
+  .min(1);
 
 export type ParsedReceipt = {
   chain: ChainName;

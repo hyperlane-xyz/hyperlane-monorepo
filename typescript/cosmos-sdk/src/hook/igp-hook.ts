@@ -17,8 +17,8 @@ import { eqAddressCosmos } from '@hyperlane-xyz/utils';
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
 import {
-  type AnnotatedEncodeObject,
   type CosmosChainConfig,
+  type CosmosTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { type CosmosHookQueryClient, getIgpHookConfig } from './hook-query.js';
@@ -173,9 +173,9 @@ export class CosmosIgpHookWriter
 
   async update(
     artifact: ArtifactDeployed<IgpHookConfig, DeployedHookAddress>,
-  ): Promise<AnnotatedEncodeObject[]> {
+  ): Promise<CosmosTransactionWithMetadata[]> {
     const { config, deployed } = artifact;
-    const updateTxs: AnnotatedEncodeObject[] = [];
+    const updateTxs: CosmosTransactionWithMetadata[] = [];
 
     // Read current state
     const currentState = await this.read(deployed.address);
@@ -212,8 +212,10 @@ export class CosmosIgpHookWriter
         );
 
         updateTxs.push({
+          chain: this.chainConfig.chainName,
+          sender: currentOwnerAddress,
           annotation: `Setting destination gas config for domain ${domainId}`,
-          ...setConfigTx,
+          transaction: setConfigTx,
         });
       }
     }
@@ -226,8 +228,10 @@ export class CosmosIgpHookWriter
       });
 
       updateTxs.push({
+        chain: this.chainConfig.chainName,
+        sender: currentOwnerAddress,
         annotation: `Setting IGP hook owner to ${artifact.config.owner}`,
-        ...setOwnerTx,
+        transaction: setOwnerTx,
       });
     }
 

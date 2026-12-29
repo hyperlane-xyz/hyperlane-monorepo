@@ -36,7 +36,11 @@ import {
   getTransferFeeOwnershipInstruction,
 } from '../instructions/fee.js';
 import { deriveFeeAccountPda } from '../pda.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 import { fetchCrossCollateralRoute, fetchFeeAccount } from './fee-query.js';
 import {
@@ -283,8 +287,8 @@ export class SvmCrossCollateralRoutingFeeWriter
       CrossCollateralRoutingFeeArtifactConfig,
       SvmDeployedFee
     >,
-  ): Promise<AnnotatedSvmTransaction[]> {
-    const txs: AnnotatedSvmTransaction[] = [];
+  ): Promise<SvmTransactionWithMetadata[]> {
+    const txs: SvmTransactionWithMetadata[] = [];
     const expected = artifact.config;
     const { programId, feeAccountPda } = artifact.deployed;
 
@@ -315,19 +319,23 @@ export class SvmCrossCollateralRoutingFeeWriter
         }
         const { feeData, signers } = feeStrategyToOnChain(strategy);
         txs.push({
-          feePayer: ownerAddress,
-          instructions: [
-            await getSetRemoteFeeRouteInstruction(
-              programId,
-              feeAccountPda,
-              ownerAddress,
-              domain,
-              routerToBytes(router),
-              feeData,
-              signers,
-            ),
-          ],
+          chain: this.chainConfig.chainName,
+          sender: ownerAddress,
           annotation: `Set CC route for domain ${domain} router ${router.slice(0, 10)}...`,
+          transaction: {
+            feePayer: ownerAddress,
+            instructions: [
+              await getSetRemoteFeeRouteInstruction(
+                programId,
+                feeAccountPda,
+                ownerAddress,
+                domain,
+                routerToBytes(router),
+                feeData,
+                signers,
+              ),
+            ],
+          },
         });
       }
     }
@@ -338,17 +346,21 @@ export class SvmCrossCollateralRoutingFeeWriter
       for (const router of Object.keys(routerMap)) {
         if (!expectedRoutes[domain]?.[router]) {
           txs.push({
-            feePayer: ownerAddress,
-            instructions: [
-              await getRemoveRemoteFeeRouteInstruction(
-                programId,
-                feeAccountPda,
-                ownerAddress,
-                domain,
-                routerToBytes(router),
-              ),
-            ],
+            chain: this.chainConfig.chainName,
+            sender: ownerAddress,
             annotation: `Remove CC route for domain ${domain} router ${router.slice(0, 10)}...`,
+            transaction: {
+              feePayer: ownerAddress,
+              instructions: [
+                await getRemoveRemoteFeeRouteInstruction(
+                  programId,
+                  feeAccountPda,
+                  ownerAddress,
+                  domain,
+                  routerToBytes(router),
+                ),
+              ],
+            },
           });
         }
       }
@@ -360,16 +372,20 @@ export class SvmCrossCollateralRoutingFeeWriter
     );
     if (!h160SetEquality(currentConfig.wildcardSigners, wildcardSigners)) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getSetWildcardQuoteSignersInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            wildcardSigners,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Update wildcard quote signers',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getSetWildcardQuoteSignersInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              wildcardSigners,
+            ),
+          ],
+        },
       });
     }
 
@@ -404,17 +420,25 @@ export class SvmCrossCollateralRoutingFeeWriter
         expectedBeneficiary,
       );
       txs.push({
-        feePayer: ownerAddress,
-        instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: ataIx
           ? 'Update fee beneficiary and create ata'
           : 'Update fee beneficiary',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        },
       });
     } else if (ataIx && !ataAlreadyExists) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [ataIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Create beneficiary ata',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [ataIx],
+        },
       });
     }
 
@@ -425,16 +449,20 @@ export class SvmCrossCollateralRoutingFeeWriter
           ? parseAddress(expected.owner)
           : null;
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getTransferFeeOwnershipInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            newOwner,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Transfer fee ownership',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getTransferFeeOwnershipInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              newOwner,
+            ),
+          ],
+        },
       });
     }
 

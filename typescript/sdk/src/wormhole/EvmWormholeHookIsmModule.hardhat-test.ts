@@ -22,7 +22,7 @@ import { ProxyFactoryFactories } from '../deploy/contracts.js';
 import { HookType } from '../hook/types.js';
 import { IsmConfig, IsmType } from '../ism/types.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { randomAddress } from '../test/testUtils.js';
 import { EvmWarpModule } from '../token/EvmWarpModule.js';
 import { TokenType } from '../token/config.js';
@@ -40,7 +40,11 @@ import {
   WormholeConsistencyLevel,
   type WormholeConsistencyLevelConfig,
 } from './consistency.js';
-import { addressToBytes32, assert } from '@hyperlane-xyz/utils';
+import {
+  addressToBytes32,
+  assert,
+  normalizeAddressEvm,
+} from '@hyperlane-xyz/utils';
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -327,14 +331,18 @@ describe('EvmWormholeHookIsmModule', () => {
 
     expect(transactions).to.have.length(1);
     const [unenroll] = transactions;
-    assert(unenroll.data, 'Missing unenroll calldata');
+    assert(unenroll.transaction.data, 'Missing unenroll calldata');
     const [domainId] = router.interface.decodeFunctionData(
       'unenrollRemoteRouter',
-      unenroll.data,
+      unenroll.transaction.data,
     );
     expect(domainId).to.equal(10_003);
+    expect(unenroll.chain).to.equal(chain);
+    expect(unenroll.sender && normalizeAddressEvm(unenroll.sender)).to.equal(
+      normalizeAddressEvm(signerAddress),
+    );
 
-    await multiProvider.sendTransaction(chain, unenroll);
+    await multiProvider.sendTransaction(chain, unenroll.transaction);
 
     const derived = await new EvmWormholeHookIsmReader(
       multiProvider,
@@ -409,7 +417,7 @@ describe('EvmWormholeHookIsmModule', () => {
     ).to.equal(true);
 
     for (const chain of chains) {
-      for (const transaction of result.transactions[chain]) {
+      for (const { transaction } of result.transactions[chain]) {
         await multiProvider.sendTransaction(chain, transaction);
       }
       expect(
@@ -454,12 +462,15 @@ describe('EvmWormholeHookIsmModule', () => {
     expect(result.transactions[changed]).to.equal(undefined);
     expect(result.transactions[kept]).to.have.length(1);
     const [enrollment] = result.transactions[kept];
-    expect(enrollment.to).to.equal(addresses[kept]);
-    assert(enrollment.data, `Missing enrollment calldata on ${kept}`);
+    expect(enrollment.transaction.to).to.equal(addresses[kept]);
+    assert(
+      enrollment.transaction.data,
+      `Missing enrollment calldata on ${kept}`,
+    );
     const [routes] =
       WormholeVaaHookIsm__factory.createInterface().decodeFunctionData(
         'enrollRemoteRouters((uint32,bytes32,uint16,uint8,uint8,uint16)[])',
-        enrollment.data,
+        enrollment.transaction.data,
       );
     expect(routes).to.have.length(1);
     expect(routes[0].domainId).to.equal(10_001);
@@ -471,7 +482,8 @@ describe('EvmWormholeHookIsmModule', () => {
     expect(routes[0].expectedCustomBaseConsistencyLevel).to.equal(0);
     expect(routes[0].expectedAdditionalBlocks).to.equal(0);
 
-    await multiProvider.sendTransaction(kept, enrollment);
+    expect(enrollment.chain).to.equal(kept);
+    await multiProvider.sendTransaction(kept, enrollment.transaction);
     const keptRouter = WormholeVaaHookIsm__factory.connect(
       addresses[kept],
       multiProvider.getProvider(kept),
@@ -594,9 +606,9 @@ describe('EvmWormholeHookIsmModule', () => {
       };
     }
 
-    async function sendTxs(txs: AnnotatedEV5Transaction[]): Promise<void> {
-      for (const tx of txs) {
-        await multiProvider.sendTransaction(chain, tx);
+    async function sendTxs(txs: EV5TransactionWithMetadata[]): Promise<void> {
+      for (const { transaction } of txs) {
+        await multiProvider.sendTransaction(chain, transaction);
       }
     }
 

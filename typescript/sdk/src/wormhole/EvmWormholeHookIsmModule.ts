@@ -20,7 +20,7 @@ import {
 } from '../core/AbstractHyperlaneModule.js';
 import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainMap, ChainName } from '../types.js';
 
 import { EvmWormholeHookIsmReader } from './EvmWormholeHookIsmReader.js';
@@ -60,7 +60,7 @@ function consistencyLevelConfigsEqual(
 export interface WormholeMeshReconciliation {
   addresses: ChainMap<Address>;
   /** Owner-authorized updates for routers that were reused. */
-  transactions: ChainMap<AnnotatedEV5Transaction[]>;
+  transactions: ChainMap<EV5TransactionWithMetadata[]>;
 }
 
 /** Values fixed at construction; changing one requires a fresh deployment. */
@@ -116,26 +116,27 @@ export class EvmWormholeHookIsmModule extends HyperlaneModule<
    */
   public async update(
     targetConfig: WormholeHookIsmConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     const target = WormholeHookIsmSchema.parse(targetConfig);
     const current = await this.read();
 
     this.assertImmutablesUnchanged(current, target);
 
-    const transactions: AnnotatedEV5Transaction[] = [
+    const transactions: EV5TransactionWithMetadata[] = [
       ...this.enrollmentTransactions(current, target),
       ...this.urlTransactions(current, target),
     ];
 
     // Ownership moves last so the deployer can still apply the changes above.
     transactions.push(
-      ...transferOwnershipTransactions(
-        this.chainId,
-        this.args.addresses.deployedRouter,
-        current,
-        target,
-        `Wormhole hook/ISM on ${this.chain}`,
-      ),
+      ...transferOwnershipTransactions({
+        chain: this.chain,
+        chainId: this.chainId,
+        contract: this.args.addresses.deployedRouter,
+        actual: current,
+        expected: target,
+        label: `Wormhole hook/ISM on ${this.chain}`,
+      }),
     );
 
     this.args.config = target;
@@ -177,8 +178,8 @@ export class EvmWormholeHookIsmModule extends HyperlaneModule<
   private enrollmentTransactions(
     current: DerivedWormholeHookIsmConfig,
     target: WormholeHookIsmConfig,
-  ): AnnotatedEV5Transaction[] {
-    const transactions: AnnotatedEV5Transaction[] = [];
+  ): EV5TransactionWithMetadata[] {
+    const transactions: EV5TransactionWithMetadata[] = [];
 
     const toUnenroll = Object.keys(current.remoteRouters).filter(
       (chain) => !target.remoteRouters[chain],
@@ -192,13 +193,17 @@ export class EvmWormholeHookIsmModule extends HyperlaneModule<
     // another domain, so removed and re-assigned routes must release theirs.
     for (const chain of toUnenroll) {
       transactions.push({
-        chainId: this.chainId,
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Unenrolling ${chain} from the Wormhole hook/ISM on ${this.chain}`,
-        to: this.args.addresses.deployedRouter,
-        data: WormholeVaaHookIsm__factory.createInterface().encodeFunctionData(
-          'unenrollRemoteRouter',
-          [resolveRemoteDomainId(this.multiProvider, chain, this.chain)],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedRouter,
+          data: WormholeVaaHookIsm__factory.createInterface().encodeFunctionData(
+            'unenrollRemoteRouter',
+            [resolveRemoteDomainId(this.multiProvider, chain, this.chain)],
+          ),
+        },
       });
     }
 
@@ -206,27 +211,35 @@ export class EvmWormholeHookIsmModule extends HyperlaneModule<
       const existing = current.remoteRouters[chain];
       if (existing && existing.wormholeChainId !== remote.wormholeChainId) {
         transactions.push({
-          chainId: this.chainId,
+          chain: this.chain,
+          sender: current.owner,
           annotation: `Unenrolling ${chain} from the Wormhole hook/ISM on ${this.chain} before its Wormhole chain ID changes`,
-          to: this.args.addresses.deployedRouter,
-          data: WormholeVaaHookIsm__factory.createInterface().encodeFunctionData(
-            'unenrollRemoteRouter',
-            [resolveRemoteDomainId(this.multiProvider, chain, this.chain)],
-          ),
+          transaction: {
+            chainId: this.chainId,
+            to: this.args.addresses.deployedRouter,
+            data: WormholeVaaHookIsm__factory.createInterface().encodeFunctionData(
+              'unenrollRemoteRouter',
+              [resolveRemoteDomainId(this.multiProvider, chain, this.chain)],
+            ),
+          },
         });
       }
     }
 
     if (toEnroll.length > 0) {
       transactions.push({
-        chainId: this.chainId,
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Enrolling ${toEnroll
           .map(([chain]) => chain)
           .join(', ')} on the Wormhole hook/ISM on ${this.chain}`,
-        to: this.args.addresses.deployedRouter,
-        data: this.encodeBatchEnrollment(
-          toEnroll.map(([chain, remote]) => [chain, remote]),
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedRouter,
+          data: this.encodeBatchEnrollment(
+            toEnroll.map(([chain, remote]) => [chain, remote]),
+          ),
+        },
       });
     }
 
@@ -236,18 +249,22 @@ export class EvmWormholeHookIsmModule extends HyperlaneModule<
   private urlTransactions(
     current: DerivedWormholeHookIsmConfig,
     target: WormholeHookIsmConfig,
-  ): AnnotatedEV5Transaction[] {
+  ): EV5TransactionWithMetadata[] {
     if (deepEquals(current.urls, target.urls)) return [];
 
     return [
       {
-        chainId: this.chainId,
+        chain: this.chain,
+        sender: current.owner,
         annotation: `Updating CCIP-read URLs on the Wormhole hook/ISM on ${this.chain}`,
-        to: this.args.addresses.deployedRouter,
-        data: WormholeVaaHookIsm__factory.createInterface().encodeFunctionData(
-          'setUrls',
-          [target.urls],
-        ),
+        transaction: {
+          chainId: this.chainId,
+          to: this.args.addresses.deployedRouter,
+          data: WormholeVaaHookIsm__factory.createInterface().encodeFunctionData(
+            'setUrls',
+            [target.urls],
+          ),
+        },
       },
     ];
   }
@@ -423,7 +440,7 @@ export class EvmWormholeHookIsmModule extends HyperlaneModule<
       addresses,
     );
 
-    const deferred: ChainMap<AnnotatedEV5Transaction[]> = {};
+    const deferred: ChainMap<EV5TransactionWithMetadata[]> = {};
     for (const chain of chains) {
       const module = new EvmWormholeHookIsmModule(multiProvider, {
         chain,
@@ -435,7 +452,7 @@ export class EvmWormholeHookIsmModule extends HyperlaneModule<
       });
       const transactions = await module.update(resolved[chain]);
       if (fresh.has(chain)) {
-        for (const transaction of transactions) {
+        for (const { transaction } of transactions) {
           await multiProvider.sendTransaction(chain, transaction);
         }
       } else {

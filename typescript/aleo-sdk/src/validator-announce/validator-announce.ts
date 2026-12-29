@@ -23,7 +23,7 @@ import {
 import {
   type AleoArtifactNetworkConfig,
   type AleoReceipt,
-  type AnnotatedAleoTransaction,
+  type AleoTransactionWithMetadata,
 } from '../utils/types.js';
 
 import { getValidatorAnnounceConfig } from './validator-announce-query.js';
@@ -152,7 +152,7 @@ export class AleoValidatorAnnounceWriter
       RawValidatorAnnounceConfig,
       DeployedValidatorAnnounceAddress
     >,
-  ): Promise<AnnotatedAleoTransaction[]> {
+  ): Promise<AleoTransactionWithMetadata[]> {
     // ValidatorAnnounce has no mutable state - mailbox address is set at creation
     return [];
   }

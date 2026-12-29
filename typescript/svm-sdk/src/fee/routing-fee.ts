@@ -34,7 +34,11 @@ import {
   getTransferFeeOwnershipInstruction,
 } from '../instructions/fee.js';
 import { deriveFeeAccountPda } from '../pda.js';
-import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
+import type {
+  SvmReceipt,
+  SvmRpc,
+  SvmTransactionWithMetadata,
+} from '../types.js';
 
 import { fetchFeeAccount, fetchRouteDomain } from './fee-query.js';
 import {
@@ -249,8 +253,8 @@ export class SvmRoutingFeeWriter
 
   async update(
     artifact: ArtifactDeployed<RoutingFeeArtifactConfig, SvmDeployedFee>,
-  ): Promise<AnnotatedSvmTransaction[]> {
-    const txs: AnnotatedSvmTransaction[] = [];
+  ): Promise<SvmTransactionWithMetadata[]> {
+    const txs: SvmTransactionWithMetadata[] = [];
     const expected = artifact.config;
     const { programId, feeAccountPda } = artifact.deployed;
 
@@ -276,19 +280,23 @@ export class SvmRoutingFeeWriter
       if (!currentStrategy || !feeStrategiesEqual(currentStrategy, strategy)) {
         const { feeData, signers } = feeStrategyToOnChain(strategy);
         txs.push({
-          feePayer: ownerAddress,
-          instructions: [
-            await getSetRemoteFeeRouteInstruction(
-              programId,
-              feeAccountPda,
-              ownerAddress,
-              domain,
-              null,
-              feeData,
-              signers,
-            ),
-          ],
+          chain: this.chainConfig.chainName,
+          sender: ownerAddress,
           annotation: `Set route for domain ${domain}`,
+          transaction: {
+            feePayer: ownerAddress,
+            instructions: [
+              await getSetRemoteFeeRouteInstruction(
+                programId,
+                feeAccountPda,
+                ownerAddress,
+                domain,
+                null,
+                feeData,
+                signers,
+              ),
+            ],
+          },
         });
       }
     }
@@ -297,17 +305,21 @@ export class SvmRoutingFeeWriter
     for (const domain of currentDomains) {
       if (!expectedDomains.has(domain)) {
         txs.push({
-          feePayer: ownerAddress,
-          instructions: [
-            await getRemoveRemoteFeeRouteInstruction(
-              programId,
-              feeAccountPda,
-              ownerAddress,
-              domain,
-              null,
-            ),
-          ],
+          chain: this.chainConfig.chainName,
+          sender: ownerAddress,
           annotation: `Remove route for domain ${domain}`,
+          transaction: {
+            feePayer: ownerAddress,
+            instructions: [
+              await getRemoveRemoteFeeRouteInstruction(
+                programId,
+                feeAccountPda,
+                ownerAddress,
+                domain,
+                null,
+              ),
+            ],
+          },
         });
       }
     }
@@ -318,16 +330,20 @@ export class SvmRoutingFeeWriter
     );
     if (!h160SetEquality(currentConfig.wildcardSigners, wildcardSigners)) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getSetWildcardQuoteSignersInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            wildcardSigners,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Update wildcard quote signers',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getSetWildcardQuoteSignersInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              wildcardSigners,
+            ),
+          ],
+        },
       });
     }
 
@@ -362,17 +378,25 @@ export class SvmRoutingFeeWriter
         expectedBeneficiary,
       );
       txs.push({
-        feePayer: ownerAddress,
-        instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: ataIx
           ? 'Update fee beneficiary and create ata'
           : 'Update fee beneficiary',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: ataIx ? [ataIx, setBeneficiaryIx] : [setBeneficiaryIx],
+        },
       });
     } else if (ataIx && !ataAlreadyExists) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [ataIx],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Create beneficiary ata',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [ataIx],
+        },
       });
     }
 
@@ -383,16 +407,20 @@ export class SvmRoutingFeeWriter
           ? parseAddress(expected.owner)
           : null;
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          getTransferFeeOwnershipInstruction(
-            programId,
-            feeAccountPda,
-            ownerAddress,
-            newOwner,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: 'Transfer fee ownership',
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            getTransferFeeOwnershipInstruction(
+              programId,
+              feeAccountPda,
+              ownerAddress,
+              newOwner,
+            ),
+          ],
+        },
       });
     }
 

@@ -15,7 +15,7 @@ import { resolveRemoteDomainId } from '../combinedHookIsm/remoteDomain.js';
 import { transferOwnershipTransactions } from '../contracts/contracts.js';
 import { ContractVerifier } from '../deploy/verify/ContractVerifier.js';
 import { MultiProvider } from '../providers/MultiProvider.js';
-import { AnnotatedEV5Transaction } from '../providers/ProviderType.js';
+import { EV5TransactionWithMetadata } from '../providers/ProviderType.js';
 import { ChainMap, ChainName } from '../types.js';
 
 import { EvmLayerZeroV2HookIsmReader } from './EvmLayerZeroV2HookIsmReader.js';
@@ -66,7 +66,7 @@ function remoteEnrollment(
 
 export interface LayerZeroV2MeshReconciliation {
   addresses: ChainMap<Address>;
-  transactions: ChainMap<AnnotatedEV5Transaction[]>;
+  transactions: ChainMap<EV5TransactionWithMetadata[]>;
 }
 
 /** Deploys and reconciles one combined LayerZero hook/ISM per mesh chain. */
@@ -88,7 +88,7 @@ export class EvmLayerZeroV2HookIsmModule {
 
   async update(
     targetConfig: LayerZeroV2HookIsmConfig,
-  ): Promise<AnnotatedEV5Transaction[]> {
+  ): Promise<EV5TransactionWithMetadata[]> {
     const target = LayerZeroV2HookIsmSchema.parse(targetConfig);
     const current = await this.read();
     for (const field of ['mailbox', 'endpoint', 'layerZeroDomainId'] as const) {
@@ -106,11 +106,16 @@ export class EvmLayerZeroV2HookIsmModule {
 
     const iface = LayerZeroV2HookIsm__factory.createInterface();
     const chainId = this.multiProvider.getEvmChainId(this.chain);
-    const txs: AnnotatedEV5Transaction[] = [];
+    const txs: EV5TransactionWithMetadata[] = [];
     const enrollments: LayerZeroV2HookIsm.RemoteRouterConfigStruct[] = [];
     const enrollmentChains: string[] = [];
     const push = (annotation: string, data: string) =>
-      txs.push({ chainId, annotation, to: this.address, data });
+      txs.push({
+        chain: this.chain,
+        sender: current.owner,
+        annotation,
+        transaction: { chainId, to: this.address, data },
+      });
 
     for (const [remoteChain, remote] of Object.entries(current.remoteRouters)) {
       const desired = target.remoteRouters[remoteChain];
@@ -153,13 +158,14 @@ export class EvmLayerZeroV2HookIsmModule {
       );
     }
     txs.push(
-      ...transferOwnershipTransactions(
+      ...transferOwnershipTransactions({
+        chain: this.chain,
         chainId,
-        this.address,
-        current,
-        target,
-        `LayerZero hook/ISM on ${this.chain}`,
-      ),
+        contract: this.address,
+        actual: current,
+        expected: target,
+        label: `LayerZero hook/ISM on ${this.chain}`,
+      }),
     );
     return txs;
   }
@@ -348,7 +354,7 @@ export class EvmLayerZeroV2HookIsmModule {
     }
 
     const resolved = this.withDeployedRouters(mesh, addresses);
-    const transactions: ChainMap<AnnotatedEV5Transaction[]> = {};
+    const transactions: ChainMap<EV5TransactionWithMetadata[]> = {};
     for (const chain of chains) {
       if (fresh.has(chain)) {
         await this.configureFreshRouter(

@@ -170,10 +170,14 @@ describe('signSafeTransactionWithSigner', () => {
       .rejects(new SafeQueueServiceError(422, 'Unexpected Queue request'));
     try {
       await submitter.submit({
-        chainId: Number(chainId),
-        to: transaction.data.to,
-        value: ethers.BigNumber.from(transaction.data.value),
-        data: transaction.data.data,
+        chain: 'test',
+        sender: await safe.getAddress(),
+        transaction: {
+          chainId: Number(chainId),
+          to: transaction.data.to,
+          value: ethers.BigNumber.from(transaction.data.value),
+          data: transaction.data.data,
+        },
       });
       expect(request.called).to.equal(false);
     } finally {

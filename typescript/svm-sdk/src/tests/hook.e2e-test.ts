@@ -4,6 +4,7 @@ import { before, describe, it } from 'mocha';
 
 chai.use(chaiAsPromised);
 
+import { assertTransactionMetadata } from '@hyperlane-xyz/provider-sdk';
 import { HookType } from '@hyperlane-xyz/provider-sdk/altvm';
 import {
   type ArtifactDeployed,
@@ -27,7 +28,7 @@ import {
   SvmMerkleTreeHookReader,
   SvmMerkleTreeHookWriter,
 } from '../hook/merkle-tree-hook.js';
-import type { AnnotatedSvmTransaction, SvmDeployedHook } from '../types.js';
+import type { SvmDeployedHook, SvmTransactionWithMetadata } from '../types.js';
 import { createRpc } from '../rpc.js';
 import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
 import { TEST_PROGRAM_IDS, airdropSol } from '../testing/setup.js';
@@ -204,10 +205,17 @@ describe('SVM Hook E2E Tests', function () {
         },
       });
 
-      expect(updateTxs).to.have.length.greaterThan(0);
+      expect(updateTxs).to.have.length(2);
       const [updateTx] = updateTxs;
       assert(updateTx, 'expected at least one update tx');
       expect(updateTx.annotation).to.include('oracle');
+      for (const tx of updateTxs) {
+        assertTransactionMetadata(tx, {
+          chain: TEST_SVM_CHAIN_METADATA.name,
+          sender: signer.getSignerAddress(),
+        });
+        expect(tx.transaction.feePayer).to.equal(signer.getSignerAddress());
+      }
     });
   });
 
@@ -305,11 +313,15 @@ describe('SVM Hook E2E Tests', function () {
       return writer;
     }
 
-    async function applyTxs(txs: AnnotatedSvmTransaction[]): Promise<void> {
+    async function applyTxs(txs: SvmTransactionWithMetadata[]): Promise<void> {
       for (const tx of txs) {
+        assertTransactionMetadata(tx, {
+          chain: TEST_SVM_CHAIN_METADATA.name,
+          sender: signer.getSignerAddress(),
+        });
         await signer.send({
-          instructions: tx.instructions,
-          additionalSigners: tx.additionalSigners,
+          instructions: tx.transaction.instructions,
+          additionalSigners: tx.transaction.additionalSigners,
           skipPreflight: true,
         });
       }

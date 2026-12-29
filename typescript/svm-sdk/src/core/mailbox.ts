@@ -27,9 +27,9 @@ import { resolveProgram } from '../deploy/resolve-program.js';
 import { getSetUpgradeAuthorityInstruction } from '../instructions/loader.js';
 import {
   hasProgramBytes,
-  type AnnotatedSvmTransaction,
   type SvmReceipt,
   type SvmRpc,
+  type SvmTransactionWithMetadata,
 } from '../types.js';
 
 import {
@@ -180,7 +180,7 @@ export class SvmMailboxWriter
 
   async update(
     artifact: ArtifactDeployed<MailboxOnChain, DeployedMailboxAddress>,
-  ): Promise<AnnotatedSvmTransaction[]> {
+  ): Promise<SvmTransactionWithMetadata[]> {
     const programId = parseAddress(artifact.deployed.address);
     const current = await this.read(programId);
 
@@ -191,13 +191,14 @@ export class SvmMailboxWriter
 
     const expected = artifact.config;
     const ownerAddress = parseAddress(current.config.owner);
-    const txs: AnnotatedSvmTransaction[] = [];
+    const txs: SvmTransactionWithMetadata[] = [];
 
     // Mirror warp/IGP writer ordering: upgrade before config mutations.
     // No `upgradingToVersion` ratchet needed — mailbox has no
     // version-gated config instructions today.
     if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
+        this.chainConfig.chainName,
         programId,
         current.config.contractVersion,
         expected.contractVersion,
@@ -214,15 +215,19 @@ export class SvmMailboxWriter
     const expectedIsm = expected.defaultIsm.deployed.address;
     if (!eqAddressSol(currentIsm, expectedIsm)) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          await buildSetDefaultIsmInstruction(
-            programId,
-            ownerAddress,
-            parseAddress(expectedIsm),
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: `Update mailbox ${programId}: set default ISM`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            await buildSetDefaultIsmInstruction(
+              programId,
+              ownerAddress,
+              parseAddress(expectedIsm),
+            ),
+          ],
+        },
       });
     }
 
@@ -235,15 +240,19 @@ export class SvmMailboxWriter
       !eqOptionalAddress(current.config.owner, expected.owner, eqAddressSol)
     ) {
       txs.push({
-        feePayer: ownerAddress,
-        instructions: [
-          await buildTransferMailboxOwnershipInstruction(
-            programId,
-            ownerAddress,
-            expectedOwner,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: ownerAddress,
         annotation: `Update mailbox ${programId}: transfer ownership`,
+        transaction: {
+          feePayer: ownerAddress,
+          instructions: [
+            await buildTransferMailboxOwnershipInstruction(
+              programId,
+              ownerAddress,
+              expectedOwner,
+            ),
+          ],
+        },
       });
     }
 
@@ -265,15 +274,19 @@ export class SvmMailboxWriter
       )
     ) {
       txs.push({
-        feePayer: currentUpgradeAuthority,
-        instructions: [
-          await getSetUpgradeAuthorityInstruction(
-            programId,
-            currentUpgradeAuthority,
-            expectedOwner,
-          ),
-        ],
+        chain: this.chainConfig.chainName,
+        sender: currentUpgradeAuthority,
         annotation: `Update mailbox ${programId}: ${expectedOwner ? 'transfer' : 'renounce'} upgrade authority`,
+        transaction: {
+          feePayer: currentUpgradeAuthority,
+          instructions: [
+            await getSetUpgradeAuthorityInstruction(
+              programId,
+              currentUpgradeAuthority,
+              expectedOwner,
+            ),
+          ],
+        },
       });
     }
 
