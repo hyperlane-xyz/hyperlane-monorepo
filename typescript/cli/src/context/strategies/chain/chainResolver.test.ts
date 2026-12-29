@@ -6,7 +6,15 @@ import path from 'path';
 import { PassThrough } from 'stream';
 import sinon from 'sinon';
 
-import { TokenStandard, TokenType, TxSubmitterType } from '@hyperlane-xyz/sdk';
+import {
+  MultiProvider,
+  TokenStandard,
+  TokenType,
+  TxSubmitterType,
+  multiProtocolTestChainMetadata,
+  testChainMetadata,
+  testSealevelChain,
+} from '@hyperlane-xyz/sdk';
 
 import { type ExtendedSubmissionStrategy } from '../../../submitters/types.js';
 
@@ -347,5 +355,60 @@ describe('warp check chain resolution', () => {
       ),
     ).to.be.rejected;
     expect(error).to.have.property('name', 'ZodError');
+  });
+});
+
+describe('resolveChains — SUBMIT command', () => {
+  let temporaryDirectory: string;
+
+  beforeEach(() => {
+    temporaryDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'submit-chains-'),
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  });
+
+  it('resolves the AltVM and EVM chains of a transactions file and of its strategy', async () => {
+    const transactions = path.join(temporaryDirectory, 'transactions.json');
+    fs.writeFileSync(
+      transactions,
+      JSON.stringify([
+        {
+          chain: testSealevelChain.name,
+          sender: 'zUeFx6cfxedG2JnFtMKkTXnxgPa5M44tyaF9RrPunCp',
+          transaction: { transaction_base58: 'not parsed here' },
+        },
+        { chainId: Number(testChainMetadata.test1.chainId), data: '0x' },
+      ]),
+    );
+    const strategy = path.join(temporaryDirectory, 'strategy.json');
+    fs.writeFileSync(
+      strategy,
+      JSON.stringify({
+        [testSealevelChain.name]: {
+          submitter: {
+            type: TxSubmitterType.JSON_RPC,
+            chain: testSealevelChain.name,
+          },
+        },
+        test2: {
+          submitter: { type: TxSubmitterType.JSON_RPC, chain: 'test2' },
+        },
+      }),
+    );
+
+    expect(
+      await resolveChains({
+        _: ['submit'],
+        transactions,
+        strategy,
+        context: {
+          multiProvider: new MultiProvider(multiProtocolTestChainMetadata),
+        },
+      }),
+    ).to.deep.equal([testSealevelChain.name, 'test1', 'test2']);
   });
 });

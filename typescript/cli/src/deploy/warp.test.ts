@@ -3752,5 +3752,198 @@ describe('routingSender warp apply submission', () => {
       // Each attempt of the CLI would re-run every retry of the bucket.
       expect(submit.callCount).to.equal(ROUTING_SENDER_SUBMIT_ATTEMPTS);
     });
+
+    it('submits a successful batch once when its receipts cannot be written, and fails with the write error', async () => {
+      const submit = sinon
+        .stub(EV5JsonRpcTxSubmitter.prototype, 'submit')
+        .resolves([]);
+      const receiptsFile = path.join(directory, 'not-a-directory');
+      fs.writeFileSync(receiptsFile, '');
+
+      const error = await submitChainTransactions(
+        {
+          context: params.context,
+          warpDeployConfig: params.warpDeployConfig,
+          warpCoreConfig: params.warpCoreConfig,
+          receiptsDir: receiptsFile,
+        },
+        CHAIN,
+        [tx(OWNER_A, '0xa1')],
+        [],
+        [],
+        false,
+      ).then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+
+      expect(submit.callCount).to.equal(1);
+      assert(error instanceof Error, 'Expected the receipts write to fail');
+      expect(error).to.have.property('code', 'ENOTDIR');
+    });
+
+    it('writes only the receipts of the attempt that succeeds when a failed ownership batch retries the chain', async () => {
+      const receipt = (
+        transactionHash: string,
+      ): ethers.providers.TransactionReceipt => ({
+        to: OWNER_A,
+        from: OWNER_A,
+        contractAddress: ethers.constants.AddressZero,
+        transactionIndex: 0,
+        gasUsed: ethers.BigNumber.from(21_000),
+        logsBloom: '0x',
+        blockHash: `0x${'0'.repeat(64)}`,
+        transactionHash,
+        logs: [],
+        blockNumber: 1,
+        confirmations: 1,
+        cumulativeGasUsed: ethers.BigNumber.from(21_000),
+        effectiveGasPrice: ethers.BigNumber.from(1),
+        byzantium: true,
+        type: 2,
+        status: 1,
+      });
+      const mainA = receipt(`0x${'a'.repeat(64)}`);
+      const mainB = receipt(`0x${'b'.repeat(64)}`);
+      const ownershipC = receipt(`0x${'c'.repeat(64)}`);
+      const submit = sinon.stub(EV5JsonRpcTxSubmitter.prototype, 'submit');
+      submit.onCall(0).resolves([mainA]);
+      submit.onCall(1).rejects(new Error('ownership batch failed'));
+      submit.onCall(2).resolves([mainB]);
+      submit.onCall(3).resolves([ownershipC]);
+      // Receipts files are named by millisecond: distinct timestamps keep a
+      // stale receipts write from being overwritten by a later one.
+      let now = Date.now();
+      sinon.stub(Date, 'now').callsFake(() => (now += 1));
+
+      await submitChainTransactions(
+        params,
+        CHAIN,
+        [tx(OWNER_A, '0xa1')],
+        [],
+        [tx(OWNER_A, '0xa2')],
+        false,
+      );
+
+      expect(submit.callCount).to.equal(4);
+      expect(submittedBatches(submit)).to.deep.equal([
+        ['0xa1'],
+        ['0xa2'],
+        ['0xa1'],
+        ['0xa2'],
+      ]);
+      const written = (transactionHash: string) => ({
+        to: OWNER_A,
+        from: OWNER_A,
+        contractAddress: ethers.constants.AddressZero,
+        transactionIndex: 0,
+        gasUsed: '21000',
+        logsBloom: '0x',
+        blockHash: `0x${'0'.repeat(64)}`,
+        transactionHash,
+        logs: [],
+        blockNumber: 1,
+        confirmations: 1,
+        cumulativeGasUsed: '21000',
+        effectiveGasPrice: '1',
+        byzantium: true,
+        type: 2,
+        status: 1,
+      });
+      const receiptFiles = fs
+        .readdirSync(directory)
+        .filter((file) => file.endsWith('-receipts.json'));
+      expect(receiptFiles).to.have.lengthOf(2);
+      const fileWithPrefix = (prefix: string): string => {
+        const file = receiptFiles.find((name) => name.startsWith(prefix));
+        assert(file, `Expected a receipts file starting with ${prefix}`);
+        return path.join(directory, file);
+      };
+      expect(readYamlOrJson(fileWithPrefix(`${CHAIN}-jsonRpc-`))).to.deep.equal(
+        [written(mainB.transactionHash)],
+      );
+      expect(
+        readYamlOrJson(fileWithPrefix(`${CHAIN}-ownership-`)),
+      ).to.deep.equal([written(ownershipC.transactionHash)]);
+      for (const file of fs.readdirSync(directory)) {
+        expect(
+          fs.readFileSync(path.join(directory, file), 'utf8'),
+        ).to.not.include(mainA.transactionHash);
+      }
+    });
+
+    it('writes the receipts of an AltVM chain and submits only its main txs', async () => {
+      const STARKNET_CHAIN = 'starknettest';
+      const CONTRACT = `0x${'4'.repeat(64)}`;
+      const chainMetadata = {
+        ...testChainMetadata,
+        [STARKNET_CHAIN]: {
+          chainId: '0x534e5f5345504f4c4941',
+          domainId: 5854809,
+          name: STARKNET_CHAIN,
+          protocol: ProtocolType.Starknet,
+          rpcUrls: [{ http: 'http://127.0.0.1:5050' }],
+        },
+      };
+      await loadProtocolProviders(new Set([ProtocolType.Starknet]));
+      // CAST: test double implementing only the signer method the jsonRpc
+      // submitter is built with.
+      const chainSigner = {
+        getSignerAddress: () => CONTRACT,
+      } as unknown as AltVM.ISigner<AnnotatedTx, TxReceipt>;
+      const receipt = { transactionHash: `0x${'ab'.repeat(32)}` };
+      const batches: string[][] = [];
+      sinon
+        .stub(AltVMJsonRpcSubmitter.prototype, 'submit')
+        .callsFake(async (...txs) => {
+          batches.push(txs.map(({ annotation }) => String(annotation)));
+          return [receipt];
+        });
+      const starknetTx = (annotation: string) => ({
+        chain: STARKNET_CHAIN,
+        sender: CONTRACT,
+        annotation,
+        transaction: { contractAddress: CONTRACT, entrypoint: annotation },
+      });
+
+      const result = await submitChainTransactions(
+        {
+          context: {
+            altVmSigners: { [STARKNET_CHAIN]: chainSigner },
+            altVmProviders: {},
+            chainMetadata,
+            key: {},
+            multiProtocolProvider: new MultiProtocolProvider(chainMetadata),
+            multiProvider: new MultiProvider(chainMetadata),
+            registry: new PartialRegistry({ chainMetadata }),
+            signer,
+            skipConfirmation: true,
+            supportedProtocols: [ProtocolType.Starknet],
+          },
+          warpDeployConfig: {},
+          warpCoreConfig: { tokens: [] },
+          receiptsDir: directory,
+        },
+        STARKNET_CHAIN,
+        [starknetTx('main')],
+        [starknetTx('fee')],
+        [starknetTx('ownership')],
+        false,
+      );
+
+      expect(result).to.deep.equal({ safePayloads: [] });
+      expect(batches).to.deep.equal([['main']]);
+      const receiptFiles = fs
+        .readdirSync(directory)
+        .filter((file) => file.endsWith('-receipts.json'));
+      expect(
+        receiptFiles.map((file) => file.replace(/-\d+-receipts\.json$/, '')),
+      ).to.deep.equal([`${STARKNET_CHAIN}-jsonRPC`]);
+      const [receiptFile] = receiptFiles;
+      assert(receiptFile, 'Expected a receipts file');
+      expect(readYamlOrJson(path.join(directory, receiptFile))).to.deep.equal([
+        receipt,
+      ]);
+    });
   });
 });

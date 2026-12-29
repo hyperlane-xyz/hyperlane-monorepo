@@ -10,16 +10,19 @@ import {
   compileTransactionMessage,
   compressTransactionMessageUsingAddressLookupTables,
   createTransactionMessage,
+  decompileTransactionMessage,
   getBase58Decoder,
+  type getCompiledTransactionMessageDecoder,
   getCompiledTransactionMessageEncoder,
   getShortU16Encoder,
+  prependTransactionMessageInstructions,
   setTransactionMessageConfig,
   setTransactionMessageFeePayer,
   setTransactionMessageFeePayerSigner,
   setTransactionMessageLifetimeUsingBlockhash,
 } from '@solana/kit';
 
-import { assert } from '@hyperlane-xyz/utils';
+import { assert, eqAddressSol } from '@hyperlane-xyz/utils';
 
 import type { SvmInstruction, SvmTransaction } from './types.js';
 import {
@@ -291,14 +294,95 @@ const messageEncoder = getCompiledTransactionMessageEncoder();
 const shortU16Encoder = getShortU16Encoder();
 
 /** Default blockhash (32 zero bytes) that needs to be replaced at submission time */
-const DEFAULT_BLOCKHASH = blockhash('11111111111111111111111111111111');
+export const DEFAULT_BLOCKHASH = blockhash('11111111111111111111111111111111');
+
+type DecodedCompiledMessage = ReturnType<
+  ReturnType<typeof getCompiledTransactionMessageDecoder>['decode']
+>;
+
+/**
+ * Recompiles a compiled message with the compute budget instructions of
+ * `computeUnits` (see getComputeBudgetInstructions) prepended, against the
+ * same lookup tables, which `addressesByLookupTableAddress` must hold. The
+ * message keeps its lifetime unless `lifetime` is given. Asserts that its fee
+ * payer and signers are unchanged.
+ */
+export function prependComputeUnitLimit({
+  compiled,
+  computeUnits,
+  addressesByLookupTableAddress,
+  lifetime,
+}: {
+  compiled: DecodedCompiledMessage;
+  computeUnits: number;
+  addressesByLookupTableAddress?: AddressesByLookupTableAddress;
+  lifetime?: Readonly<{ blockhash: Blockhash; lastValidBlockHeight: bigint }>;
+}): ReturnType<typeof compileTransactionMessage> {
+  assert(
+    compiled.version !== 1,
+    'A v1 message sets its compute unit limit in its header',
+  );
+  const tables =
+    'addressTableLookups' in compiled
+      ? (compiled.addressTableLookups ?? [])
+      : [];
+  for (const { lookupTableAddress } of tables) {
+    assert(
+      addressesByLookupTableAddress?.[lookupTableAddress],
+      `Lookup table ${lookupTableAddress} is required to add the compute unit limit`,
+    );
+  }
+  const decompiled = decompileTransactionMessage(compiled, {
+    addressesByLookupTableAddress,
+  });
+  const message = prependTransactionMessageInstructions(
+    getComputeBudgetInstructions(computeUnits),
+    lifetime
+      ? setTransactionMessageLifetimeUsingBlockhash(lifetime, decompiled)
+      : decompiled,
+  );
+  let recompiled: ReturnType<typeof compileTransactionMessage>;
+  if (tables.length > 0 && addressesByLookupTableAddress) {
+    assert(message.version === 0, 'Lookup tables require a v0 message');
+    recompiled = compileTransactionMessage(
+      compressTransactionMessageUsingAddressLookupTables(
+        message,
+        addressesByLookupTableAddress,
+      ),
+    );
+  } else {
+    recompiled = compileTransactionMessage(message);
+  }
+
+  const signers = compiled.staticAccounts.slice(
+    0,
+    compiled.header.numSignerAccounts,
+  );
+  const recompiledSigners = recompiled.staticAccounts.slice(
+    0,
+    recompiled.header.numSignerAccounts,
+  );
+  const [feePayer] = signers;
+  const [recompiledFeePayer] = recompiledSigners;
+  assert(
+    feePayer !== undefined &&
+      recompiledFeePayer !== undefined &&
+      eqAddressSol(recompiledFeePayer, feePayer) &&
+      recompiledSigners.length === signers.length &&
+      recompiledSigners.every((signer) =>
+        signers.some((original) => eqAddressSol(original, signer)),
+      ),
+    'Adding the compute unit limit changed the signers of the transaction',
+  );
+  return recompiled;
+}
 
 /**
  * Builds the wire bytes of an unsigned versioned (v0) transaction.
  * Prepends compact-u16 signature count + N zero-filled 64-byte signature
  * slots to the compiled message bytes.
  */
-function buildUnsignedTransactionBytes(
+export function buildUnsignedTransactionBytes(
   numSigners: number,
   messageBytes: ReadonlyUint8Array,
 ): Uint8Array {
