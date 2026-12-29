@@ -9,7 +9,10 @@ import {
 
 import { SvmSigner } from '../clients/signer.js';
 import { SvmLinearFeeReader, SvmLinearFeeWriter } from '../fee/linear-fee.js';
-import { DEFAULT_FEE_SALT, type SvmFeeWriterConfig } from '../fee/types.js';
+import {
+  DEFAULT_FEE_SALT,
+  type SvmFeeWriterChainConfig,
+} from '../fee/types.js';
 import { HYPERLANE_SVM_PROGRAM_BYTES } from '../hyperlane/program-bytes.js';
 import { createRpc } from '../rpc.js';
 import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
@@ -35,24 +38,20 @@ describe('SVM Linear Fee E2E Tests', function () {
     );
     await airdropSol(rpc, address(signer.getSignerAddress()), 100_000_000_000n);
 
-    const writerConfig: SvmFeeWriterConfig = {
+    const writerConfig: SvmFeeWriterChainConfig = {
+      chainName: TEST_SVM_CHAIN_METADATA.name,
       program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+      domainId: 1,
+      salt: DEFAULT_FEE_SALT,
     };
 
     ctx = {
-      writer: new SvmLinearFeeWriter(
-        writerConfig,
-        rpc,
-        1,
-        signer,
-        DEFAULT_FEE_SALT,
-      ),
+      writer: new SvmLinearFeeWriter(writerConfig, rpc, signer),
       reader: new SvmLinearFeeReader(rpc, DEFAULT_FEE_SALT),
       signer,
       rpc,
       rpcUrl: TEST_SVM_CHAIN_METADATA.rpcUrl,
-      makeWriter: (s) =>
-        new SvmLinearFeeWriter(writerConfig, rpc, 1, s, DEFAULT_FEE_SALT),
+      makeWriter: (s) => new SvmLinearFeeWriter(writerConfig, rpc, s),
       makeConfig: (overrides) => ({
         type: FeeType.linear,
         owner: signer.getSignerAddress(),

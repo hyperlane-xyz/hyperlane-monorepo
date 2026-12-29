@@ -15,6 +15,14 @@ export interface RadixSDKTransaction {
 
 export type AnnotatedRadixTransaction = Annotated<RadixSDKTransaction>;
 
+/**
+ * Chain-scoped data passed as the first constructor parameter of artifact
+ * managers and writers.
+ */
+export type RadixChainConfig = Readonly<{
+  chainName: string;
+}>;
+
 export interface RadixSDKReceipt extends TransactionCommittedDetailsResponse {
   transactionHash: string;
 }

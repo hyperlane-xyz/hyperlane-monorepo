@@ -156,6 +156,7 @@ describe('hyperlane warp legacy-upgrade + fee apply CLI e2e tests (Sealevel)', f
     };
     const legacyWriter = new SvmCrossCollateralTokenWriter(
       {
+        chainName: CHAIN_NAME,
         program: {
           programBytes: LEGACY_SVM_PROGRAM_BYTES.tokenCrossCollateral,
         },
@@ -268,9 +269,10 @@ describe('hyperlane warp legacy-upgrade + fee apply CLI e2e tests (Sealevel)', f
     expect(newPrograms.length).to.equal(1);
 
     // The upgrade must land and the fee must attach on-chain.
-    const upgraded = await new SvmWarpArtifactManager(rpc, {
-      chainName: CHAIN_NAME,
-    }).readWarpToken(router);
+    const upgraded = await new SvmWarpArtifactManager(
+      { chainName: CHAIN_NAME },
+      rpc,
+    ).readWarpToken(router);
     assert(
       upgraded.config.contractVersion,
       'Expected contractVersion to be set after upgrade',

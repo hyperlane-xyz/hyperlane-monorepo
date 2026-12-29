@@ -21,6 +21,7 @@ import { assert, eqAddressStarknet } from '@hyperlane-xyz/utils';
 import { StarknetProvider } from '../clients/provider.js';
 import { StarknetSigner } from '../clients/signer.js';
 import { normalizeStarknetAddressSafe } from '../contracts.js';
+import { type StarknetChainConfig } from '../types.js';
 import { getRoutingIsmConfig } from './ism-query.js';
 import {
   getCreateRoutingIsmTx,
@@ -77,6 +78,7 @@ export class StarknetRoutingIsmWriter
     >
 {
   constructor(
+    protected readonly chainConfig: StarknetChainConfig,
     provider: StarknetProvider,
     private readonly signer: StarknetSigner,
   ) {

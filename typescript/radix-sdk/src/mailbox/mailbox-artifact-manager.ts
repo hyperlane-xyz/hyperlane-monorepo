@@ -14,13 +14,17 @@ import {
 import { RadixSigner } from '../clients/signer.js';
 import { RadixBase } from '../utils/base.js';
 
-import { RadixMailboxReader, RadixMailboxWriter } from './mailbox.js';
+import {
+  RadixMailboxReader,
+  RadixMailboxWriter,
+  type RadixMailboxChainConfig,
+} from './mailbox.js';
 
 export class RadixMailboxArtifactManager implements IRawMailboxArtifactManager {
   constructor(
+    private readonly chainConfig: RadixMailboxChainConfig,
     private readonly gateway: GatewayApiClient,
     private readonly base: RadixBase,
-    private readonly domainId: number,
   ) {}
 
   async readMailbox(address: string) {
@@ -56,10 +60,10 @@ export class RadixMailboxArtifactManager implements IRawMailboxArtifactManager {
     } = {
       mailbox: () =>
         new RadixMailboxWriter(
+          this.chainConfig,
           this.gateway,
           baseSigner,
           this.base,
-          this.domainId,
         ),
     };
 

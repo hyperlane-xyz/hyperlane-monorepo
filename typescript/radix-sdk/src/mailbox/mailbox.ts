@@ -21,7 +21,7 @@ import {
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
 
 import { getMailboxConfig } from './mailbox-query.js';
 import {
@@ -74,15 +74,20 @@ export class RadixMailboxReader implements ArtifactReader<
   }
 }
 
+export type RadixMailboxChainConfig = RadixChainConfig &
+  Readonly<{
+    domainId: number;
+  }>;
+
 export class RadixMailboxWriter
   extends RadixMailboxReader
   implements ArtifactWriter<MailboxOnChain, DeployedMailboxAddress>
 {
   constructor(
+    private readonly chainConfig: RadixMailboxChainConfig,
     gateway: Readonly<GatewayApiClient>,
     private readonly signer: RadixBaseSigner,
     private readonly base: RadixBase,
-    private readonly domainId: number,
   ) {
     super(gateway);
   }
@@ -103,7 +108,7 @@ export class RadixMailboxWriter
     const createTx = await getCreateMailboxTx(
       this.base,
       this.signer.getAddress(),
-      this.domainId,
+      this.chainConfig.domainId,
     );
 
     const createReceipt = await this.signer.signAndBroadcast(createTx);
@@ -170,7 +175,7 @@ export class RadixMailboxWriter
       },
       deployed: {
         address,
-        domainId: this.domainId,
+        domainId: this.chainConfig.domainId,
       },
     };
 

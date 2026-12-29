@@ -309,10 +309,13 @@ describe('SVM routing message-id multisig ISM limits (measurements)', function (
     await airdropSol(rpc, address(signer.getSignerAddress()), 40_000_000_000n);
 
     const writer = new SvmRoutingMessageIdMultisigIsmWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.multisigIsm } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.multisigIsm },
+        knownDomainIds: [1],
+      },
       rpc,
       signer,
-      [1],
     );
     const [deployed] = await writer.create({
       artifactState: ArtifactState.NEW,

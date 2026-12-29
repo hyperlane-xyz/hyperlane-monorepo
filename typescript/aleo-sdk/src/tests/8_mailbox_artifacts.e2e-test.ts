@@ -58,12 +58,16 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
 
     mailboxArtifactManager = new AleoMailboxArtifactManager(
       {
+        chainName: TEST_ALEO_CHAIN_METADATA.name,
         domainId,
         aleoNetworkId: AleoNetworkId.TESTNET,
       },
       aleoClient,
     );
-    ismArtifactManager = new AleoIsmArtifactManager(aleoClient);
+    ismArtifactManager = new AleoIsmArtifactManager(
+      { chainName: TEST_ALEO_CHAIN_METADATA.name },
+      aleoClient,
+    );
   });
 
   describe('Mailbox Creation', () => {
@@ -106,8 +110,11 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
 
       // Step 3: Create hooks with the mailbox context
       const hookArtifactManager = new AleoHookArtifactManager(
+        {
+          chainName: TEST_ALEO_CHAIN_METADATA.name,
+          addresses: { mailbox: result.deployed.address },
+        },
         aleoClient,
-        result.deployed.address,
       );
 
       const merkleTreeHookWriter = hookArtifactManager.createWriter(
@@ -384,8 +391,11 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
 
       // Step 3: Create hook with the mailbox context
       const hookArtifactManager = new AleoHookArtifactManager(
+        {
+          chainName: TEST_ALEO_CHAIN_METADATA.name,
+          addresses: { mailbox: deployedMailbox.deployed.address },
+        },
         aleoClient,
-        deployedMailbox.deployed.address,
       );
 
       const hookWriter = hookArtifactManager.createWriter(
@@ -468,8 +478,11 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
         name: 'default hook',
         setupNewValue: async () => {
           const hookArtifactManager = new AleoHookArtifactManager(
+            {
+              chainName: TEST_ALEO_CHAIN_METADATA.name,
+              addresses: { mailbox: deployedMailbox.deployed.address },
+            },
             aleoClient,
-            deployedMailbox.deployed.address,
           );
           const hookWriter = hookArtifactManager.createWriter(
             AltVM.HookType.MERKLE_TREE,
@@ -503,8 +516,11 @@ describe('8. aleo sdk Mailbox artifacts e2e tests', async function () {
         name: 'required hook',
         setupNewValue: async () => {
           const hookArtifactManager = new AleoHookArtifactManager(
+            {
+              chainName: TEST_ALEO_CHAIN_METADATA.name,
+              addresses: { mailbox: deployedMailbox.deployed.address },
+            },
             aleoClient,
-            deployedMailbox.deployed.address,
           );
           const hookWriter = hookArtifactManager.createWriter(
             AltVM.HookType.MERKLE_TREE,

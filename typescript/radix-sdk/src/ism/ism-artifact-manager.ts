@@ -15,7 +15,7 @@ import {
 
 import { RadixSigner } from '../clients/signer.js';
 import { RadixBase } from '../utils/base.js';
-import { RadixIsmTypes } from '../utils/types.js';
+import { RadixChainConfig, RadixIsmTypes } from '../utils/types.js';
 
 import { getIsmType } from './ism-query.js';
 import {
@@ -50,6 +50,7 @@ function radixIsmTypeToProviderSdkType(radixType: RadixIsmTypes): IsmType {
 
 export class RadixIsmArtifactManager implements IRawIsmArtifactManager {
   constructor(
+    private readonly chainConfig: RadixChainConfig,
     private readonly gateway: GatewayApiClient,
     private readonly base: RadixBase,
   ) {}
@@ -134,6 +135,7 @@ export class RadixIsmArtifactManager implements IRawIsmArtifactManager {
         >;
       case AltVM.IsmType.ROUTING:
         return new RadixRoutingIsmRawWriter(
+          { chainName: this.chainConfig.chainName },
           this.gateway,
           baseSigner,
           this.base,

@@ -19,7 +19,10 @@ import {
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import {
+  type AnnotatedEncodeObject,
+  type CosmosChainConfig,
+} from '../utils/types.js';
 
 import {
   type CosmosMailboxQueryClient,
@@ -79,6 +82,11 @@ export class CosmosMailboxReader implements ArtifactReader<
   }
 }
 
+export type CosmosMailboxWriterChainConfig = CosmosChainConfig &
+  Readonly<{
+    domainId: number;
+  }>;
+
 /**
  * Writer for Cosmos Mailbox.
  * Handles deployment and updates.
@@ -88,9 +96,9 @@ export class CosmosMailboxWriter
   implements ArtifactWriter<MailboxOnChain, DeployedMailboxAddress>
 {
   constructor(
+    private readonly chainConfig: CosmosMailboxWriterChainConfig,
     query: CosmosMailboxQueryClient,
     private readonly signer: CosmosNativeSigner,
-    private readonly domainId: number,
   ) {
     super(query);
   }
@@ -114,7 +122,7 @@ export class CosmosMailboxWriter
 
     // 1. Create mailbox with signer as initial owner
     const createTx = getCreateMailboxTx(signerAddress, {
-      domainId: this.domainId,
+      domainId: this.chainConfig.domainId,
       defaultIsmAddress,
     });
     const createReceipt = await this.signer.sendAndConfirmTransaction(createTx);
@@ -170,7 +178,7 @@ export class CosmosMailboxWriter
       config: { ...config, owner: signerAddress },
       deployed: {
         address: mailboxAddress,
-        domainId: this.domainId,
+        domainId: this.chainConfig.domainId,
       },
     };
 

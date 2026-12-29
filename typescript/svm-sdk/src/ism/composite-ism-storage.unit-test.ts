@@ -21,6 +21,7 @@ import type { SvmSigner } from '../clients/signer.js';
 import { SYSTEM_PROGRAM_ADDRESS } from '../constants.js';
 import { decodeCompositeIsmInstructionKind } from '../instructions/composite-ism.js';
 import { deriveCompositeIsmStoragePda } from '../pda.js';
+import { TEST_SVM_CHAIN_METADATA } from '../testing/constants.js';
 import type { AnnotatedSvmTransaction, SvmRpc } from '../types.js';
 
 import { SvmCompositeIsmWriter } from './composite-ism.js';
@@ -102,7 +103,11 @@ describe('SvmCompositeIsmWriter pause/unpause', () => {
     accounts: ReadonlyMap<Address, ReadonlyUint8Array>,
   ): SvmCompositeIsmWriter {
     return new SvmCompositeIsmWriter(
-      { program: { programId: PROGRAM_ID } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: PROGRAM_ID },
+        knownDomainIds: [],
+      },
       createAccountRpc(accounts),
       signer,
     );

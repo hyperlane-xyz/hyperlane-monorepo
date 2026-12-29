@@ -17,6 +17,7 @@ import { LazyAsync, assert } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { setupWarpExtension } from '../hyperlane/warp/query.js';
+import { type CosmosChainConfig } from '../utils/types.js';
 
 import {
   CosmosCollateralTokenReader,
@@ -28,13 +29,20 @@ import {
 } from './synthetic-token.js';
 import { type CosmosWarpQueryClient, getWarpTokenType } from './warp-query.js';
 
+export type CosmosWarpArtifactManagerChainConfig = CosmosChainConfig &
+  Readonly<{
+    rpcUrls: string[];
+  }>;
+
 // Uses lazy initialization to keep constructor synchronous while deferring async query client creation
 export class CosmosWarpArtifactManager implements IRawWarpArtifactManager {
   private readonly query = new LazyAsync(() => this.createQuery());
   private readonly rpcUrl: string;
 
-  constructor(rpcUrls: string[]) {
-    const [rpcUrl] = rpcUrls;
+  constructor(
+    private readonly chainConfig: CosmosWarpArtifactManagerChainConfig,
+  ) {
+    const [rpcUrl] = chainConfig.rpcUrls;
     assert(rpcUrl, `${CosmosWarpArtifactManager.name} got no rpcUrls`);
     this.rpcUrl = rpcUrl;
   }
@@ -146,8 +154,18 @@ export class CosmosWarpArtifactManager implements IRawWarpArtifactManager {
         DeployedWarpAddress
       >;
     } = {
-      collateral: () => new CosmosCollateralTokenWriter(query, signer),
-      synthetic: () => new CosmosSyntheticTokenWriter(query, signer),
+      collateral: () =>
+        new CosmosCollateralTokenWriter(
+          { chainName: this.chainConfig.chainName },
+          query,
+          signer,
+        ),
+      synthetic: () =>
+        new CosmosSyntheticTokenWriter(
+          { chainName: this.chainConfig.chainName },
+          query,
+          signer,
+        ),
       native: () => {
         throw new Error('Native tokens are not supported on Cosmos');
       },

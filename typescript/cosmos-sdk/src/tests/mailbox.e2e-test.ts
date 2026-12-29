@@ -23,6 +23,7 @@ import { CosmosHookArtifactManager } from '../hook/hook-artifact-manager.js';
 import { CosmosIsmArtifactManager } from '../ism/ism-artifact-manager.js';
 import { CosmosMailboxArtifactManager } from '../mailbox/mailbox-artifact-manager.js';
 import { COSMOS_MODULE_MESSAGE_REGISTRY as MessageRegistry } from '../registry.js';
+import { TEST_COSMOS_CHAIN_METADATA } from '../testing/constants.js';
 import { createSigner } from '../testing/utils.js';
 
 chai.use(chaiAsPromised);
@@ -45,11 +46,15 @@ describe('Cosmos Mailbox Artifact API (e2e)', function () {
     const rpcUrls = cosmosSigner.getRpcUrls();
 
     mailboxArtifactManager = new CosmosMailboxArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
       rpcUrls,
       domainId,
     });
 
-    ismArtifactManager = new CosmosIsmArtifactManager(rpcUrls);
+    ismArtifactManager = new CosmosIsmArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
+      rpcUrls,
+    });
 
     // Create temp mailbox for hook manager
     const ismWriter = ismArtifactManager.createWriter(
@@ -80,9 +85,10 @@ describe('Cosmos Mailbox Artifact API (e2e)', function () {
     });
 
     hookArtifactManager = new CosmosHookArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
       rpcUrls,
-      mailboxAddress: tempMailbox.deployed.address,
       nativeTokenDenom: denom,
+      addresses: { mailbox: tempMailbox.deployed.address },
     });
   });
 

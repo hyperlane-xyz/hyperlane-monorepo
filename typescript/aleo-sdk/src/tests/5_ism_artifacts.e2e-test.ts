@@ -55,7 +55,10 @@ describe('5. aleo sdk ISM artifacts (readers and writers) e2e tests', async func
 
     // Access the aleoClient from the signer to create the artifact manager
     const aleoClient = signer.getAleoClient();
-    artifactManager = new AleoIsmArtifactManager(aleoClient);
+    artifactManager = new AleoIsmArtifactManager(
+      { chainName: TEST_ALEO_CHAIN_METADATA.name },
+      aleoClient,
+    );
   });
 
   describe('Non composite ISMs', () => {

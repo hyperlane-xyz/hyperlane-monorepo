@@ -17,7 +17,7 @@ import { eqAddressRadix } from '@hyperlane-xyz/utils';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
 
 import { getIgpHookConfig } from './hook-query.js';
 import {
@@ -82,15 +82,20 @@ export class RadixIgpHookReader implements ArtifactReader<
   }
 }
 
+export type RadixHookWriterChainConfig = RadixChainConfig &
+  Readonly<{
+    nativeTokenDenom: string;
+  }>;
+
 export class RadixIgpHookWriter
   extends RadixIgpHookReader
   implements ArtifactWriter<IgpHookConfig, DeployedHookAddress>
 {
   constructor(
+    private readonly chainConfig: RadixHookWriterChainConfig,
     gateway: Readonly<GatewayApiClient>,
     private readonly signer: RadixBaseSigner,
     private readonly base: RadixBase,
-    private readonly nativeTokenDenom: string,
   ) {
     super(gateway);
   }
@@ -107,7 +112,7 @@ export class RadixIgpHookWriter
     const transactionManifest = await getCreateIgpTx(
       this.base,
       this.signer.getAddress(),
-      this.nativeTokenDenom,
+      this.chainConfig.nativeTokenDenom,
     );
 
     const createReceipt =

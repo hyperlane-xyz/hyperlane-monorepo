@@ -14,6 +14,7 @@ import {
 
 import { RadixSigner } from '../clients/signer.js';
 import { RadixBase } from '../utils/base.js';
+import { RadixChainConfig } from '../utils/types.js';
 
 import {
   RadixCollateralTokenReader,
@@ -30,6 +31,7 @@ import {
 
 export class RadixWarpArtifactManager implements IRawWarpArtifactManager {
   constructor(
+    private readonly chainConfig: RadixChainConfig,
     private readonly gateway: GatewayApiClient,
     private readonly base: RadixBase,
   ) {}
@@ -84,9 +86,19 @@ export class RadixWarpArtifactManager implements IRawWarpArtifactManager {
       >;
     } = {
       collateral: () =>
-        new RadixCollateralTokenWriter(this.gateway, baseSigner, this.base),
+        new RadixCollateralTokenWriter(
+          { chainName: this.chainConfig.chainName },
+          this.gateway,
+          baseSigner,
+          this.base,
+        ),
       synthetic: () =>
-        new RadixSyntheticTokenWriter(this.gateway, baseSigner, this.base),
+        new RadixSyntheticTokenWriter(
+          { chainName: this.chainConfig.chainName },
+          this.gateway,
+          baseSigner,
+          this.base,
+        ),
       native: () => {
         throw new Error('Native tokens are not supported on Radix');
       },

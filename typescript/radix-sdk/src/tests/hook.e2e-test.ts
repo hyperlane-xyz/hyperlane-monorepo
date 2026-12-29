@@ -50,10 +50,13 @@ describe('Radix Hooks (e2e)', function () {
     // Use deployer address as mailbox for testing purposes
     const mailboxAddress = TEST_RADIX_DEPLOYER_ADDRESS;
     artifactManager = new RadixHookArtifactManager(
+      {
+        chainName: DEPLOYED_TEST_CHAIN_METADATA.name,
+        nativeTokenDenom,
+        addresses: { mailbox: mailboxAddress },
+      },
       gateway,
       base,
-      mailboxAddress,
-      nativeTokenDenom,
     );
   });
 

@@ -17,7 +17,10 @@ import { eqAddressCosmos, isNullish } from '@hyperlane-xyz/utils';
 
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { getNewContractAddress } from '../utils/base.js';
-import { type AnnotatedEncodeObject } from '../utils/types.js';
+import {
+  type AnnotatedEncodeObject,
+  type CosmosChainConfig,
+} from '../utils/types.js';
 
 import { type CosmosIsmQueryClient, getRoutingIsmConfig } from './ism-query.js';
 import {
@@ -79,6 +82,7 @@ export class CosmosRoutingIsmRawWriter
   implements ArtifactWriter<RawRoutingIsmArtifactConfig, DeployedIsmAddress>
 {
   constructor(
+    protected readonly chainConfig: CosmosChainConfig,
     query: CosmosIsmQueryClient,
     private readonly signer: CosmosNativeSigner,
   ) {

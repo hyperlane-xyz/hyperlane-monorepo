@@ -12,7 +12,7 @@ import { assert } from '@hyperlane-xyz/utils';
 
 import { type AnyAleoNetworkClient } from '../clients/base.js';
 import { type AleoSigner } from '../clients/signer.js';
-import { type AleoArtifactNetworkConfig } from '../utils/types.js';
+import { type AleoMailboxChainConfig } from '../utils/types.js';
 
 import { AleoMailboxReader, AleoMailboxWriter } from './mailbox.js';
 
@@ -25,7 +25,7 @@ import { AleoMailboxReader, AleoMailboxWriter } from './mailbox.js';
  */
 export class AleoMailboxArtifactManager implements IRawMailboxArtifactManager {
   constructor(
-    private readonly config: AleoArtifactNetworkConfig,
+    private readonly chainConfig: AleoMailboxChainConfig,
     private readonly aleoClient: AnyAleoNetworkClient,
   ) {}
 
@@ -61,7 +61,7 @@ export class AleoMailboxArtifactManager implements IRawMailboxArtifactManager {
       >;
     } = {
       mailbox: () =>
-        new AleoMailboxWriter(this.config, this.aleoClient, signer),
+        new AleoMailboxWriter(this.chainConfig, this.aleoClient, signer),
     };
 
     assert(writers[type], `Mailbox writer for ${type} not found`);

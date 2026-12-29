@@ -81,6 +81,7 @@ describe('SVM Mailbox Program Upgrade E2E Tests', function () {
   it('should deploy with legacy bytes, upgrade, and read new version', async () => {
     const legacyWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: LEGACY_SVM_PROGRAM_BYTES.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -98,6 +99,7 @@ describe('SVM Mailbox Program Upgrade E2E Tests', function () {
 
     const newWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -132,6 +134,7 @@ describe('SVM Mailbox Program Upgrade E2E Tests', function () {
   it('should reject downgrade attempt', async () => {
     const writer = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -161,6 +164,7 @@ describe('SVM Mailbox Program Upgrade E2E Tests', function () {
   it('should skip upgrade when contractVersion matches', async () => {
     const writer = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -190,6 +194,7 @@ describe('SVM Mailbox Program Upgrade E2E Tests', function () {
     // Deploy a legacy mailbox owned by signer.
     const legacyWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: LEGACY_SVM_PROGRAM_BYTES.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -225,6 +230,7 @@ describe('SVM Mailbox Program Upgrade E2E Tests', function () {
 
     const upgradeWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.mailbox },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },

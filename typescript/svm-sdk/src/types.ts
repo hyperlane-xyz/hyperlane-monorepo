@@ -111,6 +111,29 @@ export interface PrintableSvmInstruction {
 }
 
 /**
+ * Chain-scoped data passed as the first constructor parameter of artifact
+ * managers and writers.
+ */
+export type SvmChainConfig = Readonly<{
+  chainName: string;
+}>;
+
+/**
+ * Deployment-time configuration for ISM writers.
+ * Passed to the writer constructor; separate from the on-chain artifact config.
+ */
+export type SvmIsmWriterChainConfig = SvmChainConfig &
+  Readonly<{
+    program: SvmProgramTarget;
+    /**
+     * Candidate origin domains probed when reading a routing message-id
+     * multisig ISM, whose per-domain accounts can't be enumerated. Empty for
+     * ISM writers that don't read per-domain accounts.
+     */
+    knownDomainIds: readonly number[];
+  }>;
+
+/**
  * Specifies how to obtain a deployed program address:
  * - `{ programId }` — use an already-deployed program
  * - `{ programBytes }` — deploy a fresh binary via BPF Loader v3

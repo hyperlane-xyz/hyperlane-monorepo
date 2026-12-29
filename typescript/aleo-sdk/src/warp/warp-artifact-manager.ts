@@ -13,7 +13,7 @@ import {
 import type { AnyAleoNetworkClient } from '../clients/base.js';
 import type { AleoSigner } from '../clients/signer.js';
 import { providerWarpTokenTypeFromAleoTokenType } from '../utils/helper.js';
-import { type OnChainArtifactManagers } from '../utils/types.js';
+import { type AleoWarpChainConfig } from '../utils/types.js';
 
 import {
   AleoCollateralTokenReader,
@@ -31,8 +31,8 @@ import { getAleoWarpTokenType } from './warp-query.js';
 
 export class AleoWarpArtifactManager implements IRawWarpArtifactManager {
   constructor(
+    private readonly chainConfig: AleoWarpChainConfig,
     private readonly aleoClient: AnyAleoNetworkClient,
-    private readonly onChainArtifactManagers: OnChainArtifactManagers,
   ) {}
 
   supportsHookUpdates(): boolean {
@@ -63,17 +63,17 @@ export class AleoWarpArtifactManager implements IRawWarpArtifactManager {
       native: () =>
         new AleoNativeTokenReader(
           this.aleoClient,
-          this.onChainArtifactManagers,
+          this.chainConfig.onChainArtifactManagers,
         ),
       collateral: () =>
         new AleoCollateralTokenReader(
           this.aleoClient,
-          this.onChainArtifactManagers,
+          this.chainConfig.onChainArtifactManagers,
         ),
       synthetic: () =>
         new AleoSyntheticTokenReader(
           this.aleoClient,
-          this.onChainArtifactManagers,
+          this.chainConfig.onChainArtifactManagers,
         ),
       crossCollateral: () => {
         throw new Error('Cross-collateral tokens are not supported on Aleo');
@@ -94,23 +94,15 @@ export class AleoWarpArtifactManager implements IRawWarpArtifactManager {
       >;
     } = {
       native: () =>
-        new AleoNativeTokenWriter(
-          this.aleoClient,
-          signer,
-          this.onChainArtifactManagers,
-        ),
+        new AleoNativeTokenWriter(this.chainConfig, this.aleoClient, signer),
       collateral: () =>
         new AleoCollateralTokenWriter(
+          this.chainConfig,
           this.aleoClient,
           signer,
-          this.onChainArtifactManagers,
         ),
       synthetic: () =>
-        new AleoSyntheticTokenWriter(
-          this.aleoClient,
-          signer,
-          this.onChainArtifactManagers,
-        ),
+        new AleoSyntheticTokenWriter(this.chainConfig, this.aleoClient, signer),
       crossCollateral: () => {
         throw new Error('Cross-collateral tokens are not supported on Aleo');
       },

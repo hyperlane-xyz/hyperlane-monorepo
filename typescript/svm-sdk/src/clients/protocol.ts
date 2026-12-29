@@ -110,7 +110,13 @@ export class SvmProtocolProvider implements ProtocolProvider {
     } & ArtifactManagerReadContext,
   ): IRawIsmArtifactManager {
     const rpc = this.resolveReadRpc(chainMetadata, context);
-    return new SvmIsmArtifactManager(rpc, context?.knownDomainIds);
+    return new SvmIsmArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        knownDomainIds: context?.knownDomainIds,
+      },
+      rpc,
+    );
   }
 
   createHookArtifactManager(
@@ -121,7 +127,14 @@ export class SvmProtocolProvider implements ProtocolProvider {
     const mailbox = context?.mailbox
       ? parseAddress(context.mailbox)
       : undefined;
-    return new SvmHookArtifactManager(rpc, chainMetadata.domainId, mailbox);
+    return new SvmHookArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        domainId: chainMetadata.domainId,
+        addresses: { mailbox },
+      },
+      rpc,
+    );
   }
 
   createWarpArtifactManager(
@@ -129,9 +142,7 @@ export class SvmProtocolProvider implements ProtocolProvider {
     context?: { mailbox?: string } & ArtifactManagerReadContext,
   ): IRawWarpArtifactManager {
     const rpc = this.resolveReadRpc(chainMetadata, context);
-    return new SvmWarpArtifactManager(rpc, {
-      chainName: chainMetadata.name,
-    });
+    return new SvmWarpArtifactManager({ chainName: chainMetadata.name }, rpc);
   }
 
   createMailboxArtifactManager(
@@ -139,7 +150,10 @@ export class SvmProtocolProvider implements ProtocolProvider {
     context?: ArtifactManagerReadContext,
   ): IRawMailboxArtifactManager {
     const rpc = this.resolveReadRpc(chainMetadata, context);
-    return new SvmMailboxArtifactManager(rpc, chainMetadata.domainId);
+    return new SvmMailboxArtifactManager(
+      { chainName: chainMetadata.name, domainId: chainMetadata.domainId },
+      rpc,
+    );
   }
 
   createValidatorAnnounceArtifactManager(
@@ -156,10 +170,13 @@ export class SvmProtocolProvider implements ProtocolProvider {
   ): IRawFeeArtifactManager | null {
     const rpc = this.resolveReadRpc(chainMetadata, context);
     return new SvmFeeArtifactManager(
+      {
+        chainName: chainMetadata.name,
+        domainId: chainMetadata.domainId,
+        salt: resolveFeeSalt(chainMetadata.name),
+      },
       rpc,
       { knownRoutersPerDomain: context.knownRoutersPerDomain },
-      { domainId: chainMetadata.domainId, chainName: chainMetadata.name },
-      resolveFeeSalt(chainMetadata.name),
     );
   }
 

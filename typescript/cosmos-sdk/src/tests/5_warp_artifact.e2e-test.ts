@@ -28,7 +28,10 @@ import {
 import { type CosmosNativeSigner } from '../clients/signer.js';
 import { CosmosIsmArtifactManager } from '../ism/ism-artifact-manager.js';
 import { CosmosMailboxArtifactManager } from '../mailbox/mailbox-artifact-manager.js';
-import { DEFAULT_E2E_TEST_TIMEOUT } from '../testing/constants.js';
+import {
+  DEFAULT_E2E_TEST_TIMEOUT,
+  TEST_COSMOS_CHAIN_METADATA,
+} from '../testing/constants.js';
 import { createSigner } from '../testing/utils.js';
 import { CosmosWarpArtifactManager } from '../warp/warp-artifact-manager.js';
 
@@ -61,10 +64,16 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
     const rpcUrls = cosmosSigner.getRpcUrls();
 
-    artifactManager = new CosmosWarpArtifactManager(rpcUrls);
+    artifactManager = new CosmosWarpArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
+      rpcUrls,
+    });
 
     // Create ISM addresses for tests using artifact manager
-    const ismArtifactManager = new CosmosIsmArtifactManager(rpcUrls);
+    const ismArtifactManager = new CosmosIsmArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
+      rpcUrls,
+    });
     const ismWriter = ismArtifactManager.createWriter(
       AltVM.IsmType.TEST_ISM,
       cosmosSigner,
@@ -81,6 +90,7 @@ describe('Cosmos Warp Artifacts (e2e)', function () {
 
     // Set up mailbox for tests using artifact manager
     const mailboxArtifactManager = new CosmosMailboxArtifactManager({
+      chainName: TEST_COSMOS_CHAIN_METADATA.name,
       rpcUrls,
       domainId: 1234,
     });

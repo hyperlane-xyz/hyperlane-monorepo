@@ -18,7 +18,7 @@ import { eqAddressRadix } from '@hyperlane-xyz/utils';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
 
 import { getSyntheticWarpTokenConfig } from './warp-query.js';
 import {
@@ -94,6 +94,7 @@ export class RadixSyntheticTokenWriter
     ArtifactWriter<RawSyntheticWarpArtifactConfig, DeployedWarpAddress>
 {
   constructor(
+    protected readonly chainConfig: RadixChainConfig,
     gateway: GatewayApiClient,
     private readonly signer: RadixBaseSigner,
     base: RadixBase,

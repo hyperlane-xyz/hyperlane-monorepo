@@ -484,6 +484,7 @@ describe('SVM Warp Transfer-Remote With Fees E2E', function () {
 
     await new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programId: TEST_PROGRAM_IDS.mailbox },
         domainId: DOMAIN_LOCAL,
       },
@@ -527,9 +528,13 @@ describe('SVM Warp Transfer-Remote With Fees E2E', function () {
       quoteSigners: [quoteSignerHex],
     };
     await new SvmIgpHookWriter(
-      { program: { programId: TEST_PROGRAM_IDS.igp }, domainId: DOMAIN_LOCAL },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: TEST_PROGRAM_IDS.igp },
+        domainId: DOMAIN_LOCAL,
+        salt: DEFAULT_IGP_SALT,
+      },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     ).create({ artifactState: ArtifactState.NEW, config: igpConfig });
 
@@ -565,12 +570,15 @@ describe('SVM Warp Transfer-Remote With Fees E2E', function () {
     // Deploy routing fee with one OFFCHAIN-QUOTED-LINEAR route for DOMAIN_REMOTE.
     // This forces the fee section to consume a signed transient quote.
     const feeWriter = new SvmRoutingFeeWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+        domainId: DOMAIN_LOCAL,
+        salt: DEFAULT_FEE_SALT,
+      },
       rpc,
-      DOMAIN_LOCAL,
       signer,
       { knownRoutersPerDomain: { [DOMAIN_REMOTE]: new Set<string>() } },
-      DEFAULT_FEE_SALT,
     );
     const [feeDeployed] = await feeWriter.create({
       config: {
@@ -594,6 +602,7 @@ describe('SVM Warp Transfer-Remote With Fees E2E', function () {
     // Deploy native warp with fee_config and IGP hook wired up.
     const warpWriter = new SvmNativeTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenNative },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
@@ -956,12 +965,15 @@ describe('SVM Warp Transfer-Remote With Fees E2E', function () {
       // Fee leaf is configured under `feeScopeKey`. Submit-time signer lookup
       // and consume-time scope determination both pin to this key.
       const ccFeeWriter = new SvmCrossCollateralRoutingFeeWriter(
-        { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee } },
+        {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
+          program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+          domainId: DOMAIN_LOCAL,
+          salt: DEFAULT_FEE_SALT,
+        },
         rpc,
-        DOMAIN_LOCAL,
         signer,
         { knownRoutersPerDomain: { [DOMAIN_REMOTE]: new Set([feeScopeKey]) } },
-        DEFAULT_FEE_SALT,
       );
       const [feeDeployed] = await ccFeeWriter.create({
         config: {
@@ -990,6 +1002,7 @@ describe('SVM Warp Transfer-Remote With Fees E2E', function () {
       // contract address, independent of the fee scope.
       const warpWriter = new SvmCrossCollateralTokenWriter(
         {
+          chainName: TEST_SVM_CHAIN_METADATA.name,
           program: {
             programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCrossCollateral,
           },

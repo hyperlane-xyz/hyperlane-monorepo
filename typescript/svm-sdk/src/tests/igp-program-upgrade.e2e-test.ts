@@ -60,11 +60,12 @@ describe('SVM IGP Program Upgrade E2E Tests', function () {
 
     const legacyWriter = new SvmIgpHookWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: LEGACY_SVM_PROGRAM_BYTES.igp },
         domainId: DOMAIN_ID,
+        salt: DEFAULT_IGP_SALT,
       },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
 
@@ -80,11 +81,12 @@ describe('SVM IGP Program Upgrade E2E Tests', function () {
 
     const newWriter = new SvmIgpHookWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.igp },
         domainId: DOMAIN_ID,
+        salt: DEFAULT_IGP_SALT,
       },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
 
@@ -122,11 +124,12 @@ describe('SVM IGP Program Upgrade E2E Tests', function () {
 
     const legacyWriter = new SvmIgpHookWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: LEGACY_SVM_PROGRAM_BYTES.igp },
         domainId: 1,
+        salt: DEFAULT_IGP_SALT,
       },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
 
@@ -141,9 +144,13 @@ describe('SVM IGP Program Upgrade E2E Tests', function () {
     // No programBytes → no upgrade fires; the version gate must reject any
     // attempt to set fee config on the legacy binary still on-chain.
     const noUpgradeWriter = new SvmIgpHookWriter(
-      { program: { programId }, domainId: 1 },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId },
+        domainId: 1,
+        salt: DEFAULT_IGP_SALT,
+      },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
 
@@ -158,11 +165,12 @@ describe('SVM IGP Program Upgrade E2E Tests', function () {
   it('should reject IGP downgrade attempt', async () => {
     const writer = new SvmIgpHookWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.igp },
         domainId: 1,
+        salt: DEFAULT_IGP_SALT,
       },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
 
@@ -186,11 +194,12 @@ describe('SVM IGP Program Upgrade E2E Tests', function () {
   it('should skip IGP upgrade when contractVersion matches', async () => {
     const writer = new SvmIgpHookWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.igp },
         domainId: 1,
+        salt: DEFAULT_IGP_SALT,
       },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
 

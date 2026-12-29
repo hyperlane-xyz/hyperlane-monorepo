@@ -64,7 +64,11 @@ describe('Radix Warp Tokens (e2e)', function () {
 
     const gateway = (radixSigner as any).gateway;
     const base = (radixSigner as any).base;
-    artifactManager = new RadixWarpArtifactManager(gateway, base);
+    artifactManager = new RadixWarpArtifactManager(
+      { chainName: DEPLOYED_TEST_CHAIN_METADATA.name },
+      gateway,
+      base,
+    );
   });
 
   // Table-driven tests for both token types

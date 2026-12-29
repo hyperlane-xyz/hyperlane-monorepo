@@ -17,6 +17,7 @@ import { type AnyAleoNetworkClient } from '../clients/base.js';
 import { type AleoSigner } from '../clients/signer.js';
 import { getNewContractExpectedNonce } from '../utils/base-query.js';
 import {
+  type AleoChainConfig,
   type AleoReceipt,
   type AnnotatedAleoTransaction,
 } from '../utils/types.js';
@@ -72,6 +73,7 @@ export class AleoRoutingIsmRawWriter
   implements ArtifactWriter<RawRoutingIsmArtifactConfig, DeployedIsmAddress>
 {
   constructor(
+    protected readonly chainConfig: AleoChainConfig,
     aleoClient: AnyAleoNetworkClient,
     private readonly signer: AleoSigner,
   ) {

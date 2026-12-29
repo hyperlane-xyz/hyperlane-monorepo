@@ -16,6 +16,7 @@ import {
 
 import { RadixSigner } from '../clients/signer.js';
 import { RadixBase } from '../utils/base.js';
+import { RadixChainConfig } from '../utils/types.js';
 
 import { getHookType } from './hook-query.js';
 import { RadixIgpHookReader, RadixIgpHookWriter } from './igp-hook.js';
@@ -24,12 +25,19 @@ import {
   RadixMerkleTreeHookWriter,
 } from './merkle-tree-hook.js';
 
+export type RadixHookArtifactManagerChainConfig = RadixChainConfig &
+  Readonly<{
+    nativeTokenDenom: string;
+    addresses: Readonly<{
+      mailbox: string;
+    }>;
+  }>;
+
 export class RadixHookArtifactManager implements IRawHookArtifactManager {
   constructor(
+    private readonly chainConfig: RadixHookArtifactManagerChainConfig,
     private readonly gateway: GatewayApiClient,
     private readonly base: RadixBase,
-    private readonly mailboxAddress: string,
-    private readonly nativeTokenDenom: string,
   ) {}
 
   async readHook(address: string): Promise<DeployedHookArtifact> {
@@ -92,14 +100,17 @@ export class RadixHookArtifactManager implements IRawHookArtifactManager {
           this.gateway,
           baseSigner,
           this.base,
-          this.mailboxAddress,
+          this.chainConfig.addresses.mailbox,
         ),
       interchainGasPaymaster: () =>
         new RadixIgpHookWriter(
+          {
+            chainName: this.chainConfig.chainName,
+            nativeTokenDenom: this.chainConfig.nativeTokenDenom,
+          },
           this.gateway,
           baseSigner,
           this.base,
-          this.nativeTokenDenom,
         ),
     };
 

@@ -26,7 +26,10 @@ import { deriveNativeCollateralPda } from '../pda.js';
 import { hasProgramBytes } from '../types.js';
 import type { AnnotatedSvmTransaction, SvmReceipt, SvmRpc } from '../types.js';
 
-import type { SvmDeployedWarpAddress, SvmWarpTokenConfig } from './types.js';
+import type {
+  SvmDeployedWarpAddress,
+  SvmWarpWriterChainConfig,
+} from './types.js';
 import { prepareProgramUpgrade } from '../deploy/program-upgrade.js';
 import {
   fetchNativeTokenAccount,
@@ -123,7 +126,7 @@ export class SvmNativeTokenWriter
     ArtifactWriter<RawNativeWarpArtifactConfig, SvmDeployedWarpAddress>
 {
   constructor(
-    private readonly config: SvmWarpTokenConfig,
+    private readonly chainConfig: SvmWarpWriterChainConfig,
     rpc: SvmRpc,
     private readonly svmSigner: SvmSigner,
   ) {
@@ -149,7 +152,7 @@ export class SvmNativeTokenWriter
     );
 
     const { programAddress, receipts: deployReceipts } = await resolveProgram(
-      this.config.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
       true,
@@ -185,7 +188,7 @@ export class SvmNativeTokenWriter
         this.svmSigner,
         programAddress,
         tokenConfig,
-        this.config.feeSalt,
+        this.chainConfig.feeSalt,
       )),
     );
 
@@ -216,12 +219,12 @@ export class SvmNativeTokenWriter
     const txs: AnnotatedSvmTransaction[] = [];
 
     let upgradingToVersion: string | undefined;
-    if (hasProgramBytes(this.config.program)) {
+    if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
         programId,
         current.config.contractVersion,
         artifact.config.contractVersion,
-        this.config.program.programBytes,
+        this.chainConfig.program.programBytes,
         this.svmSigner,
         this.rpc,
         `native token ${programId}`,
@@ -239,7 +242,7 @@ export class SvmNativeTokenWriter
       parseAddress(current.config.owner),
       this.rpc,
       `native token ${programId}`,
-      this.config.feeSalt,
+      this.chainConfig.feeSalt,
       current.deployed.feeConfig,
       upgradingToVersion,
     );

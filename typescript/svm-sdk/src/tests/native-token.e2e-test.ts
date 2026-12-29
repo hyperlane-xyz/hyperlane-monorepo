@@ -58,9 +58,13 @@ describe('SVM Native Warp Token E2E Tests', function () {
       },
     };
     const igpWriter = new SvmIgpHookWriter(
-      { program: { programId: igpProgramId }, domainId: 1 },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: igpProgramId },
+        domainId: 1,
+        salt: DEFAULT_IGP_SALT,
+      },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
     await igpWriter.create({
@@ -81,6 +85,7 @@ describe('SVM Native Warp Token E2E Tests', function () {
 
     writer = new SvmNativeTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenNative },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },

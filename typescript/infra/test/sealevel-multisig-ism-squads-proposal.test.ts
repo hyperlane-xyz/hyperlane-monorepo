@@ -72,10 +72,15 @@ function makeWriter(): SealevelRoutingMessageIdMultisigIsmWriter {
   // CAST: test double; update() never uses the signer.
   const signer = {} as unknown as SealevelSigner;
   return new SealevelRoutingMessageIdMultisigIsmWriter(
-    { program: { programId: ISM_PROGRAM } },
+    {
+      chainName: 'solanamainnet',
+      program: { programId: ISM_PROGRAM },
+      knownDomainIds: nonEmptyArray(
+        Array.from({ length: 30 }, (_, i) => i + 1),
+      ),
+    },
     rpc,
     signer,
-    nonEmptyArray(Array.from({ length: 30 }, (_, i) => i + 1)),
   );
 }
 

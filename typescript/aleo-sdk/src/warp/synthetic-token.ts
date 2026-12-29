@@ -18,6 +18,7 @@ import { toAleoAddress } from '../utils/helper.crypto.js';
 import { fromAleoAddress, getProgramSuffix } from '../utils/helper.js';
 import {
   type AleoReceipt,
+  type AleoWarpChainConfig,
   type AnnotatedAleoTransaction,
   type OnChainArtifactManagers,
   aleoWarpFieldsToArtifactApi,
@@ -96,11 +97,11 @@ export class AleoSyntheticTokenWriter
     ArtifactWriter<RawSyntheticWarpArtifactConfig, DeployedWarpAddress>
 {
   constructor(
+    protected readonly chainConfig: AleoWarpChainConfig,
     aleoClient: AnyAleoNetworkClient,
     private readonly signer: AleoSigner,
-    onChainArtifactManagers: OnChainArtifactManagers,
   ) {
-    super(aleoClient, onChainArtifactManagers);
+    super(aleoClient, chainConfig.onChainArtifactManagers);
   }
 
   async create(

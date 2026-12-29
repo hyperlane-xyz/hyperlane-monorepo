@@ -79,53 +79,63 @@ const cases: Case[] = [
   ...Object.values(WARP_TYPES).map((warpType): Case => ({
     name: `warp ${warpType}`,
     createWriter: (rpc, signer) =>
-      new SvmWarpArtifactManager(rpc, {
-        chainName: METADATA.name,
-      }).createWriter(warpType, signer),
+      new SvmWarpArtifactManager(
+        { chainName: METADATA.name },
+        rpc,
+      ).createWriter(warpType, signer),
   })),
   {
     name: 'ism',
     createWriter: (rpc, signer) =>
-      new SvmIsmArtifactManager(rpc).createWriter(IsmType.TEST_ISM, signer),
+      new SvmIsmArtifactManager({ chainName: METADATA.name }, rpc).createWriter(
+        IsmType.TEST_ISM,
+        signer,
+      ),
   },
   {
     name: 'composite ism',
     createWriter: (rpc, signer) =>
-      new SvmIsmArtifactManager(rpc).createWriter(IsmType.COMPOSITE, signer),
+      new SvmIsmArtifactManager({ chainName: METADATA.name }, rpc).createWriter(
+        IsmType.COMPOSITE,
+        signer,
+      ),
   },
   {
     name: 'routing message id multisig ism',
     createWriter: (rpc, signer) =>
-      new SvmIsmArtifactManager(rpc, [DOMAIN_ID]).createWriter(
-        IsmType.ROUTING_MESSAGE_ID_MULTISIG,
-        signer,
-      ),
+      new SvmIsmArtifactManager(
+        { chainName: METADATA.name, knownDomainIds: [DOMAIN_ID] },
+        rpc,
+      ).createWriter(IsmType.ROUTING_MESSAGE_ID_MULTISIG, signer),
   },
   {
     name: 'hook',
     createWriter: (rpc, signer) =>
-      new SvmHookArtifactManager(rpc, DOMAIN_ID).createWriter(
-        'interchainGasPaymaster',
-        signer,
-      ),
+      new SvmHookArtifactManager(
+        { chainName: METADATA.name, domainId: DOMAIN_ID, addresses: {} },
+        rpc,
+      ).createWriter('interchainGasPaymaster', signer),
   },
   {
     name: 'fee',
     createWriter: (rpc, signer) =>
       new SvmFeeArtifactManager(
+        {
+          chainName: METADATA.name,
+          domainId: DOMAIN_ID,
+          salt: new Uint8Array(32),
+        },
         rpc,
         { knownRoutersPerDomain: {} },
-        { domainId: DOMAIN_ID, chainName: METADATA.name },
-        new Uint8Array(32),
       ).createWriter(FeeType.linear, signer),
   },
   {
     name: 'mailbox',
     createWriter: (rpc, signer) =>
-      new SvmMailboxArtifactManager(rpc, DOMAIN_ID).createWriter(
-        'mailbox',
-        signer,
-      ),
+      new SvmMailboxArtifactManager(
+        { chainName: METADATA.name, domainId: DOMAIN_ID },
+        rpc,
+      ).createWriter('mailbox', signer),
   },
   {
     name: 'validator announce',

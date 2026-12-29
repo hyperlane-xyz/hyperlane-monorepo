@@ -18,7 +18,7 @@ import { eqAddressRadix, isNullish } from '@hyperlane-xyz/utils';
 
 import { RadixBase } from '../utils/base.js';
 import { RadixBaseSigner } from '../utils/signer.js';
-import { AnnotatedRadixTransaction } from '../utils/types.js';
+import { AnnotatedRadixTransaction, RadixChainConfig } from '../utils/types.js';
 
 import { getDomainRoutingIsmConfig } from './ism-query.js';
 import {
@@ -70,6 +70,7 @@ export class RadixRoutingIsmRawWriter
   implements ArtifactWriter<RawRoutingIsmArtifactConfig, DeployedIsmAddress>
 {
   constructor(
+    protected readonly chainConfig: RadixChainConfig,
     gateway: Readonly<GatewayApiClient>,
     private readonly signer: RadixBaseSigner,
     private readonly base: RadixBase,

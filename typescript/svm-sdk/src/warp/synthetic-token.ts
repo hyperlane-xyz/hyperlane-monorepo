@@ -49,7 +49,10 @@ import type {
   SvmRpc,
 } from '../types.js';
 
-import type { SvmDeployedWarpAddress, SvmWarpTokenConfig } from './types.js';
+import type {
+  SvmDeployedWarpAddress,
+  SvmWarpWriterChainConfig,
+} from './types.js';
 import { prepareProgramUpgrade } from '../deploy/program-upgrade.js';
 import {
   fetchSyntheticTokenAccount,
@@ -252,7 +255,7 @@ export class SvmSyntheticTokenWriter
     ArtifactWriter<RawSyntheticWarpArtifactConfig, SvmDeployedWarpAddress>
 {
   constructor(
-    private readonly config: SvmWarpTokenConfig,
+    private readonly chainConfig: SvmWarpWriterChainConfig,
     rpc: SvmRpc,
     private readonly svmSigner: SvmSigner,
   ) {
@@ -281,7 +284,7 @@ export class SvmSyntheticTokenWriter
     );
 
     const { programAddress, receipts: deployReceipts } = await resolveProgram(
-      this.config.program,
+      this.chainConfig.program,
       this.svmSigner,
       this.rpc,
       true,
@@ -375,7 +378,7 @@ export class SvmSyntheticTokenWriter
       this.rpc,
       this.svmSigner.signer.address,
       programAddress,
-      this.config.ataPayerFundingAmount,
+      this.chainConfig.ataPayerFundingAmount,
     );
     if (fundAtaPayerIx) {
       receipts.push(
@@ -388,7 +391,7 @@ export class SvmSyntheticTokenWriter
         this.svmSigner,
         programAddress,
         tokenConfig,
-        this.config.feeSalt,
+        this.chainConfig.feeSalt,
       )),
     );
 
@@ -437,12 +440,12 @@ export class SvmSyntheticTokenWriter
     const txs: AnnotatedSvmTransaction[] = [];
 
     let upgradingToVersion: string | undefined;
-    if (hasProgramBytes(this.config.program)) {
+    if (hasProgramBytes(this.chainConfig.program)) {
       const upgradeResult = await prepareProgramUpgrade(
         programId,
         current.config.contractVersion,
         artifact.config.contractVersion,
-        this.config.program.programBytes,
+        this.chainConfig.program.programBytes,
         this.svmSigner,
         this.rpc,
         `synthetic token ${programId}`,
@@ -460,7 +463,7 @@ export class SvmSyntheticTokenWriter
       parseAddress(current.config.owner),
       this.rpc,
       `synthetic token ${programId}`,
-      this.config.feeSalt,
+      this.chainConfig.feeSalt,
       current.deployed.feeConfig,
       upgradingToVersion,
     );

@@ -63,9 +63,13 @@ describe('SVM Program Upgrade E2E Tests', function () {
 
     // Setup IGP for tests that use hook
     const igpWriter = new SvmIgpHookWriter(
-      { program: { programId: TEST_PROGRAM_IDS.igp }, domainId: 1 },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programId: TEST_PROGRAM_IDS.igp },
+        domainId: 1,
+        salt: DEFAULT_IGP_SALT,
+      },
       rpc,
-      DEFAULT_IGP_SALT,
       signer,
     );
     await igpWriter.create({
@@ -96,6 +100,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
     // Initialize mailbox — SetFeeConfig reads localDomain from the outbox PDA
     const mailboxWriter = new SvmMailboxWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programId: mailboxAddress },
         domainId: TEST_SVM_CHAIN_METADATA.domainId,
       },
@@ -122,11 +127,14 @@ describe('SVM Program Upgrade E2E Tests', function () {
 
     // Deploy a fee program for post-upgrade fee config test
     const feeWriter = new SvmLinearFeeWriter(
-      { program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee } },
+      {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
+        program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenFee },
+        domainId: TEST_SVM_CHAIN_METADATA.domainId,
+        salt: DEFAULT_FEE_SALT,
+      },
       rpc,
-      TEST_SVM_CHAIN_METADATA.domainId,
       signer,
-      DEFAULT_FEE_SALT,
     );
     const [deployedFee] = await feeWriter.create({
       config: {
@@ -146,6 +154,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
   it('should deploy with legacy bytes, upgrade, and read new version', async () => {
     const legacyWriter = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: LEGACY_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
@@ -169,6 +178,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
 
     const newWriter = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
@@ -204,6 +214,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
   it('should reject downgrade attempt', async () => {
     const writer = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
@@ -239,6 +250,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
   it('should skip upgrade when contractVersion matches', async () => {
     const writer = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
@@ -274,6 +286,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
     // Deploy with legacy binary and all options filled
     const legacyWriter = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: LEGACY_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
@@ -310,6 +323,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
     // Upgrade + set fee config + transfer ownership in one update
     const upgradeWriter = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
         feeSalt: DEFAULT_FEE_SALT,
@@ -359,6 +373,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
     // Deploy legacy program owned by signer (initial upgrade authority = signer)
     const legacyWriter = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: LEGACY_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
@@ -421,6 +436,7 @@ describe('SVM Program Upgrade E2E Tests', function () {
     // This forces the SetBufferAuthority(signer → newOwner) branch in prepareProgramUpgrade.
     const upgradeWriter = new SvmCollateralTokenWriter(
       {
+        chainName: TEST_SVM_CHAIN_METADATA.name,
         program: { programBytes: HYPERLANE_SVM_PROGRAM_BYTES.tokenCollateral },
         ataPayerFundingAmount: TEST_ATA_PAYER_FUNDING_AMOUNT,
       },
