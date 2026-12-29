@@ -9,7 +9,7 @@ import {
 
 import { Contexts } from '../../config/contexts.js';
 import { getGovernanceTimelocks } from '../../config/environments/mainnet3/governance/utils.js';
-import { withGovernanceType } from '../../src/governance.js';
+import { withTimelockPurpose } from '../../src/governance.js';
 import { Role } from '../../src/roles.js';
 import { cancelAllTimelockTxs } from '../../src/utils/timelock.js';
 import { withChains } from '../agent-utils.js';
@@ -18,7 +18,7 @@ import { getEnvironmentConfig } from '../core-utils.js';
 async function main() {
   configureRootLogger(LogFormat.Pretty, LogLevel.Info);
 
-  const { chains, governanceType } = await withGovernanceType(
+  const { chains, governanceType, purpose } = await withTimelockPurpose(
     withChains(yargs(process.argv.slice(2))),
   ).argv;
 
@@ -27,6 +27,7 @@ async function main() {
     process.exit(1);
   }
 
+  const timelocks = getGovernanceTimelocks(governanceType, purpose, chains);
   const envConfig = getEnvironmentConfig('mainnet3');
   const multiProvider = await envConfig.getMultiProvider(
     Contexts.Hyperlane,
@@ -35,11 +36,7 @@ async function main() {
     chains,
   );
 
-  await cancelAllTimelockTxs(
-    chains,
-    getGovernanceTimelocks(governanceType),
-    multiProvider,
-  );
+  await cancelAllTimelockTxs(chains, timelocks, multiProvider);
 }
 
 main()

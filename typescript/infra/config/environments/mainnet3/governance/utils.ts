@@ -1,5 +1,5 @@
-import { ChainName } from '@hyperlane-xyz/sdk';
-import { Address } from '@hyperlane-xyz/utils';
+import { ChainMap, ChainName } from '@hyperlane-xyz/sdk';
+import { Address, assert } from '@hyperlane-xyz/utils';
 
 import { GovernanceType } from '../../../../src/governanceTypes.js';
 
@@ -28,10 +28,33 @@ import {
 } from './signers/regular.js';
 import { warpFeesSigners, warpFeesThreshold } from './signers/warpFees.js';
 import { awTimelocks } from './timelock/aw.js';
+import { coreTimelocks, TimelockPurpose } from './timelock/core.js';
 import { irregularTimelocks } from './timelock/irregular.js';
 import { regularTimelocks } from './timelock/regular.js';
 
-export function getGovernanceTimelocks(governanceType: GovernanceType) {
+export function getGovernanceTimelocks(
+  governanceType: GovernanceType,
+  purpose = TimelockPurpose.Governance,
+  requestedChains: ChainName[] = [],
+): ChainMap<Address> {
+  if (purpose !== TimelockPurpose.Governance) {
+    const controllers = Object.fromEntries(
+      coreTimelocks
+        .filter(
+          (entry) =>
+            entry.governanceType === governanceType &&
+            entry.purpose === purpose,
+        )
+        .map(({ chain, address }) => [chain, address]),
+    );
+    for (const chain of requestedChains) {
+      assert(
+        controllers[chain],
+        `No ${governanceType} ${purpose} timelock on ${chain}`,
+      );
+    }
+    return controllers;
+  }
   switch (governanceType) {
     case GovernanceType.Regular:
       return regularTimelocks;

@@ -1,4 +1,3 @@
-import chalk from 'chalk';
 import { BigNumber, ethers } from 'ethers';
 
 import { TimelockController__factory } from '@hyperlane-xyz/core';
@@ -200,58 +199,49 @@ type TimelockTransactionStatus = {
   canSignerExecute: boolean;
 };
 
-async function getPendingTimelockTxsOnChain(
+async function readPendingOperations(
   chain: ChainName,
   timelockAddress: Address,
   multiProvider: MultiProvider,
-): Promise<TimelockTransactionStatus[] | undefined> {
+) {
   const reader = EvmTimelockReader.fromConfig({
     chain,
     multiProvider,
     timelockAddress,
     paginationBlockRange: getTimelockLogBlockRange(chain),
   });
+  const scheduledTxs = await retryAsync(
+    () => reader.getPendingScheduledOperations(),
+    TX_FETCH_RETRIES,
+    TX_FETCH_RETRY_DELAY,
+  );
+  return { reader, scheduledTxs };
+}
 
-  let scheduledTxs: Awaited<
-    ReturnType<EvmTimelockReader['getPendingScheduledOperations']>
-  >;
-  try {
-    scheduledTxs = await retryAsync(
-      () => reader.getPendingScheduledOperations(),
-      TX_FETCH_RETRIES,
-      TX_FETCH_RETRY_DELAY,
-    );
-  } catch (error) {
-    rootLogger.error(
-      chalk.red(
-        `Failed to fetch pending transactions for Timelock "${timelockAddress}" on ${chain} after ${TX_FETCH_RETRIES} attempts: ${error}`,
-      ),
-    );
-    return;
-  }
-
-  if (!scheduledTxs || isObjEmpty(scheduledTxs)) {
-    rootLogger.info(
-      chalk.gray.italic(
-        `No pending transactions found for Timelock ${timelockAddress} on ${chain}`,
-      ),
-    );
-    return;
-  }
-
+async function getPendingTimelockTxsOnChain(
+  chain: ChainName,
+  timelockAddress: Address,
+  multiProvider: MultiProvider,
+): Promise<TimelockTransactionStatus[]> {
+  const { reader, scheduledTxs } = await readPendingOperations(
+    chain,
+    timelockAddress,
+    multiProvider,
+  );
+  if (isObjEmpty(scheduledTxs)) return [];
   const scheduledTxIds = Object.keys(scheduledTxs);
   const [readyTransactionIds, canSignerExecute] = await Promise.all([
     reader.getReadyOperationIds(scheduledTxIds),
     reader.canExecuteOperations(await multiProvider.getSignerAddress(chain)),
   ]);
 
+  const timelockController = TimelockController__factory.connect(
+    timelockAddress,
+    multiProvider.getProvider(chain),
+  );
   return Promise.all(
     Object.values(scheduledTxs).map(
       async (tx): Promise<TimelockTransactionStatus> => {
-        const timelockController = TimelockController__factory.connect(
-          timelockAddress,
-          multiProvider.getProvider(chain),
-        );
         const earliestExecution = await timelockController.getTimestamp(tx.id);
         return {
           chain,
@@ -271,41 +261,39 @@ async function getPendingTimelockTxsOnChain(
   );
 }
 
+function selectedControllers(
+  chains: ChainName[],
+  timelocks: ChainMap<Address>,
+) {
+  return chains.filter((chain) => {
+    if (timelocks[chain]) return true;
+    rootLogger.warn(`Skipping ${chain}: no timelock configured`);
+    return false;
+  });
+}
+
 export async function getPendingTimelockTxs(
   chains: ChainName[],
   multiProvider: MultiProvider,
   timelocks: ChainMap<Address>,
-): Promise<TimelockTransactionStatus[]> {
-  const timelockTransactions: ChainMap<TimelockTransactionStatus[]> = {};
-
-  await Promise.all(
-    chains.map(async (chain) => {
-      const timelockAddress = timelocks[chain];
-
-      if (!timelockAddress) {
-        rootLogger.info(
-          chalk.gray.italic(
-            `Skipping chain ${chain} as it does not have a Timelock deployment`,
-          ),
-        );
-        return;
-      }
-
-      const maybeTxs = await getPendingTimelockTxsOnChain(
-        chain,
-        timelockAddress,
-        multiProvider,
-      );
-
-      if (!maybeTxs) {
-        return;
-      }
-
-      timelockTransactions[chain] = maybeTxs;
-    }),
+) {
+  const selected = selectedControllers(chains, timelocks);
+  const results = await Promise.allSettled(
+    selected.map((chain) =>
+      getPendingTimelockTxsOnChain(chain, timelocks[chain], multiProvider),
+    ),
   );
-
-  return Object.values(timelockTransactions).flatMap((txs) => txs);
+  const transactions: TimelockTransactionStatus[] = [];
+  const failures: string[] = [];
+  results.forEach((result, i) => {
+    const chain = selected[i];
+    if (result.status === 'fulfilled') transactions.push(...result.value);
+    else
+      failures.push(
+        `Failed to scan ${chain} at ${timelocks[chain]}: ${result.reason}`,
+      );
+  });
+  return { transactions, failures };
 }
 
 export async function deleteTimelockTx(
@@ -313,7 +301,7 @@ export async function deleteTimelockTx(
   timelockAddress: Address,
   operationId: HexString,
   multiProvider: MultiProvider,
-): Promise<void> {
+): Promise<boolean> {
   const timelockInstance = TimelockController__factory.connect(
     timelockAddress,
     multiProvider.getSigner(chain),
@@ -321,12 +309,7 @@ export async function deleteTimelockTx(
 
   const isPendingOperation =
     await timelockInstance.isOperationPending(operationId);
-  if (!isPendingOperation) {
-    rootLogger.error(
-      `Timelock operation with id ${operationId} on chain ${chain} does not exist or is not pending`,
-    );
-    return;
-  }
+  if (!isPendingOperation) return false;
 
   const signerAddress = await multiProvider.getSignerAddress(chain);
   const canCancel = await timelockInstance.hasRole(
@@ -334,10 +317,9 @@ export async function deleteTimelockTx(
     signerAddress,
   );
   if (!canCancel) {
-    rootLogger.error(
+    throw new Error(
       `Current signer "${signerAddress}" does not have permission to cancel transaction on timelock "${timelockAddress}" on chain "${chain}"`,
     );
-    return;
   }
 
   const cancelTx = await timelockInstance.cancel(operationId);
@@ -346,6 +328,7 @@ export async function deleteTimelockTx(
   rootLogger.info(
     `Successfully cancelled timelock operation "${operationId}" on chain ${chain} at tx "${cancelTx.hash}"`,
   );
+  return true;
 }
 
 export async function cancelAllTimelockTxs(
@@ -353,39 +336,26 @@ export async function cancelAllTimelockTxs(
   timelocks: ChainMap<Address>,
   multiProvider: MultiProvider,
 ): Promise<void> {
-  await Promise.all(
-    chains.map(async (chain) => {
-      const timelockAddress = timelocks[chain];
-
-      if (!timelockAddress) {
-        rootLogger.info(
-          chalk.gray.italic(
-            `Skipping chain ${chain} as it does not have a Timelock deployment`,
-          ),
-        );
-        return;
-      }
-
-      try {
-        const maybePendingTxs = await getPendingTimelockTxsOnChain(
-          chain,
-          timelockAddress,
-          multiProvider,
-        );
-
-        if (!maybePendingTxs) {
-          return;
-        }
-
-        for (const { id } of maybePendingTxs) {
-          await deleteTimelockTx(chain, timelockAddress, id, multiProvider);
-        }
-      } catch (err) {
-        rootLogger.error(
-          `Error deleting pending transactions for Timelock "${timelockAddress}" on "${chain}":`,
-          err,
-        );
+  const results = await Promise.allSettled(
+    selectedControllers(chains, timelocks).map(async (chain) => {
+      const address = timelocks[chain];
+      const { scheduledTxs } = await readPendingOperations(
+        chain,
+        address,
+        multiProvider,
+      );
+      // Recheck each operation before cancelling. Another caller may have finished it.
+      for (const id of Object.keys(scheduledTxs)) {
+        await deleteTimelockTx(chain, address, id, multiProvider);
       }
     }),
   );
+  const errors = results.flatMap((r) =>
+    r.status === 'rejected' ? [r.reason] : [],
+  );
+  if (errors.length)
+    throw new AggregateError(
+      errors,
+      'Failed to cancel pending timelock operations',
+    );
 }

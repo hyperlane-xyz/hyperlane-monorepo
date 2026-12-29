@@ -9,7 +9,7 @@ import {
 
 import { Contexts } from '../../config/contexts.js';
 import { getGovernanceTimelocks } from '../../config/environments/mainnet3/governance/utils.js';
-import { withGovernanceType } from '../../src/governance.js';
+import { withTimelockPurpose } from '../../src/governance.js';
 import { Role } from '../../src/roles.js';
 import { deleteTimelockTx } from '../../src/utils/timelock.js';
 import { withChain } from '../agent-utils.js';
@@ -18,11 +18,11 @@ import { getEnvironmentConfig } from '../core-utils.js';
 async function main() {
   configureRootLogger(LogFormat.Pretty, LogLevel.Info);
 
-  const { chain, tx, governanceType } = await withGovernanceType(
+  const { chain, tx, governanceType, purpose } = await withTimelockPurpose(
     withChain(
       yargs(process.argv.slice(2)).option('tx', {
         type: 'string',
-        description: 'Transaction hash to delete',
+        description: 'Timelock operation ID to cancel',
         demandOption: true,
       }),
     ),
@@ -38,6 +38,14 @@ async function main() {
     process.exit(1);
   }
 
+  const timelocks = getGovernanceTimelocks(governanceType, purpose);
+
+  const currentChainTimelock = timelocks[chain];
+  if (!currentChainTimelock) {
+    rootLogger.error(`No timelock contract found for chain ${chain}`);
+    process.exit(1);
+  }
+
   const envConfig = getEnvironmentConfig('mainnet3');
   const multiProvider = await envConfig.getMultiProvider(
     Contexts.Hyperlane,
@@ -46,22 +54,13 @@ async function main() {
     [chain],
   );
 
-  const timelocks = getGovernanceTimelocks(governanceType);
-
-  const currentChainTimelock = timelocks[chain];
-  if (!currentChainTimelock) {
-    rootLogger.error(`No timelock contract found for chain ${chain}`);
-    process.exit(1);
-  }
-
-  try {
-    await deleteTimelockTx(chain, currentChainTimelock, tx, multiProvider);
-  } catch (error) {
-    rootLogger.error(
-      `Error deleting timelock operation "${tx}" on "${chain}":`,
-      error,
-    );
-  }
+  const cancelled = await deleteTimelockTx(
+    chain,
+    currentChainTimelock,
+    tx,
+    multiProvider,
+  );
+  if (!cancelled) throw new Error(`Operation ${tx} is not pending on ${chain}`);
 }
 
 main()

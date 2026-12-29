@@ -37,7 +37,7 @@ export async function executePendingTransactions<T>(
   executableTxs: T[],
   txId: (tx: T) => string,
   txChain: (tx: T) => string,
-  executeTx: (tx: T) => Promise<any>,
+  executeTx: (tx: T) => Promise<unknown>,
 ) {
   // Ask if user wants to execute all transactions at once
   const confirmExecuteAll = await confirm({
@@ -61,11 +61,6 @@ export async function executePendingTransactions<T>(
     }
 
     rootLogger.info(`Executing transaction ${id} on chain ${chain}`);
-    try {
-      await executeTx(tx);
-    } catch (error) {
-      rootLogger.error(chalk.red(`Error executing transaction: ${error}`));
-      return;
-    }
+    await executeTx(tx);
   }
 }

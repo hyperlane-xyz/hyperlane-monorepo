@@ -65,6 +65,7 @@ import {
 
 import { awIcasLegacy } from '../../config/environments/mainnet3/governance/ica/_awLegacy.js';
 import { regularIcasLegacy } from '../../config/environments/mainnet3/governance/ica/_regularLegacy.js';
+import { findCoreTimelock } from '../../config/environments/mainnet3/governance/timelock/core.js';
 import {
   getAllSafesForChain,
   getGovernanceIcas,
@@ -757,14 +758,14 @@ export class GovernTransactionReader {
     chain: ChainName,
     tx: AnnotatedEV5Transaction,
   ): boolean {
-    const isNewTimelock =
-      this.timelocks[chain] !== undefined &&
-      eqAddress(tx.to!, this.timelocks[chain]!);
-    const isLegacyTimelock =
-      legacyTimelocks[chain] !== undefined &&
-      eqAddress(tx.to!, legacyTimelocks[chain]!);
-
-    return tx.to !== undefined && (isNewTimelock || isLegacyTimelock);
+    if (!tx.to) return false;
+    const target = tx.to;
+    return (
+      Boolean(findCoreTimelock(chain, target)) ||
+      [this.timelocks[chain], legacyTimelocks[chain]].some(
+        (address) => address && eqAddress(target, address),
+      )
+    );
   }
 
   private async readTimelockControllerTransaction(
@@ -841,8 +842,9 @@ export class GovernTransactionReader {
         'execute(address,uint256,bytes,bytes32,bytes32)'
       ].name
     ) {
-      const [target, value, data, executor] = decoded.args;
-      insight = `Execute ${target} with ${value} ${data}. Executor: ${executor}`;
+      const [target, value, data] = decoded.args;
+      calls = [await this.read(chain, { to: target, data, value }, tx.to)];
+      insight = `Execute on ${target}`;
     }
 
     if (
