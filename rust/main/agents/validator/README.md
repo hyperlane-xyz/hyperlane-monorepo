@@ -18,7 +18,7 @@ For normal quorum/majority, indexing and auxiliary RPC calls use fallback transp
 only the explicit history vote authorizes signatures. Startup reconstructs the tree
 from indexed leaves, its own signed snapshot, or the on-chain frontier authenticated
 against the configured RPC threshold. Healthy, caught-up validators wait for insertions, with a
-60-second root audit to detect same-count reorgs. If a local batch disagrees,
+five-minute root audit to detect same-count reorgs. If a local batch disagrees,
 RPC recovery may fetch replacement insertions, but it repairs storage and permits
 signing only through the prefix authenticated by the configured checkpoint vote.
 Recovery ignores endpoint-supplied block metadata, uses the configured indexing
@@ -50,6 +50,8 @@ queries `chunkSize` blocks at a time, so set it within the provider's log range 
 - `websocketUrl` defaults to the Explorer host at `/validators`. Setting only a custom WebSocket URL uses RPC for backfill.
 - `allowRpcIndexingFallback` defaults to `true`. Set it to `false` to use Explorer for ordinary insertion indexing and startup insertion reads. A healthy WebSocket waits for missing Explorer pages; historical fill also retries Explorer. Root mismatches and WebSocket session failures can still use RPC insertion logs for recovery. Both settings use RPC for the startup frontier and checkpoint verification.
 - `skipAnnounce: true` is for local tests. It skips the announcement and, with a verified on-chain frontier, starts signing at its tip.
+
+After WebSocket handoff, the validator probes the on-chain insertion count every 60 seconds.
 
 ## Checkpoint verification and publication
 
@@ -116,12 +118,12 @@ frontiers only at sampled indices, bounded by endpoint count. If a later sample
 requests an uncached intermediate index, replay resumes from the committed tree
 using stored insertions. Roots are calculated only at sampled indices.
 
-Validators run the 60-second root audit once the local tree is non-empty.
+Validators run the five-minute root audit once the local tree is non-empty.
 The next unsigned insertion in the local DB drives independent RPC verification.
 Both WebSocket and fallback RPC indexing notify the same verifier after persisting
 new insertions. It does not track which indexer is active, and no separate insertion
 counter or polling deadline gates new work. Once caught up, the verifier waits for a
-notification or the 60-second safety audit. A valid RPC quorum that has not advanced
+notification or the five-minute safety audit. A valid RPC quorum that has not advanced
 retries pending insertions after 500 ms, without needing another notification.
 Consecutive stale rounds double that delay up to the configured interval; checkpoint
 progress resets it. The first retry is also capped at the configured interval.
@@ -131,7 +133,7 @@ polling interval. Without a WebSocket configured, the verifier checks the local 
 at that interval. Single/fallback RPC failures retain the provider retry policy.
 On idle chains, including RPC-only validators and unhealthy WebSocket connections,
 `validator_observed` checkpoint metrics and same-count reorg detection update on the
-60-second audit rather than every configured interval.
+five-minute audit rather than every configured interval.
 Each endpoint receives one checkpoint-method read per attempt, shared by a batch
 of insertions, with a 20-second timeout per endpoint, including deferred WebSocket connection setup. Responses
 are verified progressively: signing advances as soon as enough roots match local

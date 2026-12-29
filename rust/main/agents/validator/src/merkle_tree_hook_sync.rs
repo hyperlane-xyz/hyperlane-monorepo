@@ -39,6 +39,7 @@ use crate::explorer::Explorer;
 const EVENT_TYPE: &str = "merkle_tree_insertion";
 const MAX_HANDOFF_INSERTIONS: usize = 4_096;
 const HANDOFF_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PROGRESS_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) fn index_settings_for_snapshot(
     mut settings: IndexSettings,
@@ -650,7 +651,10 @@ impl MerkleTreeHookWebSocketSync {
             .expect("bounded retry jitter cannot overflow Duration");
         self.run_loop(
             floor,
-            StreamTimeouts::default(),
+            StreamTimeouts {
+                progress_check: PROGRESS_CHECK_INTERVAL,
+                ..StreamTimeouts::default()
+            },
             retry_delay,
             StreamDependencies {
                 provider,
