@@ -1,5 +1,16 @@
 # @hyperlane-xyz/utils
 
+## 46.1.0
+
+### Minor Changes
+
+- 5ae28be: A `sleepWithSignal(ms, signal?)` helper was added alongside `sleep`: when the signal is already aborted or aborts during the wait, the timer is cleared and the returned promise rejects with the signal's reason unchanged. `sleep` itself is unchanged. The forking SDK's readiness polling now waits through `sleepWithSignal` instead of a private copy, and still rejects with an `Error` when aborted with a non-`Error` reason.
+
+### Patch Changes
+
+- d4c9095: Reduced the cost of comparing EVM and Sealevel addresses when resolving warp routes.
+- 369b16b: Reduced the time spent preserving comments when transforming YAML with many comment blocks.
+
 ## 46.0.0
 
 ### Minor Changes
