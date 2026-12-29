@@ -32,6 +32,19 @@ If your device has an Apple Silicon processor, you may need to install Rosetta 2
 softwareupdate --install-rosetta --agree-to-license
 ```
 
+### Comparing Blaze with Cargo
+
+Install [Blaze 0.20261202.0](https://github.com/indexable-inc/blaze/releases/tag/v0.20261202.0) and the Rust toolchain pinned in `main`. From the repository root, run one benchmark at a time.
+
+```bash
+python3 rust/scripts/bench-blaze.py check
+python3 rust/scripts/bench-blaze.py test
+```
+
+Each command exports both Rust workspaces from HEAD to a temporary directory and benchmarks `hyperlane-metric` with default features. Local edits are excluded. The temporary parent manifest lets Blaze follow cross-workspace paths. The script permits unsafe code in specific locked procedural macros for these Blaze invocations only.
+
+The first run starts with an empty Cargo target directory. Blaze can reuse its global store across runs. Compare the five warm samples per case on an idle machine. The test benchmark counts executed and reused results separately, then removes the port from host labels to verify both tools catch the regression.
+
 ### Running Agents Locally
 
 Make sure you're in the `main` workspace.
