@@ -4,6 +4,23 @@ type AddrMap = Record<string, unknown>;
 export type AnnotatedTx = { annotation?: string; [key: string]: any };
 export type TxReceipt = { [key: string]: any };
 
+/** A protocol transaction without the human-readable annotation. */
+export type RawTx = Omit<AnnotatedTx, 'annotation'>;
+
+/**
+ * A protocol transaction together with the chain it targets, the account
+ * expected to send it and a human-readable description.
+ *
+ * `sender` is `undefined` when the code that built the transaction does not
+ * know which account must send it.
+ */
+export interface TransactionWithMetadata<TTx = RawTx> {
+  chain: string;
+  sender: string | undefined;
+  annotation?: string;
+  transaction: TTx;
+}
+
 export interface ModuleType {
   config: unknown;
   derived: unknown;
