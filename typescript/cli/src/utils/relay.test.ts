@@ -6,7 +6,10 @@ import { Mailbox__factory } from '@hyperlane-xyz/core';
 import { TxSubmitterType } from '@hyperlane-xyz/sdk';
 import { addressToBytes32, formatMessage } from '@hyperlane-xyz/utils';
 
-import { type ExtendedSubmissionStrategy } from '../submitters/types.js';
+import {
+  type ExtendedNestedSubmitterMetadata,
+  type ExtendedSubmissionStrategy,
+} from '../submitters/types.js';
 
 import { canSelfRelay } from './relay.js';
 
@@ -110,7 +113,134 @@ describe('canSelfRelay', () => {
       receipt,
     ]);
 
-    expect(result).to.deep.equal({ relay: true, txReceipt: receipt });
+    expect(result).to.deep.equal({ relay: true, txReceipts: [receipt] });
+  });
+
+  it('should relay only the first receipt of a submitter other than routingSender', () => {
+    const result = canSelfRelay(true, icaAccessManagerJsonRpcStrategy, [
+      buildReceipt([]),
+      buildReceipt([buildDispatchLog()]),
+    ]);
+
+    expect(result).to.deep.equal({ relay: false });
+  });
+
+  describe('with a routingSender submitter', () => {
+    const jsonRpcChild: ExtendedNestedSubmitterMetadata = {
+      type: TxSubmitterType.JSON_RPC,
+      chain: ORIGIN_CHAIN,
+    };
+    const icaJsonRpcChild: ExtendedNestedSubmitterMetadata = {
+      type: TxSubmitterType.INTERCHAIN_ACCOUNT,
+      chain: ORIGIN_CHAIN,
+      destinationChain: DESTINATION_CHAIN,
+      owner: SENDER_ADDRESS,
+      internalSubmitter: jsonRpcChild,
+    };
+    const safeChild: ExtendedNestedSubmitterMetadata = {
+      type: TxSubmitterType.GNOSIS_TX_BUILDER,
+      chain: ORIGIN_CHAIN,
+      safeAddress: SAFE_ADDRESS,
+      version: '1.0',
+    };
+    const cosmosReceipt = {
+      height: 1,
+      txIndex: 0,
+      code: 0,
+      transactionHash: TX_HASH,
+      events: [],
+      msgResponses: [],
+      gasUsed: 1n,
+      gasWanted: 1n,
+    };
+
+    function routingStrategy(
+      submitters: Record<string, ExtendedNestedSubmitterMetadata>,
+      fallbackSubmitter: ExtendedNestedSubmitterMetadata,
+    ): ExtendedSubmissionStrategy {
+      return {
+        submitter: {
+          type: TxSubmitterType.ROUTING_SENDER,
+          chain: ORIGIN_CHAIN,
+          submitters,
+          fallbackSubmitter,
+        },
+      };
+    }
+
+    const dispatching = buildReceipt([buildDispatchLog()]);
+    const otherDispatching = buildReceipt([buildDispatchLog()]);
+    const silent = buildReceipt([]);
+
+    interface RoutingCase {
+      name: string;
+      strategy: ExtendedSubmissionStrategy;
+      results: Parameters<typeof canSelfRelay>[2];
+      expected: ReturnType<typeof canSelfRelay>;
+    }
+
+    const cases: RoutingCase[] = [
+      {
+        name: 'relays the dispatching receipt of an ICA child that is not the first result',
+        strategy: routingStrategy(
+          { [SENDER_ADDRESS]: jsonRpcChild, [REFUND_ADDRESS]: icaJsonRpcChild },
+          safeChild,
+        ),
+        results: [silent, dispatching],
+        expected: { relay: true, txReceipts: [dispatching] },
+      },
+      {
+        name: 'relays every dispatching receipt',
+        strategy: routingStrategy(
+          { [SENDER_ADDRESS]: icaJsonRpcChild },
+          jsonRpcChild,
+        ),
+        results: [dispatching, silent, otherDispatching],
+        expected: { relay: true, txReceipts: [dispatching, otherDispatching] },
+      },
+      {
+        name: 'relays through an ICA fallback',
+        strategy: routingStrategy(
+          { [SENDER_ADDRESS]: safeChild },
+          icaJsonRpcChild,
+        ),
+        results: [dispatching],
+        expected: { relay: true, txReceipts: [dispatching] },
+      },
+      {
+        name: 'skips the results that are not EVM receipts',
+        strategy: routingStrategy(
+          { [SENDER_ADDRESS]: icaJsonRpcChild },
+          safeChild,
+        ),
+        results: [cosmosReceipt, dispatching],
+        expected: { relay: true, txReceipts: [dispatching] },
+      },
+      {
+        name: 'does not relay when no child may relay',
+        strategy: routingStrategy(
+          { [SENDER_ADDRESS]: jsonRpcChild },
+          safeChild,
+        ),
+        results: [dispatching],
+        expected: { relay: false },
+      },
+      {
+        name: 'does not relay receipts without a dispatched message',
+        strategy: routingStrategy(
+          { [SENDER_ADDRESS]: icaJsonRpcChild },
+          jsonRpcChild,
+        ),
+        results: [silent],
+        expected: { relay: false },
+      },
+    ];
+
+    for (const { name, strategy, results, expected } of cases) {
+      it(name, () => {
+        expect(canSelfRelay(true, strategy, results)).to.deep.equal(expected);
+      });
+    }
   });
 
   interface NoRelayCase {

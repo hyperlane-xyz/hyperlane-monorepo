@@ -36,7 +36,8 @@ const SAFE_C = '0xABCDEF0123456789012345678901234567890123';
 const SIGNER = '0xa7EC0000000000000000000000000000000000d9';
 
 // Reproduce the producer's filename construction so the test breaks if the
-// consumer regex and `writeCombinedBundles` (warp.ts) ever drift apart.
+// consumer regex and `writeCombinedBundles` (cli submitters/results.ts) ever
+// drift apart.
 function producerFilename(chainId: string, safeAddress: string): string {
   const safeSegment = safeAddress ? `-safe${safeAddress.slice(0, 8)}` : '';
   return `combined-chainId${chainId}${safeSegment}-1700000000000-receipts.json`;

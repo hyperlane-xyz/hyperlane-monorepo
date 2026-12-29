@@ -11,7 +11,8 @@ import { GovernanceType } from '../governanceTypes.js';
 import { retrySafeApi } from './safe.js';
 import { ProposalResultStatus } from './warp-propose-result.js';
 
-// Filename pattern produced by `hyperlane warp apply`'s `writeCombinedBundles`:
+// Filename pattern produced by the CLI `writeCombinedBundles`, which writes the
+// Safe bundles of `hyperlane warp apply` and `hyperlane submit`:
 // `combined-chainId<chainId>-safe<addr>-<timestamp>-receipts.json`.
 // The producer builds the safe segment with `safeAddress.slice(0, 8)`, which
 // keeps the leading `0x` and the first 6 hex nibbles (e.g. `0x3965ac`), so the

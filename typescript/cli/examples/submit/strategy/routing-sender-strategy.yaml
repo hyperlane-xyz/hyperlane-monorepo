@@ -1,0 +1,28 @@
+# The warp token on arbitrumsepolia and its RoutingFee contract are owned by two
+# different Safes. `warp apply` knows which account must send each transaction
+# (the current owner of the contract it updates), so each transaction goes to the
+# submitter configured for that account.
+arbitrumsepolia:
+  submitter:
+    type: routingSender
+    # Keys are the accounts sending the transactions. Quote 0x addresses so YAML
+    # does not parse them as numbers.
+    submitters:
+      # Owner of the warp token
+      '0x7232Ad76d905ae9D8D00379359DDa744a7A21C46':
+        type: gnosisSafeTxBuilder
+        safeAddress: '0x7232Ad76d905ae9D8D00379359DDa744a7A21C46'
+      # Owner of the RoutingFee contract
+      '0x32e02dDB233958834fcB5E93b11E254F8D1EAd1b':
+        type: gnosisSafeTxBuilder
+        safeAddress: '0x32e02dDB233958834fcB5E93b11E254F8D1EAd1b'
+    # Required. Receives the transactions whose sender is unknown or has no
+    # entry in `submitters`; `warp apply` lists them in a warning.
+    fallbackSubmitter:
+      type: file
+      filepath: './generated/transactions/arbitrumsepolia-fallback.json'
+  # Optional. When set, fee contract transactions are sent here instead of being
+  # routed by `submitter`. It can also be a routingSender.
+  # feeSubmitter:
+  #   type: file
+  #   filepath: './generated/transactions/arbitrumsepolia-fee.json'

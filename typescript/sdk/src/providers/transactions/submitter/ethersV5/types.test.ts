@@ -16,6 +16,8 @@ import {
   EvmAccessManagerSubmitterPropsSchema,
   EvmIcaTxSubmitterProps,
   EvmIcaTxSubmitterPropsSchema,
+  RoutingSenderSubmitterProps,
+  RoutingSenderSubmitterPropsSchema,
 } from './types.js';
 
 describe('ethersV5 submitter props schemas', () => {
@@ -177,6 +179,81 @@ describe('ethersV5 submitter props schemas', () => {
         accessManagerAddress: ADDRESS_MOCK,
       });
       expect(result.success).to.be.false;
+    });
+  });
+
+  describe('RoutingSenderSubmitterPropsSchema', () => {
+    const KEY_FORMATS: Array<{ protocol: string; key: Address }> = [
+      { protocol: 'ethereum', key: ADDRESS_MOCK },
+      {
+        protocol: 'sealevel',
+        key: 'E3xZh3zPEW6yjXtnRtbXQX8CHHNVhLY9sQpHw7ywGT4J',
+      },
+      {
+        protocol: 'cosmos',
+        key: 'hyp1jq304cthpx0lwhpqzrdjrcza559ukyy3sc4dw5',
+      },
+      {
+        protocol: 'starknet',
+        key: '0x49d36570d4e46f48e99674bd3fcc84644ddd6b96f7c741b1562b82f9e004dc7',
+      },
+      {
+        protocol: 'radix',
+        key: 'account_rdx12xl2meqtelz47mwp3nzd72jkwyallg5yxr9hkc75ac4qztsxulfpew',
+      },
+      {
+        protocol: 'aleo',
+        key: 'aleo1rhgdu77hgyqd3xjj8ucu3jj9r2krwz6mnzyd80gncr5fxcwlh5rsvzp9px',
+      },
+      { protocol: 'tron', key: 'TJRabPrwbZy45sbavfcjinPJC18kjpRTv8' },
+    ];
+
+    function buildProps(key: Address): RoutingSenderSubmitterProps {
+      return {
+        type: TxSubmitterType.ROUTING_SENDER,
+        chain: CHAIN_MOCK,
+        submitters: {
+          [key]: { type: TxSubmitterType.JSON_RPC, chain: CHAIN_MOCK },
+        },
+        fallbackSubmitter: {
+          type: TxSubmitterType.GNOSIS_SAFE,
+          chain: CHAIN_MOCK,
+          safeAddress: ADDRESS_MOCK,
+        },
+      };
+    }
+
+    for (const { protocol, key } of KEY_FORMATS) {
+      it(`should parse a ${protocol} sender key`, () => {
+        const props = buildProps(key);
+        const result = RoutingSenderSubmitterPropsSchema.safeParse(props);
+        assert(result.success, 'Expected parsing to succeed');
+        expect(result.data).to.deep.equal(props);
+      });
+    }
+
+    it('should reject a key that is not an address, as an unquoted 0x key parses to in YAML', () => {
+      const result = RoutingSenderSubmitterPropsSchema.safeParse(
+        buildProps('1.0392900530713021e+47'),
+      );
+      assert(!result.success, 'Expected parsing to fail');
+      const [issue] = result.error.issues;
+      assert(issue.code === 'invalid_key', 'Expected an invalid key issue');
+      expect(issue.issues.map(({ message }) => message)).to.deep.equal([
+        'routingSender submitter keys must be addresses (quote 0x keys)',
+      ]);
+    });
+
+    it('should fail parsing when the fallbackSubmitter is missing', () => {
+      const result = RoutingSenderSubmitterPropsSchema.safeParse({
+        type: TxSubmitterType.ROUTING_SENDER,
+        chain: CHAIN_MOCK,
+        submitters: {},
+      });
+      assert(!result.success, 'Expected parsing to fail');
+      expect(result.error.issues.map(({ path }) => path)).to.deep.equal([
+        ['fallbackSubmitter'],
+      ]);
     });
   });
 

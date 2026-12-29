@@ -29,15 +29,12 @@ function feeSubmitterFor(strategy: ChainSubmissionStrategy[string]): unknown {
   return undefined;
 }
 
-function assertFileFeeSubmitter(
+function fileFeeSubmitterFor(
   strategy: ChainSubmissionStrategy[string],
-): asserts strategy is ChainSubmissionStrategy[string] & {
-  feeSubmitter: FileSubmitterMetadata;
-} {
-  assert(
-    isFileSubmitterMetadata(feeSubmitterFor(strategy)),
-    'Expected file feeSubmitter',
-  );
+): FileSubmitterMetadata {
+  const feeSubmitter = feeSubmitterFor(strategy);
+  assert(isFileSubmitterMetadata(feeSubmitter), 'Expected file feeSubmitter');
+  return feeSubmitter;
 }
 
 function hasSubmitterType(value: unknown): value is { type: string } {
@@ -61,14 +58,14 @@ describe('oUSDT warp fee strategy', () => {
     for (const chain of turnkeyFeeChains) {
       const chainStrategy = strategy[chain];
       assert(chainStrategy, `Expected strategy for ${chain}`);
-      assertFileFeeSubmitter(chainStrategy);
-      expect(chainStrategy.feeSubmitter.filepath).to.match(
+      const feeSubmitter = fileFeeSubmitterFor(chainStrategy);
+      expect(feeSubmitter.filepath).to.match(
         /^\/tmp\/ousdt-turnkey-fees-\d+\.json$/,
       );
       if (filepath === undefined) {
-        filepath = chainStrategy.feeSubmitter.filepath;
+        filepath = feeSubmitter.filepath;
       } else {
-        expect(chainStrategy.feeSubmitter.filepath).to.equal(filepath);
+        expect(feeSubmitter.filepath).to.equal(filepath);
       }
     }
 

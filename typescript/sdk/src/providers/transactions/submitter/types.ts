@@ -1,15 +1,22 @@
-import { z } from 'zod';
-
 import { ProtocolType } from '@hyperlane-xyz/utils';
 
 import { ChainMap, ProtocolMap } from '../../../types.js';
 import { MultiProvider } from '../../MultiProvider.js';
 
 import { TxSubmitterInterface } from './TxSubmitterInterface.js';
-import { EvmSubmitterMetadataSchema } from './ethersV5/types.js';
+import {
+  EvmNestedSubmitterMetadata,
+  EvmNestedSubmitterMetadataSchema,
+  EvmSubmitterMetadata,
+  EvmSubmitterMetadataSchema,
+} from './ethersV5/types.js';
 
 export const SubmitterMetadataSchema = EvmSubmitterMetadataSchema;
-export type SubmitterMetadata = z.infer<typeof EvmSubmitterMetadataSchema>;
+export type SubmitterMetadata<TExtra = never> = EvmSubmitterMetadata<TExtra>;
+
+export const NestedSubmitterMetadataSchema = EvmNestedSubmitterMetadataSchema;
+export type NestedSubmitterMetadata<TExtra = never> =
+  EvmNestedSubmitterMetadata<TExtra>;
 
 /**
  * Function type for getting a submitter instance.

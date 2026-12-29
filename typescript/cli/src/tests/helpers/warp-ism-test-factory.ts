@@ -1,10 +1,13 @@
 import { expect } from 'chai';
+import { existsSync, rmSync } from 'fs';
+import path from 'path';
 
 import { type IsmConfig } from '@hyperlane-xyz/provider-sdk/ism';
 import {
   type DerivedWarpRouteDeployConfig,
   IsmType,
   type RoutingIsmConfig,
+  TxSubmitterType,
   type WarpRouteDeployConfig,
   randomAddress,
 } from '@hyperlane-xyz/sdk';
@@ -15,6 +18,10 @@ import {
   normalizeAddress,
 } from '@hyperlane-xyz/utils';
 
+import {
+  CustomTxSubmitterType,
+  type ExtendedChainSubmissionStrategy,
+} from '../../submitters/types.js';
 import { readYamlOrJson, writeYamlOrJson } from '../../utils/files.js';
 import { type HyperlaneE2ECoreTestCommands } from '../commands/core.js';
 import { type HyperlaneE2EWarpTestCommands } from '../commands/warp.js';
@@ -33,6 +40,12 @@ export interface IsmUpdateTestConfig {
   warpReadOutputPath: string;
   alternateOwnerAddress: Address;
   /**
+   * True when the printable transaction written by the file submitter is a
+   * routing ISM operation. The printable transaction shape differs per
+   * protocol.
+   */
+  isRoutingIsmPrintableTx: (tx: unknown) => boolean;
+  /**
    * Optional map of test names to skip flags
    * Set to true to skip a specific test
    */
@@ -43,6 +56,7 @@ export interface IsmUpdateTestConfig {
     updateMutableRoutingIsm?: boolean;
     ismUpdateIdempotency?: boolean;
     redeployIsmOnStaticConfigChange?: boolean;
+    routeTxsBySender?: boolean;
   };
 }
 
@@ -518,6 +532,122 @@ export function createIsmUpdateTests(
         newValidators.map((address) => normalizeAddress(address)),
       );
       expect(secondIsmConfig.threshold).to.equal(1);
+    });
+
+    it('should route routing ISM and token txs to the submitter of their owner', async function () {
+      if (config.skipTests?.routeTxsBySender) {
+        this.skip();
+        return;
+      }
+
+      const outputDir = path.dirname(config.warpReadOutputPath);
+      const strategyPath = path.join(
+        outputDir,
+        'altvm-routing-sender-strategy.yaml',
+      );
+      const tokenOwnerOutputPath = path.join(
+        outputDir,
+        'altvm-routing-sender-token-owner-output.json',
+      );
+      const ismOwnerOutputPath = path.join(
+        outputDir,
+        'altvm-routing-sender-ism-owner-output.json',
+      );
+      const fallbackOutputPath = path.join(
+        outputDir,
+        'altvm-routing-sender-fallback-output.json',
+      );
+      for (const outputPath of [
+        tokenOwnerOutputPath,
+        ismOwnerOutputPath,
+        fallbackOutputPath,
+      ]) {
+        if (existsSync(outputPath)) rmSync(outputPath);
+      }
+
+      const tokenOwner = warpDeployConfig[config.chainName].owner;
+      const ismOwner = config.alternateOwnerAddress;
+
+      try {
+        warpDeployConfig[config.chainName].interchainSecurityModule = {
+          type: IsmType.ROUTING,
+          owner: ismOwner,
+          domains: {
+            [config.chainName]: { type: IsmType.TEST_ISM },
+          },
+        };
+        writeYamlOrJson(config.warpDeployPath, warpDeployConfig);
+        const setupRes = await warpCommands.applyRaw({
+          warpRouteId: config.warpRouteId,
+          hypKey: config.privateKey,
+        });
+        expect(setupRes.exitCode).to.equal(0);
+
+        // The domain change is sent by the routing ISM owner and the token
+        // ownership transfer by the token owner.
+        warpDeployConfig[config.chainName].interchainSecurityModule = {
+          type: IsmType.ROUTING,
+          owner: ismOwner,
+          domains: {
+            [config.chainName]: {
+              type: IsmType.MESSAGE_ID_MULTISIG,
+              validators: [
+                normalizeAddress('0x10E0271ec47d55511a047516f2a7301801d55eaB'),
+              ],
+              threshold: 1,
+            },
+          },
+        };
+        warpDeployConfig[config.chainName].owner = ismOwner;
+        writeYamlOrJson(config.warpDeployPath, warpDeployConfig);
+
+        const fileSubmitter = (filepath: string) => ({
+          type: CustomTxSubmitterType.FILE,
+          chain: config.chainName,
+          filepath,
+        });
+        const strategy: ExtendedChainSubmissionStrategy = {
+          [config.chainName]: {
+            submitter: {
+              type: TxSubmitterType.ROUTING_SENDER,
+              chain: config.chainName,
+              submitters: {
+                [tokenOwner]: fileSubmitter(tokenOwnerOutputPath),
+                [ismOwner]: fileSubmitter(ismOwnerOutputPath),
+              },
+              fallbackSubmitter: fileSubmitter(fallbackOutputPath),
+            },
+          },
+        };
+        writeYamlOrJson(strategyPath, strategy);
+
+        const res = await warpCommands.applyRaw({
+          warpRouteId: config.warpRouteId,
+          hypKey: config.privateKey,
+          strategyUrl: strategyPath,
+        });
+        expect(res.exitCode).to.equal(0);
+
+        const ismOwnerEntries: { sender?: string; transaction: unknown }[] =
+          readYamlOrJson(ismOwnerOutputPath);
+        expect(ismOwnerEntries).to.be.an('array').that.is.not.empty;
+        for (const { sender, transaction } of ismOwnerEntries) {
+          expect(sender).to.equal(ismOwner);
+          expect(config.isRoutingIsmPrintableTx(transaction)).to.be.true;
+        }
+
+        const tokenOwnerEntries: { sender?: string; transaction: unknown }[] =
+          readYamlOrJson(tokenOwnerOutputPath);
+        expect(tokenOwnerEntries).to.be.an('array').that.is.not.empty;
+        for (const { sender, transaction } of tokenOwnerEntries) {
+          expect(sender).to.equal(tokenOwner);
+          expect(config.isRoutingIsmPrintableTx(transaction)).to.be.false;
+        }
+
+        expect(existsSync(fallbackOutputPath)).to.be.false;
+      } finally {
+        warpDeployConfig[config.chainName].owner = tokenOwner;
+      }
     });
   });
 }

@@ -2,6 +2,7 @@ import { type ChainAddresses } from '@hyperlane-xyz/registry';
 import { TokenType } from '@hyperlane-xyz/sdk';
 import { ProtocolType, assert } from '@hyperlane-xyz/utils';
 
+import { isRecord } from '../../../submitters/types.js';
 import { readYamlOrJson } from '../../../utils/files.js';
 import { HyperlaneE2ECoreTestCommands } from '../../commands/core.js';
 import { HyperlaneE2EWarpTestCommands } from '../../commands/warp.js';
@@ -22,6 +23,12 @@ import {
   getWarpId,
 } from '../../constants.js';
 import { createIsmUpdateTests } from '../../helpers/warp-ism-test-factory.js';
+
+const ROUTING_ISM_FUNCTIONS: ReadonlySet<string> = new Set([
+  'set_domain',
+  'remove_domain',
+  'transfer_routing_ism_ownership',
+]);
 
 describe('hyperlane warp apply ISM updates (Aleo E2E tests)', async function () {
   this.timeout(DEFAULT_E2E_TEST_TIMEOUT);
@@ -96,6 +103,10 @@ describe('hyperlane warp apply ISM updates (Aleo E2E tests)', async function () 
       warpRouteId: WARP_ROUTE_ID,
       warpReadOutputPath: WARP_READ_OUTPUT_PATH,
       alternateOwnerAddress: BURN_ADDRESS_BY_PROTOCOL.aleo,
+      isRoutingIsmPrintableTx: (tx) =>
+        isRecord(tx) &&
+        typeof tx.functionName === 'string' &&
+        ROUTING_ISM_FUNCTIONS.has(tx.functionName),
     },
     hyperlaneCore1,
     hyperlaneWarp,

@@ -8,6 +8,7 @@ import { ProtocolType } from '@hyperlane-xyz/utils';
 
 import { SafeQueueServiceError } from '../../../../utils/safeQueueService.js';
 import { MultiProvider } from '../../../MultiProvider.js';
+import { EV5GnosisSafeTxBuilder } from './EV5GnosisSafeTxBuilder.js';
 import {
   EV5GnosisSafeTxSubmitter,
   signSafeTransactionWithSigner,
@@ -189,5 +190,45 @@ describe('signSafeTransactionWithSigner', () => {
     expect(proposal?.senderAddress).to.equal(wallet.address);
     expect(proposal?.senderSignature).to.equal(signer.lastSignature);
     expect(proposal?.safeAddress).to.equal(await safe.getAddress());
+  });
+
+  describe('EV5GnosisSafeTxBuilder', () => {
+    it('names its Safe in the Safe Transaction Builder payload', async () => {
+      const safe = await createLocalSignerSafe();
+      const safeAddress = await safe.getAddress();
+      const multiProvider = new MultiProvider({
+        test: {
+          chainId: Number(chainId),
+          domainId: Number(chainId),
+          name: 'test',
+          protocol: ProtocolType.Ethereum,
+          rpcUrls: [{ http: 'http://127.0.0.1:8545' }],
+        },
+      });
+      const builder = new EV5GnosisSafeTxBuilder(
+        multiProvider,
+        { chain: 'test', safeAddress, version: '1.0' },
+        safe,
+        Object.create(null),
+      );
+
+      const payload = await builder.submit({
+        chain: 'test',
+        sender: safeAddress,
+        transaction: {
+          chainId: Number(chainId),
+          to: transaction.data.to,
+          value: ethers.BigNumber.from(transaction.data.value),
+          data: transaction.data.data,
+        },
+      });
+
+      expect(payload.version).to.equal('1.0');
+      expect(payload.chainId).to.equal(chainId.toString());
+      expect(payload.meta).to.deep.equal({
+        createdFromSafeAddress: safeAddress,
+      });
+      expect(payload.transactions).to.have.lengthOf(1);
+    });
   });
 });
