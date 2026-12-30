@@ -2105,6 +2105,78 @@ contract QuotedCallsTest is Test {
         assertEq(feeHook.lastRecipient(), targetRouter);
     }
 
+    function test_quoteExecute_callRemoteCommitReveal_nonzeroNonce_erc20ExactInputs()
+        public
+    {
+        (
+            InterchainAccountRouter icaRouter,
+            QuotedCallsERC20FeeHook feeHook
+        ) = _deployQuotedCallsFeeRouter();
+        icaRouter.setHook(address(noopHook));
+        bytes32 targetRouter = bytes32(uint256(0xbeef));
+
+        // A prior commit-reveal dispatched directly on the router moves its
+        // nonce off zero, so the quote must use the router's current nonce.
+        icaRouter.callRemoteCommitReveal(
+            DESTINATION,
+            targetRouter,
+            bytes32(0),
+            bytes(""),
+            IPostDispatchHook(address(noopHook)),
+            bytes32(0),
+            keccak256("prior")
+        );
+        assertEq(icaRouter.commitmentNonce(), 1);
+
+        bytes memory hookMetadata = StandardHookMetadata.formatWithFeeToken(
+            0,
+            GAS_LIMIT,
+            address(quotedCalls),
+            address(primaryToken)
+        );
+        (bytes1 command, bytes memory input) = _cmdCallRemoteCommitReveal(
+            address(icaRouter),
+            DESTINATION,
+            targetRouter,
+            bytes32(uint256(0x1234)),
+            hookMetadata,
+            address(feeHook),
+            bytes32(uint256(0x5678)),
+            keccak256("commitment"),
+            0,
+            address(primaryToken),
+            0
+        );
+        uint256 fee = _quoteSingleCommand(command, input);
+        (, input) = _cmdCallRemoteCommitReveal(
+            address(icaRouter),
+            DESTINATION,
+            targetRouter,
+            bytes32(uint256(0x1234)),
+            hookMetadata,
+            address(feeHook),
+            bytes32(uint256(0x5678)),
+            keccak256("commitment"),
+            0,
+            address(primaryToken),
+            fee
+        );
+
+        uint256 callerBalanceBefore = primaryToken.balanceOf(address(this));
+        _executeExactErc20IcaCommand(command, input, fee);
+
+        assertEq(
+            primaryToken.balanceOf(address(this)),
+            callerBalanceBefore - fee
+        );
+        assertEq(primaryToken.balanceOf(address(feeHook)), fee);
+        assertEq(primaryToken.balanceOf(address(quotedCalls)), 0);
+        assertEq(primaryToken.balanceOf(address(icaRouter)), 0);
+        assertEq(feeHook.dispatchCount(), 2);
+        assertEq(feeHook.totalFees(), fee);
+        assertEq(icaRouter.commitmentNonce(), 2);
+    }
+
     function test_quoteExecute_callRemoteWithOverrides_bindsExecutionInputs()
         public
     {

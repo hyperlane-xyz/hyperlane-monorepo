@@ -18,6 +18,9 @@ import {TypeCasts} from "../../libs/TypeCasts.sol";
  * [  33:  65] ICA ISM (bytes32)
  * [  65:  97] User Salt (bytes32)
  * [  97: 129] Commitment (bytes32)
+ * [ 129: 161] Commitment nonce (uint256)
+ * [ 161: 193] Deadline (uint256, unix seconds until which the calls may run,
+ *             type(uint256).max = no expiry; see CommitmentDeadline)
  */
 library InterchainAccountMessage {
     using TypeCasts for bytes32;
@@ -30,6 +33,9 @@ library InterchainAccountMessage {
     }
 
     bytes32 internal constant EMPTY_SALT = bytes32(0);
+
+    /// @notice Exact body length of a REVEAL message
+    uint256 internal constant REVEAL_MESSAGE_LENGTH = 129;
 
     /**
      * @notice Returns formatted (packed) InterchainAccountMessage
@@ -126,17 +132,24 @@ library InterchainAccountMessage {
     }
 
     /**
-     * @notice Returns formatted (packed) InterchainAccountMessage
+     * @notice Returns formatted (packed) COMMITMENT body
      * @dev This function should only be used in memory message construction.
      * @param _owner The owner of the interchain account
      * @param _ism The address of the remote ISM
+     * @param _commitment The commitment hash, keccak256(salt, abi.encode(calls))
+     * @param _userSalt The user salt of the account
+     * @param _commitmentNonce The nonce the origin router assigned to this commit-reveal
+     * @param _deadline Unix seconds after which the calls no longer run,
+     * `CommitmentDeadline.NO_EXPIRY` for none
      * @return Formatted message body
      */
     function encodeCommitment(
         bytes32 _owner,
         bytes32 _ism,
         bytes32 _commitment,
-        bytes32 _userSalt
+        bytes32 _userSalt,
+        uint256 _commitmentNonce,
+        uint256 _deadline
     ) internal pure returns (bytes memory) {
         return
             abi.encodePacked(
@@ -144,15 +157,34 @@ library InterchainAccountMessage {
                 _owner,
                 _ism,
                 _userSalt,
-                _commitment
+                _commitment,
+                _commitmentNonce,
+                _deadline
             );
     }
 
+    /**
+     * @notice Returns formatted (packed) REVEAL body
+     * @param _ism The reveal ISM, 0 for the router's lookup ISM
+     * @param _commitment The commitment hash
+     * @param _accountSalt The CREATE2 salt of the account the COMMITMENT targets
+     * @param _commitmentNonce The nonce carried by the matching COMMITMENT
+     * @return Formatted message body
+     */
     function encodeReveal(
         bytes32 _ism,
-        bytes32 _commitment
+        bytes32 _commitment,
+        bytes32 _accountSalt,
+        uint256 _commitmentNonce
     ) internal pure returns (bytes memory) {
-        return abi.encodePacked(MessageType.REVEAL, _ism, _commitment);
+        return
+            abi.encodePacked(
+                MessageType.REVEAL,
+                _ism,
+                _commitment,
+                _accountSalt,
+                _commitmentNonce
+            );
     }
 
     function messageType(
@@ -187,7 +219,17 @@ library InterchainAccountMessage {
     function commitment(
         bytes calldata _message
     ) internal pure returns (bytes32) {
-        return bytes32(_message[97:]);
+        return bytes32(_message[97:129]);
+    }
+
+    function commitmentNonce(
+        bytes calldata _message
+    ) internal pure returns (uint256) {
+        return uint256(bytes32(_message[129:161]));
+    }
+
+    function deadline(bytes calldata _message) internal pure returns (uint256) {
+        return uint256(bytes32(_message[161:193]));
     }
 }
 
@@ -196,6 +238,9 @@ library InterchainAccountMessage {
  * [   0:  1] MessageType.REVEAL (uint8)
  * [   1: 33] ICA ISM (bytes32)
  * [  33: 65] Commitment (bytes32)
+ * [  65: 97] Account salt (bytes32), the CREATE2 salt of the account:
+ *            keccak256(origin, owner, origin router, COMMITMENT ISM, user salt)
+ * [  97:129] Commitment nonce (uint256)
  */
 library InterchainAccountMessageReveal {
     function revealIsm(
@@ -208,5 +253,17 @@ library InterchainAccountMessageReveal {
         bytes calldata _message
     ) internal pure returns (bytes32) {
         return bytes32(_message[33:65]);
+    }
+
+    function revealAccountSalt(
+        bytes calldata _message
+    ) internal pure returns (bytes32) {
+        return bytes32(_message[65:97]);
+    }
+
+    function revealCommitmentNonce(
+        bytes calldata _message
+    ) internal pure returns (uint256) {
+        return uint256(bytes32(_message[97:129]));
     }
 }
