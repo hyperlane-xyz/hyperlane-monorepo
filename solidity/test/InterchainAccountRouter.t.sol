@@ -24,6 +24,7 @@ import {ERC20Test} from "../contracts/test/ERC20Test.sol";
 import {StaticAggregationHook} from "../contracts/hooks/aggregation/StaticAggregationHook.sol";
 import {StaticAggregationHookFactory} from "../contracts/hooks/aggregation/StaticAggregationHookFactory.sol";
 import {MerkleTreeHook} from "../contracts/hooks/MerkleTreeHook.sol";
+import {CommitmentDeadline} from "../contracts/middleware/libs/CommitmentDeadline.sol";
 
 contract Callable {
     mapping(address => bytes32) public data;
@@ -822,6 +823,7 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
     using TypeCasts for address;
     using Message for bytes;
     using StandardHookMetadata for bytes;
+    using CommitmentDeadline for uint256;
 
     function test_constructor_revertsWhen_ownerIsZeroAddress() public {
         // The constructor of OwnableMulticall is called internally when deploying InterchainAccountRouter
@@ -1238,7 +1240,7 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
 
         // assert
         // ICA router should have the commitment
-        assertEq(ica.commitments(commitment), true);
+        assertEq(_isPending(ica, commitment), true);
     }
 
     function testFuzz_callRemoteCommitReveal_events(
@@ -1291,7 +1293,7 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
         vm.deal(address(derivedIca), value);
         vm.expectEmit(true, false, false, false);
         emit OwnableMulticall.CommitmentExecuted(commitment);
-        derivedIca.revealAndExecute(calls, callsSalt);
+        derivedIca.revealAndExecute(calls, callsSalt, _lastCommitmentNonce());
     }
 
     function _get_metadata(
@@ -1300,6 +1302,29 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
         CallLib.Call[] memory calls
     ) internal returns (bytes memory) {
         return abi.encodePacked(_ica, salt, abi.encode(calls));
+    }
+
+    /// @dev Nonce of the last commit-reveal dispatched by the origin router
+    function _lastCommitmentNonce() internal view returns (uint256) {
+        return originIcaRouter.commitmentNonce() - 1;
+    }
+
+    function _isPending(
+        OwnableMulticall _ica,
+        bytes32 _commitment
+    ) internal view returns (bool) {
+        return
+            _ica
+                .commitments(_commitment, _lastCommitmentNonce())
+                .isExecutable();
+    }
+
+    function _isExecuted(
+        OwnableMulticall _ica,
+        bytes32 _commitment
+    ) internal view returns (bool) {
+        return
+            _ica.commitments(_commitment, _lastCommitmentNonce()).isExecuted();
     }
 
     function _get_commitment(
@@ -1333,18 +1358,22 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
         environment.processNextPendingMessage();
 
         // ICA router should have the commitment after commit message
-        assertEq(ica.commitments(commitment), true);
+        assertEq(_isPending(ica, commitment), true);
 
         // Manually process the reveal
-        bytes32 executedCommitment = ica.revealAndExecute(calls, salt);
+        bytes32 executedCommitment = ica.revealAndExecute(
+            calls,
+            salt,
+            _lastCommitmentNonce()
+        );
 
-        // Commitment should be cleared
+        // Commitment record should be executed
         assertEq(executedCommitment, commitment);
-        assertEq(ica.commitments(commitment), false);
+        assertTrue(_isExecuted(ica, commitment));
 
-        // Cannot reveal twice
-        vm.expectRevert("ICA: Invalid Reveal");
-        ica.revealAndExecute(calls, salt);
+        // A second reveal of the same record succeeds without running the calls
+        vm.expectCall(address(target), calls[0].data, 0);
+        ica.revealAndExecute(calls, salt, _lastCommitmentNonce());
     }
 
     function test_revealAndExecuteNativeBalanceSentinel() public {
@@ -1371,14 +1400,18 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
             commitment
         );
         environment.processNextPendingMessage();
-        assertEq(ica.commitments(commitment), true);
+        assertEq(_isPending(ica, commitment), true);
 
         vm.deal(address(ica), value);
         vm.expectCall(address(this), value, data);
-        bytes32 executedCommitment = ica.revealAndExecute(calls, salt);
+        bytes32 executedCommitment = ica.revealAndExecute(
+            calls,
+            salt,
+            _lastCommitmentNonce()
+        );
 
         assertEq(executedCommitment, commitment);
-        assertEq(ica.commitments(commitment), false);
+        assertTrue(_isExecuted(ica, commitment));
         assertEq(address(ica).balance, 0);
     }
 
@@ -1414,14 +1447,18 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
             commitment
         );
         environment.processNextPendingMessage();
-        assertEq(ica.commitments(commitment), true);
+        assertEq(_isPending(ica, commitment), true);
 
         vm.deal(address(ica), value);
         vm.expectCall(address(this), value, receiveData);
-        bytes32 executedCommitment = ica.revealAndExecute(calls, salt);
+        bytes32 executedCommitment = ica.revealAndExecute(
+            calls,
+            salt,
+            _lastCommitmentNonce()
+        );
 
         assertEq(executedCommitment, commitment);
-        assertEq(ica.commitments(commitment), false);
+        assertTrue(_isExecuted(ica, commitment));
         assertEq(address(ica).balance, 0);
         assertEq(address(delegateCallable).balance, 0);
     }
@@ -1450,7 +1487,7 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
         environment.processNextPendingMessage();
 
         // ICA router should have the commitment after commit message
-        assertEq(ica.commitments(commitment), true);
+        assertEq(_isPending(ica, commitment), true);
 
         // Process reveal message
         MockMailbox _mailbox = MockMailbox(
@@ -1461,11 +1498,11 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
         _mailbox.addInboundMetadata(1, metadata); // Metadata can fetched by other callers
         environment.processNextPendingMessage();
 
-        // Commitment should be cleared
-        assertEq(ica.commitments(commitment), false);
+        // Commitment record should be executed
+        assertTrue(_isExecuted(ica, commitment));
     }
 
-    function testFuzz_readIsm_verify_reverts_two_reveals(
+    function testFuzz_readIsm_verify_secondRevealIsNoop(
         bytes32 data,
         uint256 value,
         bytes32 salt
@@ -1475,13 +1512,13 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
             address(destinationIcaRouter.mailbox())
         );
 
-        // If you reveal once, you can't reveal again
+        // A second reveal of an executed record verifies without running the calls
         bytes memory message = _mailbox.inboundMessages(1);
         bytes memory metadata = _mailbox.inboundMetadata(1);
 
         CommitmentReadIsm _ism = destinationIcaRouter.CCIP_READ_ISM();
-        vm.expectRevert("ICA: Invalid Reveal");
-        _ism.verify(metadata, message);
+        vm.expectCall(address(target), abi.encodeCall(target.set, (data)), 0);
+        assertTrue(_ism.verify(metadata, message));
     }
 
     function testFuzz_readIsm_verify_reverts_commit_not_delivered(
@@ -1550,7 +1587,7 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
 
         // Assert
         // ICA router should have the commitment
-        assertEq(ica.commitments(commitment), true);
+        assertEq(_isPending(ica, commitment), true);
     }
 
     function test_callRemote_refundBehavior(
@@ -1685,10 +1722,13 @@ contract InterchainAccountRouterTest is InterchainAccountRouterTestBase {
         );
 
         vm.startPrank(address(destinationIcaRouter));
-        ica.setCommitment(commitment);
+        ica.setCommitment(commitment, 1, CommitmentDeadline.NO_EXPIRY);
 
-        vm.expectRevert("ICA: Previous commitment pending execution");
-        ica.setCommitment(commitment);
+        vm.expectRevert("ICA: Commitment already set");
+        ica.setCommitment(commitment, 1, CommitmentDeadline.NO_EXPIRY);
+
+        // The same hash under another nonce is a separate record
+        ica.setCommitment(commitment, 2, CommitmentDeadline.NO_EXPIRY);
     }
 
     // ============ ERC20 Fee Tests ============

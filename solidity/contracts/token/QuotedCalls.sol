@@ -26,6 +26,7 @@ import {Quote, ITokenBridge} from "../interfaces/ITokenBridge.sol";
 import {StandardHookMetadata} from "../hooks/libs/StandardHookMetadata.sol";
 import {CallLib} from "../middleware/libs/Call.sol";
 import {InterchainAccountMessage} from "../middleware/libs/InterchainAccountMessage.sol";
+import {CommitmentDeadline} from "../middleware/libs/CommitmentDeadline.sol";
 import {TypeCasts} from "../libs/TypeCasts.sol";
 import {Message} from "../libs/Message.sol";
 import {PackageVersioned} from "../PackageVersioned.sol";
@@ -71,6 +72,14 @@ interface IInterchainAccountRouter {
     function hook() external view returns (IPostDispatchHook);
 
     function COMMIT_TX_GAS_USAGE() external view returns (uint256);
+
+    function commitmentNonce() external view returns (uint256);
+
+    function getRemoteInterchainAccountSalt(
+        address _owner,
+        bytes32 _ism,
+        bytes32 _userSalt
+    ) external view returns (bytes32);
 }
 
 interface IVersionedMailbox {
@@ -728,12 +737,17 @@ contract QuotedCalls is PackageVersioned, ReentrancyGuardTransient {
             icaRouter
         );
 
+        // Same bodies as the router's next commit-reveal dispatch: the
+        // 7-argument overload uses the lookup ISM (0) and no expiry.
+        uint256 commitmentNonce = icaRouterContract.commitmentNonce();
         bytes memory commitmentBody = InterchainAccountMessage
             .encodeCommitment({
                 _owner: address(this).addressToBytes32(),
                 _ism: ism,
                 _commitment: commitment,
-                _userSalt: scopedSalt
+                _userSalt: scopedSalt,
+                _commitmentNonce: commitmentNonce,
+                _deadline: CommitmentDeadline.NO_EXPIRY
             });
         bytes memory commitmentMetadata = StandardHookMetadata
             .formatWithFeeToken(
@@ -742,10 +756,18 @@ contract QuotedCalls is PackageVersioned, ReentrancyGuardTransient {
                 icaRouter,
                 hookMetadata.feeToken()
             );
-        bytes memory revealBody = InterchainAccountMessage.encodeReveal({
-            _ism: bytes32(0),
-            _commitment: commitment
-        });
+        bytes memory revealBody;
+        {
+            // The REVEAL names the account of its COMMITMENT by its salt.
+            bytes32 accountSalt = icaRouterContract
+                .getRemoteInterchainAccountSalt(address(this), ism, scopedSalt);
+            revealBody = InterchainAccountMessage.encodeReveal({
+                _ism: bytes32(0),
+                _commitment: commitment,
+                _accountSalt: accountSalt,
+                _commitmentNonce: commitmentNonce
+            });
+        }
 
         return
             _quoteDispatchForIca(

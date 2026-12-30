@@ -15,6 +15,7 @@ pragma solidity ^0.8.13;
 
 // ============ Internal Imports ============
 import {OwnableMulticall} from "./libs/OwnableMulticall.sol";
+import {CommitmentDeadline} from "./libs/CommitmentDeadline.sol";
 import {InterchainAccountMessage, InterchainAccountMessageReveal} from "./libs/InterchainAccountMessage.sol";
 import {CallLib} from "./libs/Call.sol";
 import {AbstractInterchainAccountRouter} from "./AbstractInterchainAccountRouter.sol";
@@ -45,8 +46,10 @@ contract InterchainAccountRouter is
     using TypeCasts for address;
     using TypeCasts for bytes32;
     using InterchainAccountMessage for bytes;
+    using InterchainAccountMessageReveal for bytes;
     using Message for bytes;
     using StandardHookMetadata for bytes;
+    using CommitmentDeadline for uint256;
 
     // ============ Constants ============
 
@@ -59,12 +62,18 @@ contract InterchainAccountRouter is
      */
     event CommitRevealDispatched(bytes32 indexed commitment);
 
+    // ============ Public Storage ============
+
+    /// @notice Nonce the next commit-reveal dispatched by this router takes.
+    /// Each commit-reveal takes the current value; the first nonce is 0.
+    uint256 public commitmentNonce;
+
     // ============ Constructor ============
     constructor(
         address _mailbox,
         address _hook,
         address _owner,
-        uint _commit_tx_gas_usage,
+        uint256 _commit_tx_gas_usage,
         string[] memory _commitment_urls
     ) Router(_mailbox) {
         setHook(_hook);
@@ -142,8 +151,9 @@ contract InterchainAccountRouter is
         if (_messageType == InterchainAccountMessage.MessageType.REVEAL) {
             // If the message is a reveal,
             // the commitment should have been executed in the `verify` method of the ISM
-            // that verified this message. The commitment is deleted in `revealAndExecute`.
-            // Simply return.
+            // that verified this message. Check that the commitment was executed
+            _handleReveal(_message);
+
             return;
         }
 
@@ -163,9 +173,36 @@ contract InterchainAccountRouter is
             CallLib.Call[] memory calls = _message.calls();
             ica.multicall{value: msg.value}(calls);
         } else {
-            // This is definitely a message of type COMMITMENT
-            ica.setCommitment(_message.commitment());
+            // Only COMMITMENT reaches this branch: `messageType` rejects any
+            // other type byte in its enum conversion.
+            ica.setCommitment(
+                _message.commitment(),
+                _message.commitmentNonce(),
+                _message.deadline()
+            );
         }
+    }
+
+    /**
+     * @dev The ISM to be used for the REVEAL phase is expected to have executed the commitment in
+     * `verify`. The account comes from the account salt in the body, so the
+     * REVEAL is not tied to its origin and sender: any REVEAL naming an
+     * account salt is checked against that account's record, which only allows
+     * delivery once it is executed or expired, whatever the reveal ISM did.
+     */
+    function _handleReveal(bytes calldata _message) internal view {
+        OwnableMulticall ica = OwnableMulticall(
+            _getLocalInterchainAccount(_message.revealAccountSalt())
+        );
+
+        // An account that was never deployed holds no record.
+        require(Address.isContract(address(ica)), "ICA: Invalid Reveal");
+        uint256 _record = ica.commitments(
+            _message.revealCommitment(),
+            _message.revealCommitmentNonce()
+        );
+        require(_record.exists(), "ICA: Invalid Reveal");
+        require(!_record.isExecutable(), "ICA: Commitment not executed");
     }
 
     function route(
@@ -179,12 +216,10 @@ contract InterchainAccountRouter is
         // Otherwise, we need to set the ISM to the default ISM
         address _ism;
         if (_messageType == InterchainAccountMessage.MessageType.REVEAL) {
-            _ism = InterchainAccountMessageReveal
-                .revealIsm(_body)
-                .bytes32ToAddress();
+            _ism = _body.revealIsm().bytes32ToAddress();
             _ism = _ism == address(0) ? address(CCIP_READ_ISM) : _ism;
         } else {
-            _ism = InterchainAccountMessage.ism(_body).bytes32ToAddress();
+            _ism = _body.ism().bytes32ToAddress();
             _ism = _ism == address(0) ? address(mailbox.defaultIsm()) : _ism;
         }
 
@@ -339,6 +374,20 @@ contract InterchainAccountRouter is
     }
 
     /**
+     * @notice Returns the local address of the interchain account with the
+     * given CREATE2 salt
+     * @dev This interchain account is not guaranteed to have been deployed
+     * @param _accountSalt The salt `getRemoteInterchainAccountSalt` returns on
+     * the origin, as carried by a REVEAL
+     * @return The local address of the interchain account
+     */
+    function getLocalInterchainAccountFromSalt(
+        bytes32 _accountSalt
+    ) external view returns (OwnableMulticall) {
+        return OwnableMulticall(_getLocalInterchainAccount(_accountSalt));
+    }
+
+    /**
      * @notice Returns the remote address of a locally owned interchain account
      * @dev Convenience overload with default empty salt. Delegates to
      * AbstractInterchainAccountRouter.getRemoteInterchainAccount(address,address,address,bytes32).
@@ -354,6 +403,31 @@ contract InterchainAccountRouter is
                 _router,
                 _ism,
                 InterchainAccountMessage.EMPTY_SALT
+            );
+    }
+
+    /**
+     * @notice Returns the CREATE2 salt of the account `_owner` controls on a
+     * remote chain through this router
+     * @dev A REVEAL carries this salt to name the account of its COMMITMENT
+     * @param _owner The local owner of the interchain account
+     * @param _ism The ISM of the COMMITMENT on the destination, as a
+     * left-padded address (bytes32)
+     * @param _userSalt Salt provided by the user, allows control over account derivation.
+     * @return The CREATE2 salt of the remote interchain account
+     */
+    function getRemoteInterchainAccountSalt(
+        address _owner,
+        bytes32 _ism,
+        bytes32 _userSalt
+    ) public view returns (bytes32) {
+        return
+            _getSalt(
+                localDomain,
+                _owner.addressToBytes32(),
+                address(this).addressToBytes32(),
+                _ism,
+                _userSalt
             );
     }
 
@@ -516,18 +590,47 @@ contract InterchainAccountRouter is
         bytes32 _salt,
         bytes32 _commitment
     ) public payable returns (bytes32 _commitmentMsgId, bytes32 _revealMsgId) {
+        return
+            callRemoteCommitRevealWithDeadline(
+                _destination,
+                _router,
+                _ism,
+                _ccipReadIsm,
+                _hookMetadata,
+                _hook,
+                _salt,
+                _commitment,
+                CommitmentDeadline.NO_EXPIRY
+            );
+    }
+
+    /**
+     * @notice Same as the 8-argument `callRemoteCommitReveal`, with a deadline
+     * after which the destination no longer runs the calls.
+     * @dev After the deadline the REVEAL is still deliverable, as a no-op.
+     * @param _deadline Absolute unix timestamp in seconds after which the
+     * destination no longer runs the calls; `CommitmentDeadline.NO_EXPIRY`
+     * for none. The two reserved values, `CommitmentDeadline.NONE` (0) and
+     * `CommitmentDeadline.EXECUTED`, are rejected.
+     */
+    function callRemoteCommitRevealWithDeadline(
+        uint32 _destination,
+        bytes32 _router,
+        bytes32 _ism,
+        bytes32 _ccipReadIsm,
+        bytes memory _hookMetadata,
+        IPostDispatchHook _hook,
+        bytes32 _salt,
+        bytes32 _commitment,
+        uint256 _deadline
+    ) public payable returns (bytes32 _commitmentMsgId, bytes32 _revealMsgId) {
+        require(_deadline.isValid(), "ICA: Invalid deadline");
         // Exclude this invocation's value from the baseline. The commitment
         // hook may refund overpayment to this router to fund the reveal, but an
         // unrelated pre-existing balance must never fund or block the reveal.
         uint256 _balanceBefore = address(this).balance - msg.value;
-
-        bytes memory _commitmentMsg = InterchainAccountMessage
-            .encodeCommitment({
-                _owner: msg.sender.addressToBytes32(),
-                _ism: _ism,
-                _commitment: _commitment,
-                _userSalt: _salt
-            });
+        // Both bodies carry the same nonce, so the REVEAL names its COMMITMENT.
+        uint256 _commitmentNonce = commitmentNonce++;
 
         emit RemoteCallDispatched(
             _destination,
@@ -538,31 +641,55 @@ contract InterchainAccountRouter is
         );
         emit CommitRevealDispatched(_commitment);
 
-        _commitmentMsgId = _dispatchMessageWithValue(
-            _destination,
-            _router,
-            _commitmentMsg,
-            _commitmentHookMetadata(_hookMetadata),
-            _hook,
-            msg.value
-        );
+        // Each message is built and dispatched in its own scope to stay
+        // within the stack limit.
+        {
+            bytes memory _commitmentMsg = InterchainAccountMessage
+                .encodeCommitment({
+                    _owner: msg.sender.addressToBytes32(),
+                    _ism: _ism,
+                    _commitment: _commitment,
+                    _userSalt: _salt,
+                    _commitmentNonce: _commitmentNonce,
+                    _deadline: _deadline
+                });
 
-        bytes memory _revealMsg = InterchainAccountMessage.encodeReveal({
-            _ism: _ccipReadIsm,
-            _commitment: _commitment
-        });
+            _commitmentMsgId = _dispatchMessageWithValue(
+                _destination,
+                _router,
+                _commitmentMsg,
+                _commitmentHookMetadata(_hookMetadata),
+                _hook,
+                msg.value
+            );
+        }
 
-        // Forward only the net native value returned during this call's
-        // commitment dispatch.
-        uint256 _revealValue = address(this).balance - _balanceBefore;
-        _revealMsgId = _dispatchMessageWithValue(
-            _destination,
-            _router,
-            _revealMsg,
-            _hookMetadata,
-            _hook,
-            _revealValue
-        );
+        {
+            // The REVEAL names the account of its COMMITMENT by its salt.
+            bytes32 _accountSalt = getRemoteInterchainAccountSalt(
+                msg.sender,
+                _ism,
+                _salt
+            );
+            bytes memory _revealMsg = InterchainAccountMessage.encodeReveal({
+                _ism: _ccipReadIsm,
+                _commitment: _commitment,
+                _commitmentNonce: _commitmentNonce,
+                _accountSalt: _accountSalt
+            });
+
+            // Forward only the net native value returned during this call's
+            // commitment dispatch.
+            // Passed inline: this function is at the stack limit.
+            _revealMsgId = _dispatchMessageWithValue(
+                _destination,
+                _router,
+                _revealMsg,
+                _hookMetadata,
+                _hook,
+                address(this).balance - _balanceBefore
+            );
+        }
 
         // Empty or short reveal metadata defaults hook refunds to this router.
         // Return only this call's residual so it cannot become stranded or be
@@ -616,7 +743,7 @@ contract InterchainAccountRouter is
     function callRemoteCommitReveal(
         uint32 _destination,
         bytes32 _commitment,
-        uint _gasLimit
+        uint256 _gasLimit
     ) public payable returns (bytes32 _commitmentMsgId, bytes32 _revealMsgId) {
         bytes32 _router = routers(_destination);
         bytes32 _ism = isms[_destination];
