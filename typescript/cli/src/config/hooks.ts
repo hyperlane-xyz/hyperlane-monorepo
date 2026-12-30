@@ -148,16 +148,16 @@ export const createProtocolFeeConfig: (
     const maxProtocolFee = advanced
       ? toWei(
           await inputWithInfo({
-            message: `Enter max protocol fee for protocol fee hook (wei):`,
-            info: `The max protocol fee (ProtocolFee.MAX_PROTOCOL_FEE) is the maximum value the protocol fee on the ProtocolFee hook contract can ever be set to.\nDefault is set to ${MAX_PROTOCOL_FEE_DEFAULT} wei; between 0.001 and 0.1 wei is recommended.`,
+            message: `Enter max protocol fee for protocol fee hook (ether):`,
+            info: `The max protocol fee (ProtocolFee.MAX_PROTOCOL_FEE) is the maximum value the protocol fee on the ProtocolFee hook contract can ever be set to.\nDefault is set to ${ethers.utils.formatEther(MAX_PROTOCOL_FEE_DEFAULT)} ether; between 0.001 and 0.1 ether is recommended.`,
           }),
         )
       : MAX_PROTOCOL_FEE_DEFAULT;
     const protocolFee = advanced
       ? toWei(
           await inputWithInfo({
-            message: `Enter protocol fee for protocol fee hook (wei):`,
-            info: `The protocol fee is the fee collected by the beneficiary of the ProtocolFee hook for every transaction executed with this hook.\nDefault is set to 0 wei; must be less than max protocol fee of ${maxProtocolFee}.`,
+            message: `Enter protocol fee for protocol fee hook (ether):`,
+            info: `The protocol fee is the fee collected by the beneficiary of the ProtocolFee hook for every transaction executed with this hook.\nDefault is set to 0 ether; must be less than max protocol fee of ${ethers.utils.formatEther(maxProtocolFee)} ether.`,
           }),
         )
       : PROTOCOL_FEE_DEFAULT;

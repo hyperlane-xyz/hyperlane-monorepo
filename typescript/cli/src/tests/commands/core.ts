@@ -75,7 +75,11 @@ export class HyperlaneE2ECoreTestCommands {
   /**
    * Creates a Hyperlane core deployment config
    */
-  public init(privateKey?: string, privateKeyEnv?: string): ProcessPromise {
+  public init(
+    privateKey?: string,
+    privateKeyEnv?: string,
+    advanced?: boolean,
+  ): ProcessPromise {
     const flags = [
       '--registry',
       this.registryPath,
@@ -88,6 +92,10 @@ export class HyperlaneE2ECoreTestCommands {
 
     if (privateKey) {
       flags.push(...this.getPrivateKeyFlags(privateKey));
+    }
+
+    if (advanced) {
+      flags.push('--advanced');
     }
 
     return $`${
