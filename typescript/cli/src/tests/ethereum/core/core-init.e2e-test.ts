@@ -7,6 +7,7 @@ import {
   IsmType,
   type MerkleTreeHookConfig,
   type ProtocolFeeHookConfig,
+  ProtocolFeeSchema,
   randomAddress,
 } from '@hyperlane-xyz/sdk';
 import {
@@ -160,7 +161,7 @@ describe('hyperlane core init e2e tests', async function () {
             currentOutput.includes(
               'Default is set to 0.1 ether; between 0.001 and 0.1 ether is recommended.',
             ),
-          input: `0.1${KeyBoardKeys.ENTER}`,
+          input: `0.05${KeyBoardKeys.ENTER}`,
         },
         {
           check: (currentOutput) =>
@@ -172,7 +173,7 @@ describe('hyperlane core init e2e tests', async function () {
         {
           check: (currentOutput) =>
             currentOutput.includes(
-              'Default is set to 0 ether; must be less than max protocol fee of 0.1 ether.',
+              'Default is set to 0 ether; must be less than max protocol fee of 0.05 ether.',
             ),
           input: `0.01${KeyBoardKeys.ENTER}`,
         },
@@ -196,9 +197,10 @@ describe('hyperlane core init e2e tests', async function () {
         type: IsmType.TEST_ISM,
       });
 
-      const requiredHookConfig =
-        deploymentCoreConfig.requiredHook as ProtocolFeeHookConfig;
-      expect(requiredHookConfig.maxProtocolFee).to.equal(toWei('0.1'));
+      const requiredHookConfig = ProtocolFeeSchema.parse(
+        deploymentCoreConfig.requiredHook,
+      );
+      expect(requiredHookConfig.maxProtocolFee).to.equal(toWei('0.05'));
       expect(requiredHookConfig.protocolFee).to.equal(toWei('0.01'));
     });
   });
